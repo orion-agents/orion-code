@@ -2,14 +2,20 @@
 
 > 状态：Active
 >
-> 维护范围：Orion Code CLI、Agent Runtime、TUI、terminal-ui、exec、ACP、第一方编辑器客户端、
-> 工具与扩展协议
+> 维护范围：**Orion Code CLI（TUI 为主产品 renderer）+ Agent Runtime + 工具与扩展协议**。
+> v0.4 起 **Desktop 与 Web Workbench 冻结**（v0.4.0 两次尝试已归档，不再投入）；
+> terminal-ui 保持技术诊断定位，exec/print 按 CI 兼容需要维护，不新建 product surface。
 >
-> 当前源码基线：`main@7ef3df1`、package 0.1.8、annotated `v0.1.8` tag；公共 npm 渠道仍为
-> `latest=0.1.4`、`next=0.1.7`，GitHub v0.1.8 Release 与 npm 0.1.8 尚不存在，不能把源码/tag
-> 状态写成外部发布完成。
+> 当前源码基线：`main@5a6d51f`（v0.3.67 已发布）；公共 npm `latest` 与 GitHub Release 以
+> registry 实际状态为准，不把源码/tag 写成外部发布完成。工作用 Provider：阿里云千问
+> token plan（`qianwen-token-plan` / `qwen3.8-flash`）。
 >
-> 最近更新：2026-08-15
+> 最近更新：2026-11-29（v0.4.0-cli 方向重定位）
+>
+> **v0.4 战略决定**：放弃 Desktop / Web 产品面，集中把 CLI/TUI 做成**工作中日常可用的
+> 高水位工具**。执行方案见 [`docs/plan/v0.4.0-cli-plan.md`](../plan/v0.4.0-cli-plan.md)。
+> 下文 §6/§7/§8 的历史状态与多客户端指标保留为决策背景，**不再作为 v0.4 的交付承诺**；
+> v0.4 的当前承诺以新 plan 为准。
 
 ## 1. 项目使命
 
@@ -21,6 +27,10 @@ Orion Code 要成为一个**可靠、安全、可持续执行项目级目标的�
 它不是一个只生成代码片段的聊天机器人，也不是把模型输出直接连接到 Shell 的薄包装。
 Orion Code 的核心价值是位于用户、模型和本地开发环境之间的 Agent Harness：保持目标、
 约束执行、管理上下文、编排工具、记录证据，并让用户始终知道系统正在做什么。
+
+**v0.4 聚焦**：这个 Harness 的唯一产品交付面是终端——TUI 必须达到"每天工作中直接用、不
+需要 Web/桌面辅助"的水位：会话恢复、Goal 追踪、审批可见、Diff 审查、Provider 切换、
+长任务稳定性全部在真实 PTY 下可验收。
 
 ## 2. 北极星体验
 
@@ -177,8 +187,9 @@ Orion Code 必须同时是可靠的交互式 CLI 和可组合的工程基础设�
 
 1. **目标优先于回合**：一次回复结束不代表项目目标结束。
 2. **证据优先于判断**：完成结论必须能指向当前证据。
-3. **单一引擎**：CLI、Desktop、Web 或 IDE 客户端不能各自复制 Agent 核心。
-4. **参考体验明确**：TUI 承载完整 Mission Control；editor client 只投影声明的稳定协议能力。
+3. **单一引擎 + 单一产品面**：CLI 是唯一 Agent 引擎与产品交付面；Desktop/Web 冻结归档，
+   不为它们复制或保留平行执行路径。
+4. **TUI 承载完整 Mission Control**：目标、计划、审批、证据、Diff、恢复全部在终端可完成。
 5. **结构化事件**：业务处理器不直接控制 stdout、进程退出或某个 renderer 的 surface。
 6. **安全默认值**：无确认不执行破坏性动作；无能力探测不发送终端图像协议。
 7. **兼容必须有期限**：旧命令、旧品牌、旧配置和废弃 renderer 只在声明的迁移窗口内保留。
@@ -487,17 +498,21 @@ v0.2.0 只证明 Zed ACP Registry 和 VS Code Desktop local workspace 的稳定�
 
 ## 10. 明确非目标
 
-当前项目不以以下方向为核心：
+**v0.4 起冻结（归档，不投入、不复活）：**
 
-- 通用闲聊或内容生成产品；
-- 自建基础模型或 GPU 推理平台；
+- **Desktop Electron 与 Swift 壳**：两次 v0.4.0 尝试均已归档（`codex/v0.4.0`、
+  `codex/desktop-electron`），分支保留但不再推进；候选包存于
+  `~/ai-project/orion-code.worktrees/_archived-v0.4.0/`。
+- **Web Workbench 产品化**：现有 Web/Host 仅作为 CLI 内部兼容面（exec/CI/print 依赖）维护，
+  不再新增面向用户的功能与 UI 改观（v0.4.1 桌面 UI 规划作废，归档为历史文档）。
+
+**长期非目标（延续）：**
+
+- 通用闲聊或内容生成产品；自建基础模型或 GPU 推理平台；
 - 默认云同步用户代码、会话或记忆；
 - 无人监督地执行外部发布、付款、删除或大范围系统修改；
-- 为每种 UI 维护独立 Agent 引擎；
-- 将 terminal-ui 继续建设为与 TUI 并行的公众产品，或继续为 Ink 开发新能力；
-- 以命令数量、模型数量或 Demo 效果替代可靠性；
-- 在 v0.2.0 同时扩张 Zed/VS Code 之外的 Desktop、Web、IDE 或 remote workspace 产品面；
-- 在 v0.2.0 中同时承诺多 Goal daemon、远程 worker、云同步和团队控制台。
+- 为每种 UI 维护独立 Agent 引擎；把 terminal-ui 建设为与 TUI 并行的公众产品；
+- 以命令数量、模型数量或 Demo 效果替代可靠性。
 
 ## 11. 主要风险与控制
 
