@@ -499,11 +499,22 @@ function summarizeWarningDedup(): DoctorCheck {
 }
 
 function summarizeProviderConfig(ctx: DoctorContext): DoctorCheck {
+  // v0.4: resolve the active model's provider from the registry, not the
+  // retired top-level apiKey/apiBaseUrl fields, so custom providers show their
+  // real endpoint instead of "unknown / default endpoint".
+  const registry = ctx.config.modelRegistry;
+  const activeModel = ctx.llm?.getModel() ?? ctx.config.model;
+  const profile =
+    registry?.defaultProfile?.id === activeModel
+      ? registry.defaultProfile
+      : registry?.enabledProfiles.find(item => item.id === activeModel || item.model === activeModel);
+  const provider = profile ? registry?.providers.get(profile.provider) : undefined;
   const diagnostic = diagnoseProviderConfig({
-    apiKey: ctx.config.apiKey,
-    baseUrl: ctx.config.apiBaseUrl,
+    apiKey: ctx.config.apiKey || provider?.apiKey,
+    baseUrl: ctx.config.apiBaseUrl || provider?.baseUrl,
     fallbackModel: ctx.config.fallbackModel,
-    model: ctx.llm?.getModel() ?? ctx.config.model,
+    model: activeModel,
+    provider: profile?.provider ?? provider?.id,
   });
 
   return {
