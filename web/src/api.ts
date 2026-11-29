@@ -48,6 +48,8 @@ import type {
 } from '../../src/web/protocol';
 import type { WebCodeReviewRunRecordV1 } from '../../src/web/code-review-run-service';
 
+import { desktopDirectoryPicker } from './desktop-bridge';
+
 import {
   parseSettingsDocument,
   parseSettingsInvalidatedEvent,
@@ -797,15 +799,33 @@ export class OrionWebApi {
   }
 
   /**
-   * v0.3.16 — open the Host OS directory picker.
+   * v0.3.16 — open the OS directory picker.
    *
    * Browse only: nothing is registered or activated, and the user cancelling
    * is a normal outcome rather than an error.
+   *
+   * v0.4.0 — inside the Electron desktop shell the native dialog comes from
+   * the trusted main process (a real sheet attached to the app window); the
+   * Host-side osascript route stays the fallback for browser and CLI usage.
+   * The two outcomes share one contract, so the confirmation flow downstream
+   * (inspect → confirm → guarded activate) is identical everywhere.
    */
-  pickDirectory(input: {
+  async pickDirectory(input: {
     readonly title?: string;
     readonly initialPath?: string;
   }): Promise<WebDirectoryPickResultV1> {
+    const bridge = desktopDirectoryPicker();
+    if (bridge) {
+      try {
+        const path = await bridge.pickDirectory(input);
+        return path ? { outcome: 'selected', path } : { outcome: 'cancelled' };
+      } catch {
+        // The bridge exists but the dialog could not be shown; surface the
+        // same fixed reason code the Host picker uses so the dialog UI can
+        // fall back to manual path entry with one consistent message.
+        return { outcome: 'unavailable', reason: 'picker_unavailable' };
+      }
+    }
     return this.mutate('/workspaces/pick-directory', 'POST', {
       requestId: requestId(),
       ...(input.title ? { title: input.title } : {}),

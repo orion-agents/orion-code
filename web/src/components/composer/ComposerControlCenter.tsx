@@ -66,6 +66,14 @@ export function ComposerControlCenter({ state, actions, insertion }: ComposerCon
     state.connection !== 'live' ||
     !isActiveSessionSnapshotReady(state);
 
+  /**
+   * v0.4.0 M1 — the textarea stays editable while the model is unconfigured
+   * so the operator can draft before finishing setup ("缺配置…输入仍可编辑");
+   * sending remains blocked until `bootstrap.configured`. Session-less or
+   * disconnected states still disable typing outright.
+   */
+  const editable =
+    Boolean(sessionId) && state.connection === 'live' && isActiveSessionSnapshotReady(state);
   const pending = isActiveSessionActionPending(state);
   const sessionTurnQueued = state.sessionSnapshot?.sessionRuntime.phase === 'queued';
   const controlsReady = !disabled && !pending;
@@ -190,13 +198,17 @@ export function ComposerControlCenter({ state, actions, insertion }: ComposerCon
                       ? `（第 ${state.sessionSnapshot.sessionRuntime.queuePosition} 位）`
                       : ''
                   }`
-                : disabled
+                : !sessionId
                   ? '选择会话并配置模型后开始'
-                  : state.processing
-                    ? '输入后续消息；Enter 排队，⌘/Ctrl+Enter Steer'
-                    : '描述任务，或输入 / 查看命令…'
+                  : !state.bootstrap?.configured
+                    ? '模型尚未配置：可先撰写消息，配置完成后发送'
+                    : disabled
+                      ? '选择会话并配置模型后开始'
+                      : state.processing
+                        ? '输入后续消息；Enter 排队，⌘/Ctrl+Enter Steer'
+                        : '描述任务，或输入 / 查看命令…'
           }
-          disabled={!composerReady}
+          disabled={!editable}
         />
         <div className="composer-toolbar composer-control-toolbar">
           <div className="composer-controls composer-control-row">

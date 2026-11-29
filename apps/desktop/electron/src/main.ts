@@ -200,14 +200,28 @@ async function createWindow(): Promise<void> {
 }
 
 // Narrow preload surface: only what the Workbench actually needs from native.
-ipcMain.handle('desktop:pick-directory', async () => {
-  if (!mainWindow) return null;
-  const result = await dialog.showOpenDialog(mainWindow, {
-    properties: ['openDirectory'],
-    title: 'Choose a workspace',
-  });
-  return result.canceled ? null : result.filePaths[0] ?? null;
-});
+// v0.4.0 M1 — the Workbench passes the same title/initial-path the Host-side
+// osascript picker accepts, so both pickers present a consistent dialog.
+ipcMain.handle(
+  'desktop:pick-directory',
+  async (_event, input?: { readonly title?: string; readonly initialPath?: string }) => {
+    if (!mainWindow) return null;
+    const title =
+      typeof input?.title === 'string' && input.title.trim()
+        ? input.title.trim()
+        : '选择要打开的本地项目文件夹';
+    const initialPath =
+      typeof input?.initialPath === 'string' && input.initialPath.trim()
+        ? input.initialPath.trim()
+        : undefined;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openDirectory'],
+      title,
+      ...(initialPath ? { defaultPath: initialPath } : {}),
+    });
+    return result.canceled ? null : result.filePaths[0] ?? null;
+  }
+);
 
 app.whenReady().then(() => {
   void createWindow();

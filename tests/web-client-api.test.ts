@@ -351,3 +351,107 @@ function jsonResponse(value: unknown): Response {
     headers: { 'Content-Type': 'application/json' },
   });
 }
+
+describe('OrionWebApi pickDirectory desktop bridge', () => {
+  const windowDescriptor = new Map<PropertyKey, PropertyDescriptor | undefined>();
+
+  beforeEach(() => {
+    windowDescriptor.set(
+      'window',
+      Object.getOwnPropertyDescriptor(globalThis, 'window')
+    );
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        addEventListener: jest.fn(),
+        removeEventListener: jest.fn(),
+      },
+    });
+  });
+
+  afterEach(() => {
+    const descriptor = windowDescriptor.get('window');
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
+    windowDescriptor.clear();
+    jest.restoreAllMocks();
+  });
+
+  test('prefers the desktop bridge and maps the picked path without touching the Host route', async () => {
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+    const pickDirectory = jest.fn().mockResolvedValue('/Users/demo/project');
+    Object.defineProperty(globalThis.window, 'orionDesktop', {
+      configurable: true,
+      value: { pickDirectory },
+    });
+    const api = new OrionWebApi();
+
+    await expect(
+      api.pickDirectory({ title: '选择项目', initialPath: '/Users/demo' })
+    ).resolves.toEqual({ outcome: 'selected', path: '/Users/demo/project' });
+
+    expect(pickDirectory).toHaveBeenCalledWith({ title: '选择项目', initialPath: '/Users/demo' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  test('maps a cancelled desktop dialog to the shared cancelled outcome', async () => {
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+    Object.defineProperty(globalThis.window, 'orionDesktop', {
+      configurable: true,
+      value: { pickDirectory: jest.fn().mockResolvedValue(null) },
+    });
+    const api = new OrionWebApi();
+
+    await expect(api.pickDirectory({})).resolves.toEqual({ outcome: 'cancelled' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  test('maps a bridge failure to the fixed picker_unavailable reason code', async () => {
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+    Object.defineProperty(globalThis.window, 'orionDesktop', {
+      configurable: true,
+      value: { pickDirectory: jest.fn().mockRejectedValue(new Error('dialog failed')) },
+    });
+    const api = new OrionWebApi();
+
+    await expect(api.pickDirectory({})).resolves.toEqual({
+      outcome: 'unavailable',
+      reason: 'picker_unavailable',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  test('falls back to the Host route when no desktop bridge exists', async () => {
+    const fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(jsonResponse({ outcome: 'selected', path: '/tmp/from-host' }));
+    const api = new OrionWebApi();
+    (api as unknown as { nonce: string }).nonce = 'test-nonce';
+
+    await expect(api.pickDirectory({ title: '选择项目' })).resolves.toEqual({
+      outcome: 'selected',
+      path: '/tmp/from-host',
+    });
+
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/v1/workspaces/pick-directory');
+    const body = JSON.parse(String(init.body)) as { requestId: string; title?: string };
+    expect(body.title).toBe('选择项目');
+    expect(body.requestId).toEqual(expect.any(String));
+  });
+
+  test('ignores a malformed bridge shape and uses the Host route instead', async () => {
+    const fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(jsonResponse({ outcome: 'cancelled' }));
+    Object.defineProperty(globalThis.window, 'orionDesktop', {
+      configurable: true,
+      value: { pickDirectory: 'not-a-function' },
+    });
+    const api = new OrionWebApi();
+    (api as unknown as { nonce: string }).nonce = 'test-nonce';
+
+    await expect(api.pickDirectory({})).resolves.toEqual({ outcome: 'cancelled' });
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe('/api/v1/workspaces/pick-directory');
+  });
+});

@@ -8,12 +8,23 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 export interface OrionDesktopBridgeV1 {
-  readonly pickDirectory: () => Promise<string | null>;
+  readonly pickDirectory: (options?: {
+    readonly title?: string;
+    readonly initialPath?: string;
+  }) => Promise<string | null>;
 }
 
 const bridge: OrionDesktopBridgeV1 = Object.freeze({
-  pickDirectory: async () => {
-    const result: unknown = await ipcRenderer.invoke('desktop:pick-directory');
+  pickDirectory: async (options?: { readonly title?: string; readonly initialPath?: string }) => {
+    // ContextBridge boundary: only plain strings cross, everything else is
+    // dropped rather than forwarded.
+    const title = typeof options?.title === 'string' ? options.title : undefined;
+    const initialPath =
+      typeof options?.initialPath === 'string' ? options.initialPath : undefined;
+    const result: unknown = await ipcRenderer.invoke('desktop:pick-directory', {
+      ...(title ? { title } : {}),
+      ...(initialPath ? { initialPath } : {}),
+    });
     return typeof result === 'string' && result.length > 0 ? result : null;
   },
 });

@@ -133,7 +133,6 @@
     "ws": "^8.21.3"
   },
   "devDependencies": {
-    "@electron/packager": "^20.3.1",
     "@playwright/test": "1.62.1",
     "@types/better-sqlite3": "^7.6.13",
     "@types/figlet": "^1.5.8",
