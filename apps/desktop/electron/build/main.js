@@ -181,12 +181,21 @@ async function createWindow() {
     });
 }
 // Narrow preload surface: only what the Workbench actually needs from native.
-electron_1.ipcMain.handle('desktop:pick-directory', async () => {
+// v0.4.0 M1 — the Workbench passes the same title/initial-path the Host-side
+// osascript picker accepts, so both pickers present a consistent dialog.
+electron_1.ipcMain.handle('desktop:pick-directory', async (_event, input) => {
     if (!mainWindow)
         return null;
+    const title = typeof input?.title === 'string' && input.title.trim()
+        ? input.title.trim()
+        : '选择要打开的本地项目文件夹';
+    const initialPath = typeof input?.initialPath === 'string' && input.initialPath.trim()
+        ? input.initialPath.trim()
+        : undefined;
     const result = await electron_1.dialog.showOpenDialog(mainWindow, {
         properties: ['openDirectory'],
-        title: 'Choose a workspace',
+        title,
+        ...(initialPath ? { defaultPath: initialPath } : {}),
     });
     return result.canceled ? null : result.filePaths[0] ?? null;
 });

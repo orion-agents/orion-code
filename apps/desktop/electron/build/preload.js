@@ -9,8 +9,15 @@ Object.defineProperty(exports, "__esModule", { value: true });
  */
 const electron_1 = require("electron");
 const bridge = Object.freeze({
-    pickDirectory: async () => {
-        const result = await electron_1.ipcRenderer.invoke('desktop:pick-directory');
+    pickDirectory: async (options) => {
+        // ContextBridge boundary: only plain strings cross, everything else is
+        // dropped rather than forwarded.
+        const title = typeof options?.title === 'string' ? options.title : undefined;
+        const initialPath = typeof options?.initialPath === 'string' ? options.initialPath : undefined;
+        const result = await electron_1.ipcRenderer.invoke('desktop:pick-directory', {
+            ...(title ? { title } : {}),
+            ...(initialPath ? { initialPath } : {}),
+        });
         return typeof result === 'string' && result.length > 0 ? result : null;
     },
 });
