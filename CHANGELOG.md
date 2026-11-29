@@ -22,6 +22,32 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.0] — UNRELEASED
+
+> **Status: candidate.** Open. macOS desktop local preview (Apple Silicon),
+> built from `origin/main@5a6d51f` (0.3.67). M0–M2 of
+> `docs/plan/v0.4.0-plan.md` are implemented with evidence in
+> `docs/plan/evidence/v0.4.0/`: reproducible Swift/WKWebView .app packaging with
+> bundled Node, a structured managed-Host handshake, and issue #282 fixed in
+> the shared restore path (compacted history survives model-switch restore).
+> GUI-only acceptance items (Finder launch, workspace picker, approval loop,
+> clean-machine install) are `not_run` and must not be claimed as passed.
+> Not merged, tagged or published.
+
+### Added
+
+- Desktop shell (`apps/desktop/macos/`) and reproducible packaging entry
+  (`scripts/release/build-desktop-macos.sh`), using Command Line Tools without
+  Xcode license; bundle contains a pinned arm64 Node v22.22.3, Host and
+  `dist/web-client`.
+- Opt-in managed Host handshake (`src/web/desktop-host-handshake.ts`) with a
+  structured ready line and fail-closed parsing; normal browser path unchanged.
+
+### Fixed
+
+- #282: v2 Session restore now prefers a newer active compact checkpoint over
+  an older Thread TurnCommit (verified 63618 → 28670 restored tokens).
+
 ## [0.3.67] — UNRELEASED
 
 > **Status: candidate.** Open. Three user-reported bug fixes verified against the

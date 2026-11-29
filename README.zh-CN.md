@@ -2,7 +2,7 @@
 
 面向终端与浏览器、本地优先的目标驱动 Coding Agent。
 
-> v0.3.67 候选版本：进行中。三个已确认 bug 修复：Git 权限位变化不再遮蔽真实文本 hunk
+> v0.4.0 候选版本：进行中。三个已确认 bug 修复：Git 权限位变化不再遮蔽真实文本 hunk
 > （#279）、Git 历史消息搜索改为字面子串匹配（#280）、TypeScript hover 在查询前先与语言
 > 服务器同步文档（#281）。上一版 0.3.66 已发布 npm（registry `latest`），tag `v0.3.66`
 > （`0c04f5a`，#326）并发布 GitHub Release。
@@ -103,7 +103,7 @@ Current。Node 20 已结束上游维护，不再属于 v0.3 Runtime 合同。
 v0.3.33 在 npm 可用后，可安装固定版本：
 
 ```bash
-npm install -g @orion-agents/orion-code@0.3.67
+npm install -g @orion-agents/orion-code@0.4.0
 orion --version
 orion doctor
 ```
