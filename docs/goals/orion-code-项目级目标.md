@@ -6,9 +6,10 @@
 > v0.4 起 **Desktop 与 Web Workbench 冻结**（v0.4.0 两次尝试已归档，不再投入）；
 > terminal-ui 保持技术诊断定位，exec/print 按 CI 兼容需要维护，不新建 product surface。
 >
-> 当前源码基线：`main@5a6d51f`（v0.3.67 已发布）；公共 npm `latest` 与 GitHub Release 以
-> registry 实际状态为准，不把源码/tag 写成外部发布完成。工作用 Provider：阿里云千问
-> token plan（`qianwen-token-plan` / `qwen3.8-flash`）。
+> 2026-11-29 基线：`origin/main@5a6d51f` 已合并，源码 package 版本为 `0.3.67`。
+> 公共 npm `latest=0.3.66`，未查到 `0.3.67` 的 npm 精确版本或远端 `v0.3.67` tag。
+> v0.4 的 Node 精确产物验收使用 `22.12.0 / 24.0.0 / 26.0.0`，与 `engines.node` 和 CI 矩阵一致。
+> 预期工作 Provider 为阿里云千问 Token Plan（`qianwen-token-plan` / `qwen3.8-flash`），以实测为准。
 >
 > 最近更新：2026-11-29（v0.4.0-cli 方向重定位）
 >
@@ -229,7 +230,7 @@ Orion Code 必须同时是可靠的交互式 CLI 和可组合的工程基础设�
    自动退出 Goal 模式，未完成时统一使用 `/goal exit` 放弃，旧 clear 语法不保留兼容。
 3. **终端与 shell 信任边界必须一致。** terminal-ui 不执行模型注入的控制序列；seatbelt secret
    deny 锚定 project root；`exec_command` precheck 与执行使用同一 cwd。
-4. **发布验证必须来自最终包。** source tests 不能替代 tarball identity、Node 20/22/24 clean install、
+4. **发布验证必须来自最终包。** source tests 不能替代 tarball identity、当时支持的 Node 矩阵 clean install、
    native SQLite 路径、Goal 退出路径与脱敏真实 provider smoke。
 5. **外部状态保持显式授权。** 本次 merge、tag、GitHub Release、npm `next` 发布都有明确用户
    授权；`latest` 未变更。

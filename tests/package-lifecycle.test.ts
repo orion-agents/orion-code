@@ -20,9 +20,8 @@ describe('npm package lifecycle', () => {
     expect(manifest.scripts).toMatchObject({
       clean: 'node scripts/maintenance/clean-dist.js',
       build:
-        'npm run clean && npm run build:server && npm run build:web && node scripts/maintenance/copy-runtime-assets.js',
+        'npm run clean && npm run build:server && node scripts/maintenance/copy-runtime-assets.js',
       'build:server': 'tsc',
-      'build:web': 'tsc -p web/tsconfig.json --noEmit && vite build --config web/vite.config.ts',
       prepack: 'npm run build',
     });
   });

@@ -62,7 +62,7 @@ describe('dependency governance contract', () => {
       'DEPENDENCY_POLICY_OK node=22|24|26 openai=6 cjs=ok chat-completions=ok sqlite-vec='
     );
     expect(result.stdout).toContain(
-      'DEPENDENCY_REMOVAL ink=absent runtime-react=absent web-react=18'
+      'DEPENDENCY_REMOVAL ink=absent runtime-react=absent web-react=absent web-client=absent'
     );
   });
 
@@ -118,10 +118,10 @@ describe('dependency governance contract', () => {
     expect(manifest.dependencies).not.toHaveProperty('react-dom');
     expect(manifest.dependencies).not.toHaveProperty('@types/better-sqlite3');
     expect(manifest.devDependencies).toHaveProperty('@types/better-sqlite3');
-    expect(manifest.devDependencies.react).toBe('18.3.1');
-    expect(manifest.devDependencies['react-dom']).toBe('18.3.1');
-    expect(manifest.devDependencies['@types/react']).toBe('18.3.24');
-    expect(manifest.devDependencies['@types/react-dom']).toBe('18.3.7');
+    expect(manifest.devDependencies).not.toHaveProperty('react');
+    expect(manifest.devDependencies).not.toHaveProperty('react-dom');
+    expect(manifest.devDependencies).not.toHaveProperty('@types/react');
+    expect(manifest.devDependencies).not.toHaveProperty('@types/react-dom');
     const major = (value: string): number => Number(value.match(/\d+/)?.[0]);
     expect(major(manifest.devDependencies['@types/jest'])).toBe(
       major(manifest.devDependencies.jest)

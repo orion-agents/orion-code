@@ -486,4 +486,42 @@ describe('openhorse doctor CLI', () => {
     );
     expect(parsed.checks.some((check: any) => check.id === 'tools')).toBe(true);
   });
+
+  it('warns about injected proxy env without leaking credentials', () => {
+    const config = loadConfig();
+    const store = new Store({ config, tools: TOOLS, currentModel: config.model });
+    process.env.HTTPS_PROXY = 'http://user:secret-token@proxy.internal:8080';
+    process.env.NO_PROXY = '';
+
+    const report = collectDoctorReport({
+      cwd: mkdtempSync(join(tmpdir(), 'openhorse-doctor-proxy-')),
+      config,
+      store,
+      llm: makeLlm() as any,
+    } as any);
+    const check = report.checks.find(check => check.id === 'proxy-environment');
+
+    expect(check).toBeDefined();
+    expect(check!.status).toBe('warn');
+    expect(check!.summary).toContain('proxy');
+    expect(check!.detail).toContain('HTTPS_PROXY');
+    expect(JSON.stringify(check)).not.toContain('secret-token');
+    expect(JSON.stringify(check)).not.toContain('proxy.internal');
+  });
+
+  it('reports ok when no proxy env is set', () => {
+    for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+      delete process.env[name];
+    }
+    const config = loadConfig();
+    const store = new Store({ config, tools: TOOLS, currentModel: config.model });
+    const report = collectDoctorReport({
+      cwd: mkdtempSync(join(tmpdir(), 'openhorse-doctor-proxy-')),
+      config,
+      store,
+      llm: makeLlm() as any,
+    } as any);
+    const check = report.checks.find(check => check.id === 'proxy-environment');
+    expect(check?.status).toBe('ok');
+  });
 });

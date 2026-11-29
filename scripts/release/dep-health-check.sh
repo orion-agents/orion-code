@@ -90,11 +90,9 @@ failUnless(
   'Ink and runtime React dependencies must not return',
 );
 failUnless(
-  major(development.react) === 18 &&
-    major(development['react-dom']) === 18 &&
-    major(development['@types/react']) === 18 &&
-    major(development['@types/react-dom']) === 18,
-  'the bundled Web client must keep React 18 and its types in devDependencies',
+  !development.react && !development['react-dom'] &&
+    !development['@types/react'] && !development['@types/react-dom'],
+  'v0.4 CLI-only: Web React dependencies must be absent',
 );
 
 let OpenAI;
@@ -162,7 +160,7 @@ if (errors.length > 0) {
 console.log(
   `DEPENDENCY_POLICY_OK node=22|24|26 openai=6 cjs=ok chat-completions=ok sqlite-vec=${semanticProbe}`,
 );
-console.log('DEPENDENCY_REMOVAL ink=absent runtime-react=absent web-react=18');
+console.log('DEPENDENCY_REMOVAL ink=absent runtime-react=absent web-react=absent web-client=absent');
 NODE
 
 if [[ "$mode" == "--policy-only" ]]; then
