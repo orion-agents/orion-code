@@ -61,6 +61,12 @@ function parseDesktopHostReady(line) {
 const HOST_READY_TIMEOUT_MS = 30_000;
 let host;
 let mainWindow;
+/** True while the shell itself is shutting the Host down (expected exit). */
+let stopping = false;
+/** v0.4.0 M2 — consecutive unexpected Host exits since the last success. */
+let hostRestarts = 0;
+const HOST_MAX_CONSECUTIVE_RESTARTS = 3;
+const HOST_RESTART_BACKOFF_MS = 1_500;
 /** Resolve resources whether running from source (dev) or inside the .app. */
 function resourceRoot() {
     // In the packaged .app the Host tree is a real directory next to app.asar.
@@ -133,9 +139,49 @@ async function startManagedHost() {
     });
     // Ready is bound to one instance and one loopback origin; strict parsing
     // above is the authoritative validation.
+    //
+    // v0.4.0 M2 — an unexpected exit after ready is a Host crash. The shell owns
+    // the recovery: clear the dead handle, then relaunch and reload the window
+    // (bounded consecutive attempts, reset on success). Expected exits — app
+    // quit, window-all-closed — set `stopping` first and never land here.
+    child.once('exit', () => {
+        if (stopping || host?.child !== child)
+            return;
+        host = undefined;
+        void restartHostAfterCrash();
+    });
     return { child, ready };
 }
+/**
+ * v0.4.0 M2 — recover from a Host crash: relaunch the managed Host and reload
+ * the window against the new loopback URL. Sessions and Goals live in the
+ * Host's on-disk storage, so a successful restart restores them (no runtime
+ * state is kept in the Electron process).
+ */
+async function restartHostAfterCrash() {
+    if (!mainWindow || stopping)
+        return;
+    if (hostRestarts >= HOST_MAX_CONSECUTIVE_RESTARTS) {
+        electron_1.dialog.showErrorBox('Orion Code 后台服务多次崩溃', `已连续重启 ${HOST_MAX_CONSECUTIVE_RESTARTS} 次仍未恢复。会话数据保存在本地配置目录，重新启动应用可继续。`);
+        return;
+    }
+    hostRestarts += 1;
+    try {
+        const managed = await startManagedHost();
+        host = managed;
+        await mainWindow.loadURL(managed.ready.url, {
+            extraHeaders: `x-orion-desktop-ticket: ${managed.ready.ticket}`,
+        });
+        hostRestarts = 0;
+    }
+    catch {
+        setTimeout(() => {
+            void restartHostAfterCrash();
+        }, HOST_RESTART_BACKOFF_MS);
+    }
+}
 function stopManagedHost() {
+    stopping = true;
     const child = host?.child;
     if (!child || child.killed)
         return;
@@ -143,6 +189,8 @@ function stopManagedHost() {
     host = undefined;
 }
 async function createWindow() {
+    // A fresh window owns a fresh Host lifecycle (macOS re-activate path).
+    stopping = false;
     let managed;
     try {
         managed = await startManagedHost();
