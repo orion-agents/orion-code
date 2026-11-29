@@ -37,7 +37,9 @@ final class HostSupervisor: NSObject {
     }
     let process = Process()
     process.executableURL = node
-    process.arguments = [app.appendingPathComponent("dist/cli.js").path, "web", "--no-open"]
+    // v0.4.0 M2 fix: use an ephemeral loopback port. A fixed 4242 collides with
+    // a normal `orion web` instance and the Host exits before the ready line.
+    process.arguments = [app.appendingPathComponent("dist/cli.js").path, "web", "--port", "0", "--no-open"]
     process.currentDirectoryURL = app
     process.environment = ProcessInfo.processInfo.environment.merging([
       "ORION_DESKTOP_MANAGED": "1",
