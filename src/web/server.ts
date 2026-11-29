@@ -1593,6 +1593,11 @@ function sendProblem(response: ServerResponse, error: unknown): void {
       : error instanceof WebProtocolError
         ? error.status
         : 500;
+  // v0.4.0 — a 500 must never be silent: the fixed detail string hides the
+  // root cause from operators, so log the full stack server-side.
+  if (status >= 500) {
+    console.error(`[web] 500 on ${response.req?.method ?? '?'} ${response.req?.url ?? '?'}:`, error);
+  }
   const detail =
     status >= 500
       ? 'The local Web Workbench request failed.'
