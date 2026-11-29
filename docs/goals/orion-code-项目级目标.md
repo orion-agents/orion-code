@@ -2,18 +2,19 @@
 
 > 状态：Active
 >
-> 维护范围：Orion Code CLI、Agent Runtime、TUI、terminal-ui、exec、ACP、第一方编辑器客户端、
-> 工具与扩展协议
+> 维护范围：Orion Code 桌面端、共享 Web Workbench、CLI/TUI、Agent Runtime、terminal-ui、exec、
+> ACP、第一方编辑器客户端、工具与扩展协议。
 >
-> 当前源码基线：`main@7ef3df1`、package 0.1.8、annotated `v0.1.8` tag；公共 npm 渠道仍为
+> 2026-11-29 产品路线：以桌面日用为产品主线，同仓采用 Electron、共享 React Workbench 和独立本地 Host。
+> 首期执行入口见[桌面产品规划（Goal 模式）](orion-code-desktop-目标.md)。
+>
+> 2026-08-15 源码快照：`main@7ef3df1`、package 0.1.8、annotated `v0.1.8` tag；当时公共 npm 渠道为
 > `latest=0.1.4`、`next=0.1.7`，GitHub v0.1.8 Release 与 npm 0.1.8 尚不存在，不能把源码/tag
 > 状态写成外部发布完成。
->
-> 最近更新：2026-08-15
 
 ## 1. 项目使命
 
-Orion Code 要成为一个**可靠、安全、可持续执行项目级目标的终端编码 Agent**：
+Orion Code 要成为一个**可靠、安全、可持续执行项目级目标的本地编码 Agent**：
 
 > 用户只需要说明希望项目最终达到什么状态，Orion Code 就能在明确的权限边界内规划、
 > 执行、验证并跨轮次继续工作；只有当当前证据能够证明目标已经完成时，才宣告完成。
@@ -50,6 +51,7 @@ Orion Code 的核心价值是位于用户、模型和本地开发环境之间的
 ### 3.1 目标用户
 
 - 在终端中完成真实仓库工作的个人开发者；
+- 希望在桌面工作台持续跟踪目标、审批和变更的本地开发者；
 - 需要 Agent 持续实现、诊断、测试、发布和维护项目的工程团队成员；
 - 使用不同 LLM Provider、MCP Server 或项目 Skill，但希望保留一致执行体验的高级用户；
 - 希望在 Zed 或 VS Code 内使用 Orion，但不愿牺牲目标、权限和恢复语义的开发者；
@@ -98,13 +100,14 @@ Orion Code 应尽可能自主完成正常工程步骤，但自主性不能突破
 
 ### G3 — 多客户端、单一运行时
 
-TUI、terminal-ui、exec、ACP、Zed 和第一方 VS Code 扩展必须共享同一 Agent Runtime、
+Desktop、Web、TUI、terminal-ui、exec、ACP、Zed 和第一方 VS Code 扩展必须共享同一 Agent Runtime、
 Application API、命令语义、目标状态和结构化事件协议。
 
 产品边界：
 
-- **TUI 是默认交互界面和完整 Mission Control 参考实现**；
-- 业务语义先在 Application API 和 contract tests 中定义；终端工作流由 TUI 验收，标准
+- **桌面端是日用交互的产品主线**，与浏览器共用 React Workbench。首期先验收 macOS，后续按目标平台扩展；
+- **TUI 是终端默认交互界面**，继续承担终端工作流、诊断和 Runtime 兼容验收；
+- 业务语义先在 Application API 和 contract tests 中定义。桌面和浏览器分别验收共享工作流，标准
   editor workflow 由 Zed/VS Code 真实客户端验收；
 - **terminal-ui 只保留为技术版本**，用于 runtime 协议验证、诊断、兼容性排查和必要回退，
   不再作为与 TUI 并行发展的公众产品界面；
@@ -114,9 +117,8 @@ Application API、命令语义、目标状态和结构化事件协议。
 - UI 负责展示和输入，不复制目标、命令、权限或 Agent 执行引擎；
 - Help、palette、completion 和文档应来自同一命令注册信息。
 
-这里的“terminal-ui 技术版本”不代表可以发生运行时语义分叉。它仍需消费共享事件、遵守
-相同权限与目标状态，并承担最小 smoke/parity 验证；TUI 保持完整体验参考，editor client
-只实现其承诺的标准能力，不能用 UI 便利性制造语义分叉。
+terminal-ui 继续消费共享事件，遵守相同权限和 Goal 状态，并承担最小 smoke/parity 验证。
+桌面、Web 与终端对重叠能力核对相同的会话、权限和事件结果。Editor client 投影其承诺的标准能力。
 
 ### G4 — 可靠的终端原生体验
 
@@ -178,15 +180,17 @@ Orion Code 必须同时是可靠的交互式 CLI 和可组合的工程基础设�
 1. **目标优先于回合**：一次回复结束不代表项目目标结束。
 2. **证据优先于判断**：完成结论必须能指向当前证据。
 3. **单一引擎**：CLI、Desktop、Web 或 IDE 客户端不能各自复制 Agent 核心。
-4. **参考体验明确**：TUI 承载完整 Mission Control；editor client 只投影声明的稳定协议能力。
+4. **参考体验明确**：桌面工作台承载日用操作闭环，TUI 验收终端工作流，editor client 投影声明的稳定协议能力。
 5. **结构化事件**：业务处理器不直接控制 stdout、进程退出或某个 renderer 的 surface。
 6. **安全默认值**：无确认不执行破坏性动作；无能力探测不发送终端图像协议。
 7. **兼容必须有期限**：旧命令、旧品牌、旧配置和废弃 renderer 只在声明的迁移窗口内保留。
 8. **文档不得超前声称**：实验、兼容和条件能力不能被写成无条件稳定能力。
-9. **控制面也是产品**：TUI、exec、ACP 与 editor client 的输入、事件、错误和退出语义必须稳定。
+9. **控制面也是产品**：Desktop、Web、TUI、exec、ACP 与 editor client 的输入、事件、错误和退出语义必须稳定。
 10. **真实环境验收**：本地 PATH、真实 PTY、tarball、Registry、Marketplace 和外部状态都是证据。
 
 ## 6. 当前基线与主要缺口
+
+本节记录 v0.1.x 阶段的实现快照。Electron 桌面端的实施基线和完成状态见[桌面产品规划](orion-code-desktop-目标.md)。
 
 ### 6.1 已建立的基础
 
@@ -417,6 +421,8 @@ unattended/remote 执行不降低本地优先、显式授权和完成审计标�
 
 - 扩展 App Server transport、multi-client lease、backpressure、auth 和兼容策略；
 - Zed/VS Code 之外的 IDE、Desktop、Web 或远程 UI 只作为受控客户端；
+- Desktop 首期采用 Electron、共享 React Workbench 和独立 Host。以 Mac 日用 Goal 验收为入口，
+  通过后再按平台扩展，详见[桌面产品规划（Goal 模式）](orion-code-desktop-目标.md)；
 - 可观察的 task/subagent 树和结构化 artifact；
 - 可移植的 MCP/Skill 扩展契约；
 - 团队策略与审计能力建立在同一 runtime 上。
@@ -441,7 +447,7 @@ v0.2.0 只证明 Zed ACP Registry 和 VS Code Desktop local workspace 的稳定�
 | 文档一致性   | README、帮助、配置示例和版本文档不互相矛盾                 | registry 契约测试、文档审计                                                               |
 | 可恢复性     | 中断、失败、迁移和清理都有明确恢复路径                     | recovery test、迁移 hash、rollback 记录                                                   |
 | 自动化契约   | exec 的 JSONL/schema/exit code/cancel/resume 可稳定进入 CI | protocol fixture、schema validation、shell/CI E2E                                         |
-| 客户端一致性 | TUI、exec、Zed、VS Code 共享 runtime、权限与恢复语义       | ACP contract、Zed/VS Code permission/cancel/load parity                                   |
+| 客户端一致性 | Desktop、Web、TUI、exec 与编辑器共享 runtime、权限与恢复语义 | 桌面包和 Web 工作流、跨端会话交接、ACP contract、Zed/VS Code parity                         |
 | 编辑器分发   | Zed Registry 与 VS Code Marketplace 真实可安装             | npm/Registry/CDN/Marketplace 分状态 receipt、clean install smoke                          |
 
 不得用总测试数量替代未覆盖的 PTY、破坏性动作、外部发布或真实安装验收。

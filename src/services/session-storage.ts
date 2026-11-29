@@ -3124,6 +3124,42 @@ function loadSessionRestoreBundleInternal(
       openedThread?.view ?? loadThreadSessionViewV1(rawSession.projectPath, rawSession.id);
     if (threadView) {
       const harnessState = restoreThreadHarnessState(rawSession, threadView);
+      // v0.4.0 M1 / #282 — a model-switch compact may have been committed to
+      // the legacy checkpoint sidecar after the v2 Thread's last TurnCommit.
+      // The Thread's own compact authority has no record of it, so restore
+      // would replay the uncompressed durable history. Prefer the newer
+      // checkpoint only when it is bound to this session's active pointer and
+      // was committed after the Thread view was last updated.
+      const compactCheckpoint = loadCompactCheckpointForSession(
+        rawSession,
+        readSessionMessagesForSession(rawSession)
+      );
+      if (
+        compactCheckpoint &&
+        compactCheckpoint.createdAt > threadView.updatedAt &&
+        compactCheckpoint.modelHistory.length > 0
+      ) {
+        const compactedHistory = restoreLegacyModelHistory(
+          sessionId,
+          rawSession,
+          readSessionMessagesForSession(rawSession),
+          compactCheckpoint
+        );
+        return {
+          history: {
+            messages: compactedHistory.map(message => structuredClone(message)),
+            source: 'legacy' as const,
+            diagnostics: [],
+          },
+          transcriptMessages: threadView.transcriptMessages.map(
+            threadTranscriptMessageToSessionMessage
+          ),
+          sourceMessageCount: threadView.transcriptMessages.length,
+          checkpoint: compactCheckpoint,
+          ...(harnessState ? { harnessState } : {}),
+          ...(openedThread ? { runtimeActivation: openedThread.runtimeActivation } : {}),
+        };
+      }
       try {
         updateSessionThreadReadModel(sessionId, {
           threadId: threadView.threadId,

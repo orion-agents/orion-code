@@ -1,6 +1,13 @@
 import { DEFAULT_WEB_PORT } from './cli-options';
 import { execFile } from 'child_process';
 
+import { PACKAGE_VERSION } from '../product/version';
+import {
+  createDesktopHostReady,
+  DESKTOP_INSTANCE_ENV,
+  formatDesktopHostReady,
+  isDesktopManagedHost,
+} from './desktop-host-handshake';
 import { startOrionWebServer, type OrionWebServerHandle } from './server';
 import { HOST_DAEMON_CHILD_ENV, spawnBackgroundHost, writeHostPidfile } from './host-daemon';
 
@@ -33,6 +40,21 @@ export async function runOrionWeb(options: RunOrionWebOptions): Promise<void> {
     return;
   }
   const handle = await startOrionWebServer({ cwd: options.cwd, port: options.port });
+  // v0.4.0 M1 — desktop-managed Host emits one machine-readable ready line for
+  // its parent shell. The nonce is the connection ticket bound to this instance.
+  if (isDesktopManagedHost()) {
+    stdout.write(
+      `${formatDesktopHostReady(
+        createDesktopHostReady({
+          port: handle.port,
+          ticket: handle.nonce,
+          version: PACKAGE_VERSION,
+          instanceId: process.env[DESKTOP_INSTANCE_ENV] ?? '',
+          options: { hostVersion: PACKAGE_VERSION },
+        })
+      )}\n`
+    );
+  }
   if (isDaemonChild) {
     writeHostPidfile({
       pid: process.pid,
