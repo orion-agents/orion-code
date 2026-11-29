@@ -1,8 +1,10 @@
 # Orion Code
 
-Local-first, goal-driven coding agent for the terminal and browser.
+Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
-> v0.3.67 candidate — open. Three confirmed bug fixes: a Git mode change no longer
+> v0.4.0 candidate (CLI/TUI only) — open. Strategic pivot: the Desktop and Web product
+> surfaces are frozen and removed; effort concentrates on a daily-work-ready terminal
+> agent. Global configuration moved to `orion.yaml` with strict validation.
 > hides a real text hunk (#279), Git history message search is literal substring
 > matching (#280), and TypeScript hover synchronises the document with the
 > language server before querying (#281). The previous release 0.3.66 is on npm
@@ -173,7 +175,7 @@ current development environments. Node 20 is upstream EOL and is no longer a v0.
 To install the pinned v0.3.33 package when it is available on npm:
 
 ```bash
-npm install -g @orion-agents/orion-code@0.3.67
+npm install -g @orion-agents/orion-code@0.4.0
 orion --version
 orion doctor
 ```

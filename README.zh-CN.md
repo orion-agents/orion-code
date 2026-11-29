@@ -103,7 +103,7 @@ Current。Node 20 已结束上游维护，不再属于 v0.3 Runtime 合同。
 v0.3.33 在 npm 可用后，可安装固定版本：
 
 ```bash
-npm install -g @orion-agents/orion-code@0.3.67
+npm install -g @orion-agents/orion-code@0.4.0
 orion --version
 orion doctor
 ```

@@ -22,6 +22,23 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.0] — CANDIDATE (local deployment)
+
+Status: candidate. Source on `plan/v0.4.0-cli`; not tagged, not published to npm, no GitHub Release.
+
+- Strategic pivot: CLI/TUI is the sole product surface. Desktop (Swift, Electron) and the
+  Web Workbench product chain are frozen and removed from the build (`web/`, `src/web/`,
+  `orion web`, browser E2E, React/xterm/node-pty/ws/Vite/Playwright dependencies).
+- Global configuration moved to a single `orion.yaml` with strict YAML validation
+  (duplicate top-level keys, non-map roots and scalars rejected; field-level diagnostics;
+  locked/CAS/atomic `0600` writes). `docs/orion.example.yaml` added; legacy JSON config
+  and old-format local data are not migrated (fresh-install contract).
+- Doctor: new `proxy-environment` check (warn + redacted remediation for injected
+  HTTP(S)_PROXY) and registry-aware provider diagnostics for custom models.
+- Startup to first editable prompt measured at ~0.4s (M0's ~3s reading was a harness bug).
+- Real PTY E2E: TUI main flow, Goal lifecycle, agent modes, research, print mode smokes
+  all pass; full Jest 293 suites / 3654 passed.
+
 ## [0.3.67] — UNRELEASED
 
 > **Status: candidate.** Open. Three user-reported bug fixes verified against the
