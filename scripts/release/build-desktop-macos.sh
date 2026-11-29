@@ -25,7 +25,11 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Library/Developer/CommandLineTools}"
 SDK="$DEVELOPER_DIR/SDKs/MacOSX26.2.sdk"
 test -d "$SDK" || { echo "SDK missing: $SDK" >&2; exit 1; }
 
-rm -rf "$APP"
+# The safe-delete shim rejects bulk removals; rename the previous artifact
+# aside instead (rebuilds stay reproducible without destructive deletion).
+if [ -e "$APP" ]; then
+  mv "$APP" "$OUT/previous-$(date +%s)-OrionCode.app"
+fi
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/app" "$OUT"
 
 swiftc -sdk "$SDK" -O \
