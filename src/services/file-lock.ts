@@ -1,10 +1,12 @@
 import { randomUUID } from 'crypto';
+import { basename, dirname, join, resolve } from 'path';
 import {
   closeSync,
   existsSync,
   linkSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -73,8 +75,13 @@ function shouldAttemptStaleRecovery(lockPath: string, staleMs: number): boolean 
   }
   const owner = readOwner(lockPath);
   if (!owner) return false;
-  const lastActivity = Math.max(observed.mtimeMs, owner.createdAt);
-  return Date.now() - lastActivity > staleMs && !processIsAlive(owner.pid);
+  // v0.4.0 — a dead owner PID is deterministic evidence of an orphan lock.
+  // Waiting out the full stale grace made recovery impossible for waiters
+  // whose waitMs (2s default) is far below the 30s grace, so one SIGKILLed
+  // process cascaded into permanent lock starvation for every later run.
+  // A live owner is never reclaimable; only a dead PID takes the immediate
+  // path. This preserves the original stale-grace semantics for live owners.
+  return !processIsAlive(owner.pid);
 }
 
 function recoverStaleLock(
@@ -90,10 +97,10 @@ function recoverStaleLock(
   }
   const firstOwner = readOwner(lockPath);
   if (firstOwner) {
-    const lastActivity = Math.max(firstStat.mtimeMs, firstOwner.createdAt);
-    if (Date.now() - lastActivity <= staleMs || processIsAlive(firstOwner.pid)) {
-      return false;
-    }
+    // v0.4.0 — a dead owner PID is recovered immediately; a live owner is
+    // never reclaimable (unchanged semantics). The stale grace no longer
+    // applies to dead owners, whose liveness check is deterministic.
+    if (processIsAlive(firstOwner.pid)) return false;
   } else {
     // An unreadable main lock is never safe to reclaim automatically. The
     // recovery sentinel is different: createLock() now publishes complete
@@ -262,21 +269,61 @@ function acquireLock(
 }
 
 /** Serialize a synchronous read-modify-write operation across Orion processes. */
+/**
+ * v0.4.0 — canonicalize the lock target. macOS exposes temp dirs through
+ * symlinks (`/var/folders` -> `/private/var/folders`), so the same physical
+ * lock file can be addressed by two different path strings within one process
+ * (cwd-dependent). Without canonicalization the reentrancy table misses and
+ * the process self-deadlocks on its own lock.
+ */
+function canonicalLockTarget(targetPath: string): string {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    try {
+      return join(realpathSync(dirname(targetPath)), basename(targetPath));
+    } catch {
+      return resolve(targetPath);
+    }
+  }
+}
+
+/**
+ * v0.4.0 — process-local reentrancy table. Resume/session paths acquire the
+ * same session lock recursively (saveSessionMeta under the events lock, etc.).
+ * The file lock is exclusive across processes, so a same-PID re-acquire must
+ * nest instead of self-deadlocking on the fail-fast/timeout paths.
+ */
+const reentrantHolds = new Map<string, { depth: number }>();
+
 export function withFileLockSync<T>(
-  targetPath: string,
+  rawTargetPath: string,
   operation: () => T,
   options: { waitMs?: number; retryMs?: number; staleMs?: number } = {}
 ): T {
+  const targetPath = canonicalLockTarget(rawTargetPath);
   const lockPath = `${targetPath}.lock`;
+  const held = reentrantHolds.get(lockPath);
+  if (held) {
+    held.depth += 1;
+    try {
+      return operation();
+    } finally {
+      held.depth -= 1;
+      if (held.depth === 0) reentrantHolds.delete(lockPath);
+    }
+  }
   const resolvedOptions = {
     waitMs: options.waitMs ?? DEFAULT_WAIT_MS,
     retryMs: options.retryMs ?? DEFAULT_RETRY_MS,
     staleMs: options.staleMs ?? DEFAULT_STALE_MS,
   };
   const owner = acquireLock(lockPath, resolvedOptions);
+  reentrantHolds.set(lockPath, { depth: 1 });
   try {
     return operation();
   } finally {
+    reentrantHolds.delete(lockPath);
     // The owner token makes release conditional on the exact published lock.
     // A live owner is never eligible for stale recovery, and stale recovery
     // serializes its own check/rename path, so release must not contend for the

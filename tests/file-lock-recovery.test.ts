@@ -328,3 +328,54 @@ describe('file-lock stale recovery serialization', () => {
     }
   }, 20_000);
 });
+
+
+describe('v0.4 dead-owner immediate recovery', () => {
+  test('a SIGKILLed owner lock is reclaimed within the 2s default wait', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orion-file-lock-dead-'));
+    const target = path.join(dir, 'state.json');
+    const lockPath = target + '.lock';
+    // Simulate an orphan lock left by a SIGKILLed process (dead PID).
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ token: 'orphan-token', pid: 999_999_999, createdAt: Date.now() })
+    );
+
+    const started = Date.now();
+    let acquired = false;
+    // Default options: waitMs=2000, staleMs=30000. Before the fix the waiter
+    // always timed out because the 30s grace outlived its 2s wait.
+    await expect(
+      Promise.resolve().then(() => {
+        withFileLockSync(target, () => {
+          acquired = true;
+        });
+      })
+    ).resolves.toBeUndefined();
+    const elapsed = Date.now() - started;
+
+    expect(acquired).toBe(true);
+    expect(elapsed).toBeLessThan(2000);
+    expect(fs.existsSync(lockPath)).toBe(false); // released after operation
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+
+describe('v0.4 same-process reentrancy', () => {
+  test('nested acquisition of the same lock nests instead of deadlocking', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orion-file-lock-reent-'));
+    const target = path.join(dir, 'state.json');
+    const order: string[] = [];
+    withFileLockSync(target, () => {
+      order.push('outer');
+      withFileLockSync(target, () => {
+        order.push('inner');
+      });
+      order.push('outer-after-inner');
+    });
+    expect(order).toEqual(['outer', 'inner', 'outer-after-inner']);
+    expect(fs.existsSync(target + '.lock')).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
