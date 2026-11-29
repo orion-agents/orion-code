@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Orion Code v0.4.1 — 桌面 UI 设计方案 A / B</title>
+<style>
+  :root {
+    --bg-0: #0d1117; --bg-1: #131920; --bg-2: #1a212b; --bg-3: #202a35;
+    --border: #2a3441; --border-strong: #3a4655;
+    --text-0: #e6edf3; --text-1: #9aa7b5; --text-2: #6b7a89;
+    --accent: #4c8dff; --accent-soft: rgba(76,141,255,.14);
+    --ok: #3fb950; --warn: #d29922; --err: #f85149; --info: #8a63d2;
+    --gold: #d4a24c;
+    --radius: 10px;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg-0); color: var(--text-0);
+    font-family: -apple-system, "SF Pro SC", "PingFang SC", sans-serif;
+    padding: 32px 28px 64px;
+  }
+  .page-title { font-size: 22px; font-weight: 700; letter-spacing: .5px; }
+  .page-sub { color: var(--text-1); font-size: 13px; margin-top: 6px; line-height: 1.7; max-width: 860px; }
+  .schemes { display: grid; grid-template-columns: 1fr 1fr; gap: 36px; margin-top: 30px; }
+  @media (max-width: 1500px) { .schemes { grid-template-columns: 1fr; } }
+  .scheme-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
+  .scheme-badge { font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 20px; letter-spacing: 1px; }
+  .a .scheme-badge { background: var(--accent-soft); color: var(--accent); }
+  .b .scheme-badge { background: rgba(212,162,76,.14); color: var(--gold); }
+  .scheme-name { font-size: 17px; font-weight: 700; }
+  .scheme-tagline { color: var(--text-1); font-size: 12.5px; margin-bottom: 14px; }
+  .window {
+    border: 1px solid var(--border-strong); border-radius: 12px; overflow: hidden;
+    background: var(--bg-1); box-shadow: 0 24px 60px rgba(0,0,0,.5);
+  }
+  .titlebar {
+    height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 14px;
+    background: var(--bg-2); border-bottom: 1px solid var(--border);
+    font-size: 12px; color: var(--text-1);
+  }
+  .traffic { display: flex; gap: 7px; }
+  .traffic i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  .traffic i:nth-child(1) { background: #ff5f57; } .traffic i:nth-child(2) { background: #febc2e; } .traffic i:nth-child(3) { background: #28c840; }
+  .titlebar .app-name { margin: 0 auto; transform: translateX(-24px); }
+
+  /* 方案 A */
+  .a-body { display: grid; grid-template-columns: 220px 1fr 260px; height: 560px; }
+  .col { display: flex; flex-direction: column; overflow: hidden; }
+  .col-tasks { background: var(--bg-1); border-right: 1px solid var(--border); }
+  .col-stream { background: var(--bg-0); }
+  .col-artifacts { background: var(--bg-1); border-left: 1px solid var(--border); }
+  .col-head { padding: 12px 14px 8px; font-size: 11px; letter-spacing: 1.5px; color: var(--text-2); font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+  .new-task { background: var(--accent); color: #fff; border: none; border-radius: 6px; padding: 5px 10px; font-size: 11px; font-weight: 600; }
+  .task-card { margin: 4px 10px; padding: 10px 12px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--border); cursor: default; }
+  .task-card.active { border-color: var(--accent); background: var(--accent-soft); }
+  .task-name { font-size: 12.5px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .task-meta { font-size: 10.5px; color: var(--text-2); margin-top: 5px; display: flex; align-items: center; gap: 6px; }
+  .progress { flex: 1; height: 3px; background: var(--bg-3); border-radius: 2px; overflow: hidden; }
+  .progress i { display: block; height: 100%; background: var(--accent); }
+  .state { font-size: 10px; font-weight: 700; padding: 1px 7px; border-radius: 10px; }
+  .st-running { background: rgba(76,141,255,.15); color: var(--accent); }
+  .st-action { background: rgba(210,153,34,.15); color: var(--warn); }
+  .st-ready { background: rgba(63,185,80,.15); color: var(--ok); }
+  .st-error { background: rgba(248,81,73,.15); color: var(--err); }
+  .group-label { padding: 12px 16px 4px; font-size: 10px; color: var(--text-2); letter-spacing: 1px; }
+  .kbd-hint { margin-top: auto; padding: 12px 14px; font-size: 10.5px; color: var(--text-2); border-top: 1px solid var(--border); }
+  .kbd { background: var(--bg-3); border: 1px solid var(--border-strong); border-radius: 4px; padding: 1px 5px; font-size: 10px; font-family: Menlo, monospace; }
+
+  .goal-banner { margin: 14px 18px 0; padding: 10px 14px; border-radius: 8px; background: var(--accent-soft); border: 1px solid rgba(76,141,255,.3); display: flex; align-items: center; gap: 10px; font-size: 12px; }
+  .goal-banner b { font-weight: 700; }
+  .stream { flex: 1; padding: 14px 18px; display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
+  .node { display: flex; align-items: center; gap: 9px; padding: 8px 12px; border-radius: 8px; background: var(--bg-1); border: 1px solid var(--border); font-size: 12px; }
+  .node .icon { width: 22px; height: 22px; border-radius: 6px; background: var(--bg-3); display: grid; place-items: center; font-size: 12px; }
+  .node .verb { color: var(--text-0); }
+  .node .obj { color: var(--text-1); }
+  .node .dur { margin-left: auto; font-size: 10.5px; color: var(--text-2); font-family: Menlo, monospace; }
+  .node.ok .icon { color: var(--ok); } .node.edit .icon { color: var(--gold); } .node.run .icon { color: var(--accent); }
+  .collapsed-strip { font-size: 11px; color: var(--text-2); padding: 7px 12px; border-radius: 7px; border: 1px dashed var(--border-strong); text-align: center; }
+  .collapsed-strip b { color: var(--text-1); }
+  .approval { border: 1px solid var(--warn); background: rgba(210,153,34,.08); border-radius: 10px; padding: 12px 14px; }
+  .approval .t { font-size: 12.5px; font-weight: 700; color: var(--warn); display: flex; gap: 7px; align-items: center; }
+  .approval .args { font-size: 11px; color: var(--text-1); margin: 8px 0; font-family: Menlo, monospace; background: var(--bg-0); border-radius: 6px; padding: 7px 10px; }
+  .approval .acts { display: flex; gap: 8px; }
+  .approval button { font-size: 11px; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-2); color: var(--text-0); }
+  .approval button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .user-msg { align-self: flex-end; max-width: 78%; background: var(--accent-soft); border: 1px solid rgba(76,141,255,.25); border-radius: 12px 12px 3px 12px; padding: 8px 13px; font-size: 12.5px; }
+  .composer-a { margin: 0 18px 16px; background: var(--bg-2); border: 1px solid var(--border-strong); border-radius: 10px; }
+  .composer-a .input { padding: 11px 14px; font-size: 12.5px; color: var(--text-2); }
+  .composer-a .tools { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-top: 1px solid var(--border); font-size: 11px; }
+  .chip { background: var(--bg-3); border: 1px solid var(--border); border-radius: 6px; padding: 3px 9px; color: var(--text-1); }
+  .chip.mode { color: var(--accent); border-color: rgba(76,141,255,.4); }
+  .send { margin-left: auto; background: var(--accent); color: #fff; border-radius: 6px; padding: 3px 11px; font-size: 11px; }
+
+  .artifact-sec { padding: 10px 14px 4px; }
+  .artifact-sec h4 { font-size: 11px; color: var(--text-2); letter-spacing: 1px; margin-bottom: 8px; }
+  .file-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; padding: 5px 8px; border-radius: 6px; color: var(--text-1); }
+  .file-row:hover { background: var(--bg-2); }
+  .file-row .st { font-size: 10px; }
+  .file-row .st.a { color: var(--ok); } .file-row .st.m { color: var(--gold); }
+  .diffbox { margin: 4px 10px; background: var(--bg-0); border: 1px solid var(--border); border-radius: 7px; padding: 9px 11px; font-family: Menlo, monospace; font-size: 10.5px; line-height: 1.7; }
+  .add { color: var(--ok); } .del { color: var(--err); } .ctx { color: var(--text-2); }
+  .diffbox .fname { color: var(--text-1); font-weight: 700; margin-bottom: 4px; font-family: -apple-system, sans-serif; font-size: 11px; }
+
+  /* 方案 B */
+  .b-body { display: grid; grid-template-columns: 200px 1fr 240px; height: 560px; }
+  .b .col-nav { background: var(--bg-1); border-right: 1px solid var(--border); }
+  .nav-item { padding: 8px 14px; font-size: 12.5px; color: var(--text-1); display: flex; align-items: center; gap: 8px; border-left: 2px solid transparent; }
+  .nav-item.active { color: var(--text-0); background: var(--bg-2); border-left-color: var(--accent); }
+  .nav-item .proj { font-size: 9.5px; background: var(--bg-3); color: var(--text-2); border-radius: 4px; padding: 1px 5px; margin-left: auto; }
+  .nav-search { margin: 10px 12px 4px; background: var(--bg-2); border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px; font-size: 11.5px; color: var(--text-2); }
+  .goal-card { margin: 12px 14px; padding: 11px 13px; border-radius: 10px; background: linear-gradient(135deg, rgba(76,141,255,.12), rgba(138,99,210,.1)); border: 1px solid rgba(76,141,255,.3); font-size: 12px; }
+  .goal-card .gl { font-size: 10px; letter-spacing: 1px; color: var(--accent); font-weight: 700; }
+  .goal-card .gn { font-weight: 700; margin: 6px 0 8px; font-size: 12.5px; }
+  .goal-steps { display: flex; gap: 4px; }
+  .goal-steps i { flex: 1; height: 4px; border-radius: 2px; background: var(--bg-3); }
+  .goal-steps i.done { background: var(--accent); }
+  .goal-steps i.run { background: var(--accent); opacity: .5; }
+  .stream-b { padding: 14px 20px; display: flex; flex-direction: column; gap: 12px; }
+  .card { background: var(--bg-1); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+  .card-head { display: flex; align-items: center; gap: 8px; padding: 9px 13px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 600; }
+  .card-head .ops { margin-left: auto; font-size: 10.5px; color: var(--accent); display: flex; gap: 10px; font-weight: 400; }
+  .card-body { padding: 11px 13px; font-size: 12px; color: var(--text-1); line-height: 1.7; }
+  .summary-card { background: var(--accent-soft); border-color: rgba(76,141,255,.35); }
+  .summary-card .card-head { border-bottom-color: rgba(76,141,255,.2); color: var(--text-0); }
+  .approval-b { border: 1px solid var(--warn); background: rgba(210,153,34,.07); border-radius: var(--radius); }
+  .approval-b .card-head { color: var(--warn); border-bottom-color: rgba(210,153,34,.25); }
+  .approval-b .acts { display: flex; gap: 8px; margin-top: 10px; }
+  .approval-b button { font-size: 11px; padding: 5px 13px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-2); color: var(--text-0); }
+  .approval-b button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); font-size: 11.5px; }
+  .tabs span { flex: 1; text-align: center; padding: 10px 4px; color: var(--text-1); position: relative; }
+  .tabs span.on { color: var(--text-0); }
+  .tabs span.on::after { content: ""; position: absolute; left: 20%; right: 20%; bottom: -1px; height: 2px; background: var(--accent); border-radius: 2px; }
+  .tabs span .dot { display: inline-block; width: 6px; height: 6px; background: var(--accent); border-radius: 50%; margin-left: 4px; vertical-align: middle; }
+  .panel-body { padding: 12px 13px; font-size: 11.5px; color: var(--text-1); line-height: 1.8; }
+  .panel-body .step { display: flex; gap: 8px; margin-bottom: 8px; align-items: baseline; }
+  .panel-body .tick { color: var(--ok); } .panel-body .spin { color: var(--accent); }
+  .panel-body .step .s-obj { color: var(--text-0); }
+  .composer-b { margin: 12px 16px 14px; }
+  .composer-b .input { background: var(--bg-2); border: 1px solid var(--border-strong); border-radius: 12px; padding: 11px 14px; font-size: 12.5px; color: var(--text-2); }
+  .composer-b .tools { display: flex; gap: 6px; padding: 8px 4px 0; font-size: 11px; align-items: center; }
+  .decision-notes { margin-top: 16px; padding: 14px 16px; background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px; font-size: 12.5px; color: var(--text-1); line-height: 1.9; }
+  .decision-notes b { color: var(--text-0); }
+  .decision-notes code { background: var(--bg-3); padding: 1px 6px; border-radius: 4px; font-size: 11px; }
+</style>
+</head>
+<body>
+  <div class="page-title">Orion Code v0.4.1 — 桌面 UI 设计方案</div>
+  <div class="page-sub">方案 A 参照 Qoder Quest（任务工作台 / Define the goal, Review the result）· 方案 B 参照 WorkBuddy（对话驾驶舱 / 卡片化 · 低噪声 chrome）。均为静态示意稿，组件与状态取自现有 Workbench 语义。</div>
+
+  <div class="schemes">
+    <!-- 方案 A -->
+    <section class="a">
+      <div class="scheme-head"><span class="scheme-badge">方案 A</span><span class="scheme-name">任务工作台</span></div>
+      <div class="scheme-tagline">三栏：任务看板 → 强折叠会话流 → 产物验收区。Goal 是一级公民，全程只看状态与产物。</div>
+      <div class="window">
+        <div class="titlebar"><div class="traffic"><i></i><i></i><i></i></div><span class="app-name">Orion Code — 桌面验收任务 — orion-code</span></div>
+        <div class="a-body">
+          <div class="col col-tasks">
+            <div class="col-head">任务 <button class="new-task">+ 新任务</button></div>
+            <div class="task-card active">
+              <div class="task-name">桌面验收 <span class="state st-running">Running</span></div>
+              <div class="task-meta"><div class="progress"><i style="width:40%"></i></div> 2/5</div>
+            </div>
+            <div class="task-card">
+              <div class="task-name">发布流水线 <span class="state st-action">待操作</span></div>
+              <div class="task-meta">1 项审批待确认</div>
+            </div>
+            <div class="task-card">
+              <div class="task-name">Goal 全链路 <span class="state st-ready">Ready</span></div>
+              <div class="task-meta">证据 3/3 · 用时 4m</div>
+            </div>
+            <div class="group-label">已固定</div>
+            <div class="task-card"><div class="task-name"> nightly 回归 </div><div class="task-meta">orion-code · 2h 前</div></div>
+            <div class="kbd-hint"><span class="kbd">⌘K</span> 命令面板 · <span class="kbd">⌘N</span> 新任务 · <span class="kbd">⌘⌥R</span> 收起产物区</div>
+          </div>
+          <div class="col col-stream">
+            <div class="goal-banner">▶ <b>桌面验收</b> · Running · 当前：写验收文件 · 目标横幅随 Goal 状态联动</div>
+            <div class="stream">
+              <div class="user-msg">请在当前目录创建验收文件，内容为"阿里云 token plan 桌面版验证成功"</div>
+              <div class="node ok"><span class="icon">✓</span><span class="verb">读取</span><span class="obj">seed.txt</span><span class="dur">18ms</span></div>
+              <div class="node edit"><span class="icon">✎</span><span class="verb">写入</span><span class="obj">approved-write.txt</span><span class="dur">32ms</span></div>
+              <div class="approval">
+                <div class="t">⚠ 允许 write_file？</div>
+                <div class="args">path: approved-write.txt · content: 15 bytes</div>
+                <div class="acts"><button>拒绝</button><button>仅本次</button><button class="primary">始终允许</button></div>
+              </div>
+              <div class="collapsed-strip">◇ <b>14 步工具过程已折叠</b> · 点击展开（失败/审批永不折叠）</div>
+              <div class="node run"><span class="icon">⚡</span><span class="verb">执行</span><span class="obj">npm test</span><span class="dur">running…</span></div>
+            </div>
+            <div class="composer-a">
+              <div class="input">描述任务，或输入 / 查看命令…</div>
+              <div class="tools"><span class="chip mode">BUILD</span><span class="chip">qwen3.8-flash</span><span class="chip">ASK · Project</span><span class="chip">Context 3%</span><span class="send">发送</span></div>
+            </div>
+          </div>
+          <div class="col col-artifacts">
+            <div class="col-head">产物验收 <span style="font-size:10px">⌘⌥R 收起</span></div>
+            <div class="artifact-sec"><h4>交付清单</h4>
+              <div class="file-row"><span class="st a">●</span> approved-write.txt <span style="margin-left:auto;color:var(--text-2);font-size:10px">15 B</span></div>
+              <div class="file-row"><span class="st a">●</span> exec-proof.txt</div>
+              <div class="file-row"><span class="st a">●</span> goal-write.txt</div>
+            </div>
+            <div class="artifact-sec"><h4>变更文件</h4>
+              <div class="file-row"><span class="st m">M</span> cli.js <span style="margin-left:auto;font-size:10px">+12 −2</span></div>
+              <div class="file-row"><span class="st a">A</span> aliyun-verify.txt</div>
+            </div>
+            <div class="artifact-sec"><h4>Diff 预览 · aliyun-verify.txt</h4>
+              <div class="diffbox">
+                <div class="fname">aliyun-verify.txt</div>
+                <div class="ctx">@@ -0,0 +1 @@</div>
+                <div class="add">+ 阿里云 token plan 桌面版验证成功</div>
+              </div>
+            </div>
+            <div class="artifact-sec"><h4>运行输出</h4>
+              <div class="diffbox"><span class="ctx">$ npm test — 12 passed (折叠)</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 方案 B -->
+    <section class="b">
+      <div class="scheme-head"><span class="scheme-badge">方案 B</span><span class="scheme-name">对话驾驶舱</span></div>
+      <div class="scheme-tagline">窄导航 + 卡片化对话 + tab 面板。对话为中心，产物以卡片呈现，chrome 趋零。</div>
+      <div class="window">
+        <div class="titlebar"><div class="traffic"><i></i><i></i><i></i></div><span class="app-name">Orion Code</span></div>
+        <div class="b-body">
+          <div class="col col-nav">
+            <div class="nav-search">🔍 搜索会话 <span class="kbd" style="float:right">⌘K</span></div>
+            <div class="goal-card">
+              <div class="gl">ACTIVE GOAL</div>
+              <div class="gn">桌面验收任务</div>
+              <div class="goal-steps"><i class="done"></i><i class="done"></i><i class="run"></i><i></i><i></i></div>
+            </div>
+            <div class="nav-item active">桌面验收会话 <span class="proj">orion-code</span></div>
+            <div class="nav-item">发布流水线 <span class="proj">orion-code</span></div>
+            <div class="nav-item">ICLR 可视化 <span class="proj">openhorse</span></div>
+            <div class="group-label">已归档</div>
+            <div class="nav-item">旧环境验证 <span class="proj">orion-code</span></div>
+          </div>
+          <div class="col col-stream" style="background:var(--bg-0)">
+            <div class="stream-b" style="flex:1; overflow:hidden">
+              <div class="user-msg" style="align-self:flex-end">帮我验证桌面版可用性</div>
+              <div class="card summary-card">
+                <div class="card-head">📦 本轮交付摘要 <span class="ops">折叠 14 步</span></div>
+                <div class="card-body">
+                  已写入 <b>approved-write.txt</b> 并执行验证，<b>exec-proof.txt</b> 生成成功。
+                  <div style="margin-top:8px"><span class="kbd">预览</span> <span class="kbd">Diff</span> <span class="kbd">下载</span></div>
+                </div>
+              </div>
+              <div class="card approval-b">
+                <div class="card-head">⚠ 允许 write_file？</div>
+                <div class="card-body">
+                  path: approved-write.txt · content: "WRITE_APPROVED"
+                  <div class="acts"><button>拒绝</button><button>仅本次</button><button class="primary">始终允许</button></div>
+                </div>
+              </div>
+              <div class="card">
+                <div class="card-head">📄 aliyun-verify.txt <span class="ops">预览 · 下载</span></div>
+                <div class="card-body">阿里云 token plan 桌面版验证成功</div>
+              </div>
+            </div>
+            <div class="composer-b">
+              <div class="input">描述任务，或输入 / 查看命令…</div>
+              <div class="tools"><span class="chip mode">BUILD</span><span class="chip">qwen3.8-flash</span><span class="chip">Context 3%</span><span class="send" style="margin-left:auto">发送</span></div>
+            </div>
+          </div>
+          <div class="col" style="background:var(--bg-1); border-left:1px solid var(--border)">
+            <div class="tabs"><span>产物预览</span><span class="on">Goal 进度<span class="dot"></span></span><span>诊断</span></div>
+            <div class="panel-body">
+              <div style="font-size:10px; letter-spacing:1px; color:var(--text-2); margin-bottom:10px">ACTIVE · REV 2</div>
+              <div class="step"><span class="tick">✓</span><span><span class="s-obj">写入目标标记</span><br><span style="font-size:10px;color:var(--text-2)">goal-write.txt · file 证据</span></span></div>
+              <div class="step"><span class="tick">✓</span><span><span class="s-obj">运行确定性测试</span><br><span style="font-size:10px;color:var(--text-2)">npm test · test 证据</span></span></div>
+              <div class="step"><span class="spin">◐</span><span><span class="s-obj">生成完成回执</span><br><span style="font-size:10px;color:var(--text-2)">update_goal · 待审计</span></span></div>
+              <div style="margin-top:12px; font-size:11px; color:var(--text-2)">TOKENS 480 / 9007万亿 · 续跑 0 · <span style="color:var(--warn)">暂停</span> · 清除</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="decision-notes">
+    <b>融合建议</b>：A 的三栏骨架（任务看板 + 强折叠会话流 + 固定产物验收区）承载 Orion 的
+    Goal/验收语义；B 的卡片语言（摘要卡、产物卡、tab 面板）承载对话质感。<br>
+    <b>决策点</b>：右栏固定产物区（A）vs tab 化轻面板（B）——建议 v0.4.1 先做固定区，
+    v0.4.2 评估 tab 化。<b>M0 原生壳</b>（产品菜单/⌘K/状态恢复/移除 ⌘R）为两方案共同前提，
+    详见 <code>docs/plan/v0.4.1-plan.md</code> §3。
+  </div>
+</body>
+</html>
