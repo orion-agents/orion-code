@@ -146,6 +146,21 @@ describe('SessionComposerControlServiceV1', () => {
     expect(JSON.stringify(catalog)).not.toContain('ORION_TEST_MISSING_PROVIDER_KEY');
   });
 
+  test('v0.4.0 — a Session bound to a removed model falls back to the registry default', () => {
+    // Removing a provider leaves old Sessions pointing at models that are no
+    // longer in the registry. The snapshot projection must degrade to the
+    // default model instead of failing closed (web_internal_error 500).
+    const fixture = createFixture(root);
+    const orphaned = createSession(root, 'removed-model');
+
+    const state = fixture.controls.describeSession(orphaned);
+
+    expect(state.model.modelId).toBe('large');
+    expect(state.model.contextWindow).toBe(100_000);
+    expect(state.model.effort.requested).toBe('auto');
+    expect(state.lastError).toBeNull();
+  });
+
   test('does not enter model compact/switch when the durable Session CAS is stale', async () => {
     const fixture = createFixture(root);
     updateSessionComposerPreferences(fixture.session.id, { model: 'external-model' });

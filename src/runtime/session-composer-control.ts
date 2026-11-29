@@ -276,7 +276,7 @@ export class SessionComposerControlServiceV1 {
         // budgets decide, not raw context windows.
         compactRequired:
           resolveProfileSafeInputBudget(profile) <
-          resolveProfileSafeInputBudget(this.resolveProfile(session.model)),
+          resolveProfileSafeInputBudget(this.resolveSessionProfile(session.model)),
         compactPreflight: 'deferred',
         appliesFrom: 'next-logical-request',
         sessionPreferencesDigest: digestRuntimeValue({
@@ -518,7 +518,7 @@ export class SessionComposerControlServiceV1 {
   }
 
   private project(session: SessionMeta, active: boolean): SessionComposerRuntimeStateV1 {
-    const profile = this.resolveProfile(session.model);
+    const profile = this.resolveSessionProfile(session.model);
     const effort = this.resolveEffort(profile, session.effortPreference ?? 'auto');
     const provider = this.options.config.modelRegistry?.providers.get(profile.provider);
     const projectDefault = this.options.projectToolConfirmation();
@@ -584,6 +584,30 @@ export class SessionComposerControlServiceV1 {
       );
     }
     return profile;
+  }
+
+  /**
+   * v0.4.0 — the Session's bound model is a stored *preference*, not a hard
+   * dependency. When the bound model disappears (provider removed, config
+   * pruned), projecting the snapshot must not fail closed: resolve the
+   * registry default instead, so old sessions keep opening and the composer
+   * simply shows the effective model. Explicit composer selections still go
+   * through the strict `resolveProfile` — a stale catalog entry there is a
+   * genuine error the user can see and act on.
+   */
+  private resolveSessionProfile(selector: string): ResolvedModelProfile {
+    try {
+      return this.resolveProfile(selector);
+    } catch (error) {
+      if (!(error instanceof SessionComposerControlError) || error.code !== 'model_unavailable') {
+        throw error;
+      }
+      const registry = this.options.config.modelRegistry;
+      const fallback =
+        registry?.defaultProfile ?? registry?.fallbackProfile ?? registry?.enabledProfiles[0];
+      if (fallback) return fallback;
+      return this.legacyProfile(this.options.config.model);
+    }
   }
 
   private legacyProfile(modelId: string): ResolvedModelProfile {
