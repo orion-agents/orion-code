@@ -182,7 +182,7 @@ describe('Settings runtime integration', () => {
 
   it('validates a same-batch effort against the candidate default model before persistence', async () => {
     writeRuntimeConfig({ alternateSupportedLevels: ['low'] });
-    const documentPath = join(configRoot, 'orion.json');
+    const documentPath = join(configRoot, 'orion.yaml');
     const runtime = await createProductUiRuntime({ cwd: root });
     const before = runtime.describeSettings!();
     const originalBytes = readFileSync(documentPath, 'utf8');
@@ -203,7 +203,7 @@ describe('Settings runtime integration', () => {
   });
 
   it('does not overwrite invalid startup bytes while exposing last-good-free invalid state', async () => {
-    const documentPath = join(configRoot, 'orion.json');
+    const documentPath = join(configRoot, 'orion.yaml');
     const invalidBytes = '{"apiKey":"must-not-be-overwritten"';
     writeFileSync(documentPath, invalidBytes);
 
@@ -290,7 +290,7 @@ describe('Settings runtime integration', () => {
 
   it('restores pre-write live effort when policy rebind fails before durable rollback', async () => {
     writeRuntimeConfig({ globalEffort: 'low' });
-    const documentPath = join(configRoot, 'orion.json');
+    const documentPath = join(configRoot, 'orion.yaml');
     const runtime = await createProductUiRuntime({ cwd: root });
     runtime.ensureSession();
     const runner = runtime.createAgentRunner!(createUiEvents(), {
@@ -488,7 +488,7 @@ describe('Settings runtime integration', () => {
     alternateSupportedLevels?: Array<'minimal' | 'low' | 'medium' | 'high'>;
   }): void {
     writeFileSync(
-      join(configRoot, 'orion.json'),
+      join(configRoot, 'orion.yaml'),
       JSON.stringify(
         {
           schemaVersion: 1,

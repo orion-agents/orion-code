@@ -39,4 +39,4 @@ def write_mock_orion_config(
         "totalTokens": 0,
         "totalCost": 0,
     }
-    (root / "orion.json").write_text(json.dumps(payload), encoding="utf-8")
+    (root / "orion.yaml").write_text(json.dumps(payload), encoding="utf-8")  # YAML superset

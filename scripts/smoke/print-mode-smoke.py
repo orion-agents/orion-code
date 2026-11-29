@@ -194,7 +194,7 @@ def main() -> int:
         if "print-mode ok: pipe task" not in piped.stdout:
             raise AssertionError(f"stdin print stdout missing answer:\n{piped.stdout}\nSTDERR:\n{piped.stderr}")
 
-        config_path = Path(config_dir, "orion.json")
+        config_path = Path(config_dir, "orion.yaml")
         config = json.loads(config_path.read_text(encoding="utf-8"))
         config["toolConfirmation"] = "ask"
         config_path.write_text(json.dumps(config), encoding="utf-8")

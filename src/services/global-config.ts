@@ -6,6 +6,7 @@
  */
 
 import { existsSync, readFileSync } from 'fs';
+import { load as loadYaml, dump as dumpYaml, YAMLException } from 'js-yaml';
 import { randomBytes } from 'crypto';
 import { join } from 'path';
 import { ensureConfigDir, getGlobalConfigPath, getConfigDir } from './config-dir';
@@ -619,11 +620,22 @@ export function validateGlobalConfigDocumentStrict(
 
 /** Parse exact file bytes through the strict Settings validator. */
 export function parseGlobalConfigDocumentStrict(content: string | Buffer): GlobalConfigDocument {
+  const text = typeof content === 'string' ? content : content.toString('utf8');
+  // js-yaml v4 silently overwrites duplicate mapping keys. Reject duplicates
+  // at the top level before parsing so a typo cannot shadow credentials.
+  const topKeys = new Set<string>();
+  for (const line of text.split(/\r?\n/u)) {
+    const match = /^([A-Za-z_][\w-]*)\s*:/u.exec(line);
+    if (match) {
+      if (topKeys.has(match[1])) invalidField(`yaml:duplicate:${match[1]}`);
+      topKeys.add(match[1]);
+    }
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(typeof content === 'string' ? content : content.toString('utf8'));
-  } catch {
-    invalidField('$json');
+    parsed = loadYaml(text, { json: true });
+  } catch (error) {
+    invalidField(error instanceof YAMLException ? `yaml:${error.mark?.line ?? 0}:${error.mark?.column ?? 0}` : '$yaml');
   }
   validateGlobalConfigDocumentStrict(parsed);
   return parsed;
@@ -870,9 +882,14 @@ export function loadGlobalConfig(): GlobalConfig {
 
   try {
     const content = readFileSync(path, 'utf-8');
-    const parsed = JSON.parse(content);
+    const parsed = loadYaml(content, { json: true });
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return sanitizeGlobalConfig({ ...DEFAULT_CONFIG });
+    }
     return sanitizeGlobalConfig({ ...DEFAULT_CONFIG, ...parsed });
   } catch {
+    // Legacy JSON is valid YAML — no migration path in v0.4; malformed YAML
+    // falls back to defaults and doctor reports the file.
     return sanitizeGlobalConfig({ ...DEFAULT_CONFIG });
   }
 }
@@ -889,10 +906,11 @@ export function saveGlobalConfig(config: GlobalConfig & LegacyUsageFields): void
 function saveGlobalConfigUnlocked(path: string, config: GlobalConfig & LegacyUsageFields): void {
   // orion.json holds provider credentials; an interrupted in-place write makes
   // it unparseable and the loader falls back to defaults, wiping the config.
-  atomicWriteFileSync(path, JSON.stringify(sanitizeGlobalConfig(config), null, 2), {
-    mode: 0o600,
-    fsync: true,
-  });
+  atomicWriteFileSync(
+    path,
+    dumpYaml(sanitizeGlobalConfig(config), { noRefs: true, lineWidth: -1, sortKeys: false }),
+    { mode: 0o600, fsync: true }
+  );
 }
 
 /**

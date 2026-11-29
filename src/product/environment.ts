@@ -2,7 +2,7 @@
  * Orion Code - environment variable definitions.
  *
  * Functional environment variable names used by the model/web-search/embedding
- * clients at runtime. Structured configuration lives in ~/.orion-code/orion.json;
+ * clients at runtime. Structured configuration lives in ~/.orion-code/orion.yaml;
  * these names are NOT configuration overrides.
  */
 

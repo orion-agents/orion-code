@@ -372,7 +372,7 @@ Legacy content`
     const skillDir = join(externalRoot, 'code-review');
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(
-      join(configDir, 'orion.json'),
+      join(configDir, 'orion.yaml'),
       JSON.stringify({
         defaultModel: 'mock-doctor',
         skills: { paths: [externalRoot] },
@@ -453,10 +453,10 @@ describe('openhorse doctor CLI', () => {
   });
 
   it('prints JSON diagnostics without entering the interactive UI', () => {
-    // orion.json is the sole configuration source: seed it with the API key
+    // orion.yaml is the sole configuration source: seed it with the API key
     // and model instead of relying on ORION_CODE_* env overrides.
     writeFileSync(
-      join(configDir, 'orion.json'),
+      join(configDir, 'orion.yaml'),
       JSON.stringify({ apiKey: 'sk-doctor', defaultModel: 'mock-doctor' }),
       'utf-8'
     );

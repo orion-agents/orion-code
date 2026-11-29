@@ -242,7 +242,7 @@ def write_config(config_dir: Path, base_url: str) -> None:
         model="mock-research-pty",
         tool_confirmation="allow",
     )
-    config_path = config_dir / "orion.json"
+    config_path = config_dir / "orion.yaml"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     config["subagents"] = {
         "mode": "auto",

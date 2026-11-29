@@ -1,5 +1,6 @@
 import {
   loadGlobalConfig,
+  parseGlobalConfigDocumentStrict,
   saveGlobalConfig,
   updateGlobalConfig,
   getProjectConfig,
@@ -13,6 +14,7 @@ import {
   getInputHistory,
 } from '../src/services/global-config';
 import { loadUsageState } from '../src/services/usage-state';
+import { load as loadYaml } from 'js-yaml';
 import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -74,7 +76,7 @@ describe('global-config', () => {
 
     test('returns default config when file is corrupted', () => {
       // Write invalid JSON
-      const path = join(testDir, 'orion.json');
+      const path = join(testDir, 'orion.yaml');
       writeFileSync(path, 'invalid json{');
 
       const config = loadGlobalConfig();
@@ -91,11 +93,11 @@ describe('global-config', () => {
 
       saveGlobalConfig(config);
 
-      const path = join(testDir, 'orion.json');
+      const path = join(testDir, 'orion.yaml');
       expect(existsSync(path)).toBe(true);
 
       const content = readFileSync(path, 'utf-8');
-      const parsed = JSON.parse(content);
+      const parsed = loadYaml(content) as any;
 
       expect(parsed.defaultModel).toBe('glm-5');
       expect(parsed.fallbackModel).toBe('qwen-plus');
@@ -111,8 +113,8 @@ describe('global-config', () => {
         },
       });
 
-      const path = join(testDir, 'orion.json');
-      const parsed = JSON.parse(readFileSync(path, 'utf-8'));
+      const path = join(testDir, 'orion.yaml');
+      const parsed = loadYaml(readFileSync(path, 'utf-8')) as any;
 
       expect(parsed.ui).toEqual({ confirmations: 'interactive' });
       expect(parsed.ui.renderer).toBeUndefined();
@@ -152,8 +154,8 @@ describe('global-config', () => {
         totalCost: 0.25,
       });
 
-      const path = join(testDir, 'orion.json');
-      const parsed = JSON.parse(readFileSync(path, 'utf-8'));
+      const path = join(testDir, 'orion.yaml');
+      const parsed = loadYaml(readFileSync(path, 'utf-8')) as any;
 
       expect(parsed.totalSessions).toBeUndefined();
       expect(parsed.totalTokens).toBeUndefined();
@@ -334,7 +336,7 @@ describe('global-config', () => {
 
   describe('recordFirstStartTime', () => {
     test('records first start time', () => {
-      writeFileSync(join(testDir, 'orion.json'), JSON.stringify({ schemaVersion: 1 }));
+      writeFileSync(join(testDir, 'orion.yaml'), JSON.stringify({ schemaVersion: 1 }));
       recordFirstStartTime();
 
       const config = loadGlobalConfig();
@@ -348,7 +350,7 @@ describe('global-config', () => {
     });
 
     test('preserves valid unknown fields while adding optional startup metadata', () => {
-      const path = join(testDir, 'orion.json');
+      const path = join(testDir, 'orion.yaml');
       writeFileSync(
         path,
         '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "future": { "keep": true } }\n'
@@ -365,7 +367,7 @@ describe('global-config', () => {
     });
 
     test('fails closed and leaves invalid document bytes untouched', () => {
-      const path = join(testDir, 'orion.json');
+      const path = join(testDir, 'orion.yaml');
       const invalidBytes = '{"apiKey":"must-not-be-overwritten"';
       writeFileSync(path, invalidBytes);
 
@@ -377,7 +379,7 @@ describe('global-config', () => {
 
   describe('stats updates', () => {
     test('migrates legacy config counters to usage state', () => {
-      const configPath = join(testDir, 'orion.json');
+      const configPath = join(testDir, 'orion.yaml');
       const usagePath = join(testDir, 'usage.json');
       if (existsSync(usagePath)) {
         rmSync(usagePath);
@@ -423,5 +425,20 @@ describe('global-config', () => {
       expect(after.totalTokens).toBe(before.totalTokens + 1000);
       expect(after.totalCost).toBe(before.totalCost + 0.01);
     });
+  });
+});
+
+
+describe('YAML strict validation (v0.4)', () => {
+  test('rejects duplicate top-level keys', () => {
+    expect(() => parseGlobalConfigDocumentStrict('defaultModel: a\ndefaultModel: b\n')).toThrow();
+  });
+  test('rejects non-map root', () => {
+    expect(() => parseGlobalConfigDocumentStrict('- a\n- b\n')).toThrow();
+    expect(() => parseGlobalConfigDocumentStrict('just a scalar')).toThrow();
+  });
+  test('accepts a valid minimal YAML document', () => {
+    const parsed = parseGlobalConfigDocumentStrict('schemaVersion: 1\ndefaultModel: a\n');
+    expect(parsed.defaultModel).toBe('a');
   });
 });

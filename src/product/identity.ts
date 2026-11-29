@@ -14,7 +14,7 @@ export interface ProductIdentity {
   readonly npmPackage: '@orion-agents/orion-code';
   readonly repository: 'orion-agents/orion-code';
   readonly configDirName: '.orion-code';
-  readonly configFileName: 'orion.json';
+  readonly configFileName: 'orion.yaml';
   readonly envFileName: '.orion-code.env';
   readonly envPrefix: 'ORION_CODE_';
   readonly userInstructionsFile: 'ORION.md';
@@ -30,7 +30,7 @@ const IDENTITY: ProductIdentity = {
   npmPackage: '@orion-agents/orion-code',
   repository: 'orion-agents/orion-code',
   configDirName: '.orion-code',
-  configFileName: 'orion.json',
+  configFileName: 'orion.yaml',
   envFileName: '.orion-code.env',
   envPrefix: 'ORION_CODE_',
   userInstructionsFile: 'ORION.md',

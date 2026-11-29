@@ -555,7 +555,7 @@ function budgetExceededEvent(
       `Agent loop budget reached: ${reason}.`,
       'I stopped this turn to avoid unnecessary model requests and preserved the current session state.',
       'To continue the same objective, reply `继续` or provide the next concrete step.',
-      'Use /usage to inspect request/tool counts. For intentional long work, raise agentLoop.budget in orion.json.',
+      'Use /usage to inspect request/tool counts. For intentional long work, raise agentLoop.budget in orion.yaml.',
     ].join('\n'),
     model: llm.getModel(),
     stats: cloneLoopStats(

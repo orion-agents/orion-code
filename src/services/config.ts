@@ -3,15 +3,15 @@
  *
  * Config loading priority:
  *   1. CLI arguments
- *   2. ~/.orion-code/orion.json (GlobalConfig)
+ *   2. ~/.orion-code/orion.yaml (GlobalConfig)
  *   3. Agent internal defaults
  *
- * orion.json is the single configuration source. Provider credentials
+ * orion.yaml is the single configuration source. Provider credentials
  * (ANTHROPIC_API_KEY, OPENAI_API_KEY, DASHSCOPE_API_KEY, etc.) are still read
  * from the process environment by the model/web-search clients at runtime;
  * those are functional reads, not configuration overrides.
  *
- * UI renderer is intentionally not read from orion.json or env. TUI is the
+ * UI renderer is intentionally not read from orion.yaml or env. TUI is the
  * public product default; --ui terminal selects the technical diagnostics
  * fallback. The retired Ink renderer is intentionally not a compatibility path.
  */
@@ -186,7 +186,7 @@ function loadWebSearchConfig(
     ...overrides.webSearch,
   };
 
-  // orion.json is the sole structured configuration source. The provider API
+  // orion.yaml is the sole structured configuration source. The provider API
   // key remains a functional read from the environment (DASHSCOPE_API_KEY) so
   // the built-in DashScope web search keeps working without an explicit key.
   const apiKey = merged.apiKey ?? process.env.DASHSCOPE_API_KEY;
@@ -399,7 +399,7 @@ export function isConfigured(config: OrionCodeCLIConfig): boolean {
 export function getConfigErrors(config: OrionCodeCLIConfig): string[] {
   const errors: string[] = [];
   if (!isConfigured(config)) {
-    errors.push('Missing API key. Set it in ~/.orion-code/orion.json.');
+    errors.push('Missing API key. Set it in ~/.orion-code/orion.yaml.');
   }
   return errors;
 }

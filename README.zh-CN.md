@@ -61,7 +61,7 @@
 - **本地安全边界。** Host 只绑定 `127.0.0.1`；写请求必须携带精确 Origin、进程 nonce、JSON body 和
   幂等键。响应设置严格 CSP，浏览器 payload 经过脱敏，大型工具结果按字节分页读取。
 - **Host 管理的 Settings。** 外观、默认模型、工作区 Effort 与全局工具确认策略统一进入严格、带
-  revision 的 `orion.json` Coordinator。原子批量保存、文件锁内 CAS、外部编辑 invalidation、
+  revision 的 `orion.yaml` Coordinator。原子批量保存、文件锁内 CAS、外部编辑 invalidation、
   last-good 恢复与明确的来源/作用域/生效时机，让浏览器、slash 命令、TUI 与 Runtime 使用同一持久真相。
 - **有边界地参考 DSH。** 方案基于固定 DeepSeek Harness revision 做了源码审计。DSH Web 实际使用
   POST 加两条下行 WebSocket；Orion 有意选择 JSON HTTP 加一条可 replay 的 SSE，同时保留 Orion 的
@@ -120,7 +120,7 @@ npm run start
 
 ## 配置模型
 
-Orion 读取 `~/.orion-code/orion.json`。可从
+Orion 读取 `~/.orion-code/orion.yaml`。可从
 [`docs/orion.example.json`](docs/orion.example.json) 开始。Provider key 可使用本地值或
 `$HUOSHAN_API_KEY` 这样的环境变量引用；不要提交密钥。
 
@@ -215,7 +215,7 @@ Settings dialog 从当前 Host 读取设置，不把浏览器存储当成第二�
 Effort 是当前 workspace 的 project default，Session override 优先；工具确认是全局策略，只能在 Runtime
 idle 时保存，并从下一个 logical request 生效。`allow` 不会绕过 hard policy、sandbox 或工作区边界。
 
-每次保存都是一次原子 CAS batch。并发标签页或外部 `orion.json` 编辑会显示冲突但保留草稿；非法 JSON
+每次保存都是一次原子 CAS batch。并发标签页或外部 `orion.yaml` 编辑会显示冲突但保留草稿；非法 JSON
 只会让页面进入 invalid 状态，Runtime 继续使用 last-good，Web 绝不覆盖坏文件。Provider 凭据不会进入
 Web API，页面只显示 readiness，打开本地配置文件的动作也不接受 path。优先级、旧 appearance 一次迁移
 和回滚方法见 [Settings 迁移说明](docs/migration/v0.2.2-to-v0.3.0-settings.md)。

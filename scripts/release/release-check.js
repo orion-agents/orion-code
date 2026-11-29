@@ -36,7 +36,7 @@ const REQUIRED_PACKAGE_ENTRIES = [
   'assets/orion-tui-icon.png',
   'bin/orion',
   'CHANGELOG.md',
-  'docs/orion.example.json',
+  'docs/orion.example.yaml',
   'docs/readme.md',
   'docs/migration/v0.1.9-to-v0.2.0.md',
   'docs/migration/v0.2.2-to-v0.3.0.md',

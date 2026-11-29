@@ -125,7 +125,7 @@ This branch also carries the merged [v0.3.4 stabilization](#what-v034-stabilizes
   process nonce, JSON body and idempotency key. Responses use a restrictive CSP, browser payloads
   are redacted, and large tool results are byte-paged instead of placed on the event stream.
 - **Host-owned Settings.** Appearance, the default model, workspace effort and the global tool
-  confirmation policy use one strict, revisioned `orion.json` coordinator. Atomic batches, file-lock
+  confirmation policy use one strict, revisioned `orion.yaml` coordinator. Atomic batches, file-lock
   CAS, external-edit invalidation, last-good recovery and explicit source/scope/apply metadata keep
   the browser, slash commands, TUI and Runtime on the same persisted truth.
 - **Deliberate DSH adaptation.** The design was source-audited against a fixed DeepSeek Harness
@@ -190,7 +190,7 @@ npm run start
 
 ## Configure a model
 
-Orion reads `~/.orion-code/orion.json`. Start from
+Orion reads `~/.orion-code/orion.yaml`. Start from
 [`docs/orion.example.json`](docs/orion.example.json). Provider keys may be literal local values or
 environment references such as `$HUOSHAN_API_KEY`; never commit credentials.
 
@@ -300,7 +300,7 @@ with a session override taking precedence. Tool confirmation is global, may be c
 the Runtime is idle and applies at the next logical request; `allow` never bypasses hard policy,
 sandbox or workspace containment.
 
-Every save is one atomic compare-and-swap batch. A concurrent tab or external `orion.json` edit is
+Every save is one atomic compare-and-swap batch. A concurrent tab or external `orion.yaml` edit is
 shown as a conflict without discarding the draft. Invalid external JSON preserves the last-good
 Runtime configuration and is never overwritten by the Web UI. Provider credentials remain outside
 the Web API: Settings exposes readiness only and its local configuration action accepts no path.
