@@ -45,6 +45,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>Orion Code</string>
   <key>CFBundleIdentifier</key><string>ai.orion-code.desktop.preview</string>
   <key>CFBundleExecutable</key><string>OrionCode</string>
+  <key>CFBundleIconFile</key><string>OrionCode.icns</string>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>0.4.0-m0</string>
   <key>CFBundleShortVersionString</key><string>0.4.0-m0</string>
@@ -54,6 +56,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 PLIST
 
 cp "$NODE_BIN" "$CONTENTS/Resources/node"
+cp "$ROOT/apps/desktop/macos/OrionCode.icns" "$CONTENTS/Resources/OrionCode.icns"
 cp "$ROOT/package.json" "$ROOT/npm-shrinkwrap.json" "$CONTENTS/Resources/app/"
 cp -R "$ROOT/dist" "$CONTENTS/Resources/app/"
 # M0 includes only production dependencies needed by the Host at runtime.

@@ -10,6 +10,12 @@ import Foundation
 /// ticket as an HTTP header, and terminates only the Host processes it owns.
 /// M0 probe fallback: ORION_DESKTOP_URL can point at an already-running Host.
 
+/// Global reference so the signal handler can stop the owned Host process.
+/// signal() handlers must be async-signal-safe; Process.terminate() is not
+/// strictly async-signal-safe, but this is the only portable way to reclaim
+/// the child on SIGTERM and matches the app's single-host ownership model.
+private var sharedSupervisor: HostSupervisor?
+
 struct HostReady: Decodable {
   let schemaVersion: Int
   let kind: String
@@ -88,6 +94,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   private var webView: WKWebView!
   private let supervisor = HostSupervisor()
 
+  override init() {
+    sharedSupervisor = supervisor
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     let resources = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources")
     var target: URL?
@@ -130,6 +140,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationWillTerminate(_ notification: Notification) { supervisor.stop() }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
+
+// Reclaim the owned Host on terminal signals, which bypass
+// applicationWillTerminate. Exit immediately after cleanup.
+func handleTerminate(_ signum: Int32) {
+  sharedSupervisor?.stop()
+  _exit(0)
+}
+signal(SIGTERM, handleTerminate)
+signal(SIGINT, handleTerminate)
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
