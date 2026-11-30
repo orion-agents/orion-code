@@ -25,7 +25,11 @@ import { getProjectThreadsV2Dir } from '../product/paths';
 import { createBuiltinToolCatalogV1, type BuiltinToolCatalogV1 } from './builtin-tool-provider';
 import type { CapabilityToolCandidateV1 } from './capabilities';
 import type { GoalLifecycleStateV2 } from './goal-lifecycle-v2';
-import type { GoalRuntimeDefinitionV2 } from './goal-runtime-coordinator';
+import {
+  DEFAULT_GOAL_RUNTIME_BUDGET_V2,
+  type GoalRuntimeDefinitionV2,
+} from './goal-runtime-coordinator';
+import { resolveRuntimeLoopBudget } from './loop-budget';
 import {
   loadThreadCutoverIndexV1,
   materializeLegacyThreadV1,
@@ -202,6 +206,13 @@ export function createProductOrionRuntimeV1(
       ...(taskState ? { state: taskState } : {}),
     },
     ...(goalSeed ? { goal: goalSeed } : {}),
+    goalPolicy: {
+      continuation: options.config.agentLoop?.continuation ?? 'agent',
+      defaultBudget: {
+        ...DEFAULT_GOAL_RUNTIME_BUDGET_V2,
+        ...options.config.agentLoop?.goalBudget,
+      },
+    },
     skills: { providers: [...(options.skillProviders ?? [])] },
     mcp: {
       descriptors: [...(options.mcpDescriptors ?? [])],
@@ -253,6 +264,11 @@ export function createProductOrionRuntimeV1(
       return assembled.messages;
     },
     loop: {
+      resolveLoopBudget: (context, goal) =>
+        resolveRuntimeLoopBudget(
+          context.mode === 'goal' ? (goal.state?.objective ?? '') : context.input,
+          options.config
+        ),
       ...(options.compactCoordinator ? { compactCoordinator: options.compactCoordinator } : {}),
       onContextUsage: usage => options.store.setContextUsage(usage),
       prepareTurnCommit: commit => {
@@ -270,7 +286,14 @@ export function createProductOrionRuntimeV1(
       },
       onTurnCommitted: (commit, durableCommit) => {
         if (promptState?.turnId === commit.turnId) promptState = undefined;
-        if (commit.queryComplete.stats) options.store.setLastLoopStats(commit.queryComplete.stats);
+        if (commit.queryComplete.stats) {
+          options.store.setLastLoopStats({
+            ...commit.queryComplete.stats,
+            ...(durableCommit.stopDecision
+              ? { stopDecision: JSON.parse(durableCommit.stopDecision) as StopDecision }
+              : {}),
+          });
+        }
         options.store.setState({
           harnessState: commit.taskContextState,
           conversationHistory: commit.history.map(message => ({ ...message })),

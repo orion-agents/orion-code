@@ -4,14 +4,16 @@ import { spawnSync } from 'child_process';
 import { createHash } from 'crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join, resolve } from 'path';
+import { delimiter, dirname, join, resolve } from 'path';
 
 import {
   assertSupportedReleaseNodeVersionV1,
-  createRuntimeMatrixReceiptV1,
+  createRuntimeMatrixReceiptV2,
   verifyTarballArtifactReceiptV1,
-  type RuntimeMatrixProbeV1,
+  type RuntimeMatrixProbeV2,
+  type TarballArtifactReceiptV1,
 } from '../../src/runtime/release-receipts';
+import { captureReleaseArtifactSourceV1 } from './build-release-artifact';
 
 interface ArgumentsV1 {
   readonly tarball: string;
@@ -24,6 +26,36 @@ interface CommandOutcomeV1 {
   readonly stdout: string;
   readonly stderr: string;
   readonly durationMs: number;
+}
+
+let matrixConfigDirectory: string | undefined;
+
+/** A zero-exit fixture or a source-run marker cannot qualify an installed journey. */
+export function installedJourneySucceededV2(
+  outcome: Pick<CommandOutcomeV1, 'status' | 'stdout'>,
+  markers: readonly string[]
+): boolean {
+  const lines = new Set(outcome.stdout.split(/\r?\n/u).map(line => line.trim()));
+  return (
+    outcome.status === 0 &&
+    lines.has('ORION_PTY_RUNNER_KIND=installed') &&
+    markers.every(marker => lines.has(marker))
+  );
+}
+
+/** Make a previous GO unusable before a new attempt, including preflight failures. */
+export function invalidateRuntimeReceiptOutputV2(output: string): void {
+  mkdirSync(dirname(output), { recursive: true });
+  writeFileSync(
+    output,
+    JSON.stringify({
+      version: 2,
+      kind: 'orion.cli-runtime-matrix-pending',
+      createdAt: new Date().toISOString(),
+      decision: 'NO_GO',
+    }) + '\n',
+    { mode: 0o600 }
+  );
 }
 
 const SKILL_JOURNEY_SOURCE = String.raw`
@@ -90,25 +122,6 @@ const mcp=require(join(packageRoot,'dist','runtime','mcp'));
 })().catch(error=>{console.error(error);process.exit(1)});
 `;
 
-const WEB_JOURNEY_SOURCE = String.raw`
-const {join}=require('path');
-const packageRoot=process.argv[1];
-const web=require(join(packageRoot,'dist','web'));
-(async()=>{
-  const handle=await web.startOrionWebServer({cwd:process.cwd(),port:0});
-  try{
-    if(handle.host!=='127.0.0.1')throw new Error('Web host escaped loopback');
-    const health=await fetch(handle.url+'/api/v1/health');
-    const page=await fetch(handle.url+'/');
-    if(!health.ok||!page.ok||(await page.text()).indexOf('Orion Code')<0){
-      throw new Error('packaged Web health/static probe failed');
-    }
-  }finally{
-    await handle.close();
-  }
-})().catch(error=>{console.error(error);process.exit(1)});
-`;
-
 export function parseRuntimeMatrixArgumentsV1(argv: readonly string[]): ArgumentsV1 {
   const tarball = optionValue(argv, '--tarball');
   const artifactReceipt = optionValue(argv, '--artifact-receipt');
@@ -129,48 +142,77 @@ export function installExactTgzWithoutLifecycleScriptsV1(
   installDirectory: string,
   tarball: string
 ): CommandOutcomeV1 {
-  return run('npm', [
-    'install',
-    '--prefix',
-    installDirectory,
-    '--no-audit',
-    '--no-fund',
-    '--package-lock=false',
-    '--ignore-scripts',
-    tarball,
-  ]);
+  return run(
+    'npm',
+    [
+      'install',
+      '--prefix',
+      installDirectory,
+      '--no-audit',
+      '--no-fund',
+      '--package-lock=false',
+      '--ignore-scripts',
+      tarball,
+    ],
+    process.cwd(),
+    {},
+    300_000
+  );
 }
 
 export function installExactTgzWithConsumerLifecycleScriptsV1(
   installDirectory: string,
   tarball: string
 ): CommandOutcomeV1 {
-  return run('npm', [
-    'install',
-    '--prefix',
-    installDirectory,
-    '--no-audit',
-    '--no-fund',
-    '--package-lock=false',
-    '--ignore-scripts=false',
-    tarball,
-  ]);
+  return run(
+    'npm',
+    [
+      'install',
+      '--prefix',
+      installDirectory,
+      '--no-audit',
+      '--no-fund',
+      '--package-lock=false',
+      '--ignore-scripts=false',
+      tarball,
+    ],
+    process.cwd(),
+    {},
+    300_000
+  );
+}
+
+/** The probe checkout must be the exact artifact source, not merely claim its SHA. */
+export function assertMatrixRunnerSourceV2(
+  artifact: TarballArtifactReceiptV1,
+  actual: TarballArtifactReceiptV1['source']
+): void {
+  if (actual.gitSha !== artifact.source.gitSha || actual.dirty !== artifact.source.dirty) {
+    throw new Error('Matrix runner checkout does not match artifact source identity.');
+  }
 }
 
 function main(): void {
   const args = parseRuntimeMatrixArgumentsV1(process.argv.slice(2));
+  if (args.output === args.tarball || args.output === args.artifactReceipt) {
+    throw new Error('Runtime output must not overwrite an input artifact.');
+  }
+  invalidateRuntimeReceiptOutputV2(args.output);
   const artifact = verifyTarballArtifactReceiptV1(
     JSON.parse(readFileSync(args.artifactReceipt, 'utf8')) as unknown
   );
+  const runnerSource = captureReleaseArtifactSourceV1();
+  assertMatrixRunnerSourceV2(artifact, runnerSource);
   const actualTarballSha256 = createHash('sha256').update(readFileSync(args.tarball)).digest('hex');
   const nodeMajor = Number(process.versions.node.split('.')[0]);
   assertSupportedReleaseNodeVersionV1(process.versions.node, nodeMajor, 'Runtime matrix');
-  const npmVersion = run('npm', ['--version']).stdout.trim() || 'unavailable';
   const matrixRunnerDigest = digestText(readFileSync(__filename, 'utf8'));
   const temporaryRoot = mkdtempSync(join(tmpdir(), `orion-runtime-node${nodeMajor}-`));
+  matrixConfigDirectory = join(temporaryRoot, 'profile');
+  const npmVersion = run('npm', ['--version']).stdout.trim() || 'unavailable';
   const safeInstallDirectory = join(temporaryRoot, 'safe-install');
   const installDirectory = join(temporaryRoot, 'consumer-install');
-  const probes: RuntimeMatrixProbeV1[] = [];
+  const probes: RuntimeMatrixProbeV2[] = [];
 
   try {
     if (actualTarballSha256 !== artifact.tarball.sha256) {
@@ -349,18 +391,35 @@ function main(): void {
       ORION_EXPECT_PACKAGE_JSON_SHA256: installedPackageDigest,
       ORION_EXPECT_DIST_CLI_SHA256: distCliDigest,
       ORION_PTY_NODE: process.execPath,
+      ORION_GOAL_PTY_RENDERERS: 'tui,terminal',
     };
     const smokeRoot = resolve(__dirname, '../smoke');
     const smoke = (filename: string): CommandOutcomeV1 =>
-      run('python3', [join(smokeRoot, filename)], process.cwd(), boundRunnerEnvironment);
+      run(
+        process.env.ORION_RELEASE_PYTHON || 'python3',
+        [join(smokeRoot, filename)],
+        process.cwd(),
+        boundRunnerEnvironment,
+        240_000
+      );
+    const smokeDigest = (filename: string): string =>
+      digestDirectoryFiles([
+        join(smokeRoot, filename),
+        join(smokeRoot, 'pty_runner_identity.py'),
+        join(smokeRoot, 'pty_test_config.py'),
+        ...(filename === 'compact-resume-pty-smoke.py'
+          ? [join(smokeRoot, 'goal-lifecycle-pty-smoke.py')]
+          : []),
+      ]);
     const tui = smoke('tui-ui-pty-smoke.py');
     probes.push(
       probe(
         'tui_journey',
         tui,
         'installed TUI completed the bound PTY journey',
-        true,
-        digestFile(join(smokeRoot, 'tui-ui-pty-smoke.py')),
+        tui.stdout.includes('TUI_EXPLICIT_PTY_OK') &&
+          tui.stdout.includes('ORION_PTY_RUNNER_KIND=installed'),
+        smokeDigest('tui-ui-pty-smoke.py'),
         distCliDigest
       )
     );
@@ -370,8 +429,9 @@ function main(): void {
         'terminal_journey',
         terminal,
         'installed terminal renderer completed the bound PTY journey',
-        true,
-        digestFile(join(smokeRoot, 'terminal-ui-pty-smoke.py')),
+        terminal.stdout.includes('DEFAULT_TERMINAL_IME_PTY_OK') &&
+          terminal.stdout.includes('ORION_PTY_RUNNER_KIND=installed'),
+        smokeDigest('terminal-ui-pty-smoke.py'),
         distCliDigest
       )
     );
@@ -381,23 +441,10 @@ function main(): void {
         'print_journey',
         print,
         'installed print renderer completed text, JSON, stdin, and denial journeys',
-        true,
-        digestFile(join(smokeRoot, 'print-mode-smoke.py')),
+        print.stdout.includes('PRINT_MODE_SMOKE_OK') &&
+          print.stdout.includes('ORION_PTY_RUNNER_KIND=installed'),
+        smokeDigest('print-mode-smoke.py'),
         distCliDigest
-      )
-    );
-    const web = run(process.execPath, ['-e', WEB_JOURNEY_SOURCE, packageRoot], installDirectory);
-    probes.push(
-      probe(
-        'web_journey',
-        web,
-        'installed Web Workbench served loopback health and packaged browser assets',
-        true,
-        digestText(WEB_JOURNEY_SOURCE),
-        digestDirectoryFiles([
-          join(packageRoot, 'dist', 'web', 'server.js'),
-          join(packageRoot, 'dist', 'web-client', 'index.html'),
-        ])
       )
     );
     const goal = smoke('goal-lifecycle-pty-smoke.py');
@@ -405,9 +452,10 @@ function main(): void {
       probe(
         'goal_journey',
         goal,
-        'installed Goal lifecycle completed durable evidence and auto-exit journey',
-        true,
-        digestFile(join(smokeRoot, 'goal-lifecycle-pty-smoke.py')),
+        'installed Goal controls, durable pause/resume and cleared-Goal tombstone survived restart',
+        goal.stdout.includes('GOAL_LIFECYCLE_PTY_OK') &&
+          goal.stdout.includes('ORION_PTY_RUNNER_KIND=installed'),
+        smokeDigest('goal-lifecycle-pty-smoke.py'),
         distCliDigest
       )
     );
@@ -417,8 +465,9 @@ function main(): void {
         'subagent_journey',
         subagent,
         'installed root and child runtimes completed the renderer-parity journey',
-        true,
-        digestFile(join(smokeRoot, 'research-renderer-pty-smoke.py')),
+        subagent.stdout.includes('RESEARCH_RENDERER_PTY_SMOKE_OK') &&
+          subagent.stdout.includes('ORION_PTY_RUNNER_KIND=installed'),
+        smokeDigest('research-renderer-pty-smoke.py'),
         distCliDigest
       )
     );
@@ -453,23 +502,31 @@ function main(): void {
         digestFile(join(packageRoot, 'dist', 'runtime', 'mcp', 'index.js'))
       )
     );
+    const compact = smoke('compact-resume-pty-smoke.py');
     probes.push(
       probe(
         'compact_resume_journey',
-        goal,
-        'the bound Goal journey crossed compact, process restart, resume, and completion',
-        true,
-        digestFile(join(smokeRoot, 'goal-lifecycle-pty-smoke.py')),
+        compact,
+        'installed CLI committed compact, restarted/resumed the same Goal without replay, then completed with real npm test evidence',
+        installedJourneySucceededV2(compact, [
+          'COMPACT_RECEIPT_PERSISTED_OK',
+          'COMPACT_RESTART_NO_REPLAY_OK',
+          'GOAL_COMPLETION_AUDIT_OK',
+          'COMPACT_RESUME_PTY_OK',
+        ]),
+        smokeDigest('compact-resume-pty-smoke.py'),
         distCliDigest
       )
     );
   } finally {
     rmSync(temporaryRoot, { recursive: true, force: true });
+    matrixConfigDirectory = undefined;
   }
 
-  const receipt = createRuntimeMatrixReceiptV1({
-    version: 1,
-    kind: 'orion.runtime-matrix',
+  const receipt = createRuntimeMatrixReceiptV2({
+    version: 2,
+    kind: 'orion.cli-runtime-matrix',
+    source: runnerSource,
     createdAt: new Date().toISOString(),
     artifactReceiptDigest: artifact.receiptDigest,
     tarballSha256: actualTarballSha256,
@@ -490,13 +547,13 @@ function main(): void {
 }
 
 function probe(
-  id: RuntimeMatrixProbeV1['id'],
+  id: RuntimeMatrixProbeV2['id'],
   outcome: CommandOutcomeV1,
   successDetail: string,
   additionalCondition: boolean,
   runnerDigest: string,
   targetDigest: string
-): RuntimeMatrixProbeV1 {
+): RuntimeMatrixProbeV2 {
   const passed = outcome.status === 0 && additionalCondition;
   return {
     id,
@@ -510,20 +567,26 @@ function probe(
   };
 }
 
-function run(
+export function runReleaseCommandV2(
   command: string,
   args: readonly string[],
   cwd = process.cwd(),
-  extraEnvironment: Readonly<Record<string, string>> = {}
+  extraEnvironment: Readonly<Record<string, string>> = {},
+  timeoutMs = 180_000
 ): CommandOutcomeV1 {
   const startedAt = performance.now();
   const outcome = spawnSync(command, [...args], {
     cwd,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
+    timeout: timeoutMs,
+    killSignal: 'SIGTERM',
     env: {
       ...process.env,
-      ORION_CODE_CONFIG_DIR: join(tmpdir(), 'orion-release-config-unused'),
+      PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
+      ORION_CODE_CONFIG_DIR:
+        matrixConfigDirectory ?? join(tmpdir(), `orion-release-unused-${process.pid}`),
+      ORION_CODE_DISABLE_ENV_FILES: '1',
       ...extraEnvironment,
     },
   });
@@ -534,6 +597,8 @@ function run(
     durationMs: Math.max(0, performance.now() - startedAt),
   };
 }
+
+const run = runReleaseCommandV2;
 
 function digestFile(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex');

@@ -106,7 +106,7 @@ async function runTask(task) {
   try {
     const ready = await wait(mock);
     writeFileSync(
-      join(configHome, 'orion.json'),
+      join(configHome, 'orion.yaml'),
       JSON.stringify(
         {
           schemaVersion: 1,

@@ -1,15 +1,19 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { setTimeout as delay } from 'timers/promises';
 import { withFileLockSync } from '../src/services/file-lock';
+import { atomicWriteFileSync } from '../src/services/atomic-write';
 
 const RECOVERY_WORKER = String.raw`
 const fs = require('fs');
+const path = require('path');
 const role = process.env.ORION_TEST_ROLE;
 const targetPath = process.env.ORION_TEST_TARGET;
-const lockPath = targetPath + '.lock';
+// Observe the same directory identity as the production lock. macOS's default
+// TMPDIR can be spelled /var/... while its physical directory is /private/var/....
+const lockPath = path.join(fs.realpathSync(path.dirname(targetPath)), path.basename(targetPath)) + '.lock';
 const readyPath = process.env.ORION_TEST_READY;
 const attemptPath = process.env.ORION_TEST_ATTEMPT;
 const releasePath = process.env.ORION_TEST_RELEASE;
@@ -270,8 +274,9 @@ describe('file-lock stale recovery serialization', () => {
       return child;
     };
 
-    const waitForExit = (child: ChildProcessWithoutNullStreams): Promise<void> =>
-      new Promise((resolve, reject) => {
+    const exits: Promise<void>[] = [];
+    const waitForExit = (child: ChildProcessWithoutNullStreams): Promise<void> => {
+      const exit = new Promise<void>((resolve, reject) => {
         child.once('error', reject);
         child.once('exit', code => {
           if (code === 0) {
@@ -286,6 +291,12 @@ describe('file-lock stale recovery serialization', () => {
           );
         });
       });
+      // A worker can fail while the driver is waiting for a marker. Observe the
+      // rejection immediately, then rethrow when the test awaits the original.
+      void exit.catch(() => undefined);
+      exits.push(exit);
+      return exit;
+    };
 
     try {
       const first = startWorker('a');
@@ -324,7 +335,167 @@ describe('file-lock stale recovery serialization', () => {
       for (const child of children) {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       }
+      await Promise.allSettled(exits);
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   }, 20_000);
+});
+
+describe('v0.4 dead-owner immediate recovery', () => {
+  test('a SIGKILLed owner lock is reclaimed within the 2s default wait', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orion-file-lock-dead-'));
+    const target = path.join(dir, 'state.json');
+    const lockPath = target + '.lock';
+    // Simulate an orphan lock left by a SIGKILLed process (dead PID).
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ token: 'orphan-token', pid: 999_999_999, createdAt: Date.now() })
+    );
+
+    const started = Date.now();
+    let acquired = false;
+    // Default options: waitMs=2000, staleMs=30000. Before the fix the waiter
+    // always timed out because the 30s grace outlived its 2s wait.
+    await expect(
+      Promise.resolve().then(() => {
+        withFileLockSync(target, () => {
+          acquired = true;
+        });
+      })
+    ).resolves.toBeUndefined();
+    const elapsed = Date.now() - started;
+
+    expect(acquired).toBe(true);
+    expect(elapsed).toBeLessThan(2000);
+    expect(fs.existsSync(lockPath)).toBe(false); // released after operation
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('v0.4 same-process reentrancy', () => {
+  test('nested acquisition of the same lock nests instead of deadlocking', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orion-file-lock-reent-'));
+    const target = path.join(dir, 'state.json');
+    const order: string[] = [];
+    withFileLockSync(target, () => {
+      order.push('outer');
+      withFileLockSync(target, () => {
+        order.push('inner');
+      });
+      order.push('outer-after-inner');
+    });
+    expect(order).toEqual(['outer', 'inner', 'outer-after-inner']);
+    expect(fs.existsSync(target + '.lock')).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('file-lock target identity', () => {
+  test.each([false, true])(
+    'rejects a file symlink before entering the callback (dangling=%s)',
+    dangling => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orion-file-lock-symlink-'));
+      const target = path.join(dir, 'state.json');
+      const alias = path.join(dir, 'alias.json');
+      const callback = jest.fn();
+      try {
+        if (!dangling) fs.writeFileSync(target, 'original');
+        fs.symlinkSync(target, alias);
+        expect(() => withFileLockSync(alias, callback)).toThrow(/symbolic link/);
+        expect(callback).not.toHaveBeenCalled();
+        expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
+        expect(fs.existsSync(`${alias}.lock`)).toBe(false);
+        expect(fs.existsSync(`${target}.lock`)).toBe(false);
+        if (!dangling) expect(fs.readFileSync(target, 'utf8')).toBe('original');
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  test('directory symlink aliases share the same reentrant lock identity', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orion-file-lock-directory-'));
+    const real = path.join(dir, 'real');
+    const alias = path.join(dir, 'alias');
+    const order: string[] = [];
+    try {
+      fs.mkdirSync(real);
+      fs.symlinkSync(real, alias, 'dir');
+      withFileLockSync(path.join(alias, 'state.json'), () => {
+        order.push('outer');
+        withFileLockSync(path.join(real, 'state.json'), () => order.push('inner'));
+        expect(fs.existsSync(path.join(real, 'state.json.lock'))).toBe(true);
+        order.push('outer-after-inner');
+      });
+      expect(order).toEqual(['outer', 'inner', 'outer-after-inner']);
+      expect(fs.existsSync(path.join(real, 'state.json.lock'))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('keeps cross-process exclusion through directory aliases after atomic replacement', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orion-file-lock-replacement-'));
+    const real = path.join(dir, 'real');
+    const alias = path.join(dir, 'alias');
+    try {
+      fs.mkdirSync(real);
+      fs.symlinkSync(real, alias, 'dir');
+      const realTarget = path.join(real, 'state.json');
+      const aliasTarget = path.join(alias, 'state.json');
+      withFileLockSync(aliasTarget, () => {
+        atomicWriteFileSync(aliasTarget, 'first');
+        atomicWriteFileSync(aliasTarget, 'replacement');
+        const contender = spawnSync(
+          process.execPath,
+          [
+            '-r',
+            require.resolve('ts-node/register/transpile-only'),
+            '-e',
+            `const { withFileLockSync } = require('./src/services/file-lock');
+             try {
+               withFileLockSync(process.env.ORION_TEST_TARGET,
+                 () => process.stdout.write('ENTERED'), { waitMs: 50, retryMs: 5 });
+               process.exitCode = 2;
+             } catch (error) {
+               if (!/Timed out waiting for file lock/.test(error.message)) throw error;
+               process.stdout.write('BLOCKED');
+             }`,
+          ],
+          {
+            cwd: process.cwd(),
+            env: { ...process.env, ORION_TEST_TARGET: realTarget },
+            encoding: 'utf8',
+            timeout: 5_000,
+          }
+        );
+        expect(contender.error).toBeUndefined();
+        expect(contender.status).toBe(0);
+        expect(contender.stdout).toBe('BLOCKED');
+        expect(fs.readFileSync(realTarget, 'utf8')).toBe('replacement');
+        expect(fs.existsSync(`${realTarget}.lock`)).toBe(true);
+      });
+      expect(fs.existsSync(`${realTarget}.lock`)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('releases the outer lock after a nested operation throws', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orion-file-lock-nested-error-'));
+    const target = path.join(dir, 'state.json');
+    try {
+      expect(() =>
+        withFileLockSync(target, () =>
+          withFileLockSync(target, () => {
+            throw new Error('operation failed');
+          })
+        )
+      ).toThrow('operation failed');
+      expect(fs.existsSync(`${target}.lock`)).toBe(false);
+      expect(withFileLockSync(target, () => 'next')).toBe('next');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -20,9 +20,8 @@ describe('npm package lifecycle', () => {
     expect(manifest.scripts).toMatchObject({
       clean: 'node scripts/maintenance/clean-dist.js',
       build:
-        'npm run clean && npm run build:server && npm run build:web && node scripts/maintenance/copy-runtime-assets.js',
+        'npm run clean && npm run build:server && node scripts/maintenance/copy-runtime-assets.js',
       'build:server': 'tsc',
-      'build:web': 'tsc -p web/tsconfig.json --noEmit && vite build --config web/vite.config.ts',
       prepack: 'npm run build',
     });
   });
@@ -43,6 +42,25 @@ describe('npm package lifecycle', () => {
 
     expect(manifest.types).toBe('dist/index.d.ts');
     expect(manifest.files).toEqual(expect.arrayContaining(['dist/', '!dist/**/*.map']));
+  });
+
+  it('ships only current CLI documentation and no retired Web or migration instructions', () => {
+    const manifest = JSON.parse(
+      readFileSync(resolve(rootDir, 'package.json'), 'utf8')
+    ) as PackageManifest;
+    expect(manifest.files).toEqual(
+      expect.arrayContaining(['docs/orion.example.yaml', 'docs/cli-guide.md', 'docs/readme.md'])
+    );
+    expect(manifest.files?.filter(path => path.startsWith('docs/')).sort()).toEqual([
+      'docs/cli-guide.md',
+      'docs/orion.example.yaml',
+      'docs/readme.md',
+    ]);
+    for (const name of ['README.md', 'README.zh-CN.md', 'docs/readme.md', 'docs/cli-guide.md']) {
+      const source = readFileSync(resolve(rootDir, name), 'utf8');
+      expect(source).not.toMatch(/^orion web\b/mu);
+      expect(source).not.toContain('docs/orion.example.json');
+    }
   });
 
   it('lets isolated packaged-runtime gates disable ambient env-file loading', () => {

@@ -31,6 +31,8 @@ export interface ProviderConfigInput {
   baseUrl?: string;
   fallbackModel?: string;
   model: string;
+  /** v0.4 registry provider id; overrides the built-in model table lookup. */
+  provider?: string;
 }
 
 export class LLMProviderError extends Error {
@@ -377,10 +379,10 @@ export function diagnoseProviderConfig(input: ProviderConfigInput): ProviderConf
   const modelContext = resolveModelContext(model);
   const endpoint = endpointDiagnostics(input.baseUrl);
   const modelStatus: ProviderConfigDiagnostic['status'] =
-    model === '(not set)' || modelContext.source === 'default' ? 'warn' : 'ok';
+    model === '(not set)' || (modelContext.source === 'default' && !input.provider) ? 'warn' : 'ok';
   const keyStatus: ProviderConfigDiagnostic['status'] = input.apiKey ? 'ok' : 'fail';
   const status = worseStatus(worseStatus(endpoint.status, modelStatus), keyStatus);
-  const provider = modelContext.provider ?? 'unknown';
+  const provider = input.provider ?? modelContext.provider ?? 'unknown';
 
   return {
     status,

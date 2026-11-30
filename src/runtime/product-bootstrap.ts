@@ -529,6 +529,15 @@ export async function createProductUiRuntime(
       applySessionState,
       rebindSessionRuntime,
       runtimeIdle: () => settingsRuntimeIdleProbe(),
+      compactForModelSwitch: request => {
+        if (!sessionRunner) {
+          return Promise.resolve({
+            status: 'rejected',
+            error: 'The Session runtime is unavailable.',
+          });
+        }
+        return sessionRunner.compactForModelSwitch(request);
+      },
     });
 
     return {

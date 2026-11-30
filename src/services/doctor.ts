@@ -499,11 +499,24 @@ function summarizeWarningDedup(): DoctorCheck {
 }
 
 function summarizeProviderConfig(ctx: DoctorContext): DoctorCheck {
+  // v0.4: resolve the active model's provider from the registry, not the
+  // retired top-level apiKey/apiBaseUrl fields, so custom providers show their
+  // real endpoint instead of "unknown / default endpoint".
+  const registry = ctx.config.modelRegistry;
+  const activeModel = ctx.llm?.getModel() ?? ctx.config.model;
+  const profile =
+    registry?.defaultProfile?.id === activeModel
+      ? registry.defaultProfile
+      : registry?.enabledProfiles.find(
+          item => item.id === activeModel || item.model === activeModel
+        );
+  const provider = profile ? registry?.providers.get(profile.provider) : undefined;
   const diagnostic = diagnoseProviderConfig({
-    apiKey: ctx.config.apiKey,
-    baseUrl: ctx.config.apiBaseUrl,
+    apiKey: ctx.config.apiKey || provider?.apiKey,
+    baseUrl: ctx.config.apiBaseUrl || provider?.baseUrl,
     fallbackModel: ctx.config.fallbackModel,
-    model: ctx.llm?.getModel() ?? ctx.config.model,
+    model: activeModel,
+    provider: profile?.provider ?? provider?.id,
   });
 
   return {
@@ -512,6 +525,47 @@ function summarizeProviderConfig(ctx: DoctorContext): DoctorCheck {
     label: 'Provider Config',
     summary: diagnostic.summary,
     detail: diagnostic.detail.join('\n'),
+  };
+}
+
+/**
+ * v0.4.0 — detect injected proxy env that hijacks provider requests.
+ * WorkBuddy/Conductor sessions inject HTTP(S)_PROXY; Node's fetch/undici honors
+ * them by default, so a healthy provider appears to fail before TLS. Report a
+ * warn with the remediation command, never echoing credentials in proxy URLs.
+ */
+function summarizeProxyEnvironment(): DoctorCheck {
+  const names = [
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'all_proxy',
+  ];
+  const present = names.filter(name => {
+    const value = process.env[name]?.trim() ?? '';
+    return value.length > 0 && !/^(direct|none|off)$/i.test(value);
+  });
+  if (present.length === 0) {
+    return {
+      id: 'proxy-environment',
+      status: 'ok',
+      label: 'Proxy Environment',
+      summary: 'No proxy environment variables set',
+    };
+  }
+  return {
+    id: 'proxy-environment',
+    status: 'warn',
+    label: 'Proxy Environment',
+    summary: `${present.length} proxy variable(s) set — provider requests may be hijacked`,
+    detail: [
+      `set: ${present.join(', ')} (values redacted)`,
+      'If provider requests fail before TLS (ECONNRESET / socket hang up), retry with:',
+      '  env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy orion',
+      'Or set NO_PROXY to include the provider host.',
+    ].join('\n'),
   };
 }
 
@@ -539,6 +593,7 @@ export function collectDoctorReport(ctx: DoctorContext): DoctorReport {
       summary: ctx.llm ? `Initialized ${ctx.llm.getModel()}` : 'LLM service is not initialized',
     },
     summarizeProviderConfig(ctx),
+    summarizeProxyEnvironment(),
     summarizeAutoCompact(ctx),
     {
       id: 'permissions',

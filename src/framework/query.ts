@@ -65,6 +65,8 @@ export { DEFAULT_LOOP_BUDGET } from './loop-budget-contract';
 export type { LoopBudget, LoopBudgetBaseProfile, LoopBudgetSource } from './loop-budget-contract';
 
 export const DEFAULT_MAX_MODEL_VISIBLE_TOOL_RESULT_BYTES = 4096;
+/** Bounded recovery visibility after the shared compression allowance is spent. */
+export const MIN_MODEL_VISIBLE_TOOL_RESULT_BYTES = 2048;
 
 /** Read-only tools eligible for the fragmentation hint; kept loop-local so Query has no tool registry. */
 const BATCH_READ_ALLOWED_TOOLS = new Set(['git_status', 'list_files', 'glob', 'grep', 'read_file']);
@@ -555,7 +557,7 @@ function budgetExceededEvent(
       `Agent loop budget reached: ${reason}.`,
       'I stopped this turn to avoid unnecessary model requests and preserved the current session state.',
       'To continue the same objective, reply `继续` or provide the next concrete step.',
-      'Use /usage to inspect request/tool counts. For intentional long work, raise agentLoop.budget in orion.json.',
+      'Use /usage to inspect request/tool counts. For intentional long work, raise agentLoop.budget in orion.yaml.',
     ].join('\n'),
     model: llm.getModel(),
     stats: cloneLoopStats(
@@ -614,9 +616,15 @@ function takeUtf8Suffix(text: string, maxBytes: number): string {
   if (maxBytes <= 0) return '';
   let result = '';
   let bytes = 0;
-  const chars = Array.from(text);
-  for (let index = chars.length - 1; index >= 0; index--) {
-    const char = chars[index];
+  for (let index = text.length; index > 0; ) {
+    const end = index;
+    index--;
+    const unit = text.charCodeAt(index);
+    if (unit >= 0xdc00 && unit <= 0xdfff && index > 0) {
+      const previous = text.charCodeAt(index - 1);
+      if (previous >= 0xd800 && previous <= 0xdbff) index--;
+    }
+    const char = text.slice(index, end);
     const nextBytes = byteLength(char);
     if (bytes + nextBytes > maxBytes) break;
     result = char + result;
@@ -625,99 +633,106 @@ function takeUtf8Suffix(text: string, maxBytes: number): string {
   return result;
 }
 
-function truncateForModel(text: string, maxBytes: number): string {
-  if (byteLength(text) <= maxBytes) return text;
+function truncateForModel(text: string, maxBytes: number, fullBytes = byteLength(text)): string {
+  if (fullBytes <= maxBytes) return text;
   const marker = '\n...[truncated]';
   if (maxBytes <= 128) {
     return `${takeUtf8Prefix(text, Math.max(0, maxBytes - byteLength(marker)))}${marker}`;
   }
 
-  const middle = `\n...[truncated ${byteLength(text)}B output for model context]...\n`;
+  const middle = `\n...[truncated ${fullBytes}B output for model context]...\n`;
   const contentBudget = Math.max(0, maxBytes - byteLength(middle));
   const headBytes = Math.floor(contentBudget * 0.65);
   const tailBytes = contentBudget - headBytes;
   return [takeUtf8Prefix(text, headBytes), middle, takeUtf8Suffix(text, tailBytes)].join('');
 }
 
+function truncateModelField(text: string, maxSerializedBytes: number): string {
+  const fullBytes = byteLength(text);
+  let low = 0;
+  let high = Math.min(fullBytes, maxSerializedBytes);
+  let result = truncateForModel(text, 0, fullBytes);
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = truncateForModel(text, middle, fullBytes);
+    if (byteLength(JSON.stringify(candidate)) <= maxSerializedBytes) {
+      result = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return result;
+}
+
 function summarizeModelVisibleToolResult(
   executed: ExecutedToolCall,
-  maxBytes: number
+  maxBytes: number,
+  budgetRemainingBytes: number,
+  budgetLimitBytes: number
 ): { result: string; bytes: number; summarizedBytes: number } {
   const rawBytes = byteLength(executed.result);
   const fullOutputBytes = executed.outputBytes ?? rawBytes;
-  if (rawBytes <= maxBytes && !executed.artifactRef) {
-    return { result: executed.result, bytes: rawBytes, summarizedBytes: 0 };
-  }
-
   const envelope = parseToolResultEnvelope(executed.result);
   const output = typeof envelope.output === 'string' ? envelope.output : executed.result;
   const summary = executed.summary || envelope.summary;
-  const compactSummary = summary ? truncateForModel(summary, 192) : undefined;
   const rawError = executed.error ?? envelope.error;
-  const compactError = rawError ? truncateForModel(rawError, 192) : undefined;
-  const artifactText = executed.artifactRef
-    ? ` Full output is available as artifact ${executed.artifactRef.id} (${executed.artifactRef.outputBytes}B).`
-    : '';
+  const budgetMetadata = {
+    budgetLimitBytes,
+    // This snapshot precedes this result, so its envelope overhead cannot make
+    // the diagnostic self-referential. Stats count the full serialized bytes.
+    budgetRemainingBytes,
+    budgetExhausted: budgetRemainingBytes === 0,
+    budgetSnapshot: 'before_result',
+    modelVisibleBudgetExceeded: budgetRemainingBytes < maxBytes,
+  };
+  const fullResult = serializeToolResult({
+    ...envelope,
+    success: executed.success,
+    metadata: { ...envelope.metadata, ...budgetMetadata },
+  });
+  if (byteLength(fullResult) <= maxBytes) {
+    return { result: fullResult, bytes: byteLength(fullResult), summarizedBytes: 0 };
+  }
 
-  const serializeCompact = (compactOutput: string): string =>
+  // Keep a real excerpt, status and a budget signal even after exhaustion. An
+  // untrusted tool's arbitrarily large metadata must not displace the excerpt.
+  const compactError = rawError ? truncateModelField(rawError, 192) : undefined;
+  const minimalError = rawError ? truncateModelField(rawError, 64) : undefined;
+  const compactSummary = summary ? truncateModelField(summary, 192) : undefined;
+  const serializeCompact = (compactOutput: string, includeDetails: boolean): string =>
     serializeToolResult({
       success: executed.success,
       output: compactOutput,
-      error: compactError,
-      summary: compactSummary,
+      error: includeDetails ? compactError : minimalError,
+      summary: includeDetails ? compactSummary : undefined,
       outputBytes: fullOutputBytes,
-      artifactRef: executed.artifactRef ?? envelope.artifactRef,
-      metadata: {
-        ...(envelope.metadata ?? {}),
-        modelVisibleCompressed: true,
-        originalResultBytes: rawBytes,
-      },
-    });
-
-  let outputBudget = Math.max(128, maxBytes - 768);
-  let compact = '';
-  for (let attempt = 0; attempt < 6; attempt++) {
-    compact = serializeCompact(
-      [
-        compactSummary
-          ? `Summary: ${compactSummary}`
-          : 'Tool output was summarized for model context.',
-        artifactText.trim(),
-        truncateForModel(output, outputBudget),
-      ]
-        .filter(Boolean)
-        .join('\n')
-    );
-
-    const compactBytes = byteLength(compact);
-    if (compactBytes <= maxBytes || outputBudget <= 128) break;
-    outputBudget = Math.max(128, outputBudget - Math.max(compactBytes - maxBytes, 128));
-  }
-
-  if (byteLength(compact) > maxBytes) {
-    compact = serializeCompact(
-      [
-        compactSummary
-          ? `Summary: ${compactSummary}`
-          : 'Tool output was summarized for model context.',
-        artifactText.trim(),
-        `Output body omitted from model context (${fullOutputBytes}B total).`,
-      ]
-        .filter(Boolean)
-        .join('\n')
-    );
-  }
-
-  if (byteLength(compact) > maxBytes) {
-    compact = serializeToolResult({
-      success: executed.success,
-      output: `Tool result omitted from model context (${fullOutputBytes}B total).`,
-      outputBytes: fullOutputBytes,
+      artifactRef: includeDetails ? (executed.artifactRef ?? envelope.artifactRef) : undefined,
       metadata: {
         modelVisibleCompressed: true,
         originalResultBytes: rawBytes,
+        ...budgetMetadata,
       },
     });
+
+  const includeDetails =
+    byteLength(serializeCompact(truncateForModel(output, 128), true)) <= maxBytes;
+  const outputBytes = byteLength(output);
+  let low = 0;
+  let high = Math.min(outputBytes, maxBytes);
+  let compact = serializeCompact(truncateForModel(output, 0, outputBytes), includeDetails);
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = serializeCompact(
+      truncateForModel(output, middle, outputBytes),
+      includeDetails
+    );
+    if (byteLength(candidate) <= maxBytes) {
+      compact = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
   }
 
   const bytes = byteLength(compact);
@@ -725,29 +740,6 @@ function summarizeModelVisibleToolResult(
     result: compact,
     bytes,
     summarizedBytes: Math.max(0, fullOutputBytes - bytes),
-  };
-}
-
-function omitModelVisibleToolResult(
-  executed: ExecutedToolCall,
-  maxAggregateBytes: number
-): { result: string; bytes: number; summarizedBytes: number } {
-  const fullBytes = executed.outputBytes ?? byteLength(executed.result);
-  const compact = serializeToolResult({
-    success: executed.success,
-    output: `Tool result omitted from model context because the per-turn model-visible tool budget (${maxAggregateBytes}B) was reached.`,
-    outputBytes: fullBytes,
-    artifactRef: executed.artifactRef,
-    metadata: {
-      modelVisibleCompressed: true,
-      modelVisibleBudgetExceeded: true,
-    },
-  });
-  const bytes = byteLength(compact);
-  return {
-    result: compact,
-    bytes,
-    summarizedBytes: Math.max(0, fullBytes - bytes),
   };
 }
 
@@ -1614,15 +1606,23 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
         const { prepared } = executed;
         const { tc, args, attemptId } = prepared;
-        const remainingModelVisibleBytes =
-          loopBudget.maxModelVisibleToolBytes - stats.modelVisibleToolBytes;
-        const modelVisible =
-          remainingModelVisibleBytes < 512
-            ? omitModelVisibleToolResult(executed, loopBudget.maxModelVisibleToolBytes)
-            : summarizeModelVisibleToolResult(
-                executed,
-                Math.min(maxModelVisibleToolResultBytes, remainingModelVisibleBytes)
-              );
+        const remainingModelVisibleBytes = Math.max(
+          0,
+          loopBudget.maxModelVisibleToolBytes - stats.modelVisibleToolBytes
+        );
+        const visibilityFloor = Math.min(
+          MIN_MODEL_VISIBLE_TOOL_RESULT_BYTES,
+          maxModelVisibleToolResultBytes
+        );
+        const modelVisible = summarizeModelVisibleToolResult(
+          executed,
+          Math.max(
+            visibilityFloor,
+            Math.min(maxModelVisibleToolResultBytes, remainingModelVisibleBytes)
+          ),
+          remainingModelVisibleBytes,
+          loopBudget.maxModelVisibleToolBytes
+        );
         stats.toolResultBytes += executed.outputBytes ?? byteLength(executed.result);
         stats.modelVisibleToolBytes += modelVisible.bytes;
         stats.summarizedBytes += modelVisible.summarizedBytes;

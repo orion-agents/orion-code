@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "kind": "orion.cli-fix-validation",
+  "source": {
+    "gitSha": "650a4280640420838fff8988f04a172e16bc53f2",
+    "dirty": true
+  },
+  "tarballSha256": "1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b",
+  "jest": {
+    "suites": 298,
+    "passed": 3769,
+    "failed": 0,
+    "skipped": 5,
+    "success": true
+  },
+  "coverage": {
+    "lines": {
+      "total": 37851,
+      "covered": 31275,
+      "skipped": 0,
+      "pct": 82.62
+    },
+    "statements": {
+      "total": 41470,
+      "covered": 33513,
+      "skipped": 0,
+      "pct": 80.81
+    },
+    "functions": {
+      "total": 7449,
+      "covered": 6157,
+      "skipped": 0,
+      "pct": 82.65
+    },
+    "branches": {
+      "total": 24408,
+      "covered": 17095,
+      "skipped": 0,
+      "pct": 70.03
+    },
+    "branchesTrue": {
+      "total": 0,
+      "covered": 0,
+      "skipped": 0,
+      "pct": "Unknown"
+    }
+  },
+  "runtimes": [
+    {
+      "node": "v22.12.0",
+      "decision": "GO",
+      "probes": 15,
+      "receiptDigest": "affe717116a02abdfed10477685bce04367c01970cb8e11b43c042a4caf3abbe"
+    },
+    {
+      "node": "v24.0.0",
+      "decision": "GO",
+      "probes": 15,
+      "receiptDigest": "6af3165b3be34e5853edb5b2b93809280f627e916d0ab7e672a04b896c69be21"
+    },
+    {
+      "node": "v26.0.0",
+      "decision": "GO",
+      "probes": 15,
+      "receiptDigest": "ef96f542dc8cc1cbe1c28fceb826293d8471657f6677a3e7a7563061d2e338c5"
+    }
+  ],
+  "confluence": "GO",
+  "harnessTaskEvaluation": "GO",
+  "benchmark": true,
+  "productionAudit": {
+    "info": 0,
+    "low": 0,
+    "moderate": 0,
+    "high": 0,
+    "critical": 0,
+    "total": 0
+  },
+  "tier2": "6e02b013098f23301fe7b18e1905afaa586cd5911668c6af88e0208a6c4d5d70",
+  "manualIME": "not_run",
+  "liveProvider": "not_run",
+  "remoteCI": "not_run",
+  "releaseDecision": "NO_GO",
+  "releaseReceiptDigest": "fb9281da47780b6b49297977e8e5d2d301c8e31c70fb672ff7c0c7479c194898"
+}

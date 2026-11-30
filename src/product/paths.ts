@@ -35,7 +35,7 @@ export function getConfigDir(): string {
   return getConfigHome();
 }
 
-/** ~/.orion-code/orion.json */
+/** ~/.orion-code/orion.yaml */
 export function getGlobalConfigPath(): string {
   return join(getConfigHome(), CONFIG_FILE_NAME);
 }
@@ -583,7 +583,7 @@ export const PROJECT_CONFIG_CANDIDATES = [
   '.orion-code.json',
   'orion-code.yaml',
   'orion-code.yml',
-  'orion.json',
+  'orion.yaml',
 ] as const;
 
 /** Project instructions file (relative to project root). */

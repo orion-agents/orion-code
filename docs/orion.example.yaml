@@ -1,0 +1,34 @@
+# Orion Code v0.4 global configuration
+# Location: ~/.orion-code/orion.yaml (or $ORION_CODE_CONFIG_DIR/orion.yaml)
+schemaVersion: 1
+
+# Provider credentials. Prefer $ENV_VAR references over inline secrets.
+providers:
+  - id: example
+    baseUrl: https://api.example.com/v1
+    apiKey: $ORION_CODE_API_KEY
+    protocol: openai-completions
+
+models:
+  - id: example-model
+    provider: example
+    model: example-model
+    contextWindow: 1000000
+    maxOutputTokens: 65536
+
+defaultModel: example-model
+toolConfirmation: ask
+
+# Only explicitly created Goals may continue autonomously. Budget boundaries
+# require an unfinished TaskContext plan and fresh successful verification.
+agentLoop:
+  continuation: agent # manual pauses after each Goal turn; /goal resume runs the next one
+  goalBudget:
+    maxTokens: 1000000
+    maxElapsedMs: 7200000 # 2 hours of active turn time, accumulated across resume/restart
+
+# Optional TUI settings
+ui:
+  theme: orion-pixel
+  motion: reduced
+  statusLine: [mode, goal, model, context, permission, queue, activity]

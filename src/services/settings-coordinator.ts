@@ -569,8 +569,8 @@ export class SettingsCoordinatorV1 {
             scope: 'global' as const,
             applies: 'live' as const,
             overridden: false,
-            writable: storageWritable,
-            ...(generalBlocked ? { blockedReason: generalBlocked } : {}),
+            writable: false,
+            blockedReason: 'read_only' as const,
           },
           theme: {
             effectiveValue: explicitTheme ?? 'system',
@@ -581,8 +581,8 @@ export class SettingsCoordinatorV1 {
             scope: 'global' as const,
             applies: 'live' as const,
             overridden: false,
-            writable: storageWritable,
-            ...(generalBlocked ? { blockedReason: generalBlocked } : {}),
+            writable: false,
+            blockedReason: 'read_only' as const,
           },
           motion: {
             effectiveValue: explicitMotion ?? 'system',
@@ -593,8 +593,8 @@ export class SettingsCoordinatorV1 {
             scope: 'global' as const,
             applies: 'live' as const,
             overridden: false,
-            writable: storageWritable,
-            ...(generalBlocked ? { blockedReason: generalBlocked } : {}),
+            writable: false,
+            blockedReason: 'read_only' as const,
           },
         },
         defaults: {

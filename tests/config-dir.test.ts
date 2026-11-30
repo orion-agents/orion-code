@@ -80,7 +80,7 @@ describe('config-dir', () => {
 
   describe('path getters', () => {
     test('getGlobalConfigPath returns correct path', () => {
-      expect(getGlobalConfigPath()).toBe(join(testDir, 'orion.json'));
+      expect(getGlobalConfigPath()).toBe(join(testDir, 'orion.yaml'));
     });
 
     test('getSettingsPath returns correct path', () => {

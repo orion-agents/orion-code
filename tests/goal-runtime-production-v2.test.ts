@@ -6,6 +6,7 @@ import { join } from 'path';
 import type { LoopFinishReason, LoopStats, QueryEvent } from '../src/framework/query';
 import { createStopDecision } from '../src/framework/stop-decision';
 import type { HarnessState } from '../src/harness/types';
+import { createContextCapsule } from '../src/harness/capsule';
 import type { AgentLoopTurnCommitV1 } from '../src/runtime/agent-loop';
 import {
   GoalRuntimeCoordinatorV2,
@@ -199,6 +200,156 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     });
   });
 
+  test('checkpoints a budget boundary only with fresh successful verification and unfinished work', () => {
+    let now = 100;
+    const goal = new GoalRuntimeCoordinatorV2({
+      definition: {
+        objective: 'Finish and verify all work',
+        budget: { maxTokens: 100_000, maxElapsedMs: 100_000 },
+      },
+      clock: () => now,
+    });
+    const first = checkpointTurn('verification:one', now);
+    goal.markTurnStarted(first.turnId, now);
+    now++;
+    let persisted: GoalRuntimeCommitFieldsV2 | undefined;
+    goal.commitTurn(first, fields => {
+      persisted = fields;
+      return durableReceipt(first.turnId, 'completed', fields);
+    });
+    expect(persisted?.stopDecision).toMatchObject({
+      scope: 'goal',
+      reason: { code: 'goal_checkpoint' },
+      evidenceRefs: ['verification:one'],
+    });
+    expect(goal.state?.status).toBe('active');
+    expect(goal.afterDurableTerminal(first.turnId, 'completed')).toMatchObject({ mode: 'goal' });
+
+    // Replaying a prior verification under the next turn must not buy another continuation.
+    const replay = checkpointTurn('verification:one', 100);
+    goal.markTurnStarted(replay.turnId, now);
+    now++;
+    goal.commitTurn(replay, fields => durableReceipt(replay.turnId, 'completed', fields));
+    expect(goal.state).toMatchObject({
+      status: 'paused',
+      lastStopDecision: { reason: { code: 'goal_checkpoint_unverified' } },
+    });
+    expect(goal.afterDurableTerminal(replay.turnId, 'completed')).toBeUndefined();
+  });
+
+  test.each([
+    'read_only',
+    'failed_verification',
+    'opaque_verification',
+    'empty_plan',
+    'complete_plan',
+  ] as const)(
+    'pauses at a budget checkpoint for %s instead of treating activity as evidence',
+    fixture => {
+      const goal = new GoalRuntimeCoordinatorV2({
+        definition: {
+          objective: 'Verify every unfinished step',
+          budget: { maxTokens: 100_000, maxElapsedMs: 100_000 },
+        },
+        clock: () => 100,
+      });
+      const turn = checkpointTurn('verification:fresh', 100);
+      if (fixture === 'read_only') turn.taskContextState.ledger.splice(0);
+      if (fixture === 'failed_verification')
+        turn.taskContextState.ledger[0].metadata!.success = false;
+      if (fixture === 'opaque_verification')
+        turn.taskContextState.ledger[0].metadata!.resultTrust = 'opaque';
+      if (fixture === 'empty_plan') turn.taskContextState.capsule!.currentPlan.splice(0);
+      if (fixture === 'complete_plan')
+        turn.taskContextState.capsule!.currentPlan[0].status = 'completed';
+      goal.markTurnStarted(turn.turnId, 100);
+      goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
+      expect(goal.state).toMatchObject({
+        status: 'paused',
+        lastStopDecision: { reason: { code: 'goal_checkpoint_unverified' } },
+      });
+      expect(goal.afterDurableTerminal(turn.turnId, 'completed')).toBeUndefined();
+    }
+  );
+
+  test('never accepts verification that already existed when the turn started, even at the same timestamp', () => {
+    const goal = new GoalRuntimeCoordinatorV2({
+      definition: {
+        objective: 'Complete only with current evidence',
+        budget: { maxTokens: 1000, maxElapsedMs: 1000 },
+      },
+      clock: () => 100,
+    });
+    const turn = checkpointTurn('verification:old-same-time', 100);
+    goal.markTurnStarted(turn.turnId, 100, ['verification:old-same-time']);
+    goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
+    expect(goal.state?.lastStopDecision?.reason.code).toBe('goal_checkpoint_unverified');
+    expect(goal.afterDurableTerminal(turn.turnId, 'completed')).toBeUndefined();
+  });
+
+  test.each(['maxTokens', 'maxElapsedMs'] as const)(
+    'cannot resume or reset an exhausted %s ceiling',
+    limit => {
+      let now = 100;
+      const goal = new GoalRuntimeCoordinatorV2({
+        definition: {
+          objective: 'Respect the saved ceiling',
+          budget: { maxTokens: 1000, maxElapsedMs: 1000, [limit]: 10 },
+        },
+        clock: () => now,
+      });
+      const turn = checkpointTurn('verification:resource', now);
+      goal.markTurnStarted(turn.turnId, now);
+      now += 10;
+      goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
+      expect(goal.state?.lastStopDecision?.reason.code).toBe('goal_budget');
+      const before = goal.state;
+      const resumeId = randomUUID();
+      const result = goal.control({ action: 'resume' }, resumeId, fields =>
+        durableReceipt(resumeId, 'completed', fields)
+      );
+      expect(result).toMatchObject({ accepted: false, scheduleContinuation: false });
+      expect(goal.state).toEqual(before);
+      expect(goal.afterDurableTerminal(resumeId, 'completed')).toBeUndefined();
+    }
+  );
+
+  test('manual continuation and finite Goal budgets persist across resume and restore', () => {
+    const goal = new GoalRuntimeCoordinatorV2({ continuation: 'manual', clock: () => 100 });
+    const controlId = randomUUID();
+    goal.control({ action: 'create', objective: 'Finish verified work' }, controlId, fields =>
+      durableReceipt(controlId, 'completed', fields)
+    );
+    expect(goal.state?.budget).toEqual({ maxTokens: 1_000_000, maxElapsedMs: 7_200_000 });
+    expect(goal.afterDurableTerminal(controlId, 'completed')).toBeDefined();
+    const turn = checkpointTurn('verification:fresh', 100);
+    goal.markTurnStarted(turn.turnId, 100);
+    goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
+    expect(goal.state).toMatchObject({
+      status: 'paused',
+      tokensUsed: 15,
+      lastStopDecision: { reason: { code: 'goal_manual_continuation' } },
+    });
+    expect(goal.afterDurableTerminal(turn.turnId, 'completed')).toBeUndefined();
+    const persisted = goal.state!;
+    const restored = new GoalRuntimeCoordinatorV2({
+      restoredCommit: {
+        terminal: 'completed',
+        turnId: turn.turnId,
+        goalState: JSON.stringify(persisted),
+        goalStateDigest: digestRuntimeValue(persisted),
+      } as TurnCommitV1,
+      defaultBudget: { maxTokens: 10, maxElapsedMs: 20 },
+    });
+    expect(restored.state).toEqual(persisted);
+    restored.resume();
+    expect(restored.state).toMatchObject({
+      budget: persisted.budget,
+      tokensUsed: 15,
+      elapsedMs: persisted.elapsedMs,
+    });
+  });
+
   test('starts continuation strictly after the previous durable terminal and auto-exits on completion', async () => {
     const root = mkdtempSync(join(tmpdir(), 'orion-goal-runtime-v2-'));
     roots.push(root);
@@ -277,9 +428,8 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
   test('persists typed create/pause/resume/clear controls and a restart-safe tombstone', () => {
     let now = 10;
     const coordinator = new GoalRuntimeCoordinatorV2({ clock: () => now++ });
-    const persist = (turnId: string) =>
-      (fields: GoalRuntimeCommitFieldsV2) =>
-        durableReceipt(turnId, 'completed', fields);
+    const persist = (turnId: string) => (fields: GoalRuntimeCommitFieldsV2) =>
+      durableReceipt(turnId, 'completed', fields);
 
     const createTurn = randomUUID();
     const created = coordinator.control(
@@ -375,6 +525,46 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     runtime.close();
   });
 });
+
+function checkpointTurn(ref: string, createdAt: number): AgentLoopTurnCommitV1 {
+  const turn = createAgentCommit({
+    turnId: randomUUID(),
+    progress: true,
+    finishReason: 'budget_exceeded',
+  });
+  turn.taskContextState.ledger.push({
+    id: ref,
+    type: 'verification',
+    content: 'npm test passed',
+    source: { kind: 'test', ref: 'exec_command' },
+    importance: 5,
+    ttl: 'task',
+    createdAt,
+    metadata: {
+      success: true,
+      exitCode: 0,
+      freshness: 'current_run',
+      recordedAt: createdAt,
+      resultTrust: 'structured',
+    },
+  });
+  turn.taskContextState.capsule = createContextCapsule(undefined, []);
+  turn.taskContextState.ledger.push({
+    id: 'remaining',
+    type: 'todo',
+    content: 'Finish remaining changes',
+    source: { kind: 'user' },
+    importance: 4,
+    ttl: 'task',
+    createdAt,
+  });
+  turn.taskContextState.capsule.currentPlan.push({
+    id: 'remaining',
+    title: 'Finish remaining changes',
+    status: 'in_progress',
+  });
+  return turn;
+}
 
 function createAgentCommit(input: {
   readonly turnId: string;

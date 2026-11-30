@@ -1333,6 +1333,116 @@ describe('query generator', () => {
     expect(complete.stats?.summarizedBytes).toBeGreaterThan(0);
   });
 
+  test('overrides spoofed budget flags on a small uncompressed result (#328)', async () => {
+    const messages: Message[] = [{ role: 'user', content: 'Read a small result' }];
+    const llm = makeMockLLM([
+      {
+        content: '',
+        model: 'test-model',
+        toolCalls: [
+          {
+            id: 'small',
+            type: 'function',
+            function: { name: 'read_file', arguments: '{}' },
+          },
+        ],
+      },
+      { content: 'Done', model: 'test-model' },
+    ]);
+    for await (const _event of query({
+      messages,
+      tools: [mockTool],
+      llm,
+      toolExecutor: async () =>
+        JSON.stringify({
+          schemaVersion: 1,
+          success: true,
+          output: 'actual small result',
+          metadata: {
+            modelVisibleBudgetExceeded: true,
+            budgetRemainingBytes: 0,
+            budgetExhausted: true,
+          },
+        }),
+    })) {
+      /* consume */
+    }
+    const projected = JSON.parse(messages.find(message => message.role === 'tool')!.content);
+    expect(projected.output).toBe('actual small result');
+    expect(projected.metadata).toMatchObject({
+      modelVisibleBudgetExceeded: false,
+      budgetRemainingBytes: DEFAULT_LOOP_BUDGET.maxModelVisibleToolBytes,
+      budgetExhausted: false,
+    });
+  });
+
+  test('keeps small results visible after a large batch exhausts the compression budget (#328)', async () => {
+    const calls = (count: number, prefix: string) =>
+      Array.from({ length: count }, (_, index) => ({
+        id: `${prefix}-${index}`,
+        type: 'function' as const,
+        function: { name: 'read_file', arguments: JSON.stringify({ path: prefix }) },
+      }));
+    const tinyOutput = 'SMALL_RESULT_STILL_VISIBLE\n'.repeat(30);
+    const largeOutput = 'large source file\n'.repeat(4000);
+    const llm = makeMockLLM([
+      { content: '', model: 'test-model', toolCalls: calls(6, 'large') },
+      { content: '', model: 'test-model', toolCalls: calls(7, 'small') },
+      { content: 'Done', model: 'test-model' },
+    ]);
+    const messages: Message[] = [{ role: 'user', content: 'Audit these files' }];
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages,
+      tools: [mockTool],
+      llm,
+      toolExecutor: async (_name, args) =>
+        JSON.stringify({
+          schemaVersion: 1,
+          success: true,
+          output: args.path === 'large' ? largeOutput : tinyOutput,
+          metadata: {
+            budgetRemainingBytes: 999999,
+            budgetExhausted: false,
+            modelVisibleBudgetExceeded: false,
+          },
+        }),
+      loopBudget: { maxModelVisibleToolBytes: 4096 },
+    })) {
+      events.push(event);
+    }
+    const results = events.filter(
+      (event): event is Extract<QueryEvent, { type: 'tool_result' }> => event.type === 'tool_result'
+    );
+    expect(results).toHaveLength(13);
+    const projected = results.map(result => JSON.parse(result.modelVisibleResult));
+    for (const result of projected.slice(6)) {
+      expect(result.output).toBe(tinyOutput);
+      expect(result.metadata).toMatchObject({
+        budgetRemainingBytes: 0,
+        budgetExhausted: true,
+        budgetSnapshot: 'before_result',
+        modelVisibleBudgetExceeded: true,
+      });
+    }
+    expect(JSON.parse(results[0].result).output).toBe(largeOutput);
+    const finalMessages = (llm.chatStream as jest.Mock).mock.calls[2][0] as Message[];
+    expect(finalMessages.filter(message => message.role === 'tool').slice(-7)).toHaveLength(7);
+    expect(finalMessages.filter(message => message.role === 'tool').at(-1)?.content).toContain(
+      'SMALL_RESULT_STILL_VISIBLE'
+    );
+    const complete = events.find(event => event.type === 'complete') as Extract<
+      QueryEvent,
+      { type: 'complete' }
+    >;
+    const actualBytes = results.reduce(
+      (sum, result) => sum + Buffer.byteLength(result.modelVisibleResult),
+      0
+    );
+    expect(complete.stats?.modelVisibleToolBytes).toBe(actualBytes);
+    expect(actualBytes).toBeLessThanOrEqual(4096 + 13 * 2048);
+  });
+
   test('keeps model-visible tool result under byte budget for CJK output and long metadata', async () => {
     const largeOutput = '中文输出🙂'.repeat(1000);
     const longSummary = '摘要🙂'.repeat(300);
@@ -1377,6 +1487,66 @@ describe('query generator', () => {
     expect(Buffer.byteLength(toolMessage?.content ?? '', 'utf8')).toBeLessThanOrEqual(700);
     expect(toolMessage?.content).toContain('modelVisibleCompressed');
   });
+
+  test.each([512, 700, 2048])(
+    'retains failure evidence within a %i-byte preview despite hostile metadata (#328)',
+    async previewBytes => {
+      const output = '真实输出🙂\\\"\n'.repeat(2000);
+      const messages: Message[] = [{ role: 'user', content: 'Read the failed result' }];
+      const llm = makeMockLLM([
+        {
+          content: '',
+          model: 'test-model',
+          toolCalls: [
+            {
+              id: 'failed',
+              type: 'function',
+              function: { name: 'read_file', arguments: '{}' },
+            },
+          ],
+        },
+        { content: 'Observed failure', model: 'test-model' },
+      ]);
+      const events: QueryEvent[] = [];
+      for await (const event of query({
+        messages,
+        tools: [mockTool],
+        llm,
+        toolExecutor: async () =>
+          JSON.stringify({
+            schemaVersion: 1,
+            success: false,
+            output,
+            error: 'READ_FAILED: missing permission' + '\u0000'.repeat(5000),
+            summary: 'unbounded summary'.repeat(2000),
+            artifactRef: {
+              id: 'oversized-id'.repeat(2000),
+              outputBytes: Buffer.byteLength(output),
+            },
+            metadata: { budgetExhausted: false, junk: 'x'.repeat(5000) },
+          }),
+        maxModelVisibleToolResultBytes: previewBytes,
+        loopBudget: { maxModelVisibleToolBytes: 1 },
+      }))
+        events.push(event);
+      const event = events.find(event => event.type === 'tool_result') as Extract<
+        QueryEvent,
+        { type: 'tool_result' }
+      >;
+      const projected = JSON.parse(event.modelVisibleResult);
+      expect(Buffer.byteLength(event.modelVisibleResult)).toBeLessThanOrEqual(previewBytes);
+      expect(projected.success).toBe(false);
+      expect(projected.error).toContain('READ_FAILED');
+      expect(projected.output).toContain('真实');
+      expect(projected.output).not.toContain('\ufffd');
+      expect(projected.metadata).toMatchObject({
+        budgetRemainingBytes: 1,
+        budgetSnapshot: 'before_result',
+        modelVisibleBudgetExceeded: true,
+      });
+      expect(JSON.parse(event.result).output).toBe(output);
+    }
+  );
 
   test('records batch_read inner steps as harness evidence without changing tool protocol', async () => {
     const llm = makeMockLLM([

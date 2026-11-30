@@ -532,6 +532,132 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     await runtime.close('auto deny complete');
   });
 
+  test('continues a verified budget checkpoint through the real product loop and pauses a read-only checkpoint', async () => {
+    writeFileSync(
+      join(projectPath, 'package.json'),
+      JSON.stringify({
+        name: 'goal-checkpoint-fixture',
+        private: true,
+        scripts: { test: 'node verify.cjs' },
+      })
+    );
+    writeFileSync(
+      join(projectPath, 'verify.cjs'),
+      "require('node:assert/strict').equal(2 + 2, 4); console.log('CHECKPOINT_TEST_OK');\n"
+    );
+    const session = createSession(projectPath, 'model-test');
+    const llm = createFakeLlm([
+      {
+        content: '',
+        model: 'model-test',
+        usage: { promptTokens: 10, completionTokens: 5 },
+        toolCalls: [
+          {
+            id: 'checkpoint-test',
+            type: 'function',
+            function: {
+              name: 'exec_command',
+              arguments: JSON.stringify({ command: 'npm test', cwd: '.' }),
+            },
+          },
+        ],
+      },
+      {
+        content: '',
+        model: 'model-test',
+        usage: { promptTokens: 10, completionTokens: 5 },
+        toolCalls: [
+          {
+            id: 'checkpoint-read',
+            type: 'function',
+            function: {
+              name: 'read_file',
+              arguments: JSON.stringify({ path: 'verify.cjs' }),
+            },
+          },
+        ],
+      },
+    ]);
+    const fixture = createProductFixture(llm);
+    fixture.config.agentLoop = {
+      continuation: 'agent',
+      budget: { maxLlmRequestsPerUserTurn: 1 },
+      goalBudget: { maxTokens: 10_000, maxElapsedMs: 60_000 },
+    };
+    const core = createFirstPartyCoreToolProviderV1({
+      context: {
+        cwd: projectPath,
+        config: { name: fixture.config.name, mode: fixture.config.mode },
+      },
+    });
+    const runtime = createProductOrionRuntimeV1(
+      { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true },
+      session.id
+    );
+    await runtime.start();
+    try {
+      await runtime.controlGoal({
+        action: 'create',
+        objective: 'Finish implementation.\nRun npm test.\nRun npm run build.',
+      });
+      await runtime.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      const turns = Object.values(runtime.thread.getProjection().turns).filter(
+        turn => turn.mode === 'goal'
+      );
+      expect(turns).toHaveLength(2);
+      const first = parseTurnCommitV1(turns[0].commit!.receipt);
+      const second = parseTurnCommitV1(turns[1].commit!.receipt);
+      const firstState = JSON.parse(
+        first.taskContext
+      ) as import('../src/harness/types').HarnessState;
+      expect(firstState.rootObjective).toBe('Finish implementation.');
+      expect(firstState.ledger).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'verification',
+            metadata: expect.objectContaining({ success: true, resultTrust: 'structured' }),
+          }),
+        ])
+      );
+      expect(firstState.capsule?.currentPlan.length).toBeGreaterThan(0);
+      expect(JSON.parse(first.stopDecision!)).toMatchObject({
+        reason: { code: 'goal_checkpoint' },
+        evidenceRefs: expect.any(Array),
+      });
+      expect(JSON.parse(second.stopDecision!)).toMatchObject({
+        reason: { code: 'goal_checkpoint_unverified' },
+      });
+      expect(runtime.graph.goal.state).toMatchObject({
+        status: 'paused',
+        tokensUsed: 30,
+        budget: { maxTokens: 10_000, maxElapsedMs: 60_000 },
+      });
+      const checkpoints = runtime.graph.eventStore
+        .replay(0)
+        .events.filter(
+          event =>
+            event.payload.type === 'item.completed' &&
+            String(event.payload.data.content).startsWith('Goal checkpoint saved')
+        );
+      expect(checkpoints).toHaveLength(2);
+    } finally {
+      await runtime.close('budget checkpoint verified');
+    }
+    const restarted = createProductOrionRuntimeV1(fixture, session.id);
+    await restarted.start();
+    try {
+      expect(restarted.graph.goal.state).toMatchObject({
+        status: 'paused',
+        tokensUsed: 30,
+        budget: { maxTokens: 10_000, maxElapsedMs: 60_000 },
+      });
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+    } finally {
+      await restarted.close('checkpoint restart verified');
+    }
+  });
+
   test('commits PLAN with full tools and executes only after exact durable review approval', async () => {
     const session = createLegacySession('plan lifecycle context');
     const config: OrionCodeCLIConfig = {

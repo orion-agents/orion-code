@@ -1,10 +1,13 @@
 import { randomUUID } from 'crypto';
+import { basename, dirname, join, resolve } from 'path';
 import {
   closeSync,
   existsSync,
   linkSync,
+  lstatSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -64,17 +67,16 @@ function processIsAlive(pid: number): boolean {
   }
 }
 
-function shouldAttemptStaleRecovery(lockPath: string, staleMs: number): boolean {
-  let observed;
-  try {
-    observed = statSync(lockPath);
-  } catch {
-    return false;
-  }
+function shouldAttemptStaleRecovery(lockPath: string): boolean {
   const owner = readOwner(lockPath);
   if (!owner) return false;
-  const lastActivity = Math.max(observed.mtimeMs, owner.createdAt);
-  return Date.now() - lastActivity > staleMs && !processIsAlive(owner.pid);
+  // v0.4.0 — a dead owner PID is deterministic evidence of an orphan lock.
+  // Waiting out the full stale grace made recovery impossible for waiters
+  // whose waitMs (2s default) is far below the 30s grace, so one SIGKILLed
+  // process cascaded into permanent lock starvation for every later run.
+  // A live owner is never reclaimable; only a dead PID takes the immediate
+  // path. This preserves the original stale-grace semantics for live owners.
+  return !processIsAlive(owner.pid);
 }
 
 function recoverStaleLock(
@@ -90,10 +92,10 @@ function recoverStaleLock(
   }
   const firstOwner = readOwner(lockPath);
   if (firstOwner) {
-    const lastActivity = Math.max(firstStat.mtimeMs, firstOwner.createdAt);
-    if (Date.now() - lastActivity <= staleMs || processIsAlive(firstOwner.pid)) {
-      return false;
-    }
+    // v0.4.0 — a dead owner PID is recovered immediately; a live owner is
+    // never reclaimable (unchanged semantics). The stale grace no longer
+    // applies to dead owners, whose liveness check is deterministic.
+    if (processIsAlive(firstOwner.pid)) return false;
   } else {
     // An unreadable main lock is never safe to reclaim automatically. The
     // recovery sentinel is different: createLock() now publishes complete
@@ -249,7 +251,7 @@ function acquireLock(
 
     const remainingMs = Math.max(0, deadline - Date.now());
     let owner: LockOwner | null = null;
-    if (sentinelExists || shouldAttemptStaleRecovery(lockPath, options.staleMs)) {
+    if (sentinelExists || shouldAttemptStaleRecovery(lockPath)) {
       withRecoverySentinel(lockPath, { ...options, waitMs: remainingMs }, () => {
         owner = createLock(lockPath);
         if (!owner && recoverStaleLock(lockPath, options.staleMs)) owner = createLock(lockPath);
@@ -261,22 +263,67 @@ function acquireLock(
   }
 }
 
-/** Serialize a synchronous read-modify-write operation across Orion processes. */
+/**
+ * File-level symlinks are unsafe because atomic replacement changes the link
+ * into an ordinary file. Following it for the lock but not for the write would
+ * change lock identity during a single critical section. Reject rather than
+ * silently locking a different resource from the caller's write target.
+ */
+function assertNotFileSymlink(targetPath: string): void {
+  try {
+    if (lstatSync(targetPath).isSymbolicLink()) {
+      throw new Error(`File lock target must not be a symbolic link: ${targetPath}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+/** Canonicalize directory aliases, preserving the atomic write's final path. */
+function canonicalLockTarget(targetPath: string): string {
+  const absolutePath = resolve(targetPath);
+  assertNotFileSymlink(absolutePath);
+  return join(realpathSync(dirname(absolutePath)), basename(absolutePath));
+}
+
+/**
+ * v0.4.0 — process-local reentrancy table. Resume/session paths acquire the
+ * same session lock recursively (saveSessionMeta under the events lock, etc.).
+ * The file lock is exclusive across processes, so a same-PID re-acquire must
+ * nest instead of self-deadlocking on the fail-fast/timeout paths.
+ */
+const reentrantHolds = new Map<string, { depth: number }>();
+
 export function withFileLockSync<T>(
-  targetPath: string,
+  rawTargetPath: string,
   operation: () => T,
   options: { waitMs?: number; retryMs?: number; staleMs?: number } = {}
 ): T {
+  const targetPath = canonicalLockTarget(rawTargetPath);
   const lockPath = `${targetPath}.lock`;
+  const held = reentrantHolds.get(lockPath);
+  if (held) {
+    held.depth += 1;
+    try {
+      return operation();
+    } finally {
+      held.depth -= 1;
+      if (held.depth === 0) reentrantHolds.delete(lockPath);
+    }
+  }
   const resolvedOptions = {
     waitMs: options.waitMs ?? DEFAULT_WAIT_MS,
     retryMs: options.retryMs ?? DEFAULT_RETRY_MS,
     staleMs: options.staleMs ?? DEFAULT_STALE_MS,
   };
   const owner = acquireLock(lockPath, resolvedOptions);
+  reentrantHolds.set(lockPath, { depth: 1 });
   try {
+    // The path may have changed while waiting for another process to release.
+    assertNotFileSymlink(targetPath);
     return operation();
   } finally {
+    reentrantHolds.delete(lockPath);
     // The owner token makes release conditional on the exact published lock.
     // A live owner is never eligible for stale recovery, and stale recovery
     // serializes its own check/rename path, so release must not contend for the

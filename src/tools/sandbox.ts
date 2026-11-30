@@ -67,7 +67,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-import { loadGlobalConfig, getProjectConfig } from '../services/global-config';
+import { loadGlobalConfig } from '../services/global-config';
 import type { SandboxBackend, SandboxConfig, SandboxProfile } from '../services/global-config';
 
 // ============================================================================
@@ -166,21 +166,10 @@ export function mergeSandboxConfig(
   };
 }
 
-/** Read the effective settings for a project path. Never throws. */
+/** Read one validated configuration snapshot. Invalid bytes cannot disable isolation. */
 export function resolveSandboxSettings(projectPath: string): SandboxConfig {
-  let global: SandboxConfig | undefined;
-  let project: SandboxConfig | undefined;
-  try {
-    global = loadGlobalConfig().sandbox;
-  } catch {
-    global = undefined;
-  }
-  try {
-    project = getProjectConfig(projectPath).sandbox;
-  } catch {
-    project = undefined;
-  }
-  return mergeSandboxConfig(global, project);
+  const config = loadGlobalConfig();
+  return mergeSandboxConfig(config.sandbox, config.projects?.[projectPath]?.sandbox);
 }
 
 // ============================================================================

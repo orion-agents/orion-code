@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "kind": "orion.gate-evidence",
+  "createdAt": "2026-11-30T05:35:50.472Z",
+  "gateId": "full-tests",
+  "source": {
+    "gitSha": "650a4280640420838fff8988f04a172e16bc53f2",
+    "packageVersion": "0.4.0"
+  },
+  "commandDigest": "0e1d0181c33cd087da4a8d158fb39e7d379e85dcb06da04ab1696e8c1f3c15f5",
+  "outputDigest": "e8877532bc51d2bfb10d146b64982e6ea4cb32d199d0f87ea05c0216bd142390",
+  "durationMs": 234493.91279099998,
+  "status": "pass",
+  "receiptDigest": "b8265a5646f0e7dc3e218ea28c5e701756006b49610b5804cba0768ee72cfe31"
+}

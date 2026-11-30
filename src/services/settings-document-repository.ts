@@ -1,7 +1,7 @@
 /**
  * Durable, secret-preserving storage seam for the v0.3.0 Settings subsystem.
  *
- * `orion.json` remains the only settings document. The sidecar key is solely
+ * `orion.yaml` is the only settings document. The sidecar key is solely
  * local revision entropy and never contains settings or leaves this service.
  */
 
@@ -24,6 +24,7 @@ import { getConfigHome, getGlobalConfigPath } from '../product/paths';
 import {
   GlobalConfigDocumentValidationError,
   parseGlobalConfigDocumentStrict,
+  serializeGlobalConfigDocumentStrict,
   validateGlobalConfigDocumentStrict,
   type GlobalConfigDocument,
 } from './global-config';
@@ -219,9 +220,6 @@ export function validateSettingsOperationsV1(
       invalidOperation();
     }
     if (
-      operation.key !== 'appearance.style' &&
-      operation.key !== 'appearance.theme' &&
-      operation.key !== 'appearance.motion' &&
       operation.key !== 'defaults.model' &&
       operation.key !== 'defaults.effort' &&
       operation.key !== 'defaults.globalEffort' &&
@@ -236,23 +234,6 @@ export function validateSettingsOperationsV1(
       continue;
     }
     switch (operation.key) {
-      case 'appearance.style':
-        if (operation.value !== 'classic' && operation.value !== 'orion-blocksmith') {
-          invalidOperation();
-        }
-        break;
-      case 'appearance.theme':
-        if (
-          operation.value !== 'system' &&
-          operation.value !== 'light' &&
-          operation.value !== 'dark'
-        ) {
-          invalidOperation();
-        }
-        break;
-      case 'appearance.motion':
-        if (operation.value !== 'system' && operation.value !== 'reduced') invalidOperation();
-        break;
       case 'defaults.model':
         if (
           typeof operation.value !== 'string' ||
@@ -290,48 +271,6 @@ function applyOperations(
   const candidate = cloneDocument(source);
   for (const operation of operations) {
     switch (operation.key) {
-      case 'appearance.style': {
-        if (operation.op === 'set') {
-          const web = isRecord(candidate.web) ? candidate.web : {};
-          const appearance = isRecord(web.appearance) ? web.appearance : {};
-          appearance.style = operation.value;
-          web.appearance = appearance;
-          candidate.web = web;
-        } else if (isRecord(candidate.web) && isRecord(candidate.web.appearance)) {
-          delete candidate.web.appearance.style;
-          pruneEmptyObject(candidate.web, 'appearance');
-          pruneEmptyObject(candidate, 'web');
-        }
-        break;
-      }
-      case 'appearance.theme': {
-        if (operation.op === 'set') {
-          const web = isRecord(candidate.web) ? candidate.web : {};
-          const appearance = isRecord(web.appearance) ? web.appearance : {};
-          appearance.theme = operation.value;
-          web.appearance = appearance;
-          candidate.web = web;
-        } else if (isRecord(candidate.web) && isRecord(candidate.web.appearance)) {
-          delete candidate.web.appearance.theme;
-          pruneEmptyObject(candidate.web, 'appearance');
-          pruneEmptyObject(candidate, 'web');
-        }
-        break;
-      }
-      case 'appearance.motion': {
-        if (operation.op === 'set') {
-          const web = isRecord(candidate.web) ? candidate.web : {};
-          const appearance = isRecord(web.appearance) ? web.appearance : {};
-          appearance.motion = operation.value;
-          web.appearance = appearance;
-          candidate.web = web;
-        } else if (isRecord(candidate.web) && isRecord(candidate.web.appearance)) {
-          delete candidate.web.appearance.motion;
-          pruneEmptyObject(candidate.web, 'appearance');
-          pruneEmptyObject(candidate, 'web');
-        }
-        break;
-      }
       case 'defaults.model':
         if (operation.op === 'set') candidate.defaultModel = operation.value;
         else delete candidate.defaultModel;
@@ -374,7 +313,7 @@ function secureRevisionEqual(left: string, right: string): boolean {
   );
 }
 
-/** Repository for strict reads and lock-protected CAS writes of `orion.json`. */
+/** Repository for strict reads and lock-protected CAS writes of `orion.yaml`. */
 export class SettingsDocumentRepository {
   readonly documentPath: string;
   private readonly revisionKeyPath: string;
@@ -609,7 +548,7 @@ export class SettingsDocumentRepository {
             'The candidate settings document was rejected.'
           );
         }
-        const bytes = Buffer.from(JSON.stringify(candidate, null, 2), 'utf8');
+        const bytes = Buffer.from(serializeGlobalConfigDocumentStrict(candidate), 'utf8');
         atomicWriteFileSync(this.documentPath, bytes, { mode: 0o600, fsync: true });
         const revision = this.revision(bytes);
         const snapshot: SettingsRepositorySnapshotV1 = Object.freeze({
@@ -716,7 +655,7 @@ export class SettingsDocumentRepository {
           return Object.freeze({ created: false, snapshot: this.remember(current) });
         }
         const document: GlobalConfigDocument = { schemaVersion: 1 };
-        const bytes = Buffer.from(JSON.stringify(document, null, 2), 'utf8');
+        const bytes = Buffer.from(serializeGlobalConfigDocumentStrict(document), 'utf8');
         atomicWriteFileSync(this.documentPath, bytes, { mode: 0o600, fsync: true });
         return Object.freeze({ created: true, snapshot: this.remember(this.readDisk(), true) });
       }

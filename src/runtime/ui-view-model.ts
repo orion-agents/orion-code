@@ -120,7 +120,7 @@ export function formatLoopBudgetStopView(
       '• 回复 `继续`，按同一目标接着执行。',
       '• 或给出一个更小、更具体的下一步。',
       '• 运行 `/usage` 查看请求与工具用量。',
-      '• 对确实需要更长运行的任务，在 orion.json 中调高 `agentLoop.budget`。'
+      '• 对确实需要更长运行的任务，在 orion.yaml 中调高 `agentLoop.budget`。'
     );
     return lines.join('\n');
   }
@@ -135,7 +135,7 @@ export function formatLoopBudgetStopView(
     '• Reply `继续` to continue the same objective.',
     '• Or give a smaller, concrete next step.',
     '• Run `/usage` to inspect request and tool usage.',
-    '• For intentional long work, raise `agentLoop.budget` in orion.json.'
+    '• For intentional long work, raise `agentLoop.budget` in orion.yaml.'
   );
   return lines.join('\n');
 }

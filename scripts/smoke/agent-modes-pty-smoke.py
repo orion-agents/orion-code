@@ -727,10 +727,22 @@ def require_decision(
 
 
 def project_grants(config_dir: Path, workspace: Path) -> list[str]:
-    payload = json.loads((config_dir / "orion.json").read_text(encoding="utf-8"))
-    project = payload.get("projects", {}).get(str(workspace.resolve()), {})
-    grants = project.get("allowedTools", [])
-    return [str(value) for value in grants] if isinstance(grants, list) else []
+    # v0.4: config is orion.yaml (YAML). pyyaml is not a test dependency; use
+    # the Node-side js-yaml through the app's own parser via a tiny subprocess.
+    import subprocess
+    script = (
+        "const yaml=require('js-yaml');const fs=require('fs');"
+        f"const d=yaml.load(fs.readFileSync({str(config_dir / 'orion.yaml')!r},'utf8'))||{{}};"
+        "const p=d.projects||{};const key=process.argv[1];"
+        "const g=(p[key]||{}).allowedTools||[];"
+        "process.stdout.write(JSON.stringify(Array.isArray(g)?g:[]))"
+    )
+    result = subprocess.run(
+        ["node", "-e", script, str(workspace.resolve())],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=True,
+    )
+    grants = json.loads(result.stdout)
+    return [str(value) for value in grants]
 
 
 def main() -> int:

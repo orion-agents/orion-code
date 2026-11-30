@@ -9,6 +9,7 @@ scrollback.
 
 from __future__ import annotations
 
+import codecs
 import errno
 import fcntl
 import hashlib
@@ -49,14 +50,24 @@ class TerminalModel:
         self.row = 0
         self.col = 0
         self.screen = [[" "] * cols for _ in range(rows)]
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._pending_escape = ""
 
     def feed(self, data: bytes) -> None:
-        text = data.decode("utf-8", errors="replace")
+        # PTY reads can stop in the middle of either a CJK codepoint or a CSI
+        # cursor sequence. Preserve both across reads instead of corrupting the
+        # model and reporting a false missing-input frame.
+        text = self._pending_escape + self._decoder.decode(data)
+        self._pending_escape = ""
         index = 0
         while index < len(text):
             char = text[index]
             if char == "\x1b":
-                index = self._consume_escape(text, index)
+                next_index = self._consume_escape(text, index)
+                if next_index is None:
+                    self._pending_escape = text[index:]
+                    break
+                index = next_index
                 continue
             if char == "\r":
                 self.col = 0
@@ -85,9 +96,9 @@ class TerminalModel:
         self.row = min(self.row, rows - 1)
         self.col = min(self.col, cols - 1)
 
-    def _consume_escape(self, text: str, index: int) -> int:
+    def _consume_escape(self, text: str, index: int) -> int | None:
         if index + 1 >= len(text):
-            return index + 1
+            return None
         marker = text[index + 1]
         if marker != "[":
             return min(len(text), index + 2)
@@ -96,7 +107,7 @@ class TerminalModel:
         while end < len(text) and not ("@" <= text[end] <= "~"):
             end += 1
         if end >= len(text):
-            return len(text)
+            return None
 
         params = text[index + 2:end].lstrip("?")
         parts = [int(part) if part.isdigit() else 0 for part in params.split(";") if part != ""]
@@ -437,8 +448,8 @@ def encode_project_path(project_path: Path) -> str:
     return f"{encoded or 'root'}-{suffix}"
 
 
-def seed_resume_sessions(config_dir: str, repo: Path) -> list[str]:
-    project_path = repo.resolve()
+def seed_resume_sessions(config_dir: str, workspace: Path) -> list[str]:
+    project_path = workspace.resolve()
     sessions_dir = Path(config_dir) / "projects" / encode_project_path(project_path) / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     session_ids: list[str] = []
@@ -477,13 +488,14 @@ def seed_resume_sessions(config_dir: str, repo: Path) -> list[str]:
     return session_ids
 
 
-def spawn_orion(repo: Path, config_dir: str, rows: int = 24, cols: int = 100) -> tuple[subprocess.Popen[bytes], int]:
+def spawn_orion(repo: Path, workspace: Path, config_dir: str, rows: int = 24, cols: int = 100) -> tuple[subprocess.Popen[bytes], int]:
     master, slave = pty.openpty()
     set_window_size(slave, rows=rows, cols=cols)
     env = os.environ.copy()
     env.update(
         {
             "ORION_CODE_CONFIG_DIR": config_dir,
+            "TS_NODE_PROJECT": str(repo / "tsconfig.json"),
             "TERM": "xterm-256color",
             "NO_COLOR": "1",
             "FORCE_COLOR": "0",
@@ -501,7 +513,7 @@ def spawn_orion(repo: Path, config_dir: str, rows: int = 24, cols: int = 100) ->
     command = [*resolve_orion_command(repo, source_command), "--ui", "terminal"]
     process = subprocess.Popen(
         command,
-        cwd=repo,
+        cwd=workspace,
         stdin=slave,
         stdout=slave,
         stderr=slave,
@@ -523,9 +535,30 @@ def stop_process(process: subprocess.Popen[bytes], master: int | None) -> None:
             os.killpg(process.pid, signal.SIGTERM)
         except OSError:
             process.kill()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+        process.wait(timeout=5)
 
 
-def main() -> int:
+def prepare_workspace(scratch: Path) -> Path:
+    """Create all mutable inputs outside the runner checkout, per invocation."""
+    workspace = scratch / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "AGENTS.md").write_text(CONTEXT_RULE_MARKER + "\n", encoding="utf-8")
+    (workspace / CONTEXT_FIXTURE).write_text(CONTEXT_FILE_MARKER + "\n", encoding="utf-8")
+    sources = workspace / "src"
+    sources.mkdir()
+    for name in ("a", "b", "c"):
+        (sources / f"{name}.ts").write_text(f"export const {name} = '{name}';\n", encoding="utf-8")
+    return workspace.resolve()
+
+
+def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
     # === Manual Validation Steps for Long Session with Chinese IME ===
     # 1. Launch the terminal UI in a real terminal (not PTY smoke):
     #      npm run start -- --ui terminal
@@ -544,29 +577,17 @@ def main() -> int:
     # 7. Repeat steps 2-6 with different IME engines (e.g. Sogou, Rime, macOS
     #    built-in Pinyin) to confirm cross-IME compatibility.
     # =================================================================
-    repo = Path(__file__).resolve().parents[2]
-    approve_path = repo / CONFIRM_APPROVE_TARGET
-    deny_path = repo / CONFIRM_DENY_TARGET
-    context_path = repo / CONTEXT_FIXTURE
-    agents_path = repo / "AGENTS.md"
-    original_agents = agents_path.read_text(encoding="utf-8") if agents_path.exists() else None
-    approve_path.unlink(missing_ok=True)
-    deny_path.unlink(missing_ok=True)
-    context_path.write_text(CONTEXT_FILE_MARKER + "\n", encoding="utf-8")
-    agents_path.write_text(
-        ((original_agents + "\n\n") if original_agents else "") + CONTEXT_RULE_MARKER + "\n",
-        encoding="utf-8",
-    )
+    approve_path = workspace / CONFIRM_APPROVE_TARGET
+    deny_path = workspace / CONFIRM_DENY_TARGET
     mock_server, mock_base_url = start_mock_openai_server()
-    config_dir = tempfile.mkdtemp(prefix="orion-code-terminal-pty-")
     write_mock_orion_config(
         config_dir,
         base_url=mock_base_url,
         model="mock-terminal",
         tool_confirmation="ask",
     )
-    seed_resume_sessions(config_dir, repo)
-    process, master = spawn_orion(repo, config_dir)
+    seed_resume_sessions(config_dir, workspace)
+    process, master = spawn_orion(repo, workspace, config_dir)
     output: list[bytes] = []
     model = TerminalModel(rows=24, cols=100)
     consumed = 0
@@ -815,13 +836,15 @@ def main() -> int:
         stop_process(process, master)
         mock_server.shutdown()
         mock_server.server_close()
-        approve_path.unlink(missing_ok=True)
-        deny_path.unlink(missing_ok=True)
-        context_path.unlink(missing_ok=True)
-        if original_agents is None:
-            agents_path.unlink(missing_ok=True)
-        else:
-            agents_path.write_text(original_agents, encoding="utf-8")
+
+
+def main() -> int:
+    repo = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory(prefix="orion-code-terminal-pty-") as scratch_dir:
+        scratch = Path(scratch_dir).resolve()
+        workspace = prepare_workspace(scratch)
+        print(f"ORION_PTY_WORKSPACE_REALPATH={workspace}", flush=True)
+        return run_smoke(repo, workspace, str(scratch / "config"))
 
 
 if __name__ == "__main__":

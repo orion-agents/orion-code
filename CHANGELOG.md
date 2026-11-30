@@ -22,6 +22,38 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.0] — CANDIDATE (local deployment)
+
+Status: candidate. Source on `plan/v0.4.0-cli`; not tagged, not published to npm, no GitHub Release.
+
+- Strategic pivot: CLI/TUI is the sole product surface. Desktop (Swift, Electron) and the
+  Web Workbench product chain are frozen and removed from the build (`web/`, `src/web/`,
+  `orion web`, browser E2E, React/xterm/node-pty/ws/Vite/Playwright dependencies).
+- Global configuration moved to a single `orion.yaml` with strict YAML validation
+  (duplicate keys at every depth, non-map roots and scalars rejected; redacted field-level diagnostics;
+  locked/CAS/atomic `0600` writes). `docs/orion.example.yaml` added; legacy JSON config
+  and old-format local data are not migrated (fresh-install contract).
+- Session model switching commits compacted history through the Runtime maintenance
+  transaction; restore, restart and the next request consume the same durable candidate (#282).
+- Tool results retain bounded recovery previews after the shared compression allowance is
+  exhausted, with authoritative budget metadata and full original output events (#328).
+- Goal per-turn budgets now use the configured task profile. Verified progress and unfinished
+  work allow durable checkpoint continuation; total token/time limits, manual continuation,
+  interrupt and replay protection remain enforced (#329).
+- LSP queries synchronize on-disk edits with document versions, encode file URIs, and decode
+  UTF-8 byte frames correctly; real TypeScript server coverage includes edited hover (#281).
+- File locks reject file-level symlinks, retain directory alias exclusion and token-owned
+  release, and recover dead owners without waiting for a stale timeout.
+- Release validation and CI now attest CLI-only artifacts, exact Node 22.12.0 / 24.0.0 /
+  26.0.0 installed runtime probes, and source-bound test/Harness receipts.
+- Doctor: new `proxy-environment` check (warn + redacted remediation for injected
+  HTTP(S)_PROXY) and registry-aware provider diagnostics for custom models.
+- Startup to first editable prompt measured at ~0.4s (M0's ~3s reading was a harness bug).
+- Real PTY E2E: TUI main flow, Goal lifecycle, agent modes, research, print mode smokes
+  and compact/restart/completion audit pass. Latest local full Jest: 300 suites,
+  3,805 passed / 5 skipped; branch coverage 70.36%. Candidate package and remote CI
+  verification are recorded separately from these source results.
+
 ## [0.3.67] — UNRELEASED
 
 > **Status: candidate.** Open. Three user-reported bug fixes verified against the

@@ -1003,7 +1003,7 @@ function handleCost(ctx: CommandContext): CommandResult {
   if (ledger.bySource.fallback.count > 0) {
     console.log();
     console.log(WARN('  Unknown-model fallback pricing is an estimate.'));
-    console.log(DIM('  Configure cost.modelPricing in ~/.orion-code/orion.json for accuracy.'));
+    console.log(DIM('  Configure cost.modelPricing in ~/.orion-code/orion.yaml for accuracy.'));
   }
   if (ledger.droppedCorruptLines > 0) {
     console.log();

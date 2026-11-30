@@ -182,7 +182,7 @@ describe('Settings runtime integration', () => {
 
   it('validates a same-batch effort against the candidate default model before persistence', async () => {
     writeRuntimeConfig({ alternateSupportedLevels: ['low'] });
-    const documentPath = join(configRoot, 'orion.json');
+    const documentPath = join(configRoot, 'orion.yaml');
     const runtime = await createProductUiRuntime({ cwd: root });
     const before = runtime.describeSettings!();
     const originalBytes = readFileSync(documentPath, 'utf8');
@@ -202,20 +202,15 @@ describe('Settings runtime integration', () => {
     await runtime.shutdown();
   });
 
-  it('does not overwrite invalid startup bytes while exposing last-good-free invalid state', async () => {
-    const documentPath = join(configRoot, 'orion.json');
+  it('fails startup closed without overwriting invalid configuration bytes', async () => {
+    const documentPath = join(configRoot, 'orion.yaml');
     const invalidBytes = '{"apiKey":"must-not-be-overwritten"';
     writeFileSync(documentPath, invalidBytes);
 
-    const runtime = await createProductUiRuntime({ cwd: root });
-
+    await expect(createProductUiRuntime({ cwd: root })).rejects.toThrow(
+      'Invalid Orion configuration field'
+    );
     expect(readFileSync(documentPath, 'utf8')).toBe(invalidBytes);
-    expect(runtime.describeSettings!()).toMatchObject({
-      state: 'invalid',
-      writable: false,
-      diagnostic: { code: 'settings_document_invalid' },
-    });
-    await runtime.shutdown();
   });
 
   it('routes project and global effort mutations through the product Settings coordinator', async () => {
@@ -290,7 +285,7 @@ describe('Settings runtime integration', () => {
 
   it('restores pre-write live effort when policy rebind fails before durable rollback', async () => {
     writeRuntimeConfig({ globalEffort: 'low' });
-    const documentPath = join(configRoot, 'orion.json');
+    const documentPath = join(configRoot, 'orion.yaml');
     const runtime = await createProductUiRuntime({ cwd: root });
     runtime.ensureSession();
     const runner = runtime.createAgentRunner!(createUiEvents(), {
@@ -432,7 +427,7 @@ describe('Settings runtime integration', () => {
         runtime.updateSettings!({
           requestId: 'test:workspace-kernel:compensation-failure',
           expectedRevision: before.revision,
-          operations: [{ op: 'set', key: 'appearance.theme', value: 'dark' }],
+          operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
         })
       ).rejects.toMatchObject({ status: 503, code: 'settings_recovery_required' });
       expect(runtime.describeSettings!()).toMatchObject({
@@ -488,7 +483,7 @@ describe('Settings runtime integration', () => {
     alternateSupportedLevels?: Array<'minimal' | 'low' | 'medium' | 'high'>;
   }): void {
     writeFileSync(
-      join(configRoot, 'orion.json'),
+      join(configRoot, 'orion.yaml'),
       JSON.stringify(
         {
           schemaVersion: 1,

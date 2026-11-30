@@ -1,12 +1,17 @@
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { spawnSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { CostTracker } from '../src/core/cost-tracker';
 import {
   appendUsageRecord,
+  incrementSessionCount,
   loadUsageLedger,
   loadUsageState,
+  saveUsageState,
   summarizeUsageLedger,
+  updateTokenStats,
+  updateUsageState,
   UsageLedgerPersistenceError,
 } from '../src/services/usage-state';
 
@@ -18,7 +23,7 @@ describe('durable usage ledger', () => {
 
   beforeEach(() => {
     originalConfigDir = process.env.ORION_CODE_CONFIG_DIR;
-    configDir = mkdtempSync(join(tmpdir(), 'openhorse-usage-'));
+    configDir = mkdtempSync(join(tmpdir(), 'orion-usage-'));
     process.env.ORION_CODE_CONFIG_DIR = configDir;
   });
 
@@ -84,6 +89,77 @@ describe('durable usage ledger', () => {
     expect(existsSync(usagePath)).toBe(false);
     expect(loadUsageState().totalTokens).toBe(0);
     expect(existsSync(usagePath)).toBe(false);
+  });
+
+  test('never reads or rewrites global config to import historical counters', () => {
+    const globalPaths = [join(configDir, 'orion.json'), join(configDir, 'orion.yaml')];
+    const historical = JSON.stringify({ totalSessions: 50, totalTokens: 9000, totalCost: 10 });
+    for (const file of globalPaths) writeFileSync(file, historical);
+    const reads = jest.spyOn(fsModule, 'readFileSync');
+
+    expect(loadUsageState()).toMatchObject({ totalSessions: 0, totalTokens: 0, totalCost: 0 });
+    incrementSessionCount();
+    updateTokenStats(6, 0.1);
+    updateUsageState({ totalSessions: 2 });
+    saveUsageState(loadUsageState());
+    expect(loadUsageState()).toMatchObject({ totalSessions: 2, totalTokens: 6, totalCost: 0.1 });
+    expect(reads.mock.calls.some(([file]) => globalPaths.includes(String(file)))).toBe(false);
+    reads.mockRestore();
+    for (const file of globalPaths) expect(readFileSync(file, 'utf8')).toBe(historical);
+  });
+
+  test('does not convert an old aggregate usage schema into current counters', () => {
+    const file = join(configDir, 'usage.json');
+    const historical = JSON.stringify({
+      schemaVersion: 1,
+      totalSessions: 50,
+      totalTokens: 9000,
+      totalCost: 10,
+    });
+    writeFileSync(file, historical);
+
+    expect(loadUsageState()).toMatchObject({ totalSessions: 0, totalTokens: 0, totalCost: 0 });
+    expect(readFileSync(file, 'utf8')).toBe(historical);
+  });
+
+  test('reopens current aggregate state and ledger in a fresh process', () => {
+    incrementSessionCount();
+    updateTokenStats(6, 0.1);
+    appendUsageRecord({
+      timestamp: new Date(),
+      model: 'restart-model',
+      promptTokens: 2,
+      completionTokens: 1,
+      cachedPromptTokens: 0,
+      totalTokens: 3,
+      costUsd: 0.2,
+      costSource: 'provider',
+      estimatedCost: 0,
+      requestId: 'restart-record',
+    });
+    const restarted = spawnSync(
+      process.execPath,
+      [
+        '-r',
+        require.resolve('ts-node/register/transpile-only'),
+        '-e',
+        `const { loadUsageState, loadUsageLedger } = require('./src/services/usage-state');
+         process.stdout.write(JSON.stringify({ state: loadUsageState(), ledger: loadUsageLedger() }));`,
+      ],
+      { cwd: process.cwd(), env: process.env, encoding: 'utf8', timeout: 5_000 }
+    );
+    expect(restarted.error).toBeUndefined();
+    expect(restarted.status).toBe(0);
+    const result = JSON.parse(restarted.stdout);
+    expect(result.state).toMatchObject({
+      schemaVersion: 2,
+      totalSessions: 1,
+      totalTokens: 9,
+      usageRecords: 1,
+    });
+    expect(result.state.totalCost).toBeCloseTo(0.3);
+    expect(result.ledger).toHaveLength(1);
+    expect(result.ledger[0].requestId).toBe('restart-record');
   });
 
   test('reports corrupt ledger lines while preserving valid records', () => {

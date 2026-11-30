@@ -43,7 +43,8 @@ export class CompactCoordinator {
   async compactManual(
     messages: Message[],
     maxMessages: number,
-    focus?: string
+    focus?: string,
+    budget?: { readonly safeInputBudget: number; readonly targetTokens: number }
   ): Promise<CompactResult> {
     return compactMessages(messages, {
       maxMessages,
@@ -52,9 +53,12 @@ export class CompactCoordinator {
       harnessState: this.config.getHarnessState?.() ?? undefined,
       llm: this.config.llm ?? undefined,
       compactMode: 'manual',
-      safeInputBudget: resolveContextBudget(this.config.modelId, this.config.outputReserveTokens)
-        .safeInputBudget,
-      targetRatio: this.config.targetRatio ?? DEFAULT_COMPACT_TARGET_RATIO,
+      safeInputBudget:
+        budget?.safeInputBudget ??
+        resolveContextBudget(this.config.modelId, this.config.outputReserveTokens).safeInputBudget,
+      targetRatio: budget
+        ? budget.targetTokens / budget.safeInputBudget
+        : (this.config.targetRatio ?? DEFAULT_COMPACT_TARGET_RATIO),
     });
   }
 

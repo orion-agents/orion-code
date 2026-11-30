@@ -1,3 +1,4 @@
+import { load as loadYaml } from 'js-yaml';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -28,7 +29,7 @@ describe('SettingsCoordinatorV1', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'orion-settings-coordinator-'));
-    documentPath = join(root, 'orion.json');
+    documentPath = join(root, 'orion.yaml');
     revisionKeyPath = join(root, '.revision-key');
   });
 
@@ -50,27 +51,18 @@ describe('SettingsCoordinatorV1', () => {
     return coordinator;
   }
 
-  test('describes field sources, scopes, applies semantics, and explicit reset eligibility', () => {
+  test('describes field sources, scopes, defaults and session overrides', () => {
     writeFileSync(
       documentPath,
-      JSON.stringify({
-        schemaVersion: 1,
-        defaultModel: 'configured-model',
-        defaultEffort: 'low',
-        toolConfirmation: 'deny',
-        web: { appearance: { style: 'classic', theme: 'dark' } },
-        projects: { '/repo/packages/web': { defaultEffort: 'high' } },
-      })
+      'schemaVersion: 1\ndefaultModel: configured-model\ndefaultEffort: low\ntoolConfirmation: deny\nprojects:\n  /repo/packages/web:\n    defaultEffort: high\n'
     );
-    const coordinator = create();
-    const document = coordinator.describe({
+    const document = create().describe({
       currentSession: {
         model: 'session-model',
         effort: 'xhigh',
         overridesProjectEffort: true,
       },
     });
-
     expect(document).toMatchObject({
       schemaVersion: 2,
       state: 'ready',
@@ -78,96 +70,37 @@ describe('SettingsCoordinatorV1', () => {
       hasDocument: true,
       workspace: '/repo/packages/web',
       sections: {
-        appearance: {
-          style: {
-            effectiveValue: 'classic',
-            explicitValue: 'classic',
-            source: 'global',
-            scope: 'global',
-            applies: 'live',
-            overridden: false,
-          },
-          theme: {
-            effectiveValue: 'dark',
-            explicitValue: 'dark',
-            source: 'global',
-            scope: 'global',
-            applies: 'live',
-            overridden: false,
-          },
-          motion: {
-            effectiveValue: 'system',
-            inheritedValue: 'system',
-            source: 'internal',
-          },
-        },
         defaults: {
           model: {
             effectiveValue: 'configured-model',
-            explicitValue: 'configured-model',
+            source: 'global',
             applies: 'new-session',
             overridden: true,
           },
           effort: {
             effectiveValue: 'high',
-            explicitValue: 'high',
             inheritedValue: 'low',
             source: 'project',
             overridden: true,
           },
         },
-        permissions: {
-          toolConfirmation: {
-            effectiveValue: 'deny',
-            explicitValue: 'deny',
-            overridden: false,
-          },
-        },
+        permissions: { toolConfirmation: { effectiveValue: 'deny', source: 'global' } },
       },
     });
     expect(document.revision).toMatch(/^hmac-sha256:[a-f0-9]{64}$/);
     expect(Object.isFrozen(document)).toBe(true);
-    expect(Object.isFrozen(document.sections.appearance.theme)).toBe(true);
+    expect(Object.isFrozen(document.sections.defaults.model)).toBe(true);
   });
 
-  test('defaults to Blocksmith and persists visual style independently from light/dark theme', async () => {
+  test('rejects retired Web appearance writes without changing the document', async () => {
     const coordinator = create();
-    const initial = coordinator.describe();
-    expect(initial).toMatchObject({
-      schemaVersion: 2,
-      sections: {
-        appearance: {
-          style: {
-            effectiveValue: 'orion-blocksmith',
-            inheritedValue: 'orion-blocksmith',
-            source: 'internal',
-          },
-          theme: { effectiveValue: 'system' },
-        },
-      },
-    });
-
-    const updated = await coordinator.update({
-      expectedRevision: initial.revision,
-      operations: [
-        { op: 'set', key: 'appearance.style', value: 'classic' },
-        { op: 'set', key: 'appearance.theme', value: 'light' },
-      ],
-    });
-    expect(updated.appliedKeys).toEqual(['appearance.style', 'appearance.theme']);
-    expect(updated.document.sections.appearance).toMatchObject({
-      style: { effectiveValue: 'classic', explicitValue: 'classic' },
-      theme: { effectiveValue: 'light', explicitValue: 'light' },
-    });
-
-    const reset = await coordinator.update({
-      expectedRevision: updated.revision,
-      operations: [{ op: 'unset', key: 'appearance.style' }],
-    });
-    expect(reset.document.sections.appearance).toMatchObject({
-      style: { effectiveValue: 'orion-blocksmith', inheritedValue: 'orion-blocksmith' },
-      theme: { effectiveValue: 'light', explicitValue: 'light' },
-    });
+    await expect(
+      coordinator.update({
+        expectedRevision: coordinator.describe().revision,
+        operations: [{ op: 'set', key: 'appearance.theme', value: 'dark' }],
+      })
+    ).rejects.toMatchObject({ status: 400, code: 'settings_invalid_operation' });
+    expect(coordinator.describe().hasDocument).toBe(false);
   });
 
   test('projects the model catalog and credential readiness without returning secret values or env names', () => {
@@ -233,11 +166,11 @@ describe('SettingsCoordinatorV1', () => {
     const [first, second] = await Promise.allSettled([
       coordinator.update({
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'appearance.theme', value: 'light' }],
+        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'ask' }],
       }),
       coordinator.update({
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'appearance.theme', value: 'dark' }],
+        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
       }),
     ]);
 
@@ -266,33 +199,31 @@ describe('SettingsCoordinatorV1', () => {
     await expect(
       coordinator.update({
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'appearance.motion', value: 'reduced' }],
+        operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'high' }],
       })
-    ).resolves.toMatchObject({ appliedKeys: ['appearance.motion'] });
+    ).resolves.toMatchObject({ appliedKeys: ['defaults.globalEffort'] });
   });
 
-  test('checks idle only for runtime-sensitive batches and rejects a mixed batch atomically', async () => {
+  test('checks idle only for runtime-sensitive batches and rejects mixed batches atomically', async () => {
     const runtimeIdle = jest.fn(() => false);
     const coordinator = create({ runtimeIdle });
-    const revision = coordinator.describe().revision;
-
-    const appearance = await coordinator.update({
-      expectedRevision: revision,
-      operations: [{ op: 'set', key: 'appearance.theme', value: 'dark' }],
+    const defaultChange = await coordinator.update({
+      expectedRevision: coordinator.describe().revision,
+      operations: [{ op: 'set', key: 'defaults.model', value: 'fixture' }],
     });
     expect(runtimeIdle).not.toHaveBeenCalled();
-
     await expect(
       coordinator.update({
-        expectedRevision: appearance.revision,
+        expectedRevision: defaultChange.revision,
         operations: [
-          { op: 'set', key: 'appearance.motion', value: 'reduced' },
+          { op: 'set', key: 'defaults.model', value: 'other' },
           { op: 'set', key: 'permissions.toolConfirmation', value: 'ask' },
         ],
       })
     ).rejects.toMatchObject({ status: 409, code: 'runtime_busy' });
-    expect(JSON.parse(readFileSync(documentPath, 'utf8')).web.appearance).toEqual({
-      theme: 'dark',
+    expect(loadYaml(readFileSync(documentPath, 'utf8'))).toEqual({
+      schemaVersion: 1,
+      defaultModel: 'fixture',
     });
   });
 
@@ -304,7 +235,7 @@ describe('SettingsCoordinatorV1', () => {
       operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'medium' }],
     });
 
-    expect(JSON.parse(readFileSync(documentPath, 'utf8')).defaultEffort).toBe('medium');
+    expect((loadYaml(readFileSync(documentPath, 'utf8')) as any).defaultEffort).toBe('medium');
     expect(result.document.sections.defaults.effort).toMatchObject({
       effectiveValue: 'medium',
       inheritedValue: 'medium',
@@ -333,7 +264,7 @@ describe('SettingsCoordinatorV1', () => {
   });
 
   test('isolates a persistence failure before runtime apply and keeps the queue usable', async () => {
-    const original = '{ "schemaVersion": 1, "future": { "retained": true } }\n';
+    const original = '{ "schemaVersion": 1, "ui": { "mascot": true } }\n';
     writeFileSync(documentPath, original);
     const repository = SettingsDocumentRepository.create({ documentPath, revisionKeyPath });
     const persist = jest.spyOn(repository, 'persist').mockImplementationOnce(() => {
@@ -350,7 +281,7 @@ describe('SettingsCoordinatorV1', () => {
       coordinator.update({
         requestId: '00000000-0000-4000-8000-000000000010',
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'appearance.theme', value: 'dark' }],
+        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
       })
     ).rejects.toMatchObject({
       status: 503,
@@ -364,9 +295,9 @@ describe('SettingsCoordinatorV1', () => {
       coordinator.update({
         requestId: '00000000-0000-4000-8000-000000000011',
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'appearance.theme', value: 'light' }],
+        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'ask' }],
       })
-    ).resolves.toMatchObject({ appliedKeys: ['appearance.theme'] });
+    ).resolves.toMatchObject({ appliedKeys: ['permissions.toolConfirmation'] });
     expect(persist).toHaveBeenCalledTimes(2);
     expect(apply).toHaveBeenCalledTimes(1);
   });
@@ -387,7 +318,8 @@ describe('SettingsCoordinatorV1', () => {
   });
 
   test('restores exact old bytes when runtime apply fails', async () => {
-    const original = '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "future": [1,2] }\n';
+    const original =
+      '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "allowedTools": ["read_file"] }\n';
     writeFileSync(documentPath, original);
     const invalidations: SettingsInvalidationV1[] = [];
     const coordinator = create({
@@ -410,7 +342,7 @@ describe('SettingsCoordinatorV1', () => {
   });
 
   test('fails closed when runtime compensation cannot restore the committed Settings state', async () => {
-    const original = '{ "schemaVersion": 1, "web": { "appearance": { "theme": "light" } } }\n';
+    const original = '{ "schemaVersion": 1, "toolConfirmation": "ask" }\n';
     writeFileSync(documentPath, original);
     const invalidations: SettingsInvalidationV1[] = [];
     const coordinator = create({
@@ -428,7 +360,7 @@ describe('SettingsCoordinatorV1', () => {
     await expect(
       coordinator.update({
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'appearance.theme', value: 'dark' }],
+        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
       })
     ).rejects.toMatchObject({ status: 503, code: 'settings_recovery_required' });
 
@@ -442,7 +374,7 @@ describe('SettingsCoordinatorV1', () => {
     await expect(
       coordinator.update({
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'appearance.theme', value: 'system' }],
+        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'allow' }],
       })
     ).rejects.toMatchObject({ status: 503, code: 'settings_recovery_required' });
   });
@@ -466,7 +398,9 @@ describe('SettingsCoordinatorV1', () => {
         operations: [{ op: 'set', key: 'defaults.model', value: 'other' }],
       })
     ).rejects.toMatchObject({ status: 503, code: 'settings_recovery_required' });
-    expect(JSON.parse(readFileSync(documentPath, 'utf8')).defaultModel).toBe('external-model');
+    expect((loadYaml(readFileSync(documentPath, 'utf8')) as any).defaultModel).toBe(
+      'external-model'
+    );
     expect(coordinator.describe()).toMatchObject({
       state: 'unavailable',
       writable: false,
@@ -481,7 +415,7 @@ describe('SettingsCoordinatorV1', () => {
     const request = {
       requestId: '00000000-0000-4000-8000-000000000001',
       expectedRevision: revision,
-      operations: [{ op: 'set', key: 'appearance.theme', value: 'dark' }] as const,
+      operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }] as const,
     };
     const first = await coordinator.update(request);
     const replay = await coordinator.update(request);
@@ -491,7 +425,7 @@ describe('SettingsCoordinatorV1', () => {
     await expect(
       coordinator.update({
         ...request,
-        operations: [{ op: 'set', key: 'appearance.theme', value: 'light' }],
+        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'ask' }],
       })
     ).rejects.toMatchObject({ status: 409, code: 'request_id_conflict' });
   });
@@ -542,13 +476,13 @@ describe('SettingsCoordinatorV1', () => {
     const apply = jest.fn();
     const coordinator = create({ runtimeApply: apply });
     const external =
-      '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "web": { "appearance": { "theme": "dark" } } }\n';
+      '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "toolConfirmation": "deny" }\n';
 
     writeFileSync(documentPath, external);
     await waitUntil(() => apply.mock.calls.length === 1);
 
     expect(apply.mock.calls[0][0].operations).toEqual([
-      { op: 'set', key: 'appearance.theme', value: 'dark' },
+      { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
     ]);
     expect(readFileSync(documentPath, 'utf8')).toBe(external);
     expect(coordinator.hasPendingExternalChanges()).toBe(false);
@@ -582,20 +516,14 @@ describe('SettingsCoordinatorV1', () => {
   test('folds multiple external edits into the latest revision', async () => {
     const apply = jest.fn();
     const coordinator = create({ runtimeApply: apply });
-    writeFileSync(
-      documentPath,
-      JSON.stringify({ schemaVersion: 1, web: { appearance: { theme: 'light' } } })
-    );
-    writeFileSync(
-      documentPath,
-      JSON.stringify({ schemaVersion: 1, web: { appearance: { theme: 'dark' } } })
-    );
+    writeFileSync(documentPath, JSON.stringify({ schemaVersion: 1, toolConfirmation: 'ask' }));
+    writeFileSync(documentPath, JSON.stringify({ schemaVersion: 1, toolConfirmation: 'deny' }));
 
     await coordinator.synchronizeExternalChanges();
     await new Promise(resolve => setTimeout(resolve, 30));
     expect(apply).toHaveBeenCalledTimes(1);
     expect(apply.mock.calls[0][0].operations).toEqual([
-      { op: 'set', key: 'appearance.theme', value: 'dark' },
+      { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
     ]);
   });
 

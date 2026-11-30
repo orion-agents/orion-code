@@ -169,6 +169,11 @@ export interface OrionSubagentCompositionV1 extends RuntimeServicePort {
 export interface OrionRuntimeLoopOptionsV1 {
   readonly streamCallbacks?: StreamCallbacks;
   readonly loopBudget?: ConstructorParameters<typeof AgentLoopV1>[0]['loopBudget'];
+  /** Resolve each turn from trusted product input, not a model-authored continuation prompt. */
+  readonly resolveLoopBudget?: (
+    context: ThreadTurnExecutionContextV1,
+    goal: GoalRuntimeCoordinatorV2
+  ) => ConstructorParameters<typeof AgentLoopV1>[0]['loopBudget'];
   readonly onContextUsage?: ConstructorParameters<typeof AgentLoopV1>[0]['onContextUsage'];
   readonly compactCoordinator?: ConstructorParameters<typeof AgentLoopV1>[0]['compactCoordinator'];
   /**
@@ -197,6 +202,11 @@ export interface OrionRuntimeLoopOptionsV1 {
 export interface OrionExplicitCompactInputV1 {
   readonly maxMessages?: number;
   readonly focus?: string;
+  /** Model-switch preflight uses the destination profile's budget. */
+  readonly modelSwitchBudget?: {
+    readonly safeInputBudget: number;
+    readonly targetTokens: number;
+  };
 }
 
 export interface OrionRuntimeV1Options {
@@ -209,6 +219,10 @@ export interface OrionRuntimeV1Options {
   readonly projectPath: string;
   readonly taskContext: TaskContextServiceOptions;
   readonly goal?: GoalRuntimeDefinitionV2;
+  readonly goalPolicy?: {
+    readonly continuation?: 'agent' | 'manual';
+    readonly defaultBudget?: GoalRuntimeDefinitionV2['budget'];
+  };
   readonly skills: Omit<LazySkillRuntimeOptions, 'signal'>;
   readonly mcp: Omit<LazyMcpRuntimeOptions, 'signal'>;
   readonly resolveCapabilityConfiguration: OrionCapabilityConfigurationResolverV1;
@@ -652,6 +666,20 @@ export class OrionRuntimeV1 {
         'Explicit compact maxMessages must be a positive integer.'
       );
     }
+    const budget = input.modelSwitchBudget;
+    if (
+      budget &&
+      (!Number.isSafeInteger(budget.safeInputBudget) ||
+        budget.safeInputBudget <= 0 ||
+        !Number.isSafeInteger(budget.targetTokens) ||
+        budget.targetTokens <= 0 ||
+        budget.targetTokens > budget.safeInputBudget)
+    ) {
+      throw new OrionRuntimeV1Error(
+        'ORION_RUNTIME_INVALID_CONFIGURATION',
+        'Model-switch compact requires a positive target within its safe input budget.'
+      );
+    }
     const request: ThreadCompactMaintenanceRequestV1 = Object.freeze({
       type: 'compact' as const,
       source: 'explicit' as const,
@@ -667,8 +695,13 @@ export class OrionRuntimeV1 {
       ) => {
         throwIfAborted(signal);
         const messages = parseModelVisibleHistory(history);
-        const result = await coordinator.compactManual(messages, maxMessages, input.focus);
+        const result = await coordinator.compactManual(messages, maxMessages, input.focus, budget);
         throwIfAborted(signal);
+        if (budget && result.afterTokens > budget.targetTokens) {
+          throw new Error(
+            `Compact candidate uses ${result.afterTokens} tokens; target is ${budget.targetTokens}.`
+          );
+        }
         return createThreadCompactCandidateDraftV1({
           source: 'explicit',
           sourceHistoryDigest: source.historyDigest,
@@ -731,6 +764,7 @@ export class OrionRuntimeV1 {
         mergeTaskContextOptions(this.options.taskContext, restored)
       );
       const goal = new GoalRuntimeCoordinatorV2({
+        ...this.options.goalPolicy,
         ...(this.options.goal ? { definition: this.options.goal } : {}),
         ...(restored ? { restoredCommit: restored } : {}),
       });
@@ -922,6 +956,8 @@ export class OrionRuntimeV1 {
         },
       });
       const turnCommits = new ThreadTurnCommitJournalV1(eventStore);
+      let activeTurnContext: ThreadTurnExecutionContextV1 | undefined;
+      const loopOptions = this.options.loop;
       const agentLoop = new AgentLoopV1({
         llm: this.options.modelExecutor,
         taskContext,
@@ -939,7 +975,11 @@ export class OrionRuntimeV1 {
           ),
         toolContext: () => this.options.toolContext,
         streamCallbacks: this.options.loop?.streamCallbacks,
-        loopBudget: this.options.loop?.loopBudget,
+        get loopBudget() {
+          return activeTurnContext && loopOptions?.resolveLoopBudget
+            ? loopOptions.resolveLoopBudget(activeTurnContext, goal)
+            : loopOptions?.loopBudget;
+        },
         onContextUsage: this.options.loop?.onContextUsage,
         compactCoordinator: this.options.loop?.compactCoordinator,
         commitTurn: commit => {
@@ -949,6 +989,17 @@ export class OrionRuntimeV1 {
             : commit;
           let durableCommit: TurnCommitV1 | undefined;
           goal.commitTurn(committed, fields => {
+            if (
+              activeTurnContext &&
+              fields.stopDecision &&
+              /^(goal_checkpoint|goal_manual_continuation)/u.test(fields.stopDecision.reason.code)
+            ) {
+              const checkpoint = activeTurnContext.startItem({ kind: 'reasoning' });
+              activeTurnContext.completeItem(checkpoint, {
+                content: fields.stopDecision.reason.message,
+                summary: fields.stopDecision.reason.message,
+              });
+            }
             durableCommit = turnCommits.commit({
               turnId: committed.turnId,
               history: committed.history,
@@ -984,12 +1035,25 @@ export class OrionRuntimeV1 {
           const runtime = new ThreadRuntimeV1({
             ...this.options.thread,
             store: eventStore,
-            runner: agentLoop,
+            runner: {
+              run: async context => {
+                activeTurnContext = context;
+                try {
+                  return await agentLoop.run(context);
+                } finally {
+                  activeTurnContext = undefined;
+                }
+              },
+            },
             maintenanceRunner: compactRunner,
             projectPath: this.options.projectPath,
             requireTurnCommit: true,
             onTurnStarted: turn => {
-              goal.markTurnStarted(turn.turnId, turn.startedAt);
+              goal.markTurnStarted(
+                turn.turnId,
+                turn.startedAt,
+                taskContext.exportState().ledger.map(entry => entry.id)
+              );
               this.options.thread?.onTurnStarted?.(turn);
             },
             onTurnDurablyTerminal: terminal =>

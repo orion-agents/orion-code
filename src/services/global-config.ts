@@ -1,11 +1,12 @@
 /**
  * Orion Code - global configuration management.
  *
- * Config stored in ~/.orion-code/orion.json
- * Environment variable overrides use ORION_CODE_ prefix.
+ * Config stored in ~/.orion-code/orion.yaml
+ * ORION_CODE_CONFIG_DIR selects an isolated configuration root.
  */
 
 import { existsSync, readFileSync } from 'fs';
+import { CORE_SCHEMA, load as loadYaml, dump as dumpYaml, YAMLException } from 'js-yaml';
 import { randomBytes } from 'crypto';
 import { join } from 'path';
 import { ensureConfigDir, getGlobalConfigPath, getConfigDir } from './config-dir';
@@ -46,20 +47,6 @@ export interface ProjectConfig {
 
 /** How to handle tool permission checks that request interactive confirmation. */
 export type ToolConfirmationPolicy = 'ask' | 'allow' | 'deny';
-
-/** Browser appearance preferences persisted in the canonical global document. */
-export type WebUiStylePreferenceV1 = 'classic' | 'orion-blocksmith';
-
-export interface WebAppearanceConfigV1 {
-  style?: WebUiStylePreferenceV1;
-  theme?: 'system' | 'light' | 'dark';
-  motion?: 'system' | 'reduced';
-}
-
-/** Web-only preferences. Runtime/session state deliberately does not live here. */
-export interface WebConfigV1 {
-  appearance?: WebAppearanceConfigV1;
-}
 
 /**
  * OS-level isolation requested for shell command execution.
@@ -120,7 +107,7 @@ export type TuiKeymapAction =
 
 /** UI configuration that is safe to persist globally. */
 export interface UIConfig {
-  /** Runtime-only renderer override. This is ignored in orion.json. */
+  /** Runtime-only renderer override; rejected in persisted orion.yaml. */
   renderer?: UIRenderer;
   /** Whether confirmations are handled by config fallback or interactive UI. */
   confirmations?: UIConfirmationMode;
@@ -172,13 +159,17 @@ export interface AgentLoopBudgetConfig {
   maxToolCallsPerUserTurn?: number;
   /** Consecutive single read-only tool turns before injecting a batch_read hint. */
   maxReadOnlyFragmentation?: number;
-  /** Maximum aggregate tool-result bytes exposed to the model in one user turn. */
+  /** Shared tool-output compression allowance; bounded per-result recovery previews remain. */
   maxModelVisibleToolBytes?: number;
 }
 
 export interface AgentLoopConfig {
   /** Optional budget overrides. Orion Code may still raise defaults for complex tasks. */
   budget?: AgentLoopBudgetConfig;
+  /** Whether an explicitly created Goal may schedule another turn without user input. */
+  continuation?: 'agent' | 'manual';
+  /** Total bounds for newly created Goals; persisted Goal budgets survive restart/resume. */
+  goalBudget?: { maxTokens?: number; maxElapsedMs?: number };
 }
 
 /** Subagent mode: whether the `subtask` capability is exposed to the root Agent. */
@@ -216,13 +207,9 @@ export interface CostConfig {
  * 全局配置 — 用户只需关注少量核心项
  * maxTokens/temperature/retries 等由 Agent 智能控制
  */
-export interface GlobalConfig {
-  /** Persisted configuration schema version; absent in legacy files. */
+export interface GlobalConfig extends Partial<ModelRegistryConfig> {
+  /** Persisted configuration schema version, optional in a minimal new profile. */
   schemaVersion?: number;
-  /** LLM API Key */
-  apiKey?: string;
-  /** API Base URL */
-  apiBaseUrl?: string;
   /** 默认模型 */
   defaultModel: string;
   /** 备用模型（主模型过载时自动切换） */
@@ -237,8 +224,6 @@ export interface GlobalConfig {
   webSearch?: WebSearchMcpConfig;
   /** Terminal UI configuration. */
   ui?: UIConfig;
-  /** Browser UI configuration. */
-  web?: WebConfigV1;
   /** Additional user-managed skills roots. */
   skills?: SkillsConfig;
   /** Agent-loop guardrails. */
@@ -270,13 +255,16 @@ const DEFAULT_CONFIG: GlobalConfig = {
 
 const CONFIG_SCHEMA_VERSION = 1;
 
-/** A parsed canonical config document, including forward-compatible unknown fields. */
+/** A parsed canonical v0.4 configuration document. Unknown fields are rejected. */
 export type GlobalConfigDocument = Record<string, unknown>;
 
-/** Raised only by the strict Settings path; the legacy startup loader remains tolerant. */
+/** Safe field/position diagnostics, never YAML source lines or configuration values. */
 export class GlobalConfigDocumentValidationError extends Error {
-  constructor(readonly field: string) {
-    super(`Invalid Orion configuration field: ${field}`);
+  constructor(
+    readonly field: string,
+    readonly configPath?: string
+  ) {
+    super(`Invalid Orion configuration field: ${field}${configPath ? ` in ${configPath}` : ''}`);
     this.name = 'GlobalConfigDocumentValidationError';
   }
 }
@@ -287,6 +275,44 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function invalidField(field: string): never {
   throw new GlobalConfigDocumentValidationError(field);
+}
+
+function validateKnownKeys(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+  field = ''
+): void {
+  for (const key of Object.keys(record)) {
+    if (!keys.includes(key)) {
+      // Unknown keys can themselves contain secrets. Only display identifier-like names.
+      const safeKey = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/u.test(key) ? key : '$unknown';
+      invalidField(field ? `${field}.${safeKey}` : safeKey);
+    }
+  }
+}
+
+function validateDocumentTree(
+  value: unknown,
+  ancestors = new Set<object>(),
+  depth = 0,
+  budget = { remaining: 20_000 }
+): void {
+  if (--budget.remaining < 0) invalidField('$size');
+  if (depth > 100) invalidField('$depth');
+  if (typeof value === 'number' && !Number.isFinite(value)) invalidField('$number');
+  if (value === null || typeof value !== 'object') return;
+  if (ancestors.has(value)) invalidField('$cycle');
+  if (
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) !== Object.prototype &&
+    Object.getPrototypeOf(value) !== null
+  ) {
+    invalidField('$type');
+  }
+  ancestors.add(value);
+  for (const child of Object.values(value))
+    validateDocumentTree(child, ancestors, depth + 1, budget);
+  ancestors.delete(value);
 }
 
 function validateOptionalString(
@@ -333,6 +359,7 @@ function validateOptionalPositiveInteger(
 function validateSandboxDocument(value: unknown, field: string): void {
   if (value === undefined) return;
   if (!isRecord(value)) invalidField(field);
+  validateKnownKeys(value, ['profile', 'backend', 'allowNetwork', 'writableRoots', 'image'], field);
   if (
     value.profile !== undefined &&
     value.profile !== 'none' &&
@@ -357,6 +384,19 @@ function validateSandboxDocument(value: unknown, field: string): void {
 
 function validateProjectDocument(value: unknown): void {
   if (!isRecord(value)) invalidField('projects.*');
+  validateKnownKeys(
+    value,
+    [
+      'allowedTools',
+      'compactInstructions',
+      'sandbox',
+      'lastSessionId',
+      'lastModel',
+      'hasTrustDialogAccepted',
+      'defaultEffort',
+    ],
+    'projects.*'
+  );
   validateOptionalStringArray(value, 'allowedTools', 'projects.*.allowedTools');
   validateOptionalString(value, 'compactInstructions', 'projects.*.compactInstructions');
   validateSandboxDocument(value.sandbox, 'projects.*.sandbox');
@@ -370,6 +410,7 @@ function validateProjectDocument(value: unknown): void {
 
 function validatePricing(value: unknown, field: string): void {
   if (!isRecord(value)) invalidField(field);
+  validateKnownKeys(value, ['input', 'output', 'cachedInput'], field);
   for (const key of ['input', 'output'] as const) {
     if (typeof value[key] !== 'number' || !Number.isFinite(value[key]) || value[key] < 0) {
       invalidField(`${field}.${key}`);
@@ -386,19 +427,37 @@ function validatePricing(value: unknown, field: string): void {
 }
 
 /**
- * Validate the complete known schema without normalizing or dropping unknown
- * fields. Settings mutations must call this before writing their raw clone.
+ * Validate the v0.4 schema without silently normalizing misspelled or retired fields.
  */
 export function validateGlobalConfigDocumentStrict(
   value: unknown
 ): asserts value is GlobalConfigDocument {
   if (!isRecord(value)) invalidField('$');
+  validateDocumentTree(value);
+  validateKnownKeys(value, [
+    'schemaVersion',
+    'providers',
+    'models',
+    'defaultModel',
+    'fallbackModel',
+    'toolConfirmation',
+    'allowedTools',
+    'defaultEffort',
+    'webSearch',
+    'ui',
+    'skills',
+    'agentLoop',
+    'subagents',
+    'cost',
+    'sandbox',
+    'userId',
+    'firstStartTime',
+    'projects',
+  ]);
   if (value.schemaVersion !== undefined && value.schemaVersion !== CONFIG_SCHEMA_VERSION) {
     invalidField('schemaVersion');
   }
 
-  validateOptionalString(value, 'apiKey', 'apiKey');
-  validateOptionalString(value, 'apiBaseUrl', 'apiBaseUrl');
   validateOptionalString(value, 'defaultModel', 'defaultModel', false);
   validateOptionalString(value, 'fallbackModel', 'fallbackModel', false);
   validateOptionalString(value, 'userId', 'userId', false);
@@ -422,29 +481,14 @@ export function validateGlobalConfigDocumentStrict(
     for (const project of Object.values(value.projects)) validateProjectDocument(project);
   }
 
-  if (value.web !== undefined) {
-    if (!isRecord(value.web)) invalidField('web');
-    if (value.web.appearance !== undefined) {
-      if (!isRecord(value.web.appearance)) invalidField('web.appearance');
-      const { style, theme, motion } = value.web.appearance;
-      if (style !== undefined && style !== 'classic' && style !== 'orion-blocksmith') {
-        invalidField('web.appearance.style');
-      }
-      if (theme !== undefined && theme !== 'system' && theme !== 'light' && theme !== 'dark') {
-        invalidField('web.appearance.theme');
-      }
-      if (motion !== undefined && motion !== 'system' && motion !== 'reduced') {
-        invalidField('web.appearance.motion');
-      }
-    }
-  }
-
   if (value.ui !== undefined) {
     if (!isRecord(value.ui)) invalidField('ui');
-    const { renderer, confirmations, theme, motion } = value.ui;
-    if (renderer !== undefined && renderer !== 'terminal' && renderer !== 'tui') {
-      invalidField('ui.renderer');
-    }
+    validateKnownKeys(
+      value.ui,
+      ['confirmations', 'theme', 'motion', 'mascot', 'statusLine', 'keymap'],
+      'ui'
+    );
+    const { confirmations, theme, motion } = value.ui;
     if (
       confirmations !== undefined &&
       confirmations !== 'config' &&
@@ -460,11 +504,50 @@ export function validateGlobalConfigDocumentStrict(
     }
     validateOptionalBoolean(value.ui, 'mascot', 'ui.mascot');
     validateOptionalStringArray(value.ui, 'statusLine', 'ui.statusLine');
-    if (value.ui.keymap !== undefined && !isRecord(value.ui.keymap)) invalidField('ui.keymap');
+    if (
+      Array.isArray(value.ui.statusLine) &&
+      !value.ui.statusLine.every(item => TUI_STATUS_ITEMS.has(item as TuiStatusItem))
+    )
+      invalidField('ui.statusLine');
+    if (value.ui.keymap !== undefined) {
+      if (!isRecord(value.ui.keymap)) invalidField('ui.keymap');
+      validateKnownKeys(value.ui.keymap, [...TUI_KEYMAP_ACTIONS], 'ui.keymap');
+      const claimedBindings = new Set<string>();
+      for (const [action, bindings] of Object.entries(value.ui.keymap)) {
+        if (
+          !Array.isArray(bindings) ||
+          !bindings.every(
+            binding =>
+              typeof binding === 'string' && TUI_KEY_BINDINGS.has(binding.trim().toLowerCase())
+          )
+        )
+          invalidField(`ui.keymap.${action}`);
+        for (const binding of bindings as string[]) {
+          const normalized = binding.trim().toLowerCase();
+          if (claimedBindings.has(normalized)) invalidField(`ui.keymap.${action}`);
+          claimedBindings.add(normalized);
+        }
+      }
+    }
   }
 
   if (value.webSearch !== undefined) {
     if (!isRecord(value.webSearch)) invalidField('webSearch');
+    validateKnownKeys(
+      value.webSearch,
+      [
+        'provider',
+        'endpoint',
+        'apiKey',
+        'toolName',
+        'timeoutMs',
+        'authType',
+        'apiKeyHeader',
+        'apiKeyQueryParam',
+        'headers',
+      ],
+      'webSearch'
+    );
     for (const key of [
       'provider',
       'endpoint',
@@ -494,12 +577,51 @@ export function validateGlobalConfigDocumentStrict(
 
   if (value.skills !== undefined) {
     if (!isRecord(value.skills)) invalidField('skills');
+    validateKnownKeys(value.skills, ['paths'], 'skills');
     validateOptionalStringArray(value.skills, 'paths', 'skills.paths');
   }
   if (value.agentLoop !== undefined) {
     if (!isRecord(value.agentLoop)) invalidField('agentLoop');
+    validateKnownKeys(value.agentLoop, ['budget', 'continuation', 'goalBudget'], 'agentLoop');
+    if (
+      value.agentLoop.continuation !== undefined &&
+      value.agentLoop.continuation !== 'agent' &&
+      value.agentLoop.continuation !== 'manual'
+    ) {
+      invalidField('agentLoop.continuation');
+    }
+    if (value.agentLoop.goalBudget !== undefined) {
+      if (!isRecord(value.agentLoop.goalBudget)) invalidField('agentLoop.goalBudget');
+      validateKnownKeys(
+        value.agentLoop.goalBudget,
+        ['maxTokens', 'maxElapsedMs'],
+        'agentLoop.goalBudget'
+      );
+      for (const key of ['maxTokens', 'maxElapsedMs']) {
+        validateOptionalPositiveInteger(
+          value.agentLoop.goalBudget,
+          key,
+          `agentLoop.goalBudget.${key}`
+        );
+        if (
+          value.agentLoop.goalBudget[key] !== undefined &&
+          !Number.isSafeInteger(value.agentLoop.goalBudget[key])
+        )
+          invalidField(`agentLoop.goalBudget.${key}`);
+      }
+    }
     if (value.agentLoop.budget !== undefined) {
       if (!isRecord(value.agentLoop.budget)) invalidField('agentLoop.budget');
+      validateKnownKeys(
+        value.agentLoop.budget,
+        [
+          'maxLlmRequestsPerUserTurn',
+          'maxToolCallsPerUserTurn',
+          'maxReadOnlyFragmentation',
+          'maxModelVisibleToolBytes',
+        ],
+        'agentLoop.budget'
+      );
       for (const key of [
         'maxLlmRequestsPerUserTurn',
         'maxToolCallsPerUserTurn',
@@ -512,6 +634,21 @@ export function validateGlobalConfigDocumentStrict(
   }
   if (value.subagents !== undefined) {
     if (!isRecord(value.subagents)) invalidField('subagents');
+    validateKnownKeys(
+      value.subagents,
+      [
+        'mode',
+        'maxParallel',
+        'maxTasksPerTurn',
+        'maxTurnsPerTask',
+        'maxModelRequestsPerTask',
+        'maxModelRequestsPerTurn',
+        'maxToolCallsPerTask',
+        'timeoutMs',
+        'roles',
+      ],
+      'subagents'
+    );
     if (
       value.subagents.mode !== undefined &&
       value.subagents.mode !== 'off' &&
@@ -544,6 +681,7 @@ export function validateGlobalConfigDocumentStrict(
   }
   if (value.cost !== undefined) {
     if (!isRecord(value.cost)) invalidField('cost');
+    validateKnownKeys(value.cost, ['modelPricing', 'defaultPricing'], 'cost');
     if (value.cost.defaultPricing !== undefined) {
       validatePricing(value.cost.defaultPricing, 'cost.defaultPricing');
     }
@@ -563,6 +701,11 @@ export function validateGlobalConfigDocumentStrict(
     }
     if (!Array.isArray(value.models) || !value.models.every(isRecord)) invalidField('models');
     for (const provider of value.providers) {
+      validateKnownKeys(
+        provider,
+        ['id', 'baseUrl', 'apiKey', 'protocol', 'displayName'],
+        'providers.*'
+      );
       validateOptionalString(provider, 'id', 'providers.*.id', false);
       validateOptionalString(provider, 'baseUrl', 'providers.*.baseUrl', false);
       validateOptionalString(provider, 'apiKey', 'providers.*.apiKey', false);
@@ -582,6 +725,32 @@ export function validateGlobalConfigDocumentStrict(
       }
     }
     for (const model of value.models) {
+      validateKnownKeys(
+        model,
+        [
+          'id',
+          'displayName',
+          'provider',
+          'model',
+          'contextWindow',
+          'maxOutputTokens',
+          'aliases',
+          'enabled',
+          'reasoning',
+          'reasoningCapability',
+          'temperatureMode',
+          'cost',
+        ],
+        'models.*'
+      );
+      if (model.reasoningCapability !== undefined) {
+        if (!isRecord(model.reasoningCapability)) invalidField('models.*.reasoningCapability');
+        validateKnownKeys(
+          model.reasoningCapability,
+          ['kind', 'supportedLevels', 'defaultLevel', 'adapter', 'source'],
+          'models.*.reasoningCapability'
+        );
+      }
       validateOptionalString(model, 'id', 'models.*.id', false);
       validateOptionalString(model, 'displayName', 'models.*.displayName');
       validateOptionalString(model, 'provider', 'models.*.provider', false);
@@ -619,14 +788,27 @@ export function validateGlobalConfigDocumentStrict(
 
 /** Parse exact file bytes through the strict Settings validator. */
 export function parseGlobalConfigDocumentStrict(content: string | Buffer): GlobalConfigDocument {
+  const text = typeof content === 'string' ? content : content.toString('utf8');
   let parsed: unknown;
   try {
-    parsed = JSON.parse(typeof content === 'string' ? content : content.toString('utf8'));
-  } catch {
-    invalidField('$json');
+    // CORE_SCHEMA keeps dates as strings and refuses executable/custom tags.
+    // The default duplicate-key rejection applies at every mapping depth.
+    parsed = loadYaml(text, { schema: CORE_SCHEMA });
+  } catch (error) {
+    invalidField(
+      error instanceof YAMLException
+        ? `yaml:${(error.mark?.line ?? 0) + 1}:${(error.mark?.column ?? 0) + 1}`
+        : '$yaml'
+    );
   }
   validateGlobalConfigDocumentStrict(parsed);
   return parsed;
+}
+
+/** Canonical YAML write path. Comments are not retained after a settings mutation. */
+export function serializeGlobalConfigDocumentStrict(document: GlobalConfigDocument): string {
+  validateGlobalConfigDocumentStrict(document);
+  return dumpYaml(document, { noRefs: true, lineWidth: -1, sortKeys: false });
 }
 
 const TUI_THEME_PREFERENCES = new Set<TuiThemePreference>([
@@ -718,40 +900,6 @@ function sanitizeUiConfig(value: unknown): UIConfig | undefined {
   return Object.keys(ui).length > 0 ? ui : undefined;
 }
 
-function sanitizeWebConfig(value: unknown): WebConfigV1 | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const raw = value as Record<string, unknown>;
-  // Preserve forward-compatible Web fields while sanitizing the owned subtree.
-  const sanitized = { ...raw };
-  if (raw.appearance && typeof raw.appearance === 'object' && !Array.isArray(raw.appearance)) {
-    const appearance = { ...(raw.appearance as Record<string, unknown>) };
-    if (appearance.style !== 'classic' && appearance.style !== 'orion-blocksmith') {
-      delete appearance.style;
-    }
-    if (
-      appearance.theme !== 'system' &&
-      appearance.theme !== 'light' &&
-      appearance.theme !== 'dark'
-    ) {
-      delete appearance.theme;
-    }
-    if (appearance.motion !== 'system' && appearance.motion !== 'reduced') {
-      delete appearance.motion;
-    }
-    if (Object.keys(appearance).length > 0) sanitized.appearance = appearance;
-    else delete sanitized.appearance;
-  } else {
-    delete sanitized.appearance;
-  }
-  return sanitized as WebConfigV1;
-}
-
-interface LegacyUsageFields {
-  totalSessions?: unknown;
-  totalTokens?: unknown;
-  totalCost?: unknown;
-}
-
 function sanitizeSandboxConfig(value: unknown): SandboxConfig | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
@@ -806,18 +954,8 @@ function sanitizeProjectConfig(value: unknown): ProjectConfig {
   return sanitized;
 }
 
-function sanitizeGlobalConfig(config: GlobalConfig & LegacyUsageFields): GlobalConfig {
-  const {
-    ui,
-    web,
-    totalSessions: _totalSessions,
-    totalTokens: _totalTokens,
-    totalCost: _totalCost,
-    ...rest
-  } = config;
-  void _totalSessions;
-  void _totalTokens;
-  void _totalCost;
+function sanitizeGlobalConfig(config: GlobalConfig): GlobalConfig {
+  const { ui, ...rest } = config;
   const sanitized: GlobalConfig = { ...rest, schemaVersion: CONFIG_SCHEMA_VERSION };
   if (
     Array.isArray(rest.allowedTools) &&
@@ -846,9 +984,6 @@ function sanitizeGlobalConfig(config: GlobalConfig & LegacyUsageFields): GlobalC
   const persistedUi = sanitizeUiConfig(ui);
   if (persistedUi) sanitized.ui = persistedUi;
 
-  const persistedWeb = sanitizeWebConfig(web);
-  if (persistedWeb) sanitized.web = persistedWeb;
-
   return sanitized;
 }
 
@@ -870,29 +1005,49 @@ export function loadGlobalConfig(): GlobalConfig {
 
   try {
     const content = readFileSync(path, 'utf-8');
-    const parsed = JSON.parse(content);
-    return sanitizeGlobalConfig({ ...DEFAULT_CONFIG, ...parsed });
-  } catch {
-    return sanitizeGlobalConfig({ ...DEFAULT_CONFIG });
+    const parsed = parseGlobalConfigDocumentStrict(content);
+    const defaultModel =
+      parsed.defaultModel === undefined && Array.isArray(parsed.models)
+        ? buildRegistry(parsed as unknown as ModelRegistryConfig).registry?.defaultProfile?.id
+        : undefined;
+    return sanitizeGlobalConfig({
+      ...DEFAULT_CONFIG,
+      ...(defaultModel ? { defaultModel } : {}),
+      ...parsed,
+    });
+  } catch (error) {
+    throw new GlobalConfigDocumentValidationError(
+      error instanceof GlobalConfigDocumentValidationError ? error.field : '$read',
+      path
+    );
   }
 }
 
 /**
  * 保存全局配置
  */
-export function saveGlobalConfig(config: GlobalConfig & LegacyUsageFields): void {
+export function saveGlobalConfig(config: GlobalConfig): void {
   ensureConfigDir();
   const path = getGlobalConfigPath();
-  withFileLockSync(path, () => saveGlobalConfigUnlocked(path, config), { waitMs: 10_000 });
+  withFileLockSync(
+    path,
+    () => {
+      if (existsSync(path)) parseGlobalConfigDocumentStrict(readFileSync(path));
+      saveGlobalConfigUnlocked(path, config);
+    },
+    { waitMs: 10_000 }
+  );
 }
 
-function saveGlobalConfigUnlocked(path: string, config: GlobalConfig & LegacyUsageFields): void {
-  // orion.json holds provider credentials; an interrupted in-place write makes
-  // it unparseable and the loader falls back to defaults, wiping the config.
-  atomicWriteFileSync(path, JSON.stringify(sanitizeGlobalConfig(config), null, 2), {
-    mode: 0o600,
-    fsync: true,
-  });
+function saveGlobalConfigUnlocked(path: string, config: GlobalConfig): void {
+  validateGlobalConfigDocumentStrict(config);
+  atomicWriteFileSync(
+    path,
+    serializeGlobalConfigDocumentStrict(
+      sanitizeGlobalConfig(config) as unknown as GlobalConfigDocument
+    ),
+    { mode: 0o600, fsync: true }
+  );
 }
 
 /**
@@ -970,8 +1125,8 @@ export function recordFirstStartTime(): void {
         try {
           document = parseGlobalConfigDocumentStrict(readFileSync(path));
         } catch {
-          // Startup metadata is optional. Never let the tolerant compatibility
-          // loader turn an invalid user document into defaults and overwrite it.
+          // Startup metadata is optional. Never replace invalid user bytes;
+          // the shared startup loader will report the configuration error.
           return;
         }
       } else {
@@ -985,7 +1140,10 @@ export function recordFirstStartTime(): void {
         firstStartTime: new Date().toISOString(),
       };
       validateGlobalConfigDocumentStrict(candidate);
-      atomicWriteFileSync(path, JSON.stringify(candidate, null, 2), { mode: 0o600, fsync: true });
+      atomicWriteFileSync(path, serializeGlobalConfigDocumentStrict(candidate), {
+        mode: 0o600,
+        fsync: true,
+      });
     },
     { waitMs: 10_000 }
   );

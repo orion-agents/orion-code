@@ -1,0 +1,542 @@
+{
+  "version": 2,
+  "kind": "orion.cli-release",
+  "createdAt": "2026-11-30T05:36:26.026Z",
+  "artifact": {
+    "version": 1,
+    "kind": "orion.tarball-artifact",
+    "createdAt": "2026-11-30T05:13:03.811Z",
+    "source": {
+      "gitSha": "650a4280640420838fff8988f04a172e16bc53f2",
+      "dirty": true
+    },
+    "package": {
+      "name": "@orion-agents/orion-code",
+      "version": "0.4.0"
+    },
+    "tarball": {
+      "filename": "orion-agents-orion-code-0.4.0.tgz",
+      "sha256": "1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b",
+      "npmIntegrity": "sha512-AWkhFuZutAL8xhCt94H9DAMi11f134XYT1Rh26XIsRm+SXMtR9Kc7ms3RHnMiZjQz7Y9gosGZI7moImochcvgQ==",
+      "bytes": 1232215,
+      "unpackedBytes": 5143898,
+      "entryCount": 696,
+      "manifestDigest": "f1b2cf68671e887cc5672317d072d05add94b7b17831d73df7a6504007f0a994"
+    },
+    "receiptDigest": "b893b9ba394e1e86c17b968e04caa37c0bccf4a9c09c998d704d371eb57c6893"
+  },
+  "runtimeMatrix": [
+    {
+      "version": 2,
+      "kind": "orion.cli-runtime-matrix",
+      "createdAt": "2026-11-30T05:33:23.099Z",
+      "source": {
+        "gitSha": "650a4280640420838fff8988f04a172e16bc53f2",
+        "dirty": true
+      },
+      "artifactReceiptDigest": "b893b9ba394e1e86c17b968e04caa37c0bccf4a9c09c998d704d371eb57c6893",
+      "tarballSha256": "1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b",
+      "package": {
+        "name": "@orion-agents/orion-code",
+        "version": "0.4.0"
+      },
+      "environment": {
+        "node": "v22.12.0",
+        "nodeMajor": 22,
+        "npm": "10.9.8",
+        "platform": "darwin",
+        "arch": "arm64"
+      },
+      "probes": [
+        {
+          "id": "clean_install",
+          "status": "pass",
+          "detail": "safe exact tgz installed with lifecycle disabled; separate consumer lifecycle install completed",
+          "durationMs": 3177.7136250000003,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b"
+        },
+        {
+          "id": "package_identity",
+          "status": "pass",
+          "detail": "safe and consumer package identity match sha256 1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b",
+          "durationMs": 28.518541000001278,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "3b45026378b4f6c1f9ba5b3c31e805572c5d1bf57bcec8424fb76226da8ae550"
+        },
+        {
+          "id": "version",
+          "status": "pass",
+          "detail": "reported 0.4.0",
+          "durationMs": 233.9902919999986,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "d6453159534d49d7875a290125583468b376c5109edf68cd648ab4e300c44a6a"
+        },
+        {
+          "id": "help",
+          "status": "pass",
+          "detail": "help rendered",
+          "durationMs": 127.83166700000038,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "d6453159534d49d7875a290125583468b376c5109edf68cd648ab4e300c44a6a"
+        },
+        {
+          "id": "public_exports",
+          "status": "pass",
+          "detail": "public facade excludes legacy owners",
+          "durationMs": 108.16954100000112,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "a2b65e93d2ea45d4963bb966432eb2f31c6e8f74f8a649d317edcc4c9fd1e6be"
+        },
+        {
+          "id": "builtin_skill_assets",
+          "status": "pass",
+          "detail": "built-in Skill assets are readable from the installed package",
+          "durationMs": 27.57329100000061,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "d4656dcf24974f60f0bbfb359d7adc7ac8ae8b72db96a58f6da8547c9559d9c8"
+        },
+        {
+          "id": "native_sqlite",
+          "status": "pass",
+          "detail": "better-sqlite3 and sqlite-vec loaded",
+          "durationMs": 477.78250000000116,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "3b45026378b4f6c1f9ba5b3c31e805572c5d1bf57bcec8424fb76226da8ae550"
+        },
+        {
+          "id": "tui_journey",
+          "status": "pass",
+          "detail": "installed TUI completed the bound PTY journey",
+          "durationMs": 14919.352583,
+          "runnerDigest": "f8ead316730e2e120c1ebe977779be192b4af9416abfbddfdc93522cfc23376d",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "terminal_journey",
+          "status": "pass",
+          "detail": "installed terminal renderer completed the bound PTY journey",
+          "durationMs": 11391.133542,
+          "runnerDigest": "f49d8495e9280a9e4e0f94923c37017ff20e2e1db275fa58b64713440fb635d1",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "print_journey",
+          "status": "pass",
+          "detail": "installed print renderer completed text, JSON, stdin, and denial journeys",
+          "durationMs": 3642.757083999997,
+          "runnerDigest": "cd786acdf4d55e248c31ce2d0e11f74d03f3d30a36d830517d2e707b92d88bf1",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "goal_journey",
+          "status": "pass",
+          "detail": "installed Goal controls, durable pause/resume and cleared-Goal tombstone survived restart",
+          "durationMs": 10098.657,
+          "runnerDigest": "b34136eb4fa16a799dc9365f1c9d789f16ff7fe8d766e5b920197d1cbbcc2360",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "subagent_journey",
+          "status": "pass",
+          "detail": "installed root and child runtimes completed the renderer-parity journey",
+          "durationMs": 20056.993542000004,
+          "runnerDigest": "c8a58366bdec43f3caaefad3baabf4d355137745f76bb500d8cedd6c3b408400",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "skill_journey",
+          "status": "pass",
+          "detail": "installed Skill runtime observed descriptors then loaded one selected definition",
+          "durationMs": 54.42866700000013,
+          "runnerDigest": "b67d2466828b0d880502a803d5d8443b3234e285472927783ebedfd964731787",
+          "targetDigest": "335be0929a5475da33e90c4c164e5599e3c753de350d5b75156b1f6551cb6bc5"
+        },
+        {
+          "id": "mcp_journey",
+          "status": "pass",
+          "detail": "installed MCP runtime kept transport dormant until exact selection and call",
+          "durationMs": 69.34866700001294,
+          "runnerDigest": "835a229cd14cdd48b49eeae801e8875af2968e0cdc1c9c34bbc267f2ce1bf29c",
+          "targetDigest": "26e2d1bc4d7d7900a26810bc2fbcd22621c52efe7d126960a584e39956c80a21"
+        },
+        {
+          "id": "compact_resume_journey",
+          "status": "pass",
+          "detail": "installed CLI committed compact, restarted/resumed the same Goal without replay, then completed with real npm test evidence",
+          "durationMs": 6033.851249999992,
+          "runnerDigest": "42ebd2232e0335d77d78705cadb7e7d428ed7f0af0878a0f06cdce8e5c177aca",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        }
+      ],
+      "decision": "GO",
+      "receiptDigest": "affe717116a02abdfed10477685bce04367c01970cb8e11b43c042a4caf3abbe"
+    },
+    {
+      "version": 2,
+      "kind": "orion.cli-runtime-matrix",
+      "createdAt": "2026-11-30T05:34:01.568Z",
+      "source": {
+        "gitSha": "650a4280640420838fff8988f04a172e16bc53f2",
+        "dirty": true
+      },
+      "artifactReceiptDigest": "b893b9ba394e1e86c17b968e04caa37c0bccf4a9c09c998d704d371eb57c6893",
+      "tarballSha256": "1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b",
+      "package": {
+        "name": "@orion-agents/orion-code",
+        "version": "0.4.0"
+      },
+      "environment": {
+        "node": "v24.0.0",
+        "nodeMajor": 24,
+        "npm": "10.9.8",
+        "platform": "darwin",
+        "arch": "arm64"
+      },
+      "probes": [
+        {
+          "id": "clean_install",
+          "status": "pass",
+          "detail": "safe exact tgz installed with lifecycle disabled; separate consumer lifecycle install completed",
+          "durationMs": 44512.949250000005,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b"
+        },
+        {
+          "id": "package_identity",
+          "status": "pass",
+          "detail": "safe and consumer package identity match sha256 1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b",
+          "durationMs": 21.183833000002778,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "3b45026378b4f6c1f9ba5b3c31e805572c5d1bf57bcec8424fb76226da8ae550"
+        },
+        {
+          "id": "version",
+          "status": "pass",
+          "detail": "reported 0.4.0",
+          "durationMs": 215.67829200000415,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "d6453159534d49d7875a290125583468b376c5109edf68cd648ab4e300c44a6a"
+        },
+        {
+          "id": "help",
+          "status": "pass",
+          "detail": "help rendered",
+          "durationMs": 107.74075000000448,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "d6453159534d49d7875a290125583468b376c5109edf68cd648ab4e300c44a6a"
+        },
+        {
+          "id": "public_exports",
+          "status": "pass",
+          "detail": "public facade excludes legacy owners",
+          "durationMs": 89.84883399999671,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "a2b65e93d2ea45d4963bb966432eb2f31c6e8f74f8a649d317edcc4c9fd1e6be"
+        },
+        {
+          "id": "builtin_skill_assets",
+          "status": "pass",
+          "detail": "built-in Skill assets are readable from the installed package",
+          "durationMs": 16.00720900000306,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "d4656dcf24974f60f0bbfb359d7adc7ac8ae8b72db96a58f6da8547c9559d9c8"
+        },
+        {
+          "id": "native_sqlite",
+          "status": "pass",
+          "detail": "better-sqlite3 and sqlite-vec loaded",
+          "durationMs": 520.0550829999993,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "3b45026378b4f6c1f9ba5b3c31e805572c5d1bf57bcec8424fb76226da8ae550"
+        },
+        {
+          "id": "tui_journey",
+          "status": "pass",
+          "detail": "installed TUI completed the bound PTY journey",
+          "durationMs": 16446.264750000002,
+          "runnerDigest": "f8ead316730e2e120c1ebe977779be192b4af9416abfbddfdc93522cfc23376d",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "terminal_journey",
+          "status": "pass",
+          "detail": "installed terminal renderer completed the bound PTY journey",
+          "durationMs": 12281.303749999992,
+          "runnerDigest": "f49d8495e9280a9e4e0f94923c37017ff20e2e1db275fa58b64713440fb635d1",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "print_journey",
+          "status": "pass",
+          "detail": "installed print renderer completed text, JSON, stdin, and denial journeys",
+          "durationMs": 2958.0839169999963,
+          "runnerDigest": "cd786acdf4d55e248c31ce2d0e11f74d03f3d30a36d830517d2e707b92d88bf1",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "goal_journey",
+          "status": "pass",
+          "detail": "installed Goal controls, durable pause/resume and cleared-Goal tombstone survived restart",
+          "durationMs": 9106.509165999989,
+          "runnerDigest": "b34136eb4fa16a799dc9365f1c9d789f16ff7fe8d766e5b920197d1cbbcc2360",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "subagent_journey",
+          "status": "pass",
+          "detail": "installed root and child runtimes completed the renderer-parity journey",
+          "durationMs": 16959.892332999996,
+          "runnerDigest": "c8a58366bdec43f3caaefad3baabf4d355137745f76bb500d8cedd6c3b408400",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "skill_journey",
+          "status": "pass",
+          "detail": "installed Skill runtime observed descriptors then loaded one selected definition",
+          "durationMs": 35.39274999999907,
+          "runnerDigest": "b67d2466828b0d880502a803d5d8443b3234e285472927783ebedfd964731787",
+          "targetDigest": "335be0929a5475da33e90c4c164e5599e3c753de350d5b75156b1f6551cb6bc5"
+        },
+        {
+          "id": "mcp_journey",
+          "status": "pass",
+          "detail": "installed MCP runtime kept transport dormant until exact selection and call",
+          "durationMs": 49.98804199999722,
+          "runnerDigest": "835a229cd14cdd48b49eeae801e8875af2968e0cdc1c9c34bbc267f2ce1bf29c",
+          "targetDigest": "26e2d1bc4d7d7900a26810bc2fbcd22621c52efe7d126960a584e39956c80a21"
+        },
+        {
+          "id": "compact_resume_journey",
+          "status": "pass",
+          "detail": "installed CLI committed compact, restarted/resumed the same Goal without replay, then completed with real npm test evidence",
+          "durationMs": 5622.8129580000095,
+          "runnerDigest": "42ebd2232e0335d77d78705cadb7e7d428ed7f0af0878a0f06cdce8e5c177aca",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        }
+      ],
+      "decision": "GO",
+      "receiptDigest": "6af3165b3be34e5853edb5b2b93809280f627e916d0ab7e672a04b896c69be21"
+    },
+    {
+      "version": 2,
+      "kind": "orion.cli-runtime-matrix",
+      "createdAt": "2026-11-30T05:33:22.678Z",
+      "source": {
+        "gitSha": "650a4280640420838fff8988f04a172e16bc53f2",
+        "dirty": true
+      },
+      "artifactReceiptDigest": "b893b9ba394e1e86c17b968e04caa37c0bccf4a9c09c998d704d371eb57c6893",
+      "tarballSha256": "1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b",
+      "package": {
+        "name": "@orion-agents/orion-code",
+        "version": "0.4.0"
+      },
+      "environment": {
+        "node": "v26.0.0",
+        "nodeMajor": 26,
+        "npm": "10.9.8",
+        "platform": "darwin",
+        "arch": "arm64"
+      },
+      "probes": [
+        {
+          "id": "clean_install",
+          "status": "pass",
+          "detail": "safe exact tgz installed with lifecycle disabled; separate consumer lifecycle install completed",
+          "durationMs": 3167.167792,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b"
+        },
+        {
+          "id": "package_identity",
+          "status": "pass",
+          "detail": "safe and consumer package identity match sha256 1cdeef1a5670ed6151d99396c3300bf1a469a9d44c1fbc995b76ff348bae9f0b",
+          "durationMs": 20.160374999999476,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "3b45026378b4f6c1f9ba5b3c31e805572c5d1bf57bcec8424fb76226da8ae550"
+        },
+        {
+          "id": "version",
+          "status": "pass",
+          "detail": "reported 0.4.0",
+          "durationMs": 194.32791700000053,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "d6453159534d49d7875a290125583468b376c5109edf68cd648ab4e300c44a6a"
+        },
+        {
+          "id": "help",
+          "status": "pass",
+          "detail": "help rendered",
+          "durationMs": 106.25479199999972,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "d6453159534d49d7875a290125583468b376c5109edf68cd648ab4e300c44a6a"
+        },
+        {
+          "id": "public_exports",
+          "status": "pass",
+          "detail": "public facade excludes legacy owners",
+          "durationMs": 78.74433300000055,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "a2b65e93d2ea45d4963bb966432eb2f31c6e8f74f8a649d317edcc4c9fd1e6be"
+        },
+        {
+          "id": "builtin_skill_assets",
+          "status": "pass",
+          "detail": "built-in Skill assets are readable from the installed package",
+          "durationMs": 18.18712500000038,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "d4656dcf24974f60f0bbfb359d7adc7ac8ae8b72db96a58f6da8547c9559d9c8"
+        },
+        {
+          "id": "native_sqlite",
+          "status": "pass",
+          "detail": "better-sqlite3 and sqlite-vec loaded",
+          "durationMs": 166.73091600000043,
+          "runnerDigest": "9b5bef6cafda143e044f5b066f2f959c87ad126521c5b677180598570931bfd5",
+          "targetDigest": "3b45026378b4f6c1f9ba5b3c31e805572c5d1bf57bcec8424fb76226da8ae550"
+        },
+        {
+          "id": "tui_journey",
+          "status": "pass",
+          "detail": "installed TUI completed the bound PTY journey",
+          "durationMs": 15390.65675,
+          "runnerDigest": "f8ead316730e2e120c1ebe977779be192b4af9416abfbddfdc93522cfc23376d",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "terminal_journey",
+          "status": "pass",
+          "detail": "installed terminal renderer completed the bound PTY journey",
+          "durationMs": 10920.847666000001,
+          "runnerDigest": "f49d8495e9280a9e4e0f94923c37017ff20e2e1db275fa58b64713440fb635d1",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "print_journey",
+          "status": "pass",
+          "detail": "installed print renderer completed text, JSON, stdin, and denial journeys",
+          "durationMs": 3402.6749160000036,
+          "runnerDigest": "cd786acdf4d55e248c31ce2d0e11f74d03f3d30a36d830517d2e707b92d88bf1",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "goal_journey",
+          "status": "pass",
+          "detail": "installed Goal controls, durable pause/resume and cleared-Goal tombstone survived restart",
+          "durationMs": 10789.159291000004,
+          "runnerDigest": "b34136eb4fa16a799dc9365f1c9d789f16ff7fe8d766e5b920197d1cbbcc2360",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "subagent_journey",
+          "status": "pass",
+          "detail": "installed root and child runtimes completed the renderer-parity journey",
+          "durationMs": 19305.121875000004,
+          "runnerDigest": "c8a58366bdec43f3caaefad3baabf4d355137745f76bb500d8cedd6c3b408400",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        },
+        {
+          "id": "skill_journey",
+          "status": "pass",
+          "detail": "installed Skill runtime observed descriptors then loaded one selected definition",
+          "durationMs": 41.78420900000492,
+          "runnerDigest": "b67d2466828b0d880502a803d5d8443b3234e285472927783ebedfd964731787",
+          "targetDigest": "335be0929a5475da33e90c4c164e5599e3c753de350d5b75156b1f6551cb6bc5"
+        },
+        {
+          "id": "mcp_journey",
+          "status": "pass",
+          "detail": "installed MCP runtime kept transport dormant until exact selection and call",
+          "durationMs": 51.785625000004075,
+          "runnerDigest": "835a229cd14cdd48b49eeae801e8875af2968e0cdc1c9c34bbc267f2ce1bf29c",
+          "targetDigest": "26e2d1bc4d7d7900a26810bc2fbcd22621c52efe7d126960a584e39956c80a21"
+        },
+        {
+          "id": "compact_resume_journey",
+          "status": "pass",
+          "detail": "installed CLI committed compact, restarted/resumed the same Goal without replay, then completed with real npm test evidence",
+          "durationMs": 6171.397417,
+          "runnerDigest": "42ebd2232e0335d77d78705cadb7e7d428ed7f0af0878a0f06cdce8e5c177aca",
+          "targetDigest": "64c4dc7dd0ac48f949f20fd9db2bce0253b2d8ee8ac31cf6a28dddf93b8da34e"
+        }
+      ],
+      "decision": "GO",
+      "receiptDigest": "ef96f542dc8cc1cbe1c28fceb826293d8471657f6677a3e7a7563061d2e338c5"
+    }
+  ],
+  "evidence": {
+    "benchmarkComparisonDigest": "067b30e2dd9f80a025d06a526261c9e1c8f09a3ed08ffde63034b2a367cc3595",
+    "benchmarkOk": true,
+    "taskEvalComparisonDigest": "c0a1cfd7b40355741f893fc0cd9a40b50255c24f42e88c7457eb2a28bb6a52db",
+    "taskEvalDecision": "GO",
+    "architectureConfluenceDigest": "c620b21fa2cf6e4862fb526664dade5b2a47f6835d4275d0b8649d6663ea22c9",
+    "architectureDecision": "GO",
+    "fullTestDigest": "b8265a5646f0e7dc3e218ea28c5e701756006b49610b5804cba0768ee72cfe31",
+    "fullTestsPassed": true
+  },
+  "checks": [
+    {
+      "id": "source_clean",
+      "status": "fail",
+      "detail": "candidate source must be clean"
+    },
+    {
+      "id": "package_identity",
+      "status": "pass",
+      "detail": "candidate must be the Orion Code CLI package"
+    },
+    {
+      "id": "release_version",
+      "status": "pass",
+      "detail": "expected=0.4.x observed=0.4.0"
+    },
+    {
+      "id": "runtime_matrix_complete",
+      "status": "pass",
+      "detail": "required=22,24,26 observed=22,24,26"
+    },
+    {
+      "id": "runtime_floor_versions",
+      "status": "pass",
+      "detail": "qualification must execute exact Node 22.12.0 / 24.0.0 / 26.0.0 floors"
+    },
+    {
+      "id": "single_exact_tarball",
+      "status": "pass",
+      "detail": "every runtime source/version/tarball must bind to this artifact"
+    },
+    {
+      "id": "runtime_probes",
+      "status": "pass",
+      "detail": "all installed CLI, PTY, Goal, native, Skill, MCP and recovery probes must pass"
+    },
+    {
+      "id": "runtime_probe_identity",
+      "status": "pass",
+      "detail": "identical runners and installed targets"
+    },
+    {
+      "id": "harness_benchmark",
+      "status": "pass",
+      "detail": "067b30e2dd9f80a025d06a526261c9e1c8f09a3ed08ffde63034b2a367cc3595"
+    },
+    {
+      "id": "task_eval",
+      "status": "pass",
+      "detail": "c0a1cfd7b40355741f893fc0cd9a40b50255c24f42e88c7457eb2a28bb6a52db"
+    },
+    {
+      "id": "architecture_confluence",
+      "status": "pass",
+      "detail": "c620b21fa2cf6e4862fb526664dade5b2a47f6835d4275d0b8649d6663ea22c9"
+    },
+    {
+      "id": "full_tests",
+      "status": "pass",
+      "detail": "b8265a5646f0e7dc3e218ea28c5e701756006b49610b5804cba0768ee72cfe31"
+    }
+  ],
+  "decision": "NO_GO",
+  "receiptDigest": "fb9281da47780b6b49297977e8e5d2d301c8e31c70fb672ff7c0c7479c194898"
+}

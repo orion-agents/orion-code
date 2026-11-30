@@ -1,45 +1,46 @@
 import {
   assertSupportedReleaseNodeVersionV1,
+  CLI_RUNTIME_PROBE_IDS_V2,
   createGateEvidenceReceiptV1,
-  createReleaseReceiptV1,
-  createRuntimeMatrixReceiptV1,
+  createReleaseReceiptV2,
+  createRuntimeMatrixReceiptV2,
   createTarballArtifactReceiptV1,
-  createWebE2EReleaseReceiptV1,
   verifyGateEvidenceReceiptV1,
-  verifyRuntimeMatrixReceiptV1,
-  verifyWebE2EReleaseReceiptV1,
-  WEB_E2E_CRITICAL_SCENARIOS_V1,
-  WEB_E2E_FULL_SCENARIOS_V1,
-  WEB_E2E_WEB31_CRITICAL_SCENARIOS_V1,
-  WEB_E2E_WEB31_SCENARIOS_V1,
-  WEB_E2E_WEB32_CRITICAL_SCENARIOS_V1,
-  WEB_E2E_WEB32_SCENARIOS_V1,
-  WEB_E2E_WEB33_CRITICAL_SCENARIOS_V1,
-  WEB_E2E_WEB33_SCENARIOS_V1,
+  verifyReleaseReceiptV2,
+  verifyRuntimeMatrixReceiptV2,
+  verifyTarballArtifactReceiptV1,
+  type RuntimeMatrixReceiptV2,
+  type TarballArtifactReceiptV1,
 } from '../src/runtime/release-receipts';
 import { parseGateEvidenceArgumentsV1 } from '../scripts/release/gate-evidence';
 import { parseAssembleReleaseArgumentsV1 } from '../scripts/release/assemble-release-receipt';
-import { webE2ERunnerDigest, webE2EScenarioIdFromTitle } from './e2e/scenarios';
+import {
+  assertMatrixRunnerSourceV2,
+  installedJourneySucceededV2,
+  invalidateRuntimeReceiptOutputV2,
+  parseRuntimeMatrixArgumentsV1,
+  runReleaseCommandV2,
+} from '../scripts/release/runtime-matrix';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { spawnSync } from 'child_process';
 
-const SHA = 'a'.repeat(64);
-const GIT_SHA = 'b'.repeat(40);
-const NODE_VERSION_BY_MAJOR = {
-  22: 'v22.12.0',
-  24: 'v24.0.0',
-  26: 'v26.0.0',
-} as const;
+const DATE = '2026-11-30T00:00:00.000Z';
+const HASH = 'a'.repeat(64);
+const GIT = 'b'.repeat(40);
+const FLOORS = { 22: 'v22.12.0', 24: 'v24.0.0', 26: 'v26.0.0' } as const;
 
 function artifact(options: { dirty?: boolean; version?: string } = {}) {
-  const version = options.version ?? '0.3.3';
   return createTarballArtifactReceiptV1({
     version: 1,
     kind: 'orion.tarball-artifact',
-    createdAt: '2026-08-26T00:00:00.000Z',
-    source: { gitSha: GIT_SHA, dirty: options.dirty ?? false },
-    package: { name: '@orion-agents/orion-code', version },
+    createdAt: DATE,
+    source: { gitSha: GIT, dirty: options.dirty ?? false },
+    package: { name: '@orion-agents/orion-code', version: options.version ?? '0.4.0' },
     tarball: {
-      filename: `orion-agents-orion-code-${version}.tgz`,
-      sha256: SHA,
+      filename: 'orion-code-0.4.0.tgz',
+      sha256: HASH,
       npmIntegrity: 'sha512-fixture',
       bytes: 100,
       unpackedBytes: 400,
@@ -50,26 +51,177 @@ function artifact(options: { dirty?: boolean; version?: string } = {}) {
 }
 
 function runtime(
-  nodeMajor: 22 | 24 | 26,
-  status: 'pass' | 'fail' = 'pass',
-  runnerDigest = '2'.repeat(64)
+  major: 22 | 24 | 26,
+  packaged = artifact(),
+  overrides: Partial<Parameters<typeof createRuntimeMatrixReceiptV2>[0]> = {}
 ) {
-  const packaged = artifact();
-  return createRuntimeMatrixReceiptV1({
-    version: 1,
-    kind: 'orion.runtime-matrix',
-    createdAt: '2026-08-26T00:00:00.000Z',
+  return createRuntimeMatrixReceiptV2({
+    version: 2,
+    kind: 'orion.cli-runtime-matrix',
+    createdAt: DATE,
+    source: packaged.source,
     artifactReceiptDigest: packaged.receiptDigest,
     tarballSha256: packaged.tarball.sha256,
     package: packaged.package,
     environment: {
-      node: NODE_VERSION_BY_MAJOR[nodeMajor],
-      nodeMajor,
+      node: FLOORS[major],
+      nodeMajor: major,
       npm: '11.0.0',
       platform: 'linux',
       arch: 'x64',
     },
-    probes: [
+    probes: CLI_RUNTIME_PROBE_IDS_V2.map(id => ({
+      id,
+      status: 'pass',
+      detail: id + ' passed',
+      durationMs: 1,
+      runnerDigest: '2'.repeat(64),
+      targetDigest: '3'.repeat(64),
+    })),
+    ...overrides,
+  });
+}
+
+const evidence = {
+  benchmarkComparisonDigest: 'd'.repeat(64),
+  benchmarkOk: true,
+  taskEvalComparisonDigest: '9'.repeat(64),
+  taskEvalDecision: 'GO' as const,
+  architectureConfluenceDigest: 'e'.repeat(64),
+  architectureDecision: 'GO' as const,
+  fullTestDigest: 'f'.repeat(64),
+  fullTestsPassed: true,
+};
+
+function release(
+  packaged = artifact(),
+  rows?: readonly RuntimeMatrixReceiptV2[],
+  suppliedEvidence: typeof evidence = evidence
+) {
+  return createReleaseReceiptV2({
+    createdAt: DATE,
+    artifact: packaged,
+    runtimeMatrix: rows ?? [runtime(22, packaged), runtime(24, packaged), runtime(26, packaged)],
+    evidence: suppliedEvidence,
+  });
+}
+
+describe('CLI-only release receipts V2', () => {
+  test('acknowledges only the latest owned composer row, not historical or kernel echo text', () => {
+    const probe = join(__dirname, '../scripts/smoke/compact-resume-pty-smoke.py');
+    const script = [
+      'import importlib.util, pathlib, sys',
+      'path = pathlib.Path(sys.argv[1]); sys.path.insert(0, str(path.parent))',
+      'spec = importlib.util.spec_from_file_location("compact_probe_test", path)',
+      'module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)',
+      'value = "/goal Read fixture and run npm test to verify the marker. npm test must pass."',
+      'assert module.owned_draft_visible("│ › …" + value[-48:] + " │", value)',
+      'assert not module.owned_draft_visible(value, value)',
+      'assert not module.owned_draft_visible("│ › " + value + " │\\r│ › /goal Read fi │", value)',
+      'assert not module.owned_draft_visible("│ › /goal Read fi │", value)',
+    ].join('\n');
+    const result = spawnSync(process.env.ORION_RELEASE_PYTHON || 'python3', ['-c', script, probe], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+  });
+  test('requires every exact compact/completion marker and installed identity, never the old Goal marker', () => {
+    const markers = [
+      'COMPACT_RECEIPT_PERSISTED_OK',
+      'COMPACT_RESTART_NO_REPLAY_OK',
+      'GOAL_COMPLETION_AUDIT_OK',
+      'COMPACT_RESUME_PTY_OK',
+    ];
+    const complete = ['ORION_PTY_RUNNER_KIND=installed', ...markers].join('\n');
+    expect(installedJourneySucceededV2({ status: 0, stdout: complete }, markers)).toBe(true);
+    for (const omitted of markers)
+      expect(
+        installedJourneySucceededV2(
+          {
+            status: 0,
+            stdout: complete.replace(omitted, ''),
+          },
+          markers
+        )
+      ).toBe(false);
+    expect(installedJourneySucceededV2({ status: 1, stdout: complete }, markers)).toBe(false);
+    expect(
+      installedJourneySucceededV2(
+        {
+          status: 0,
+          stdout: complete.replace('=installed', '=source'),
+        },
+        markers
+      )
+    ).toBe(false);
+    expect(
+      installedJourneySucceededV2(
+        {
+          status: 0,
+          stdout: 'ORION_PTY_RUNNER_KIND=installed\nGOAL_LIFECYCLE_PTY_OK',
+        },
+        markers
+      )
+    ).toBe(false);
+    expect(
+      installedJourneySucceededV2(
+        {
+          status: 0,
+          stdout: complete.replace('COMPACT_RESUME_PTY_OK', 'NOT_COMPACT_RESUME_PTY_OK'),
+        },
+        markers
+      )
+    ).toBe(false);
+  });
+
+  test('invalidates previous GO output before failed preflight can leave stale evidence', () => {
+    const root = mkdtempSync(join(tmpdir(), 'orion-pending-receipt-'));
+    const output = join(root, 'runtime.json');
+    try {
+      writeFileSync(output, JSON.stringify(runtime(22)));
+      expect(verifyRuntimeMatrixReceiptV2(JSON.parse(readFileSync(output, 'utf8'))).decision).toBe(
+        'GO'
+      );
+      invalidateRuntimeReceiptOutputV2(output);
+      const pending = JSON.parse(readFileSync(output, 'utf8'));
+      expect(pending.decision).toBe('NO_GO');
+      expect(() => verifyRuntimeMatrixReceiptV2(pending)).toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('bounds hung command execution and disables ambient environment-file loading', () => {
+    const outcome = runReleaseCommandV2(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)'],
+      process.cwd(),
+      {},
+      80
+    );
+    expect(outcome.status).not.toBe(0);
+    expect(outcome.stderr).toMatch(/ETIMEDOUT/);
+    expect(outcome.durationMs).toBeLessThan(2000);
+    const environment = runReleaseCommandV2(process.execPath, [
+      '-e',
+      'console.log(process.env.ORION_CODE_DISABLE_ENV_FILES); console.log(process.env.ORION_CODE_CONFIG_DIR)',
+    ]);
+    expect(environment.status).toBe(0);
+    expect(environment.stdout).toContain('1\n');
+    expect(environment.stdout).not.toContain(join(process.env.HOME ?? '', '.orion-code'));
+  });
+  test('verifies the actual probe checkout rather than copying a claimed clean source', () => {
+    expect(() => assertMatrixRunnerSourceV2(artifact(), artifact().source)).not.toThrow();
+    expect(() => assertMatrixRunnerSourceV2(artifact(), { gitSha: GIT, dirty: true })).toThrow();
+    expect(() =>
+      assertMatrixRunnerSourceV2(artifact(), { gitSha: 'c'.repeat(40), dirty: false })
+    ).toThrow();
+  });
+  test('requires all installed journeys, with no browser substitute', () => {
+    expect(CLI_RUNTIME_PROBE_IDS_V2).toEqual([
       'clean_install',
       'package_identity',
       'version',
@@ -80,572 +232,262 @@ function runtime(
       'tui_journey',
       'terminal_journey',
       'print_journey',
-      'web_journey',
       'goal_journey',
       'subagent_journey',
       'skill_journey',
       'mcp_journey',
       'compact_resume_journey',
-    ].map((id, index) => ({
-      id: id as Parameters<typeof createRuntimeMatrixReceiptV1>[0]['probes'][number]['id'],
-      status: index === 0 ? status : 'pass',
-      detail: `${id} ${index === 0 ? status : 'pass'}`,
-      durationMs: index,
-      runnerDigest,
-      targetDigest: '3'.repeat(64),
-    })),
-  });
-}
-
-function webRun(role: 'primary' | 'runtime', ordinal: number) {
-  const packaged = artifact();
-  const nodeMajor = role === 'runtime' ? ordinal : 22;
-  return {
-    role,
-    ordinal,
-    runId: `${role}-${ordinal}`,
-    source: packaged.source,
-    artifactReceiptDigest: packaged.receiptDigest,
-    tarballSha256: packaged.tarball.sha256,
-    installedTargetDigest: '3'.repeat(64),
-    environment: {
-      node: `v${nodeMajor}.20.0`,
-      nodeMajor,
-      npm: '10.9.0',
-      platform: 'linux' as const,
-      arch: 'x64',
-    },
-    browser: { name: 'chromium', version: '151.0.0.0', channel: 'system-google-chrome' },
-    runner: {
-      name: 'github-actions',
-      image: 'ubuntu24@20260826.1-X64',
-      digest: '4'.repeat(64),
-    },
-    startedAt: `2026-08-26T00:00:${String(ordinal * 2).padStart(2, '0')}.000Z`,
-    completedAt: `2026-08-26T00:00:${String(ordinal * 2 + 1).padStart(2, '0')}.000Z`,
-    scenarioIds: [
-      ...(role === 'primary' ? WEB_E2E_FULL_SCENARIOS_V1 : WEB_E2E_CRITICAL_SCENARIOS_V1),
-    ].sort(),
-    durationMs: 100,
-    manifestDigest: String(ordinal).repeat(64).slice(0, 64),
-    secretScanFindings: 0,
-    cleanEvidence: true,
-    decision: 'GO' as const,
-  };
-}
-
-function webReceipt() {
-  const packaged = artifact();
-  return createWebE2EReleaseReceiptV1({
-    version: 1,
-    kind: 'orion.web-e2e-release',
-    createdAt: '2026-08-26T00:01:00.000Z',
-    source: packaged.source,
-    artifactReceiptDigest: packaged.receiptDigest,
-    tarballSha256: packaged.tarball.sha256,
-    package: packaged.package,
-    primaryRuns: [webRun('primary', 1), webRun('primary', 2), webRun('primary', 3)],
-    runtimeRuns: [webRun('runtime', 22), webRun('runtime', 24), webRun('runtime', 26)],
-    liveCanary: 'NOT_RUN',
-  });
-}
-
-const WEB_E2E = webReceipt();
-const evidence = {
-  benchmarkComparisonDigest: 'd'.repeat(64),
-  benchmarkOk: true,
-  taskEvalComparisonDigest: '9'.repeat(64),
-  taskEvalDecision: 'GO' as const,
-  architectureConfluenceDigest: 'e'.repeat(64),
-  architectureDecision: 'GO' as const,
-  fullTestDigest: 'f'.repeat(64),
-  fullTestsPassed: true,
-  webE2EReceiptDigest: WEB_E2E.receiptDigest,
-  webE2EDecision: WEB_E2E.decision,
-};
-
-describe('v0.3.x release receipts', () => {
-  test('recognizes every Settings P0 scenario in full and critical contracts', () => {
-    const expected = Array.from(
-      { length: 14 },
-      (_, index) => `SET-P0-${String(index + 1).padStart(2, '0')}`
-    );
-
-    expect(WEB_E2E_FULL_SCENARIOS_V1).toEqual(expect.arrayContaining(expected));
-    expect(WEB_E2E_CRITICAL_SCENARIOS_V1).toEqual(expect.arrayContaining(expected));
-    expect(webE2EScenarioIdFromTitle('SET-P0-14 @settings exact tgz matrix')).toBe('SET-P0-14');
-    expect(() => webE2EScenarioIdFromTitle('SET-P0-01 missing tag')).toThrow('@settings');
-    expect(webE2ERunnerDigest()).toMatch(/^[a-f0-9]{64}$/u);
-  });
-
-  test('recognizes all WEB31 journeys and the frozen critical Web/PTY subset', () => {
-    const expected = Array.from(
-      { length: 12 },
-      (_, index) => `WEB31-P0-${String(index + 1).padStart(2, '0')}`
-    );
-
-    expect(WEB_E2E_WEB31_SCENARIOS_V1).toEqual(expected);
-    expect(WEB_E2E_FULL_SCENARIOS_V1).toEqual(expect.arrayContaining(expected));
-    expect(WEB_E2E_WEB31_CRITICAL_SCENARIOS_V1).toEqual([
-      'WEB31-P0-01',
-      'WEB31-P0-02',
-      'WEB31-P0-08',
-      'WEB31-P0-09',
-      'WEB31-P0-10',
-      'WEB31-P0-12',
     ]);
-    expect(WEB_E2E_CRITICAL_SCENARIOS_V1).toEqual(
-      expect.arrayContaining(WEB_E2E_WEB31_CRITICAL_SCENARIOS_V1)
-    );
-    expect(webE2EScenarioIdFromTitle('WEB31-P0-08 real PTY exact tgz')).toBe('WEB31-P0-08');
-    expect(() => webE2EScenarioIdFromTitle('WEB31-P0-01 and WEB31-P0-02')).toThrow('exactly one');
+    expect(verifyRuntimeMatrixReceiptV2(runtime(22))).toEqual(runtime(22));
   });
 
-  test('recognizes all WEB32 journeys and the frozen critical Composer/Layout subset', () => {
-    const expected = Array.from(
-      { length: 12 },
-      (_, index) => `WEB32-P0-${String(index + 1).padStart(2, '0')}`
-    );
-
-    expect(WEB_E2E_WEB32_SCENARIOS_V1).toEqual(expected);
-    expect(WEB_E2E_FULL_SCENARIOS_V1).toEqual(expect.arrayContaining(expected));
-    expect(WEB_E2E_WEB32_CRITICAL_SCENARIOS_V1).toEqual([
-      'WEB32-P0-01',
-      'WEB32-P0-04',
-      'WEB32-P0-05',
-      'WEB32-P0-06',
-      'WEB32-P0-09',
-      'WEB32-P0-11',
-      'WEB32-P0-12',
-    ]);
-    expect(WEB_E2E_CRITICAL_SCENARIOS_V1).toEqual(
-      expect.arrayContaining(WEB_E2E_WEB32_CRITICAL_SCENARIOS_V1)
-    );
-    expect(webE2EScenarioIdFromTitle('WEB32-P0-06 compact before model switch')).toBe(
-      'WEB32-P0-06'
-    );
-    expect(() => webE2EScenarioIdFromTitle('WEB32-P0-01 and WEB32-P0-02')).toThrow('exactly one');
-  });
-
-  test('recognizes the WEB33 theme and multi-session journeys with a frozen critical subset', () => {
-    const expected = [
-      ...Array.from({ length: 12 }, (_, index) => `WEB33-P0-${String(index + 1).padStart(2, '0')}`),
-      ...Array.from({ length: 9 }, (_, index) => `WEB33-P0-${String(index + 16).padStart(2, '0')}`),
-      'WEB33-P0-44',
-      'WEB33-P0-45',
-      'WEB33-P0-46',
-      'WEB33-P0-47',
-      'WEB33-P0-48',
-      'WEB33-P0-49',
-      'WEB33-P0-50',
-      'WEB33-P0-51',
-      'WEB33-P0-52',
-      'WEB33-P0-53',
-      'WEB33-P0-54',
-      'WEB33-P0-55',
-      'WEB33-P0-56',
-      'WEB33-P0-57',
-      'WEB33-P0-13',
-      'WEB33-P0-14',
-      'WEB33-P0-15',
-      'WEB33-P0-25',
-      'WEB33-P0-26',
-      'WEB33-P0-27',
-      'WEB33-P0-28',
-      'WEB33-P0-29',
-      'WEB33-P0-30',
-      'WEB33-P0-31',
-      'WEB33-P0-32',
-      'WEB33-P0-34',
-      'WEB33-P0-41',
-      'WEB33-P0-42',
-      'WEB33-P0-43',
-    ];
-
-    expect(WEB_E2E_WEB33_SCENARIOS_V1).toEqual(expected);
-    expect(WEB_E2E_FULL_SCENARIOS_V1).toEqual(expect.arrayContaining(expected));
-    expect(WEB_E2E_WEB33_CRITICAL_SCENARIOS_V1).toEqual([
-      'WEB33-P0-01',
-      'WEB33-P0-03',
-      'WEB33-P0-08',
-      'WEB33-P0-10',
-      'WEB33-P0-12',
-      'WEB33-P0-16',
-      'WEB33-P0-17',
-      'WEB33-P0-18',
-      'WEB33-P0-20',
-      'WEB33-P0-21',
-      'WEB33-P0-23',
-      'WEB33-P0-24',
-      'WEB33-P0-44',
-      'WEB33-P0-45',
-      'WEB33-P0-46',
-      'WEB33-P0-47',
-      'WEB33-P0-48',
-      'WEB33-P0-49',
-      'WEB33-P0-50',
-      'WEB33-P0-51',
-      'WEB33-P0-52',
-      'WEB33-P0-53',
-      'WEB33-P0-54',
-      'WEB33-P0-55',
-      'WEB33-P0-56',
-      'WEB33-P0-57',
-    ]);
-    expect(WEB_E2E_CRITICAL_SCENARIOS_V1).toEqual(
-      expect.arrayContaining(WEB_E2E_WEB33_CRITICAL_SCENARIOS_V1)
-    );
-    expect(webE2EScenarioIdFromTitle('WEB33-P0-23 shell geometry')).toBe('WEB33-P0-23');
-    expect(() => webE2EScenarioIdFromTitle('WEB33-P0-23 and WEB33-P0-24')).toThrow('exactly one');
-  });
-
-  test('accepts only declared Node majors at or above their supported floor', () => {
-    for (const [major, version] of Object.entries(NODE_VERSION_BY_MAJOR)) {
-      expect(() => assertSupportedReleaseNodeVersionV1(version, Number(major))).not.toThrow();
+  test.each(['v22.12.0', 'v22.22.3', 'v24.0.0', 'v26.0.0'])(
+    'supports declared Node runtime %s',
+    node => {
+      expect(() =>
+        assertSupportedReleaseNodeVersionV1(node, Number(node.split('.')[0].slice(1)))
+      ).not.toThrow();
     }
-    expect(() => assertSupportedReleaseNodeVersionV1('v22.11.9', 22)).toThrow(
-      'below supported floor v22.12.0'
-    );
-    expect(() => assertSupportedReleaseNodeVersionV1('v22.12.0', 24)).toThrow(
-      'does not match declared major 24'
-    );
-    expect(() => assertSupportedReleaseNodeVersionV1('v25.1.0', 25)).toThrow(
-      'Unsupported release Node major 25'
-    );
-    expect(() => assertSupportedReleaseNodeVersionV1('v20.20.2', 20)).toThrow(
-      'Unsupported release Node major 20'
-    );
-    expect(() => assertSupportedReleaseNodeVersionV1('22.12', 22)).toThrow(
-      'Invalid release Node version 22.12'
-    );
+  );
+  test.each([
+    ['v22.11.0', 22],
+    ['v24.0.0-rc.1', 24],
+    ['v20.20.0', 20],
+    ['v26.0.0', 24],
+    ['not-a-node', 26],
+  ])('rejects unsupported or inconsistent Node %s/%s', (node, major) => {
+    expect(() => assertSupportedReleaseNodeVersionV1(String(node), Number(major))).toThrow();
   });
 
-  test('parses fail-closed gate and aggregate receipt commands', () => {
-    expect(
-      parseGateEvidenceArgumentsV1([
-        '--id',
-        'full-tests',
-        '--out',
-        'full.json',
-        '--',
-        'npm',
-        'test',
-        '--',
-        '--runInBand',
-      ])
-    ).toMatchObject({
-      gateId: 'full-tests',
-      command: 'npm',
-      commandArguments: ['test', '--', '--runInBand'],
-    });
-    expect(() => parseGateEvidenceArgumentsV1(['--id', 'full-tests'])).toThrow('Usage');
-    expect(
-      parseAssembleReleaseArgumentsV1([
-        '--artifact=a.json',
-        '--runtime=r22.json',
-        '--runtime=r24.json',
-        '--runtime=r26.json',
-        '--benchmark-baseline=b.json',
-        '--benchmark-candidate=c.json',
-        '--benchmark-comparison=bc.json',
-        '--evaluation=e.json',
-        '--confluence=h.json',
-        '--full-tests=f.json',
-        '--web-e2e=w.json',
-        '--out=release.json',
-      ]).runtimes
-    ).toHaveLength(3);
-  });
-
-  test('digest-binds generic gate evidence', () => {
-    const input = {
-      version: 1 as const,
-      kind: 'orion.gate-evidence' as const,
-      createdAt: '2026-08-26T00:00:00.000Z',
-      gateId: 'full-tests',
-      source: { gitSha: GIT_SHA, packageVersion: '0.3.3' },
-      commandDigest: '4'.repeat(64),
-      outputDigest: '5'.repeat(64),
-      durationMs: 123,
-      status: 'pass' as const,
-    };
-    const receipt = createGateEvidenceReceiptV1(input);
-    expect(receipt.receiptDigest).toHaveLength(64);
-    expect(verifyGateEvidenceReceiptV1(receipt)).toEqual(receipt);
-    expect(() => createGateEvidenceReceiptV1({ ...input, createdAt: 'not-a-timestamp' })).toThrow(
-      'must be ISO-8601'
-    );
-    expect(() => createGateEvidenceReceiptV1({ ...input, gateId: ' ' })).toThrow(
-      'must not be empty'
-    );
-    expect(() => createGateEvidenceReceiptV1({ ...input, commandDigest: 'NOT-A-DIGEST' })).toThrow(
-      'lowercase hexadecimal digest'
-    );
-    expect(() => createGateEvidenceReceiptV1({ ...input, durationMs: -1 })).toThrow(
-      'finite and non-negative'
-    );
-    expect(() => createGateEvidenceReceiptV1({ ...input, status: 'skip' as 'pass' })).toThrow(
-      'status must be pass or fail'
-    );
-    expect(() => verifyGateEvidenceReceiptV1(null)).toThrow('Invalid GateEvidenceReceiptV1');
-    expect(() =>
-      verifyGateEvidenceReceiptV1({ ...receipt, receiptDigest: '0'.repeat(64) })
-    ).toThrow('digest mismatch');
-  });
-
-  test('rejects invalid aggregate evidence decisions before producing a release receipt', () => {
-    const create = (invalidEvidence: typeof evidence) =>
-      createReleaseReceiptV1({
-        createdAt: '2026-08-26T01:00:00.000Z',
-        artifact: artifact(),
-        runtimeMatrix: [runtime(22), runtime(24), runtime(26)],
-        webE2E: WEB_E2E,
-        evidence: invalidEvidence,
-      });
-
-    expect(() => create({ ...evidence, taskEvalDecision: 'INVALID' as 'GO' })).toThrow(
-      'Task evaluation decision must be GO or NO_GO'
-    );
-    expect(() => create({ ...evidence, architectureDecision: 'INVALID' as 'GO' })).toThrow(
-      'Architecture decision must be GO or NO_GO'
-    );
-    expect(() => create({ ...evidence, webE2EDecision: 'INVALID' as 'GO' })).toThrow(
-      'Web E2E decision must be GO or NO_GO'
-    );
-  });
-
-  test('binds three full browser runs and the Node 22/24/26 browser matrix', () => {
-    const packaged = artifact();
-    const receipt = createWebE2EReleaseReceiptV1({
-      version: 1,
-      kind: 'orion.web-e2e-release',
-      createdAt: '2026-08-26T00:00:00.000Z',
-      source: packaged.source,
-      artifactReceiptDigest: packaged.receiptDigest,
-      tarballSha256: packaged.tarball.sha256,
-      package: packaged.package,
-      primaryRuns: [webRun('primary', 1), webRun('primary', 2), webRun('primary', 3)],
-      runtimeRuns: [webRun('runtime', 22), webRun('runtime', 24), webRun('runtime', 26)],
-      liveCanary: 'NOT_RUN',
-    });
-
+  test('qualifies one artifact on exactly three floors and recomputes its receipt', () => {
+    const receipt = release();
+    expect(receipt.version).toBe(2);
+    expect(receipt.kind).toBe('orion.cli-release');
     expect(receipt.decision).toBe('GO');
-    expect(verifyWebE2EReleaseReceiptV1(receipt)).toEqual(receipt);
-    expect(() =>
-      verifyWebE2EReleaseReceiptV1({ ...receipt, receiptDigest: '0'.repeat(64) })
-    ).toThrow('digest mismatch');
+    expect(verifyReleaseReceiptV2(receipt)).toEqual(receipt);
+    expect(Object.isFrozen(receipt.runtimeMatrix[0].probes)).toBe(true);
   });
 
-  test('fails Web E2E receipt when a primary run or Node runtime is missing', () => {
-    const packaged = artifact();
-    const receipt = createWebE2EReleaseReceiptV1({
-      version: 1,
-      kind: 'orion.web-e2e-release',
-      createdAt: '2026-08-26T00:00:00.000Z',
-      source: packaged.source,
-      artifactReceiptDigest: packaged.receiptDigest,
-      tarballSha256: packaged.tarball.sha256,
-      package: packaged.package,
-      primaryRuns: [webRun('primary', 1), webRun('primary', 2)],
-      runtimeRuns: [webRun('runtime', 22), webRun('runtime', 24)],
-      liveCanary: 'NOT_RUN',
+  test('is NO_GO for missing, duplicate or newer-than-floor matrix rows', () => {
+    for (const rows of [
+      [],
+      [runtime(22), runtime(24)],
+      [runtime(22), runtime(24), runtime(24)],
+      [
+        runtime(22, artifact(), {
+          environment: { ...runtime(22).environment, node: 'v22.22.3' },
+        }),
+        runtime(24),
+        runtime(26),
+      ],
+    ])
+      expect(release(artifact(), rows).decision).toBe('NO_GO');
+  });
+
+  test.each(CLI_RUNTIME_PROBE_IDS_V2)('is NO_GO when installed %s fails', id => {
+    const row = runtime(24);
+    const failed = runtime(24, artifact(), {
+      probes: row.probes.map(probe => (probe.id === id ? { ...probe, status: 'fail' } : probe)),
     });
-
-    expect(receipt.decision).toBe('NO_GO');
-  });
-
-  test('fails closed for skipped versioned Web coverage, duplicate runs, or secrets', () => {
-    const packaged = artifact();
-    const create = (
-      primaryRuns: ReturnType<typeof webRun>[],
-      runtimeRuns: ReturnType<typeof webRun>[]
-    ) =>
-      createWebE2EReleaseReceiptV1({
-        version: 1,
-        kind: 'orion.web-e2e-release',
-        createdAt: '2026-08-26T00:00:00.000Z',
-        source: packaged.source,
-        artifactReceiptDigest: packaged.receiptDigest,
-        tarballSha256: packaged.tarball.sha256,
-        package: packaged.package,
-        primaryRuns,
-        runtimeRuns,
-        liveCanary: 'NOT_RUN',
-      });
-    const primary = [webRun('primary', 1), webRun('primary', 2), webRun('primary', 3)];
-    const runtimeRuns = [webRun('runtime', 22), webRun('runtime', 24), webRun('runtime', 26)];
-    const skipped = {
-      ...runtimeRuns[0],
-      scenarioIds: runtimeRuns[0].scenarioIds.filter(id => id !== 'SET-P0-14'),
-    };
-    const skippedWeb31 = {
-      ...runtimeRuns[1],
-      scenarioIds: runtimeRuns[1].scenarioIds.filter(id => id !== 'WEB31-P0-09'),
-    };
-    const skippedWeb32 = {
-      ...runtimeRuns[2],
-      scenarioIds: runtimeRuns[2].scenarioIds.filter(id => id !== 'WEB32-P0-09'),
-    };
-    const skippedWeb33 = {
-      ...runtimeRuns[0],
-      scenarioIds: runtimeRuns[0].scenarioIds.filter(id => id !== 'WEB33-P0-23'),
-    };
-    const duplicate = { ...primary[1], runId: primary[0].runId };
-    const duplicateRuntime = {
-      ...runtimeRuns[1],
-      runId: runtimeRuns[0].runId,
-      manifestDigest: runtimeRuns[0].manifestDigest,
-    };
-    const leaked = { ...runtimeRuns[2], secretScanFindings: 1 };
-
-    expect(create(primary, [skipped, runtimeRuns[1], runtimeRuns[2]]).decision).toBe('NO_GO');
-    expect(create(primary, [runtimeRuns[0], skippedWeb31, runtimeRuns[2]]).decision).toBe('NO_GO');
-    expect(create(primary, [runtimeRuns[0], runtimeRuns[1], skippedWeb32]).decision).toBe('NO_GO');
-    expect(create(primary, [skippedWeb33, runtimeRuns[1], runtimeRuns[2]]).decision).toBe('NO_GO');
-    expect(create([primary[0], duplicate, primary[2]], runtimeRuns).decision).toBe('NO_GO');
-    expect(create(primary, [runtimeRuns[0], duplicateRuntime, runtimeRuns[2]]).decision).toBe(
-      'NO_GO'
-    );
-    expect(create(primary, [runtimeRuns[0], runtimeRuns[1], leaked]).decision).toBe('NO_GO');
-  });
-
-  test('fails Web E2E receipt when an attempted live canary fails', () => {
-    const packaged = artifact();
-    const create = (liveCanary: 'PASS' | 'FAIL' | 'NOT_RUN') =>
-      createWebE2EReleaseReceiptV1({
-        version: 1,
-        kind: 'orion.web-e2e-release',
-        createdAt: '2026-08-26T00:00:00.000Z',
-        source: packaged.source,
-        artifactReceiptDigest: packaged.receiptDigest,
-        tarballSha256: packaged.tarball.sha256,
-        package: packaged.package,
-        primaryRuns: [webRun('primary', 1), webRun('primary', 2), webRun('primary', 3)],
-        runtimeRuns: [webRun('runtime', 22), webRun('runtime', 24), webRun('runtime', 26)],
-        liveCanary,
-      });
-
-    expect(create('PASS').decision).toBe('GO');
-    expect(create('NOT_RUN').decision).toBe('GO');
-    expect(create('FAIL')).toEqual(
-      expect.objectContaining({
-        decision: 'NO_GO',
-        checks: expect.arrayContaining([
-          expect.objectContaining({ id: 'live_canary', status: 'fail' }),
-        ]),
-      })
-    );
-  });
-
-  test('accepts only a complete Node 22/24/26 matrix bound to one exact tarball', () => {
-    const receipt = createReleaseReceiptV1({
-      createdAt: '2026-08-26T01:00:00.000Z',
-      artifact: artifact(),
-      runtimeMatrix: [runtime(24), runtime(26), runtime(22)],
-      webE2E: WEB_E2E,
-      evidence,
-    });
-
-    expect(receipt.decision).toBe('GO');
-    expect(receipt.webE2E.receiptDigest).toBe(WEB_E2E.receiptDigest);
-    expect(receipt.evidence.webE2EReceiptDigest).toBe(receipt.webE2E.receiptDigest);
-    expect(receipt.runtimeMatrix.map(item => item.environment.nodeMajor)).toEqual([22, 24, 26]);
-    expect(receipt.checks).toEqual(
-      expect.arrayContaining([expect.objectContaining({ status: 'pass' })])
-    );
-  });
-
-  test('is NO_GO for missing matrix evidence or any failed runtime probe', () => {
-    const missing = createReleaseReceiptV1({
-      createdAt: '2026-08-26T01:00:00.000Z',
-      artifact: artifact(),
-      runtimeMatrix: [runtime(22), runtime(24)],
-      webE2E: WEB_E2E,
-      evidence,
-    });
-    const failed = createReleaseReceiptV1({
-      createdAt: '2026-08-26T01:00:00.000Z',
-      artifact: artifact(),
-      runtimeMatrix: [runtime(22), runtime(24, 'fail'), runtime(26)],
-      webE2E: WEB_E2E,
-      evidence,
-    });
-
-    expect(missing.decision).toBe('NO_GO');
     expect(failed.decision).toBe('NO_GO');
+    expect(release(artifact(), [runtime(22), failed, runtime(26)]).decision).toBe('NO_GO');
   });
 
-  test('is NO_GO when Node jobs did not use the same probe runner', () => {
-    const receipt = createReleaseReceiptV1({
-      createdAt: '2026-08-26T01:00:00.000Z',
-      artifact: artifact(),
-      runtimeMatrix: [runtime(22), runtime(24, 'pass', '7'.repeat(64)), runtime(26)],
-      webE2E: WEB_E2E,
-      evidence,
-    });
-
-    expect(receipt.decision).toBe('NO_GO');
-    expect(receipt.checks).toContainEqual(
-      expect.objectContaining({ id: 'runtime_probe_identity', status: 'fail' })
-    );
+  test('rejects omitted, reordered, extra Web or skipped probes', () => {
+    const row = runtime(22);
+    const cases = [
+      row.probes.slice(1),
+      [...row.probes].reverse(),
+      [...row.probes, { ...row.probes[0], id: 'web_journey' }],
+      row.probes.map(probe => ({ ...probe, status: 'skip' })),
+    ];
+    for (const probes of cases)
+      expect(() =>
+        runtime(22, artifact(), {
+          probes: probes as typeof row.probes,
+        })
+      ).toThrow();
   });
 
-  test('is NO_GO when final evidence does not bind the embedded Web E2E receipt', () => {
-    const receipt = createReleaseReceiptV1({
-      createdAt: '2026-08-26T01:00:00.000Z',
-      artifact: artifact(),
-      runtimeMatrix: [runtime(22), runtime(24), runtime(26)],
-      webE2E: WEB_E2E,
-      evidence: { ...evidence, webE2EReceiptDigest: '8'.repeat(64) },
-    });
+  test.each(['runnerDigest', 'targetDigest'] as const)(
+    'is NO_GO for a different %s on one matrix leg',
+    field => {
+      const row = runtime(24);
+      const changed = runtime(24, artifact(), {
+        probes: row.probes.map(probe =>
+          probe.id === 'goal_journey' ? { ...probe, [field]: '4'.repeat(64) } : probe
+        ),
+      });
+      const receipt = release(artifact(), [runtime(22), changed, runtime(26)]);
+      expect(receipt.decision).toBe('NO_GO');
+      expect(receipt.checks.find(check => check.id === 'runtime_probe_identity')?.status).toBe(
+        'fail'
+      );
+    }
+  );
 
-    expect(receipt.decision).toBe('NO_GO');
-    expect(receipt.checks).toContainEqual(
-      expect.objectContaining({ id: 'web_e2e', status: 'fail' })
-    );
+  test.each(['tarballSha256', 'artifactReceiptDigest'] as const)(
+    'is NO_GO for unbound %s',
+    field => {
+      const row = runtime(24, artifact(), { [field]: '5'.repeat(64) });
+      expect(release(artifact(), [runtime(22), row, runtime(26)]).decision).toBe('NO_GO');
+    }
+  );
+
+  test('is NO_GO for foreign source, package identity or package version', () => {
+    const packaged = artifact();
+    for (const overrides of [
+      { source: { gitSha: 'c'.repeat(40), dirty: false } },
+      { source: { gitSha: GIT, dirty: true } },
+      { package: { ...packaged.package, name: 'another-package' } },
+      { package: { ...packaged.package, version: '0.4.1' } },
+    ])
+      expect(
+        release(packaged, [runtime(22), runtime(24, packaged, overrides), runtime(26)]).decision
+      ).toBe('NO_GO');
   });
 
-  test('is NO_GO for a dirty source, wrong version, or failed task evaluation', () => {
-    const dirtyArtifact = artifact({ dirty: true });
-    const wrongVersionArtifact = artifact({ version: '0.1.9' });
-    expect(
-      createReleaseReceiptV1({
-        createdAt: '2026-08-26T01:00:00.000Z',
-        artifact: dirtyArtifact,
-        runtimeMatrix: [runtime(22), runtime(24), runtime(26)],
-        webE2E: WEB_E2E,
-        evidence,
-      }).decision
-    ).toBe('NO_GO');
-    expect(
-      createReleaseReceiptV1({
-        createdAt: '2026-08-26T01:00:00.000Z',
-        artifact: wrongVersionArtifact,
-        runtimeMatrix: [runtime(22), runtime(24), runtime(26)],
-        webE2E: WEB_E2E,
-        evidence,
-      }).decision
-    ).toBe('NO_GO');
-    expect(
-      createReleaseReceiptV1({
-        createdAt: '2026-08-26T01:00:00.000Z',
+  test('is NO_GO for dirty candidate, wrong version or failed required evidence', () => {
+    expect(release(artifact({ dirty: true })).decision).toBe('NO_GO');
+    expect(release(artifact({ version: '0.3.67' })).decision).toBe('NO_GO');
+    for (const bad of [
+      { ...evidence, benchmarkOk: false },
+      { ...evidence, fullTestsPassed: false },
+      { ...evidence, taskEvalDecision: 'NO_GO' },
+      { ...evidence, architectureDecision: 'NO_GO' },
+    ])
+      expect(release(artifact(), undefined, bad as typeof evidence).decision).toBe('NO_GO');
+  });
+
+  test('rejects invalid evidence, booleans and digests instead of truthy coercion', () => {
+    for (const bad of [
+      { ...evidence, fullTestsPassed: 'true' },
+      { ...evidence, taskEvalDecision: 'NOT_RUN' },
+      { ...evidence, fullTestDigest: undefined },
+      { ...evidence, benchmarkOk: 1 },
+      { ...evidence, architectureConfluenceDigest: 'invalid' },
+    ])
+      expect(() => release(artifact(), undefined, bad as unknown as typeof evidence)).toThrow();
+    const raw = { ...artifact(), source: { gitSha: GIT, dirty: undefined } };
+    expect(() =>
+      createTarballArtifactReceiptV1(raw as unknown as TarballArtifactReceiptV1)
+    ).toThrow();
+  });
+
+  test('rejects old browser/version envelopes, including disguised aggregate evidence', () => {
+    expect(() =>
+      verifyRuntimeMatrixReceiptV2({ ...runtime(22), version: 1, kind: 'orion.runtime-matrix' })
+    ).toThrow();
+    expect(() =>
+      verifyReleaseReceiptV2({ ...release(), version: 1, kind: 'orion.release' })
+    ).toThrow();
+    expect(() =>
+      release(artifact(), undefined, { ...evidence, webE2EReceiptDigest: HASH } as typeof evidence)
+    ).toThrow();
+    expect(() =>
+      createReleaseReceiptV2({
+        createdAt: DATE,
         artifact: artifact(),
         runtimeMatrix: [runtime(22), runtime(24), runtime(26)],
-        webE2E: WEB_E2E,
-        evidence: { ...evidence, taskEvalDecision: 'NO_GO' },
-      }).decision
-    ).toBe('NO_GO');
+        evidence,
+        webE2E: { decision: 'GO' },
+      } as unknown as Parameters<typeof createReleaseReceiptV2>[0])
+    ).toThrow();
   });
 
-  test('rejects tampered runtime receipts and unsupported Node majors', () => {
+  test('rejects tampered artifacts, matrix statuses, decisions and final receipt hashes', () => {
     expect(() =>
-      verifyRuntimeMatrixReceiptV1({ ...runtime(22), receiptDigest: '0'.repeat(64) })
-    ).toThrow('digest mismatch');
-    expect(() =>
-      createRuntimeMatrixReceiptV1({
-        ...runtime(22),
-        environment: { ...runtime(22).environment, nodeMajor: 25 },
+      verifyTarballArtifactReceiptV1({
+        ...artifact(),
+        tarball: { ...artifact().tarball, sha256: '6'.repeat(64) },
       })
-    ).toThrow('Unsupported release Node major');
+    ).toThrow();
+    expect(() => verifyRuntimeMatrixReceiptV2({ ...runtime(22), decision: 'NO_GO' })).toThrow();
+    expect(() =>
+      verifyRuntimeMatrixReceiptV2({ ...runtime(22), probes: runtime(22).probes.slice(1) })
+    ).toThrow();
+    expect(() => verifyReleaseReceiptV2({ ...release(), receiptDigest: '0'.repeat(64) })).toThrow();
+    expect(() => verifyReleaseReceiptV2({ ...release(), decision: 'NO_GO' })).toThrow();
+    expect(() => verifyReleaseReceiptV2({ ...release(), checks: [] })).toThrow();
+    expect(() =>
+      verifyRuntimeMatrixReceiptV2({ ...runtime(22), webE2E: { decision: 'GO' } })
+    ).toThrow();
+  });
+
+  test('rejects unsafe artifact names and refuses a foreign package even with matching matrix rows', () => {
+    expect(() =>
+      createTarballArtifactReceiptV1({
+        ...artifact(),
+        tarball: { ...artifact().tarball, filename: '../outside.tgz' },
+      })
+    ).toThrow(/basename/);
+    const { receiptDigest: _receiptDigest, ...unsigned } = artifact();
+    const packaged = createTarballArtifactReceiptV1({
+      ...unsigned,
+      package: { name: 'foreign-package', version: '0.4.0' },
+    });
+    expect(release(packaged).decision).toBe('NO_GO');
+  });
+
+  test.each([-1, Infinity, NaN])('rejects invalid probe duration %s', durationMs => {
+    const row = runtime(22);
+    expect(() =>
+      runtime(22, artifact(), {
+        probes: row.probes.map(probe => ({ ...probe, durationMs })),
+      })
+    ).toThrow();
+  });
+
+  test('digest-binds generic full-test gate status and command output', () => {
+    const receipt = createGateEvidenceReceiptV1({
+      version: 1,
+      kind: 'orion.gate-evidence',
+      createdAt: DATE,
+      gateId: 'full-tests',
+      source: { gitSha: GIT, packageVersion: '0.4.0' },
+      commandDigest: HASH,
+      outputDigest: HASH,
+      durationMs: 2,
+      status: 'pass',
+    });
+    expect(verifyGateEvidenceReceiptV1(receipt)).toEqual(receipt);
+    expect(() => verifyGateEvidenceReceiptV1({ ...receipt, status: 'fail' })).toThrow();
+    expect(() => createGateEvidenceReceiptV1({ ...receipt, status: 'skip' } as never)).toThrow();
+  });
+
+  test('parses fail-closed CLI commands without requiring browser evidence', () => {
+    expect(() => parseRuntimeMatrixArgumentsV1([])).toThrow();
+    expect(() => parseGateEvidenceArgumentsV1(['--id', 'full-tests'])).toThrow();
+    expect(
+      parseGateEvidenceArgumentsV1(['--id', 'full-tests', '--out', 'a.json', '--', 'npm', 'test'])
+        .command
+    ).toBe('npm');
+    const args = [
+      '--artifact',
+      'a',
+      '--runtime',
+      'b',
+      '--benchmark-baseline',
+      'c',
+      '--benchmark-candidate',
+      'd',
+      '--benchmark-comparison',
+      'e',
+      '--evaluation',
+      'f',
+      '--confluence',
+      'g',
+      '--full-tests',
+      'h',
+      '--out',
+      'i',
+    ];
+    expect(parseAssembleReleaseArgumentsV1(args).runtimes).toHaveLength(1);
+    expect(() => parseAssembleReleaseArgumentsV1([...args, '--web-e2e', 'old.json'])).toThrow(
+      /Retired Web/
+    );
+    expect(() =>
+      parseAssembleReleaseArgumentsV1(args.filter(value => value !== '--full-tests'))
+    ).toThrow();
   });
 });

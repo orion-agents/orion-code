@@ -46,11 +46,24 @@ export function createContextCapsule(
     .slice(0, 12);
 
   const todoEntries = entries.filter(entry => entry.type === 'todo');
-  const currentPlan: PlanStep[] = todoEntries.slice(0, 8).map((entry, index) => ({
-    id: entry.id,
-    title: compactLine(entry.content),
-    status: index === 0 ? 'in_progress' : 'pending',
-  }));
+  const currentPlan: PlanStep[] =
+    todoEntries.length > 0
+      ? todoEntries.slice(0, 8).map((entry, index) => ({
+          id: entry.id,
+          title: compactLine(entry.content),
+          status: index === 0 ? 'in_progress' : 'pending',
+        }))
+      : (contract?.criteria ?? []).slice(0, 8).map(criterion => ({
+          // Derived work items retain the criterion id; they are not agent-authored todos.
+          id: criterion.id,
+          title: compactLine(criterion.statement),
+          status:
+            criterion.status === 'passed' ||
+            (criterion.status === 'waived' && criterion.waiver?.authorizedBy === 'user')
+              ? 'completed'
+              : 'pending',
+          evidence: [...criterion.evidenceRefs],
+        }));
 
   const verificationEntries = entries.filter(
     entry => entry.type === 'verification' || entry.type === 'test_result'
@@ -77,7 +90,12 @@ export function createContextCapsule(
     )
     .slice(-8)
     .map(entry => compactLine(entry.content));
-  const openTodos = currentPlan.filter(step => step.status !== 'completed').map(step => step.title);
+  // Criterion projections describe acceptance state. Only authored todos may
+  // replace the current operational instruction in the prompt.
+  const openTodos =
+    todoEntries.length > 0
+      ? currentPlan.filter(step => step.status !== 'completed').map(step => step.title)
+      : [];
 
   return {
     contract,
@@ -106,8 +124,12 @@ export function normalizeContextCapsule(
   contract: TaskContract | undefined = capsule.contract
 ): ContextCapsule {
   const currentPlan = capsule.currentPlan ?? [];
+  const criterionIds = new Set([
+    ...(capsule.contract?.criteria ?? []).map(criterion => criterion.id),
+    ...(contract?.criteria ?? []).map(criterion => criterion.id),
+  ]);
   const openTodos = currentPlan
-    .filter(step => step.status !== 'completed')
+    .filter(step => step.status !== 'completed' && !criterionIds.has(step.id))
     .map(step => compactLine(step.title));
   return {
     ...capsule,

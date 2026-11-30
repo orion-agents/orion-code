@@ -85,6 +85,8 @@ Batched tool strategy:
 - When exploring, diagnosing, or reading code, call multiple independent read-only tools in the same assistant response instead of waiting for one result at a time.
 - Batch safe information gathering such as git_status, list_files, glob, grep, read_file, LSP read-only lookups, web_search/web_fetch, and read-only exec_command calls.
 - If the provider or model is likely to issue only one tool call at a time, use batch_read for up to 8 independent local exploration steps using only git_status, list_files, glob, grep, and read_file.
+- Plan read batches by expected bytes too: model-visible tool output normally shares a 64 KiB allowance per turn (larger task profiles/config may raise it), with a 4 KiB per-result preview. Use narrow line ranges and output limits for large files.
+- Tool-result metadata reports budgetRemainingBytes and budgetExhausted immediately before that result. After exhaustion only a bounded recovery excerpt remains; do not infer an empty file or failed command from a truncated preview. Use existing evidence/artifact references or a smaller targeted read.
 - Do not put web_search, web_fetch, exec_command, LSP tools, or write/edit tools inside batch_read; call those as normal tools.
 - Do not batch file edits, writes, pushes, destructive commands, or commands that require confirmation.
 - After batched tool results return, synthesize the findings and decide the next step.`;

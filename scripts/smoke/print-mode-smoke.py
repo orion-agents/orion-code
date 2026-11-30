@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -13,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from pty_runner_identity import resolve_orion_command
-from pty_test_config import write_mock_orion_config
+from pty_test_config import set_mock_tool_confirmation, write_mock_orion_config
 
 
 class MockOpenAIHandler(BaseHTTPRequestHandler):
@@ -194,10 +195,7 @@ def main() -> int:
         if "print-mode ok: pipe task" not in piped.stdout:
             raise AssertionError(f"stdin print stdout missing answer:\n{piped.stdout}\nSTDERR:\n{piped.stderr}")
 
-        config_path = Path(config_dir, "orion.json")
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        config["toolConfirmation"] = "ask"
-        config_path.write_text(json.dumps(config), encoding="utf-8")
+        set_mock_tool_confirmation(config_dir, "ask")
         permission = run_cli(
             repo,
             base_command,
@@ -237,6 +235,7 @@ def main() -> int:
     finally:
         server.shutdown()
         server.server_close()
+        shutil.rmtree(config_dir)
 
 
 if __name__ == "__main__":

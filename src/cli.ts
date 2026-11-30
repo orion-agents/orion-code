@@ -24,9 +24,6 @@ import { createProductUiRuntime } from './runtime/product-bootstrap';
 import { handleMigrateCommand } from './migration/command';
 import type { CommandContext } from './commands/types';
 import { PACKAGE_VERSION } from './product/version';
-import { runOrionWeb } from './web';
-import { hostDaemonStatus, isHostPortTaken, stopBackgroundHost } from './web/host-daemon';
-import { parseWebCliOptions, type WebCliOptions } from './web/cli-options';
 
 const BRAND = chalk.hex('#FF6B35');
 const ACCENT = chalk.hex('#00D4AA');
@@ -47,7 +44,6 @@ function showCliHelp(): void {
   console.log('  orion diff        Summarize current git workspace changes');
   console.log('  orion commit      Create a read-only commit plan and suggested message');
   console.log('  orion migrate openhorse  Preview OpenHorse migration; add --yes to execute');
-  console.log('  orion web         Start the local Web Workbench');
   console.log('  orion -p "task"   Run an experimental non-interactive task');
   console.log('  orion --help      Show this help message');
   console.log('  orion --version   Show version');
@@ -65,70 +61,6 @@ function showCliHelp(): void {
     DIM('tui is the default product UI. terminal is the technical fallback; print is experimental.')
   );
   console.log();
-}
-
-function showWebHelp(): void {
-  console.log('Usage: orion web [--port <number>] [--no-open] [--cwd <directory>] [--background]');
-  console.log('Starts the local-only Web Workbench on 127.0.0.1.');
-  console.log(
-    '  --background      run detached in the background (pidfile + logs under ~/.orion-code)'
-  );
-  console.log('orion web start [--port <number>] [--cwd <directory>] [--no-open]');
-  console.log('orion web status [--port <number>]');
-  console.log('orion web stop [--port <number>]');
-  console.log('orion web restart [--port <number>]');
-  console.log('  Manage a background host started with --background (start starts one).');
-}
-
-function webBackgroundArgs(options: WebCliOptions): string[] {
-  return [
-    ...(options.open ? [] : ['--no-open']),
-    '--port',
-    String(options.port),
-    '--cwd',
-    options.cwd,
-  ];
-}
-
-async function manageBackgroundHost(command: 'status' | 'stop', args: string[]): Promise<void> {
-  const options = parseWebCliOptions(args);
-  const status = hostDaemonStatus(options.port);
-  if (command === 'status') {
-    if (status.state === 'running') {
-      console.log(`orion web is running: ${status.pidfile.url} (pid ${status.pidfile.pid})`);
-      console.log(
-        `workspace ${status.pidfile.workspace} · started ${new Date(status.pidfile.startedAt).toISOString()}`
-      );
-      return;
-    }
-    // No pidfile-owned host, or a stale one. A live listener on the port means
-    // an externally managed host (e.g. a launchd LaunchAgent) is serving it —
-    // report that instead of a confusing 'not running'.
-    if (await isHostPortTaken(options.port)) {
-      console.log(
-        `Port ${options.port} is being served by an externally managed Orion host ` +
-          `(e.g. a launchd LaunchAgent such as ai.orion-code.web). It is not owned ` +
-          `by \`orion web status/stop\`; inspect it with \`launchctl list | grep orion\`.`
-      );
-      if (status.state === 'stale') {
-        console.log(
-          `Note: the pidfile for the former pid ${status.pid} is stale and can be removed safely.`
-        );
-      }
-      return;
-    }
-    if (status.state === 'stale') {
-      console.log(
-        `orion web is not running (stale pidfile for pid ${status.pid} on port ${status.port}).`
-      );
-    } else {
-      console.log(`orion web is not running on port ${options.port}.`);
-    }
-    return;
-  }
-  const result = await stopBackgroundHost(options.port);
-  if (result === 'stopped') console.log(`orion web on port ${options.port} stopped.`);
-  else console.log(`orion web was not running on port ${options.port}.`);
 }
 
 interface CliOptions {
@@ -221,46 +153,6 @@ async function bootstrapRuntime(uiRenderer: UIRenderer): Promise<OrionCodeUiRunt
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  if (args[0] === 'web') {
-    if (args.includes('--help') || args.includes('-h')) {
-      showWebHelp();
-      return;
-    }
-    const rest = args.slice(1);
-    if (rest[0] === 'start') {
-      const startOptions = parseWebCliOptions(rest.slice(1));
-      const current = hostDaemonStatus(startOptions.port);
-      if (current.state === 'running') {
-        console.log(
-          `orion web is already running: ${current.pidfile.url} (pid ${current.pidfile.pid})`
-        );
-        return;
-      }
-      await runOrionWeb({
-        ...startOptions,
-        background: true,
-        backgroundArgs: webBackgroundArgs(startOptions),
-      });
-      return;
-    }
-    if (rest[0] === 'status' || rest[0] === 'stop') {
-      await manageBackgroundHost(rest[0], rest.slice(1));
-      return;
-    }
-    if (rest[0] === 'restart') {
-      await manageBackgroundHost('stop', rest.slice(1));
-      const restartOptions = parseWebCliOptions(rest.slice(1));
-      await runOrionWeb({
-        ...restartOptions,
-        background: true,
-        backgroundArgs: webBackgroundArgs(restartOptions),
-      });
-      return;
-    }
-    const options = parseWebCliOptions(rest);
-    await runOrionWeb({ ...options, backgroundArgs: webBackgroundArgs(options) });
-    return;
-  }
   if (args[0] === 'migrate') {
     const result = handleMigrateCommand(
       { cwd: process.cwd() } as CommandContext,

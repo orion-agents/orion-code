@@ -140,13 +140,13 @@ describe('loadConfig', () => {
     expect(config.cost?.modelPricing?.invalid).toBeUndefined();
   });
 
-  test('ignores ORION_CODE_* env vars; orion.json is the sole config source', () => {
+  test('ignores ORION_CODE_* env vars; orion.yaml is the sole config source', () => {
     jest.spyOn(require('../src/services/global-config'), 'loadGlobalConfig').mockReturnValue({
       defaultModel: 'gpt-4o',
     });
 
     // Legacy ORION_CODE_* vars that previously overrode config. They must now
-    // be ignored; only orion.json (globalConfig) and CLI overrides apply.
+    // be ignored; only orion.yaml (globalConfig) and CLI overrides apply.
     process.env.ORION_CODE_API_KEY = 'env-key';
     process.env.ORION_CODE_MODEL = 'env-model';
     process.env.ORION_CODE_FALLBACK_MODEL = 'env-fallback';
@@ -157,7 +157,7 @@ describe('loadConfig', () => {
     process.env.ORION_CODE_MAX_LLM_REQUESTS_PER_TURN = '72';
 
     const config = loadConfig();
-    // Without a matching orion.json or CLI override, config falls back to defaults.
+    // Without a matching orion.yaml or CLI override, config falls back to defaults.
     expect(config.apiKey).toBe('');
     expect(config.model).toBe('gpt-4o');
     expect(config.fallbackModel).toBeUndefined();
@@ -168,8 +168,6 @@ describe('loadConfig', () => {
 
   test('globalConfig is used when no env or overrides', () => {
     jest.spyOn(require('../src/services/global-config'), 'loadGlobalConfig').mockReturnValue({
-      apiKey: 'global-key',
-      apiBaseUrl: 'https://custom.api.com',
       defaultModel: 'glm-5',
       fallbackModel: 'qwen-plus',
       toolConfirmation: 'deny',
@@ -193,12 +191,12 @@ describe('loadConfig', () => {
     });
 
     const config = loadConfig();
-    expect(config.apiKey).toBe('global-key');
-    expect(config.apiBaseUrl).toBe('https://custom.api.com');
+    expect(config.apiKey).toBe('');
+    expect(config.apiBaseUrl).toBeUndefined();
     expect(config.model).toBe('glm-5');
     expect(config.fallbackModel).toBe('qwen-plus');
     expect(config.toolConfirmation).toBe('deny');
-    // orion.json no longer controls renderer; TUI is the product default.
+    // orion.yaml no longer controls renderer; TUI is the product default.
     expect(config.ui).toEqual(
       expect.objectContaining({
         renderer: 'tui',
@@ -344,7 +342,7 @@ describe('getConfigErrors', () => {
     const config = loadConfig();
     const errors = getConfigErrors(config);
     expect(errors.length).toBeGreaterThan(0);
-    expect(errors[0]).toContain('orion.json');
+    expect(errors[0]).toContain('orion.yaml');
   });
 
   test('returns empty when API key is set', () => {

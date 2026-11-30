@@ -3,15 +3,15 @@
  *
  * Config loading priority:
  *   1. CLI arguments
- *   2. ~/.orion-code/orion.json (GlobalConfig)
+ *   2. ~/.orion-code/orion.yaml (GlobalConfig)
  *   3. Agent internal defaults
  *
- * orion.json is the single configuration source. Provider credentials
+ * orion.yaml is the single configuration source. Provider credentials
  * (ANTHROPIC_API_KEY, OPENAI_API_KEY, DASHSCOPE_API_KEY, etc.) are still read
  * from the process environment by the model/web-search clients at runtime;
  * those are functional reads, not configuration overrides.
  *
- * UI renderer is intentionally not read from orion.json or env. TUI is the
+ * UI renderer is intentionally not read from orion.yaml or env. TUI is the
  * public product default; --ui terminal selects the technical diagnostics
  * fallback. The retired Ink renderer is intentionally not a compatibility path.
  */
@@ -32,12 +32,7 @@ import {
   type SubagentRole,
   type CostConfig,
 } from './global-config';
-import {
-  buildRegistry,
-  isLegacyConfig,
-  getLegacyMigrationHint,
-  type ModelRegistry,
-} from './model-registry';
+import { buildRegistry, type ModelRegistry } from './model-registry';
 import { ModelClientPool } from './model-client-pool';
 import type { EffortPreference } from './effort';
 import { DEFAULT_SUBAGENT_CONFIG, type SubagentConfig } from '../runtime/subagents/types';
@@ -94,8 +89,6 @@ export interface OrionCodeCLIConfig {
 // ============================================================================
 // Agent internal defaults
 // ============================================================================
-
-let _legacyConfigWarned = false;
 
 const INTERNAL_DEFAULTS = {
   name: 'orion-code',
@@ -186,7 +179,7 @@ function loadWebSearchConfig(
     ...overrides.webSearch,
   };
 
-  // orion.json is the sole structured configuration source. The provider API
+  // orion.yaml is the sole structured configuration source. The provider API
   // key remains a functional read from the environment (DASHSCOPE_API_KEY) so
   // the built-in DashScope web search keeps working without an explicit key.
   const apiKey = merged.apiKey ?? process.env.DASHSCOPE_API_KEY;
@@ -229,7 +222,17 @@ function loadAgentLoopConfig(
     ...overrides.agentLoop?.budget,
   };
 
-  return Object.keys(budget).length > 0 ? { budget } : undefined;
+  const continuation = overrides.agentLoop?.continuation ?? globalConfig.agentLoop?.continuation;
+  const goalBudget = {
+    ...globalConfig.agentLoop?.goalBudget,
+    ...overrides.agentLoop?.goalBudget,
+  };
+  const result: AgentLoopConfig = {
+    ...(Object.keys(budget).length > 0 ? { budget } : {}),
+    ...(continuation ? { continuation } : {}),
+    ...(Object.keys(goalBudget).length > 0 ? { goalBudget } : {}),
+  };
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function normalizePricing(value: unknown): CostConfig['defaultPricing'] | undefined {
@@ -343,12 +346,6 @@ export function loadConfig(overrides: Partial<OrionCodeCLIConfig> = {}): OrionCo
   }
 
   if (!modelRegistry) {
-    if (isLegacyConfig(rawConfig)) {
-      if (!_legacyConfigWarned) {
-        _legacyConfigWarned = true;
-        console.warn(`[orion-code] ${getLegacyMigrationHint().split('\n')[0]}`);
-      }
-    }
     resolvedModel =
       toNonEmptyString(overrides.model) ?? toNonEmptyString(globalConfig.defaultModel) ?? 'gpt-4o';
     resolvedFallback =
@@ -358,8 +355,8 @@ export function loadConfig(overrides: Partial<OrionCodeCLIConfig> = {}): OrionCo
   }
 
   const config: OrionCodeCLIConfig = {
-    apiKey: toNonEmptyString(overrides.apiKey) ?? globalConfig.apiKey ?? '',
-    apiBaseUrl: toNonEmptyString(overrides.apiBaseUrl) ?? globalConfig.apiBaseUrl ?? undefined,
+    apiKey: toNonEmptyString(overrides.apiKey) ?? '',
+    apiBaseUrl: toNonEmptyString(overrides.apiBaseUrl),
     model: resolvedModel,
     fallbackModel: resolvedFallback,
     modelRegistry,
@@ -399,7 +396,7 @@ export function isConfigured(config: OrionCodeCLIConfig): boolean {
 export function getConfigErrors(config: OrionCodeCLIConfig): string[] {
   const errors: string[] = [];
   if (!isConfigured(config)) {
-    errors.push('Missing API key. Set it in ~/.orion-code/orion.json.');
+    errors.push('Missing API key. Set it in ~/.orion-code/orion.yaml.');
   }
   return errors;
 }
