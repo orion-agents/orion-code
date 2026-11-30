@@ -216,17 +216,19 @@ def read_available(fd: int, timeout: float = 0.05) -> bytes:
 def wait_for(
     fd: int,
     output: list[bytes],
-    needle: str,
+    needle: str | tuple[str, ...],
     timeout: float = 8.0,
     start_offset: int = 0,
-) -> None:
+) -> str:
+    markers = (needle,) if isinstance(needle, str) else needle
     deadline = time.time() + timeout
     plain = ""
     while time.time() < deadline:
         output.append(read_available(fd))
         plain = strip_ansi(b"".join(output)[start_offset:].decode("utf-8", errors="replace"))
-        if needle in plain:
-            return
+        for marker in markers:
+            if marker in plain:
+                return marker
         time.sleep(0.05)
     raise AssertionError(f"Timed out waiting for {needle!r}. Tail:\n{plain[-2000:]}")
 
@@ -358,7 +360,7 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             elif "default exec probe" in last_user:
                 self.write_default_exec_stream()
             elif "config repaired probe" in last_user:
-                self.write_text_stream(["config-repaired-answer"], delay=0.05)
+                self.write_text_stream(["config-repaired-answer"], delay=0.35)
             elif "修正目标" in last_user:
                 self.write_text_stream(["revision-final-response "], delay=0.05)
             elif "queued follow-up" in last_user:
@@ -1009,9 +1011,27 @@ def main() -> int:
         wait_for(master, output, "config-repaired-answer", timeout=15, start_offset=repaired_start)
 
         # A session without tool activity must open its own empty inspector.
-        switch_start = len(b"".join(output))
-        os.write(master, b"\x15/resume " + resume_session_ids[0].encode("ascii") + b"\r")
-        wait_for(master, output, "Resumed session", timeout=8, start_offset=switch_start)
+        # A visible answer can precede turn settlement. Retry only an explicit
+        # busy rejection and let any other failure surface immediately.
+        deadline = time.monotonic() + 10
+        busy = "/resume rejected: an agent turn is active."
+        resume_input = b"\x15/resume " + resume_session_ids[0].encode("ascii") + b"\r"
+        while time.monotonic() < deadline:
+            switch_start = len(b"".join(output))
+            os.write(master, resume_input)
+            response = wait_for(
+                master,
+                output,
+                ("Resumed session", busy),
+                timeout=deadline - time.monotonic(),
+                start_offset=switch_start,
+            )
+            if response == "Resumed session":
+                break
+            while time.monotonic() < deadline and busy in sync_screen():
+                time.sleep(0.05)
+        else:
+            raise AssertionError("Session did not become ready for /resume")
         inspector_start = len(b"".join(output))
         os.write(master, b"\x0f")
         wait_for(master, output, "Orion Code Tool Inspector", timeout=8, start_offset=inspector_start)
