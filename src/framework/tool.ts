@@ -59,29 +59,6 @@ export interface ToolContext {
   sessionId?: string;
   /** Optional turn identifier for per-turn tool bookkeeping */
   turnId?: number | string;
-  /**
-   * Active permission mode for this turn.
-   *
-   * The scheduler resolves permissions once, at the *parent* tool call. Any
-   * tool that dispatches other tools (`batch_read`) therefore has to re-run the
-   * gate itself, otherwise the sub-steps run unchecked. These two fields are
-   * what makes that possible.
-   */
-  permissionMode?: string;
-  /** Project-scoped allowlist evaluator, for the same reason as `permissionMode`. */
-  toolAllowlist?: import('../services/tool-allowlist').ToolAllowlistEvaluator;
-  /** Confirmation policy inherited from the active logical request. */
-  toolConfirmation?: import('../services/config').ToolConfirmationPolicy;
-  /**
-   * Renderer-owned confirmation bridge for tools that dispatch nested calls.
-   * Nested tools must fail closed when this callback is absent.
-   */
-  confirmToolUse?: (request: {
-    name: string;
-    args: Record<string, unknown>;
-    reason?: string;
-    abortSignal?: AbortSignal;
-  }) => Promise<boolean>;
 }
 
 /** Minimal config needed by tools */

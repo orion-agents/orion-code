@@ -32,7 +32,6 @@ const EXPECTED_REGISTRATION_ORDER = [
   'mcp',
   'safety',
   'model',
-  'permissions',
   'effort',
   'config',
   'help',
@@ -53,7 +52,6 @@ const EXPECTED_REGISTRATION_ORDER = [
   'last-tool',
   'artifacts',
   'rewind',
-  'migrate',
 ] as const;
 
 describe('command module boundaries (#69)', () => {

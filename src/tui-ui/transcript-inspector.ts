@@ -140,10 +140,17 @@ export class TranscriptInspectorController {
   cancel(): void {
     this.requestGeneration += 1;
   }
+
+  reset(): void {
+    this.cancel();
+    this.details.clear();
+  }
 }
 
 function unavailablePage(entry: TuiToolDetailSummary): ToolDetailPage {
-  const content = entry.summary || 'Full output is unavailable for this legacy tool entry.';
+  const content = entry.summary
+    ? `${entry.summary}\nFull output unavailable.`
+    : 'Full output unavailable.';
   return {
     content,
     offsetBytes: 0,

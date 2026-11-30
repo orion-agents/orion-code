@@ -45,7 +45,7 @@ export interface CommandContext {
   compactCoordinator?: CompactCoordinator;
   /** Transactional model/profile switch owner. */
   modelCoordinator?: ModelCoordinator;
-  /** Shared Session-scoped model/effort/permission authority used by Web and slash commands. */
+  /** Shared session controls for model and effort selection. */
   sessionComposerControls?: SessionComposerControlServiceV1;
   /** 当前会话 ID（用于记录消息） */
   sessionId?: string;
@@ -142,32 +142,8 @@ export type CommandCategory =
   | 'diagnostics'
   | 'legacy';
 
-/** Permission Mode - controls how tools/edits are handled */
-export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto';
-
-/** Agent working mode. This is deliberately independent from tool confirmation policy. */
+/** Agent working mode. */
 export type AgentMode = 'interactive' | 'plan' | 'auto';
-
-/** Permission mode cycle order */
-export const PERMISSION_MODES: PermissionMode[] = ['default', 'acceptEdits', 'plan', 'auto'];
-
-/** Get next permission mode in cycle order */
-export function getNextPermissionMode(current: PermissionMode): PermissionMode {
-  const idx = PERMISSION_MODES.indexOf(current);
-  return PERMISSION_MODES[(idx + 1) % PERMISSION_MODES.length];
-}
-
-/** Get the legacy renderer label for the current Agent mode. */
-export function getModeDisplayText(mode: AgentMode): string {
-  switch (mode) {
-    case 'plan':
-      return 'plan mode on';
-    case 'auto':
-      return 'auto mode';
-    default:
-      return 'interactive mode';
-  }
-}
 
 /** Command execution classification. */
 export type CommandExecution = 'builtin' | 'agent-workflow' | 'renderer-local';

@@ -268,7 +268,13 @@ export class PrintEventSink implements UiEventSink {
   }
 
   private printEntry(entry: TranscriptEntry, finalized: boolean): void {
-    if (this.outputFormat === 'json' || !entry.content) return;
+    if (
+      this.outputFormat === 'json' ||
+      !entry.content ||
+      (entry.role === 'tool' && entry.toolActivity?.callId)
+    ) {
+      return;
+    }
 
     // Reasoning lifecycle Items stay available in structured JSON entries but
     // are not user-facing answer content. Keeping them off stdout preserves the

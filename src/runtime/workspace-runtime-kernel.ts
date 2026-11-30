@@ -95,7 +95,6 @@ export class WorkspaceRuntimeKernelV1 {
       })),
       internalDefaultModel: 'gpt-4o',
       modelDefaultEffort: 'auto',
-      internalToolConfirmation: 'allow',
       runtimeIdle: () => this.runtimeIdle(),
       runtimePrepare: context => this.prepareParticipants(context),
       runtimeApply: context => this.applyParticipants(context),

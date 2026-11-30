@@ -44,8 +44,7 @@ export type SettingsKeyV1 =
   | 'appearance.motion'
   | 'defaults.model'
   | 'defaults.effort'
-  | 'defaults.globalEffort'
-  | 'permissions.toolConfirmation';
+  | 'defaults.globalEffort';
 
 export type SettingsOperationV1 =
   | {
@@ -68,13 +67,7 @@ export type SettingsOperationV1 =
   | { readonly op: 'unset'; readonly key: 'defaults.effort' }
   /** Internal command/TUI operation. The Web protocol intentionally omits this key. */
   | { readonly op: 'set'; readonly key: 'defaults.globalEffort'; readonly value: EffortPreference }
-  | { readonly op: 'unset'; readonly key: 'defaults.globalEffort' }
-  | {
-      readonly op: 'set';
-      readonly key: 'permissions.toolConfirmation';
-      readonly value: 'ask' | 'allow' | 'deny';
-    }
-  | { readonly op: 'unset'; readonly key: 'permissions.toolConfirmation' };
+  | { readonly op: 'unset'; readonly key: 'defaults.globalEffort' };
 
 export type SettingsDocumentRepositoryErrorCode =
   | 'settings_invalid_operation'
@@ -222,8 +215,7 @@ export function validateSettingsOperationsV1(
     if (
       operation.key !== 'defaults.model' &&
       operation.key !== 'defaults.effort' &&
-      operation.key !== 'defaults.globalEffort' &&
-      operation.key !== 'permissions.toolConfirmation'
+      operation.key !== 'defaults.globalEffort'
     ) {
       invalidOperation();
     }
@@ -246,15 +238,6 @@ export function validateSettingsOperationsV1(
       case 'defaults.effort':
       case 'defaults.globalEffort':
         if (!isEffortPreference(operation.value)) invalidOperation();
-        break;
-      case 'permissions.toolConfirmation':
-        if (
-          operation.value !== 'ask' &&
-          operation.value !== 'allow' &&
-          operation.value !== 'deny'
-        ) {
-          invalidOperation();
-        }
         break;
       default:
         invalidOperation();
@@ -292,10 +275,6 @@ function applyOperations(
       case 'defaults.globalEffort':
         if (operation.op === 'set') candidate.defaultEffort = operation.value;
         else delete candidate.defaultEffort;
-        break;
-      case 'permissions.toolConfirmation':
-        if (operation.op === 'set') candidate.toolConfirmation = operation.value;
-        else delete candidate.toolConfirmation;
         break;
     }
   }
@@ -457,7 +436,11 @@ export class SettingsDocumentRepository {
           ...(fallback ? { lastGoodRevision: fallback.revision } : {}),
           diagnostic: Object.freeze({
             code: 'settings_document_invalid' as const,
-            message: 'The settings document is invalid. Repair it before saving settings.',
+            message: new GlobalConfigDocumentValidationError(
+              error.field,
+              this.documentPath,
+              error.yamlReason
+            ).message,
           }),
         }),
         bytes,

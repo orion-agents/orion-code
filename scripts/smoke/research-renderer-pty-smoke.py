@@ -240,7 +240,6 @@ def write_config(config_dir: Path, base_url: str) -> None:
         config_dir,
         base_url=base_url,
         model="mock-research-pty",
-        tool_confirmation="allow",
     )
     config_path = config_dir / "orion.yaml"
     config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -248,7 +247,6 @@ def write_config(config_dir: Path, base_url: str) -> None:
         "mode": "auto",
         "maxParallel": 2,
         "maxTasksPerTurn": 2,
-        "maxTurnsPerTask": 2,
         "maxModelRequestsPerTask": 2,
         "maxModelRequestsPerTurn": 4,
         "maxToolCallsPerTask": 2,
@@ -356,7 +354,7 @@ def run_pty_renderer(
                 # The static header is painted before the TUI input parser owns
                 # the PTY. Wait for the first complete status/prompt frame.
                 output.wait("/ commands", timeout=25)
-                output.wait("PERM allow", timeout=10)
+                output.wait("MODE BUILD", timeout=10)
                 time.sleep(0.1)
             os.write(master, (ROOT_PROMPT + "\r").encode("utf-8"))
             plain = output.wait(ROOT_COMPLETE, timeout=45)

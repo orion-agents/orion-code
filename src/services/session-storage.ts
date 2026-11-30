@@ -51,7 +51,6 @@ import type { ContextUsageSnapshot } from './model-context';
 import { canonicalMessagesFingerprint } from './compact/fingerprint';
 import { estimateMessagesTokens } from '../utils/token-estimate';
 import type { EffortPreference } from './effort';
-import type { ToolConfirmationPolicy } from './global-config';
 import {
   loadThreadSessionSummaryV1,
   loadThreadSessionViewV1,
@@ -175,8 +174,6 @@ export interface SessionMeta {
   activeGoalObjective?: string;
   /** Session-level reasoning effort preference; absent means inherit project/global/model. */
   effortPreference?: EffortPreference;
-  /** Session-level tool confirmation override; absent means inherit the Project default. */
-  toolConfirmationOverride?: ToolConfirmationPolicy;
 }
 
 export interface CompactCheckpointV1 {
@@ -1829,14 +1826,12 @@ export function updateSessionEffort(
 export interface SessionComposerPreferencesV1 {
   readonly model: string;
   readonly effortPreference?: EffortPreference;
-  readonly toolConfirmationOverride?: ToolConfirmationPolicy;
 }
 
 export interface SessionComposerPreferencesPatchV1 {
   readonly expected?: SessionComposerPreferencesV1;
   readonly model?: string;
   readonly effort?: { readonly value: EffortPreference | undefined };
-  readonly permission?: { readonly value: ToolConfirmationPolicy | undefined };
 }
 
 export class SessionComposerPreferencesConflictError extends Error {
@@ -1852,7 +1847,7 @@ export class SessionComposerPreferencesConflictError extends Error {
  * Atomically update all Session-scoped Composer preferences under the metadata lock.
  *
  * The optional expected projection prevents Web and slash-command writers from
- * replacing a newer model, effort, or permission override with a stale snapshot.
+ * replacing a newer model or effort preference with a stale snapshot.
  */
 export function updateSessionComposerPreferences(
   sessionId: string,
@@ -1874,10 +1869,6 @@ export function updateSessionComposerPreferences(
         session.effortPreference = patch.effort.value;
       }
     }
-    if (patch.permission) {
-      if (patch.permission.value === undefined) delete session.toolConfirmationOverride;
-      else session.toolConfirmationOverride = patch.permission.value;
-    }
     session.updatedAt = Date.now();
     session.updatedAtIso = new Date(session.updatedAt).toISOString();
     writeSessionMetaUnlocked(session);
@@ -1893,9 +1884,6 @@ export function projectSessionComposerPreferences(
     ...(session.effortPreference === undefined
       ? {}
       : { effortPreference: session.effortPreference }),
-    ...(session.toolConfirmationOverride === undefined
-      ? {}
-      : { toolConfirmationOverride: session.toolConfirmationOverride }),
   });
 }
 
@@ -1903,11 +1891,7 @@ function sameComposerPreferences(
   session: SessionMeta,
   expected: SessionComposerPreferencesV1
 ): boolean {
-  return (
-    session.model === expected.model &&
-    session.effortPreference === expected.effortPreference &&
-    session.toolConfirmationOverride === expected.toolConfirmationOverride
-  );
+  return session.model === expected.model && session.effortPreference === expected.effortPreference;
 }
 
 /** Persist the model selected for one Session without replacing unrelated metadata. */
@@ -3090,6 +3074,7 @@ export interface SessionHistoryLoadResult {
 export interface SessionRestoreBundleV1 {
   readonly history: SessionHistoryLoadResult;
   readonly transcriptMessages: readonly SessionMessage[];
+  readonly resumeDisplay?: import('../runtime/thread-session-index').ThreadResumeDisplayV1;
   readonly sourceMessageCount: number;
   readonly checkpoint: CompactCheckpoint | null;
   readonly harnessState?: HarnessState;
@@ -3151,6 +3136,7 @@ function loadSessionRestoreBundleInternal(
         transcriptMessages: threadView.transcriptMessages.map(
           threadTranscriptMessageToSessionMessage
         ),
+        ...(threadView.resumeDisplay ? { resumeDisplay: threadView.resumeDisplay } : {}),
         sourceMessageCount: threadView.transcriptMessages.length,
         checkpoint: null,
         ...(harnessState ? { harnessState } : {}),

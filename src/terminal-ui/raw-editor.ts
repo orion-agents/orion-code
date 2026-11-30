@@ -1,5 +1,6 @@
 import readline from 'readline';
 import stringWidth from 'string-width';
+import { segmentGraphemes } from '../runtime/composer/grapheme';
 import {
   normalizePastedText,
   TuiInputParser,
@@ -72,6 +73,7 @@ export class RawTerminalEditor {
   private resizeListenerAttached = false;
   private renderedRows = 0;
   private renderedCursorRow = 0;
+  private streamTail = '';
   private inputLimitNoticeShown = false;
   private inputSoftNoticeShown = false;
   private renderTimer: NodeJS.Timeout | null = null;
@@ -179,13 +181,20 @@ export class RawTerminalEditor {
   }
 
   /** Write one external batch with a single prompt clear/redraw transaction. */
-  writeExternalBatch(chunks: readonly string[]): boolean {
-    const text = chunks.filter(Boolean).join('');
+  writeExternalBatch(chunks: readonly string[], stream = false): boolean {
+    const text = chunks.join('');
     if (!text) return true;
+    if (stream) {
+      if (this.output.isTTY === false) return this.output.write(text);
+      this.streamTail += text;
+      return this.render();
+    }
     this.clearPromptLine();
-    const accepted = this.output.write(text.endsWith('\n') ? text : `${text}\n`);
-    this.render();
-    return accepted !== false;
+    const block = this.streamTail ? `${this.streamTail}\n${text}` : text;
+    this.streamTail = '';
+    const accepted = this.output.write(block.endsWith('\n') ? block : `${block}\n`);
+    const rendered = this.render();
+    return accepted !== false && rendered;
   }
 
   feed(chunk: Buffer | string): TuiInputEvent[] {
@@ -560,31 +569,34 @@ export class RawTerminalEditor {
     this.renderTimer = null;
   }
 
-  private render(): void {
+  private render(): boolean {
     this.cancelScheduledRender();
     const prompt = this.questionPrompt ?? this.promptValue;
     const width = Math.max(20, this.output.columns || 80);
     const terminalRows = Math.max(4, this.output.rows || 24);
+    const { committed, tail } = splitTerminalStream(this.streamTail, this.output.columns || width);
+    this.streamTail = tail;
     const frame = layoutEditorFrame({
       prompt,
       value: this.value,
       cursor: this.cursor,
       width,
-      maxRows: Math.min(MAX_EDITOR_ROWS, Math.max(1, terminalRows - 3)),
+      maxRows: Math.min(MAX_EDITOR_ROWS, Math.max(1, terminalRows - 3 - Number(Boolean(tail)))),
     });
 
     this.clearPromptLine();
-    for (let index = 0; index < frame.rows.length; index++) {
-      this.output.write(frame.rows[index]);
-      if (index < frame.rows.length - 1) this.output.write('\r\n');
-    }
+    // Keep only the unfinished visual row editable above the draft. Committed
+    // rows are written once and stay in native scrollback.
+    const liveRows = tail ? [tail, ...frame.rows] : frame.rows;
+    const accepted = this.output.write(committed + liveRows.join('\r\n'));
     const rowsBelowCursor = frame.rows.length - 1 - frame.cursorRow;
     if (rowsBelowCursor > 0 && this.output.isTTY !== false) {
       readline.moveCursor(this.output, 0, -rowsBelowCursor);
     }
     readline.cursorTo(this.output, frame.cursorColumn);
-    this.renderedRows = frame.rows.length;
-    this.renderedCursorRow = frame.cursorRow;
+    this.renderedRows = liveRows.length;
+    this.renderedCursorRow = frame.cursorRow + Number(Boolean(tail));
+    return accepted !== false;
   }
 
   private clearPromptLine(): void {
@@ -621,9 +633,31 @@ export class RawTerminalEditor {
       readline.cursorTo(this.output, 0);
     }
     this.output.write('\r\n');
+    this.streamTail = '';
     this.renderedRows = 0;
     this.renderedCursorRow = 0;
   }
+}
+
+function splitTerminalStream(text: string, width: number): { committed: string; tail: string } {
+  const end = text.lastIndexOf('\n') + 1;
+  let committed = text.slice(0, end);
+  let tail = text.slice(end);
+  if (stringWidth(tail) <= width) return { committed, tail };
+
+  let cells = 0;
+  tail = '';
+  for (const { segment: grapheme } of segmentGraphemes(text.slice(end))) {
+    const size = stringWidth(grapheme);
+    if (tail && cells + size > width) {
+      committed += `${tail}\n`;
+      tail = '';
+      cells = 0;
+    }
+    tail += grapheme;
+    cells += size;
+  }
+  return { committed, tail };
 }
 
 interface EditorFrame {

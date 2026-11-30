@@ -246,6 +246,31 @@ def main():
             helpers.exit_interactively(process, output)
             helpers.stop_process(process, master)
             process = master = None
+            process, master = helpers.spawn_orion(repo, project, config, "tui")
+            output = helpers.PtyOutput(master, "tui")
+            output.wait("ORION CODE | 猎户座", timeout=30)
+            mark = output.mark()
+            send(output, f"/resume {session_id}")
+            output.wait("✓ read_file", timeout=20, start=mark)
+            output.wait("✓ exec_command", timeout=20, start=mark)
+            output.wait("Resumed session", timeout=20, start=mark)
+            if scenario.http_requests != completed_requests:
+                raise AssertionError("Restoring tool rows restarted model work")
+            print("RESTORED_TOOL_TRANSCRIPT_OK", flush=True)
+            inspector_start = output.mark()
+            os.write(output.fd, b"\x0f")
+            inspector = output.wait("q exit", timeout=8, start=inspector_start)
+            _, title, frame = inspector.partition("Orion Code Tool Inspector")
+            if not title or not all(name in frame for name in ("read_file", "exec_command")):
+                raise AssertionError(f"Inspector did not restore both tools:\n{inspector}")
+            if "summary only" not in frame:
+                raise AssertionError(f"Inspector did not label the restored summary:\n{frame}")
+            os.write(output.fd, b"q")
+            output.wait("MODE BUILD", timeout=8, start=inspector_start)
+            print("RESTORED_TOOL_INSPECTOR_OK", flush=True)
+            helpers.exit_interactively(process, output)
+            helpers.stop_process(process, master)
+            process = master = None
             print("COMPACT_RESUME_PTY_OK", flush=True)
     finally:
         if process is not None:

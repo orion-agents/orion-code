@@ -17,6 +17,7 @@ import {
   buildThreadSessionIndexV1,
   loadThreadSessionIndexedPageV1,
   loadThreadSessionIndexManifestV1,
+  projectThreadResumeDisplay,
   projectTranscriptMessages,
   ThreadSessionIndexError,
   type ThreadSessionIndexHeadV1,
@@ -24,6 +25,7 @@ import {
   type ThreadSessionLatestTurnV1,
   type ThreadSessionTranscriptMessageV1,
   type ThreadSessionTurnCommitV1,
+  type ThreadResumeDisplayV1,
 } from './thread-session-index';
 import type { PlanReviewProjectionV1 } from './thread-projection';
 
@@ -58,6 +60,7 @@ export interface ThreadSessionViewV1 extends ThreadSessionSummaryV1 {
   readonly diagnostics: readonly SessionHistoryRecoveryDiagnosticV1[];
   readonly latestTurnCommit?: ThreadSessionTurnCommitV1;
   readonly latestPlanTurnCommit?: ThreadSessionTurnCommitV1;
+  readonly resumeDisplay?: ThreadResumeDisplayV1;
 }
 
 /**
@@ -175,6 +178,7 @@ export function openThreadSessionViewV1(
     modelHistory: recovery.messages,
     modelHistorySource: recovery.source,
     diagnostics: recovery.diagnostics,
+    ...(captured.resumeDisplay ? { resumeDisplay: captured.resumeDisplay } : {}),
     ...(captured.latestTurnCommit ? { latestTurnCommit: captured.latestTurnCommit } : {}),
     ...(captured.latestPlanTurnCommit
       ? { latestPlanTurnCommit: captured.latestPlanTurnCommit }
@@ -292,6 +296,7 @@ function captureThreadSessionV1(
   | {
       readonly summary: ThreadSessionSummaryV1;
       readonly durableHistory: readonly unknown[] | undefined;
+      readonly resumeDisplay?: ThreadResumeDisplayV1;
       readonly latestTurnCommit?: ThreadSessionTurnCommitV1;
       readonly latestPlanTurnCommit?: ThreadSessionTurnCommitV1;
       readonly store: ThreadEventStore;
@@ -353,6 +358,9 @@ function captureThreadSessionV1(
       },
     }),
     durableHistory,
+    ...(includeDurableHistory
+      ? { resumeDisplay: projectThreadResumeDisplay(projection.items) }
+      : {}),
     store,
     cutoverGeneration: resolution.generation,
     ...(latestTurnCommit ? { latestTurnCommit: Object.freeze(latestTurnCommit) } : {}),

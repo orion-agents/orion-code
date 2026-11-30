@@ -17,11 +17,7 @@ import {
   type EffortPreference,
   type ResolvedEffort,
 } from '../services/effort';
-import {
-  getProjectConfig,
-  loadGlobalConfig,
-  type ToolConfirmationPolicy,
-} from '../services/global-config';
+import { getProjectConfig, loadGlobalConfig } from '../services/global-config';
 import {
   loadSessionMeta,
   loadSessionRestoreBundle,
@@ -63,13 +59,6 @@ export interface SessionModelCatalogV1 {
   readonly unavailableProviders: readonly { readonly id: string; readonly reason: string }[];
 }
 
-export interface SessionPermissionSelectionV1 {
-  readonly effective: ToolConfirmationPolicy;
-  readonly override: ToolConfirmationPolicy | null;
-  readonly projectDefault: ToolConfirmationPolicy;
-  readonly source: 'session' | 'project';
-}
-
 export interface SessionModelSelectionV1 {
   readonly modelId: string;
   readonly providerId: string | null;
@@ -89,15 +78,11 @@ export interface SessionModelSelectionV1 {
 export interface SessionComposerRuntimeStateV1 {
   readonly sessionId: string;
   readonly model: SessionModelSelectionV1;
-  readonly permission: SessionPermissionSelectionV1;
   readonly contextUsage: ContextUsageSnapshot | null;
   readonly pending: {
     readonly model: {
       readonly modelId: string;
       readonly effort: EffortPreference;
-    } | null;
-    readonly permission: {
-      readonly override: ToolConfirmationPolicy | null;
     } | null;
   };
   readonly lastError: {
@@ -118,14 +103,6 @@ export interface SessionModelSwitchReceiptV1 {
   readonly sessionPreferencesDigest: string;
 }
 
-export interface SessionPermissionReceiptV1 {
-  readonly receiptId: string;
-  readonly previous: SessionPermissionSelectionV1;
-  readonly current: SessionPermissionSelectionV1;
-  readonly appliesFrom: 'immediate' | 'next-tool-admission';
-  readonly sessionPreferencesDigest: string;
-}
-
 export interface SessionComposerControlServiceOptionsV1 {
   readonly cwd: string;
   readonly config: OrionCodeCLIConfig;
@@ -135,7 +112,6 @@ export interface SessionComposerControlServiceOptionsV1 {
   readonly modelCoordinator?: ModelCoordinator;
   readonly getSession: () => SessionMeta | null;
   readonly ensureSession: () => SessionMeta;
-  readonly projectToolConfirmation: () => ToolConfirmationPolicy;
   readonly applySessionState: (session: SessionMeta | null) => void;
   readonly rebindSessionRuntime: () => Promise<void>;
   readonly runtimeIdle: () => boolean;
@@ -151,7 +127,6 @@ export class SessionComposerControlError extends Error {
       | 'model_unavailable'
       | 'model_effort_unsupported'
       | 'model_switch_rolled_back'
-      | 'permission_override_rejected'
       | 'composer_control_conflict'
       | 'composer_recovery_required'
       | 'session_unavailable',
@@ -398,97 +373,6 @@ export class SessionComposerControlServiceV1 {
     return this.selectModel({ modelId: session.model, effort });
   }
 
-  async setPermissionOverride(
-    override: ToolConfirmationPolicy | null
-  ): Promise<SessionPermissionReceiptV1> {
-    if (override !== null && !['ask', 'allow', 'deny'].includes(override)) {
-      throw new SessionComposerControlError(
-        'permission_override_rejected',
-        `Unsupported tool confirmation policy: ${String(override)}`
-      );
-    }
-    const session = this.options.getSession() ?? this.options.ensureSession();
-    const previousState = this.project(session, true).permission;
-    const idle = this.options.runtimeIdle();
-    const before = projectSessionComposerPreferences(session);
-    let persisted: SessionMeta | null = null;
-    try {
-      persisted = updateSessionComposerPreferences(session.id, {
-        expected: before,
-        permission: { value: override ?? undefined },
-      });
-      if (!persisted) {
-        throw new SessionComposerControlError(
-          'session_unavailable',
-          `Session ${session.id} is no longer available.`
-        );
-      }
-      copySessionPreferences(session, persisted);
-      this.options.applySessionState(session);
-      if (idle) await this.options.rebindSessionRuntime();
-    } catch (error) {
-      let rollbackFailed = false;
-      if (persisted) {
-        const applied = projectSessionComposerPreferences(persisted);
-        try {
-          const restored = updateSessionComposerPreferences(session.id, {
-            expected: applied,
-            permission: { value: before.toolConfirmationOverride },
-          });
-          if (restored) copySessionPreferences(session, restored);
-          else rollbackFailed = true;
-        } catch {
-          rollbackFailed = true;
-        }
-      }
-      if (error instanceof SessionComposerPreferencesConflictError) {
-        const latest = loadSessionMeta(session.id);
-        if (latest) copySessionPreferences(session, latest);
-        else restoreSessionObject(session, before);
-        this.options.applySessionState(session);
-        if (idle) await this.options.rebindSessionRuntime().catch(() => undefined);
-        return this.failControl(
-          session.id,
-          new SessionComposerControlError('composer_control_conflict', error.message)
-        );
-      }
-      restoreSessionObject(session, before);
-      this.options.applySessionState(session);
-      if (idle) await this.options.rebindSessionRuntime().catch(() => undefined);
-      if (rollbackFailed) {
-        return this.failControl(
-          session.id,
-          new SessionComposerControlError(
-            'composer_recovery_required',
-            'Permission selection failed and its durable Session metadata could not be rolled back.'
-          )
-        );
-      }
-      if (error instanceof SessionComposerControlError) {
-        return this.failControl(session.id, error);
-      }
-      return this.failControl(
-        session.id,
-        new SessionComposerControlError(
-          'permission_override_rejected',
-          `Permission override was rolled back: ${error instanceof Error ? error.message : String(error)}`
-        )
-      );
-    }
-
-    const currentState = this.project(session, true).permission;
-    const current = projectSessionComposerPreferences(session);
-    this.lastError = undefined;
-    this.emitChanged();
-    return Object.freeze({
-      receiptId: randomUUID(),
-      previous: previousState,
-      current: currentState,
-      appliesFrom: idle ? 'immediate' : 'next-tool-admission',
-      sessionPreferencesDigest: digestRuntimeValue(current),
-    });
-  }
-
   /** Apply controls queued during an active turn before the next logical request starts. */
   async applyPendingAtLogicalBoundary(): Promise<void> {
     if (!this.options.runtimeIdle()) return;
@@ -522,7 +406,6 @@ export class SessionComposerControlServiceV1 {
     const profile = this.resolveProfile(session.model);
     const effort = this.resolveEffort(profile, session.effortPreference ?? 'auto');
     const provider = this.options.config.modelRegistry?.providers.get(profile.provider);
-    const projectDefault = this.options.projectToolConfirmation();
     const observedUsage = this.options.store.getSnapshot().contextUsage;
     const contextUsage =
       active &&
@@ -547,12 +430,6 @@ export class SessionComposerControlServiceV1 {
           ...(effort.warning ? { warning: effort.warning } : {}),
         }),
       }),
-      permission: Object.freeze({
-        effective: session.toolConfirmationOverride ?? projectDefault,
-        override: session.toolConfirmationOverride ?? null,
-        projectDefault,
-        source: session.toolConfirmationOverride === undefined ? 'project' : 'session',
-      }),
       contextUsage,
       pending: Object.freeze({
         model:
@@ -562,7 +439,6 @@ export class SessionComposerControlServiceV1 {
                 effort: this.pendingModel.effort,
               })
             : null,
-        permission: null,
       }),
       lastError:
         active && this.lastError?.sessionId === session.id
@@ -684,16 +560,12 @@ function copySessionPreferences(target: SessionMeta, source: SessionMeta): void 
   target.updatedAtIso = source.updatedAtIso;
   if (source.effortPreference === undefined) delete target.effortPreference;
   else target.effortPreference = source.effortPreference;
-  if (source.toolConfirmationOverride === undefined) delete target.toolConfirmationOverride;
-  else target.toolConfirmationOverride = source.toolConfirmationOverride;
 }
 
 function restoreSessionObject(target: SessionMeta, source: SessionComposerPreferencesV1): void {
   target.model = source.model;
   if (source.effortPreference === undefined) delete target.effortPreference;
   else target.effortPreference = source.effortPreference;
-  if (source.toolConfirmationOverride === undefined) delete target.toolConfirmationOverride;
-  else target.toolConfirmationOverride = source.toolConfirmationOverride;
 }
 
 function providerCredentialAvailable(apiKey: string): boolean {

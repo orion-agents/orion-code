@@ -53,7 +53,7 @@ function runChildWriter(
   documentPath: string,
   revisionKeyPath: string,
   revision: string,
-  theme: 'ask' | 'deny'
+  effort: 'low' | 'high'
 ): Promise<number | null> {
   const script = `
     require('ts-node/register/transpile-only');
@@ -64,7 +64,7 @@ function runChildWriter(
     });
     try {
       repository.persist('/workspace', process.env.ORION_TEST_REVISION, [
-        { op: 'set', key: 'permissions.toolConfirmation', value: process.env.ORION_TEST_THEME },
+        { op: 'set', key: 'defaults.globalEffort', value: process.env.ORION_TEST_EFFORT },
       ]);
     } catch (error) {
       process.exitCode = error && error.code === 'settings_revision_conflict' ? 2 : 3;
@@ -80,7 +80,7 @@ function runChildWriter(
         ORION_TEST_DOCUMENT: documentPath,
         ORION_TEST_REVISION_KEY: revisionKeyPath,
         ORION_TEST_REVISION: revision,
-        ORION_TEST_THEME: theme,
+        ORION_TEST_EFFORT: effort,
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
@@ -150,7 +150,7 @@ describe('SettingsDocumentRepository', () => {
 
     const persisted = repository.persist('/workspace', missing.revision, [
       { op: 'set', key: 'defaults.model', value: 'classic' },
-      { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
+      { op: 'set', key: 'defaults.globalEffort', value: 'high' },
     ]);
 
     expect(persisted.revision).not.toBe(missing.revision);
@@ -158,7 +158,7 @@ describe('SettingsDocumentRepository', () => {
     expect(loadYaml(readFileSync(documentPath, 'utf8')) as any).toEqual({
       schemaVersion: 1,
       defaultModel: 'classic',
-      toolConfirmation: 'deny',
+      defaultEffort: 'high',
     });
 
     const keyHex = readFileSync(revisionKeyPath).toString('hex');
@@ -182,7 +182,7 @@ describe('SettingsDocumentRepository', () => {
       defaultModel: 'fixture-model',
       skills: { paths: ['/skills/a', '/skills/b'] },
       projects: {
-        [nestedCwd]: { allowedTools: ['read'], compactInstructions: 'preserve evidence' },
+        [nestedCwd]: { lastSessionId: 'kept', compactInstructions: 'preserve evidence' },
       },
     };
     writeFileSync(documentPath, JSON.stringify(original));
@@ -191,7 +191,6 @@ describe('SettingsDocumentRepository', () => {
 
     repository.persist(nestedCwd, before.revision, [
       { op: 'set', key: 'defaults.effort', value: 'high' },
-      { op: 'set', key: 'permissions.toolConfirmation', value: 'ask' },
       { op: 'set', key: 'defaults.globalEffort', value: 'high' },
     ]);
 
@@ -200,7 +199,7 @@ describe('SettingsDocumentRepository', () => {
     expect(after.models).toEqual(original.models);
     expect(after.skills).toEqual(original.skills);
     expect(after.projects[nestedCwd]).toEqual({
-      allowedTools: ['read'],
+      lastSessionId: 'kept',
       compactInstructions: 'preserve evidence',
       defaultEffort: 'high',
     });
@@ -213,21 +212,21 @@ describe('SettingsDocumentRepository', () => {
       JSON.stringify({
         schemaVersion: 1,
         defaultModel: 'gpt-4o',
-        toolConfirmation: 'deny',
+        defaultEffort: 'high',
         ui: { theme: 'classic', motion: 'off' },
-        projects: { '/workspace': { defaultEffort: 'medium', allowedTools: ['read'] } },
+        projects: { '/workspace': { defaultEffort: 'medium', lastSessionId: 'kept' } },
       })
     );
     const repository = create();
     const before = repository.read();
     repository.persist('/workspace', before.revision, [
       { op: 'unset', key: 'defaults.effort' },
-      { op: 'unset', key: 'permissions.toolConfirmation' },
+      { op: 'unset', key: 'defaults.globalEffort' },
     ]);
     const after = loadYaml(readFileSync(documentPath, 'utf8')) as any;
     expect(after.ui).toEqual({ theme: 'classic', motion: 'off' });
-    expect(after.projects['/workspace']).toEqual({ allowedTools: ['read'] });
-    expect(after).not.toHaveProperty('toolConfirmation');
+    expect(after.projects['/workspace']).toEqual({ lastSessionId: 'kept' });
+    expect(after).not.toHaveProperty('defaultEffort');
   });
 
   test('supports the internal global effort operation without exposing an arbitrary path', () => {
@@ -257,7 +256,7 @@ describe('SettingsDocumentRepository', () => {
     expect(JSON.stringify(invalid)).not.toContain('never-log-this');
     expect(() =>
       repository.persist('/workspace', invalid.revision, [
-        { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
+        { op: 'set', key: 'defaults.globalEffort', value: 'high' },
       ])
     ).toThrow(SettingsDocumentRepositoryError);
     expect(readFileSync(documentPath, 'utf8')).toBe(bad);
@@ -273,16 +272,16 @@ describe('SettingsDocumentRepository', () => {
     const revision = first.read().revision;
 
     first.persist('/workspace', revision, [
-      { op: 'set', key: 'permissions.toolConfirmation', value: 'ask' },
+      { op: 'set', key: 'defaults.globalEffort', value: 'low' },
     ]);
     expectRepositoryCode(
       () =>
         second.persist('/workspace', revision, [
-          { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
+          { op: 'set', key: 'defaults.globalEffort', value: 'high' },
         ]),
       'settings_revision_conflict'
     );
-    expect((loadYaml(readFileSync(documentPath, 'utf8')) as any).toolConfirmation).toBe('ask');
+    expect((loadYaml(readFileSync(documentPath, 'utf8')) as any).defaultEffort).toBe('low');
   });
 
   test('re-reads CAS inside the existing cross-process file lock', async () => {
@@ -291,13 +290,13 @@ describe('SettingsDocumentRepository', () => {
     const revision = repository.read().revision;
 
     const outcomes = await Promise.all([
-      runChildWriter(documentPath, revisionKeyPath, revision, 'ask'),
-      runChildWriter(documentPath, revisionKeyPath, revision, 'deny'),
+      runChildWriter(documentPath, revisionKeyPath, revision, 'low'),
+      runChildWriter(documentPath, revisionKeyPath, revision, 'high'),
     ]);
 
     expect(outcomes.sort()).toEqual([0, 2]);
-    expect(['ask', 'deny']).toContain(
-      (loadYaml(readFileSync(documentPath, 'utf8')) as any).toolConfirmation
+    expect(['low', 'high']).toContain(
+      (loadYaml(readFileSync(documentPath, 'utf8')) as any).defaultEffort
     );
   });
 
@@ -330,8 +329,8 @@ describe('SettingsDocumentRepository', () => {
     expectRepositoryCode(
       () =>
         repository.persist('/workspace', revision, [
-          { op: 'set', key: 'permissions.toolConfirmation', value: 'ask' },
-          { op: 'unset', key: 'permissions.toolConfirmation' },
+          { op: 'set', key: 'defaults.globalEffort', value: 'low' },
+          { op: 'unset', key: 'defaults.globalEffort' },
         ]),
       'settings_invalid_operation'
     );

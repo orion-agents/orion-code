@@ -1,7 +1,7 @@
 /** Command definitions extracted from the stable slash-command registry. */
 
 import type { SlashCommand } from './types';
-import { handleModel, handlePermissions, handleEffort, showConfig } from './model-command-handlers';
+import { handleModel, handleEffort, showConfig } from './model-command-handlers';
 
 export const MODEL_COMMANDS: SlashCommand[] = [
   {
@@ -14,17 +14,6 @@ export const MODEL_COMMANDS: SlashCommand[] = [
     execution: 'builtin',
     risk: 'state-write',
     execute: (ctx, args) => handleModel(ctx, args),
-  },
-  {
-    name: 'permissions',
-    description: 'Show or change tool confirmation and edit policy',
-    argumentHint: '[show|ask|allow|deny|allow-edits|audit]',
-    category: 'model',
-    priority: 25,
-    type: 'builtin',
-    execution: 'builtin',
-    risk: 'state-write',
-    execute: (ctx, args) => handlePermissions(ctx, args),
   },
   {
     name: 'effort',

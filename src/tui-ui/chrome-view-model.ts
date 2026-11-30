@@ -25,7 +25,6 @@ const DEFAULT_ITEMS: TuiStatusItem[] = [
   'model',
   'effort',
   'context',
-  'permission',
   'queue',
   'activity',
 ];
@@ -139,13 +138,6 @@ export function createTuiChromeViewModel(
       critical: true,
     });
   }
-  all.set('permission', {
-    id: 'permission',
-    label: `PERM ${state.permissionMode} · NET ${state.agentMode.baseMode === 'auto' ? 'auto' : state.permissionMode}`,
-    priority: waiting ? 110 : 90,
-    critical: waiting,
-    tone: waiting ? 'warning' : 'muted',
-  });
   if (state.followupQueue.items.length > 0) {
     all.set('queue', {
       id: 'queue',

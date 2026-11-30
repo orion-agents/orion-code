@@ -75,7 +75,7 @@ function makeRuntime(): OrionCodeUiRuntime {
   const config = loadConfig({
     apiKey: 'sk-test',
     model: 'glm-5',
-    ui: { renderer: 'tui', confirmations: 'config' },
+    ui: { renderer: 'tui' },
   });
   const store = new Store({
     config,

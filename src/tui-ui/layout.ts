@@ -7,7 +7,6 @@ import {
   createPermissionDecisionPickerState,
 } from '../runtime/ui-view-model';
 import { formatBytes } from '../services/format';
-import type { ToolConfirmationPolicy } from '../services/global-config';
 import {
   liveTuiTranscriptRecords,
   staticTuiTranscriptRecords,
@@ -589,40 +588,13 @@ function renderOverlay(frame: TuiFrame, state: TuiUiState, maxRows: number): voi
         const marker = index === overlay.selectedIndex ? '›' : ' ';
         return `${marker} ${item.label}${item.description ? ` — ${item.description}` : ''}`;
       }),
-      'Enter select   y once   p project   g global   n/Esc deny',
+      'Enter select   y allow once   n/Esc deny',
     ].map(row => truncateCells(row, frame.width));
 
     rows.slice(0, maxRows).forEach((line, index) => {
       writeFrameText(frame, index, 0, line);
     });
     // Clear any remaining transcript rows below overlay content
-    for (let i = rows.length; i < maxRows; i++) {
-      writeFrameText(frame, i, 0, '');
-    }
-    return;
-  }
-
-  if (state.overlay.type === 'toolConfirmation') {
-    const overlay = state.overlay;
-    const order: ToolConfirmationPolicy[] = ['allow', 'ask', 'deny'];
-    const descriptions: Record<ToolConfirmationPolicy, string> = {
-      allow: 'auto-run ask-level commands (blocked still denied)',
-      ask: 'prompt interactively each time',
-      deny: 'deny all ask-level commands',
-    };
-    const rows = [
-      `Tool Confirmation (${overlay.selectedIndex + 1}/${order.length})`,
-      ...order.map((value, index) => {
-        const marker = index === overlay.selectedIndex ? '›' : ' ';
-        const current = value === state.permissionMode ? ' *' : '';
-        return `${marker} ${value}${current}  ${descriptions[value]}`;
-      }),
-      'Enter select   ↑/↓ move   Esc cancel',
-    ].map(row => truncateCells(row, frame.width));
-
-    rows.slice(0, maxRows).forEach((line, index) => {
-      writeFrameText(frame, index, 0, line);
-    });
     for (let i = rows.length; i < maxRows; i++) {
       writeFrameText(frame, i, 0, '');
     }

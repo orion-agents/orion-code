@@ -15,6 +15,7 @@ import type { RuntimeEventBufferOptionsV1, RuntimeEventBufferV1 } from './runtim
 import type { ThreadCommandAdmissionV1, ThreadTurnRequestV1 } from './thread-admission';
 import { ThreadRuntimeV1 } from './thread-runtime';
 import type { ToolInvocationReceiptV1 } from './tool-gateway';
+import { isToolTranscriptItem as isToolItem, toolTranscriptEntry } from './tool-transcript-entry';
 import {
   DurableToolReceiptValidationError,
   validateDurableToolInvocationReceiptV1,
@@ -536,6 +537,18 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
             : {}),
         },
       });
+      this.emit({
+        type: 'transcript_append',
+        entry: {
+          ...toolTranscriptEntry({
+            callId: presentation.itemId,
+            sequence: presentation.sequence,
+            name: presentation.name,
+            success,
+          }),
+          live: false,
+        },
+      });
     } else if (presentation.transcriptId) {
       const success = event.payload.type === 'item.completed';
       this.emit({
@@ -688,10 +701,6 @@ function transcriptTitle(presentation: ItemPresentation): string | undefined {
     default:
       return presentation.name;
   }
-}
-
-function isToolItem(kind: ItemKind): boolean {
-  return kind === 'command' || kind === 'file_change' || kind === 'mcp';
 }
 
 function defaultItemName(kind: ItemKind): string {

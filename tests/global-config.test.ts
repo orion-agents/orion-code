@@ -5,8 +5,6 @@ import {
   updateGlobalConfig,
   getProjectConfig,
   saveProjectConfig,
-  getOrCreateUserId,
-  recordFirstStartTime,
   incrementSessionCount,
   updateTokenStats,
   type GlobalConfig,
@@ -55,7 +53,6 @@ describe('global-config', () => {
       const config = loadGlobalConfig();
 
       expect(config.defaultModel).toBe('gpt-4o');
-      expect(config.toolConfirmation).toBe('allow');
       expect(config.ui).toBeUndefined();
     });
 
@@ -64,9 +61,6 @@ describe('global-config', () => {
       const customConfig: Partial<GlobalConfig> = {
         defaultModel: 'claude-sonnet-4-6',
         fallbackModel: 'gpt-4o',
-
-        toolConfirmation: 'deny',
-        allowedTools: ['allow:exec_command'],
       };
       saveGlobalConfig({ ...loadGlobalConfig(), ...customConfig });
 
@@ -74,9 +68,6 @@ describe('global-config', () => {
 
       expect(config.defaultModel).toBe('claude-sonnet-4-6');
       expect(config.fallbackModel).toBe('gpt-4o');
-
-      expect(config.toolConfirmation).toBe('deny');
-      expect(config.allowedTools).toEqual(['allow:exec_command']);
     });
 
     test('rejects corrupted config instead of using defaults', () => {
@@ -135,7 +126,6 @@ describe('global-config', () => {
         defaultEffort: 'high',
         projects: {
           '/repo': {
-            allowedTools: ['read_file'],
             compactInstructions: ' preserve evidence ',
             defaultEffort: 'low',
           },
@@ -152,7 +142,6 @@ describe('global-config', () => {
       expect(config.sandbox).toEqual({ profile: 'workspace-write', allowNetwork: false });
       expect(config.defaultEffort).toBe('high');
       expect(getProjectConfig('/repo')).toMatchObject({
-        allowedTools: ['read_file'],
         compactInstructions: 'preserve evidence',
         defaultEffort: 'low',
       });
@@ -246,75 +235,15 @@ describe('global-config', () => {
 
     test('saveProjectConfig saves project config', () => {
       const projectConfig: ProjectConfig = {
-        allowedTools: ['read_file', 'write_file'],
         compactInstructions: 'retain decisions and verification receipts',
         lastSessionId: 'session-123',
-        hasTrustDialogAccepted: true,
       };
 
       saveProjectConfig(projectPath, projectConfig);
 
       const loaded = getProjectConfig(projectPath);
-      expect(loaded.allowedTools).toEqual(['read_file', 'write_file']);
       expect(loaded.compactInstructions).toBe('retain decisions and verification receipts');
       expect(loaded.lastSessionId).toBe('session-123');
-      expect(loaded.hasTrustDialogAccepted).toBe(true);
-    });
-  });
-
-  describe('getOrCreateUserId', () => {
-    test('generates and persists user ID', () => {
-      const userId = getOrCreateUserId();
-
-      expect(userId).toBeDefined();
-      expect(userId.length).toBe(32); // 16 bytes hex = 32 chars
-
-      // Should return same ID on second call
-      const userId2 = getOrCreateUserId();
-      expect(userId2).toBe(userId);
-    });
-  });
-
-  describe('recordFirstStartTime', () => {
-    test('records first start time', () => {
-      writeFileSync(join(testDir, 'orion.yaml'), JSON.stringify({ schemaVersion: 1 }));
-      recordFirstStartTime();
-
-      const config = loadGlobalConfig();
-      expect(config.firstStartTime).toBeDefined();
-
-      // Should not update on second call
-      const firstTime = config.firstStartTime;
-      recordFirstStartTime();
-      const config2 = loadGlobalConfig();
-      expect(config2.firstStartTime).toBe(firstTime);
-    });
-
-    test('preserves known fields while writing startup metadata as YAML', () => {
-      const path = join(testDir, 'orion.yaml');
-      writeFileSync(
-        path,
-        '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "ui": { "mascot": true } }\n'
-      );
-
-      recordFirstStartTime();
-
-      expect(loadYaml(readFileSync(path, 'utf8'))).toMatchObject({
-        schemaVersion: 1,
-        defaultModel: 'gpt-4o',
-        ui: { mascot: true },
-        firstStartTime: expect.any(String),
-      });
-    });
-
-    test('fails closed and leaves invalid document bytes untouched', () => {
-      const path = join(testDir, 'orion.yaml');
-      const invalidBytes = '{"apiKey":"must-not-be-overwritten"';
-      writeFileSync(path, invalidBytes);
-
-      recordFirstStartTime();
-
-      expect(readFileSync(path, 'utf8')).toBe(invalidBytes);
     });
   });
 

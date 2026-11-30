@@ -38,7 +38,9 @@ export function renderTranscriptInspectorFrame(
   }
 
   const footer =
-    ' j/k select  Enter/Space expand  Ctrl+E all  [ export  v editor  / search  q exit';
+    width < 40
+      ? ' q exit  j/k  ↵ detail'
+      : ' q exit  j/k select  Enter/Space expand  / search  Ctrl+E all  [ export  v editor';
   writeFrameText(frame, height - 1, 0, footer, theme.statusText);
   setFrameCursor(frame, height - 1, Math.min(width - 1, footer.length), false);
   return frame;
@@ -89,12 +91,13 @@ function renderDetail(
   if (maxRows <= 0 || width <= 0) return;
   const entry = view.selected;
   if (!entry) return;
-  const heading = ` ${sanitizeInlineIdentifier(entry.toolName)} · ${formatBytes(entry.outputBytes)}${entry.artifactId ? '' : ' · legacy'}`;
+  const heading = ` ${sanitizeInlineIdentifier(entry.toolName)} · ${entry.artifactId ? formatBytes(entry.outputBytes) : 'summary only'}`;
   writeFrameText(frame, top, left, heading, theme.toolName);
   const expanded = view.expandedCallIds.includes(entry.callId);
   const detail = view.detail;
   const body = !expanded
-    ? (entry.summary ?? 'Press Enter to expand detail.')
+    ? (entry.summary ??
+      (entry.artifactId ? 'Press Enter to expand detail.' : 'Full output unavailable.'))
     : detail?.loading
       ? 'Loading detail...'
       : detail?.error

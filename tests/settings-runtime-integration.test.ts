@@ -5,7 +5,6 @@ import { findCommand } from '../src/commands';
 import type { CommandContext } from '../src/commands/types';
 import { Store } from '../src/framework/store';
 import { createProductUiRuntime } from '../src/runtime/product-bootstrap';
-import type { OrionRuntimeV1 } from '../src/runtime/orion-runtime-v1';
 import type { UiEventSink } from '../src/runtime/ui-events';
 import {
   WorkspaceRuntimeKernelV1,
@@ -14,6 +13,7 @@ import {
 import { loadConfig } from '../src/services/config';
 import { loadGlobalConfig, updateGlobalConfig } from '../src/services/global-config';
 import { SettingsCoordinatorV1 } from '../src/services/settings-coordinator';
+import type { SettingsOperationV1 } from '../src/services/settings-document-repository';
 import {
   createSession,
   loadSessionMeta,
@@ -252,67 +252,54 @@ describe('Settings runtime integration', () => {
     await runtime.shutdown();
   });
 
-  it('rebinds the active Session Runtime only after a tool-policy write commits', async () => {
+  it('rejects a retired tool policy through Settings without writing the profile', async () => {
     writeRuntimeConfig({});
-    const activeRuntimes: OrionRuntimeV1[] = [];
-    const runtime = await createProductUiRuntime({
-      cwd: root,
-      onActiveSessionRuntime: activeRuntime => {
-        activeRuntimes.push(activeRuntime);
-      },
-    });
-    runtime.ensureSession();
-    const runner = runtime.createAgentRunner!(createUiEvents(), {
-      approvalHandler: async () => false,
-    });
-    await runner.restoreSession!();
-    expect(activeRuntimes).toHaveLength(1);
-    expect(activeRuntimes[0].state).toBe('started');
+    const documentPath = join(configRoot, 'orion.yaml');
+    const runtime = await createProductUiRuntime({ cwd: root });
 
-    const before = runtime.describeSettings!();
-    await runtime.updateSettings!({
-      requestId: 'test:tool-policy:deny',
-      expectedRevision: before.revision,
-      operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
-    });
-
-    expect(runtime.config.toolConfirmation).toBe('deny');
-    expect(activeRuntimes).toHaveLength(2);
-    expect(activeRuntimes[0].state).toBe('closed');
-    expect(activeRuntimes[1].state).toBe('started');
-    await runtime.shutdown();
+    try {
+      const originalBytes = readFileSync(documentPath, 'utf8');
+      const before = runtime.describeSettings!();
+      const retiredOperation = {
+        op: 'set',
+        key: 'permissions.toolConfirmation',
+        value: 'deny',
+      } as unknown as SettingsOperationV1;
+      await expect(
+        runtime.updateSettings!({
+          requestId: 'test:retired-tool-policy',
+          expectedRevision: before.revision,
+          operations: [retiredOperation],
+        })
+      ).rejects.toMatchObject({ status: 400, code: 'settings_invalid_operation' });
+      expect(readFileSync(documentPath, 'utf8')).toBe(originalBytes);
+      expect(runtime.config.toolConfirmation).toBe('allow');
+    } finally {
+      await runtime.shutdown();
+    }
   });
 
-  it('restores pre-write live effort when policy rebind fails before durable rollback', async () => {
+  it('restores pre-write live effort when applying the new Settings state fails', async () => {
     writeRuntimeConfig({ globalEffort: 'low' });
     const documentPath = join(configRoot, 'orion.yaml');
     const runtime = await createProductUiRuntime({ cwd: root });
     runtime.ensureSession();
-    const runner = runtime.createAgentRunner!(createUiEvents(), {
-      approvalHandler: async () => false,
+    const setEffort = jest.spyOn(runtime.store, 'setEffort').mockImplementationOnce(() => {
+      throw new Error('controlled effort apply failure');
     });
-    await runner.restoreSession!();
-    const restoreSession = jest.spyOn(runner, 'restoreSession');
-    restoreSession
-      .mockRejectedValueOnce(new Error('controlled runtime rebind failure'))
-      .mockResolvedValueOnce(undefined);
     const originalBytes = readFileSync(documentPath, 'utf8');
     const before = runtime.describeSettings!();
 
     await expect(
       runtime.updateSettings!({
-        requestId: 'test:runtime-rollback:effort-and-policy',
+        requestId: 'test:runtime-rollback:effort',
         expectedRevision: before.revision,
-        operations: [
-          { op: 'set', key: 'defaults.effort', value: 'high' },
-          { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
-        ],
+        operations: [{ op: 'set', key: 'defaults.effort', value: 'high' }],
       })
     ).rejects.toMatchObject({ status: 422, code: 'settings_rejected' });
 
-    expect(restoreSession).toHaveBeenCalledTimes(2);
+    expect(setEffort).toHaveBeenCalledTimes(2);
     expect(readFileSync(documentPath, 'utf8')).toBe(originalBytes);
-    expect(runtime.config.toolConfirmation).toBe('ask');
     expect(runtime.store.getSnapshot().resolvedEffort).toMatchObject({
       requested: 'low',
       source: 'global',
@@ -427,7 +414,7 @@ describe('Settings runtime integration', () => {
         runtime.updateSettings!({
           requestId: 'test:workspace-kernel:compensation-failure',
           expectedRevision: before.revision,
-          operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
+          operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'high' }],
         })
       ).rejects.toMatchObject({ status: 503, code: 'settings_recovery_required' });
       expect(runtime.describeSettings!()).toMatchObject({
@@ -488,7 +475,6 @@ describe('Settings runtime integration', () => {
         {
           schemaVersion: 1,
           defaultModel: options.defaultModel ?? 'reasoner',
-          toolConfirmation: 'ask',
           ...(options.globalEffort ? { defaultEffort: options.globalEffort } : {}),
           providers: [
             {

@@ -37,7 +37,6 @@ describe('/plan durable lifecycle contract', () => {
       planReturnMode: 'auto',
       currentPlan: null,
     });
-    expect(ctx.store.getEffectivePermissionMode()).toBe('default');
   });
 
   it('does not expose model-facing enter/exit mode tools', () => {
@@ -82,15 +81,13 @@ describe('/plan durable lifecycle contract', () => {
       nodeVersion: process.version,
       tools: TOOLS,
       agentMode: 'plan',
-      planMode: true,
     }).dynamic;
 
-    expect(planning).toContain('[Plan-to-Execution Mode]');
-    expect(planning).toContain('same tool registry as BUILD');
-    expect(planning).toContain('Never reject a tool solely because PLAN is active');
+    expect(planning).toContain('[Plan Mode]');
+    expect(planning.match(/\[Plan Mode\]/gu)).toHaveLength(1);
     expect(planning).toContain('typed PlanReceipt');
+    expect(planning).not.toContain('durable grants');
     expect(planning).toContain('separate logical request');
-    expect(planning).toContain('Do not call an exit or mode-transition tool');
     expect(planning).not.toContain('exit_plan_mode');
     expect(planning).not.toContain('Do not edit files');
   });

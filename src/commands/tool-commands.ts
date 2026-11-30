@@ -33,6 +33,6 @@ export const TOOL_COMMANDS: SlashCommand[] = [
     type: 'builtin',
     execution: 'builtin',
     risk: 'read-only',
-    execute: ctx => showSafety(ctx),
+    execute: () => showSafety(),
   },
 ];

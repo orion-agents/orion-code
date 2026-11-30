@@ -18,7 +18,6 @@ import { formatBytes } from '../services/format';
 import { classifyCommandSafety } from '../services/verification-profile';
 import type { ContextUsageSnapshot } from '../services/model-context';
 import type { EffortLevel, EffortPreference } from '../services/effort';
-import type { ToolPermissionScope } from '../services/tool-allowlist';
 import type {
   ResearchLifecycleEvent,
   ResearchLifecycleSummary,
@@ -577,14 +576,14 @@ export interface FilePickerItem {
   isDirectory: boolean;
 }
 
-export type PermissionDecisionValue = 'allow-once' | 'allow-project' | 'allow-global' | 'deny';
+export type PermissionDecisionValue = 'allow-once' | 'deny';
 
 export interface PermissionDecisionItem {
   value: PermissionDecisionValue;
   label: string;
   description: string;
   approved: boolean;
-  scope: ToolPermissionScope;
+  scope: 'once';
 }
 
 export interface EditPreviewPickerItem {
@@ -676,8 +675,6 @@ export interface PermissionPromptState {
   risk: PermissionRiskState;
   options: {
     once: string;
-    project: string;
-    global: string;
     deny: string;
   };
 }
@@ -1074,20 +1071,6 @@ export function createPermissionDecisionPickerState(
       scope: 'once',
     },
     {
-      value: 'allow-project',
-      label: 'Always allow in this project',
-      description: `Persist allow:${request.name} for this project`,
-      approved: true,
-      scope: 'project',
-    },
-    {
-      value: 'allow-global',
-      label: 'Always allow on this machine',
-      description: `Persist allow:${request.name} for all projects`,
-      approved: true,
-      scope: 'global',
-    },
-    {
       value: 'deny',
       label: `Deny ${request.name}`,
       description: 'Do not run this tool call',
@@ -1293,8 +1276,6 @@ export function createPermissionPromptState(
     },
     options: {
       once: '1=once',
-      project: '2=project',
-      global: '3=global',
       deny: 'n=no',
     },
   };

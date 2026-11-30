@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from 'async_hooks';
-import { randomUUID } from 'crypto';
 import { findCommand, getVisibleCommands } from '../commands';
 import { parseInput } from '../commands/parser';
 import type {
@@ -36,12 +35,6 @@ import type { CommandUiRenderer } from '../commands/types';
 import { TurnController, type TurnControllerOptions } from './turn-controller';
 import type { AgentTurnRequest, GoalRuntimeEvent } from './goals/types';
 import type { GoalRuntimeControlResultV2, GoalRuntimeControlV2 } from './goal-runtime-coordinator';
-import type { ToolConfirmationPolicy } from '../services/global-config';
-import {
-  grantToolPermission,
-  isToolPermissionScope,
-  type ToolPermissionScope,
-} from '../services/tool-allowlist';
 import {
   AgentModeLifecycleController,
   nextAgentMode,
@@ -180,6 +173,7 @@ export class AgentRuntimeController {
   private activeGoalRuntimeTransitions = 0;
   private goalRuntimeActive = false;
   private settingsBoundarySynchronizations = 0;
+  private reportedInvalidConfigRevision?: string;
   private stopping = false;
   private nextPermissionRequestId = 1;
   private readonly queuedCommands: string[] = [];
@@ -388,8 +382,6 @@ export class AgentRuntimeController {
         return { type: 'exit_intent_cleared' };
       case 'goal_control':
         return this.startGoalControl(input);
-      case 'permission_mode_change':
-        return this.applyPermissionModeChange(input.value);
       case 'cycle_agent_mode':
         return this.cycleAgentMode();
       case 'set_agent_mode':
@@ -786,9 +778,11 @@ export class AgentRuntimeController {
       this.options.beforeTurn?.(nextInput);
 
       const turn = this.turnController.beginTurn(nextInput);
+      let settingsReady = true;
       try {
         if (this.options.runtime.synchronizeSettings) {
-          await this.synchronizeSettingsAtLogicalBoundary();
+          settingsReady = await this.synchronizeSettingsAtLogicalBoundary();
+          if (!settingsReady) break;
         }
         this.options.runtime.store.setProcessing(true);
         this.emitProcessing(true);
@@ -817,62 +811,65 @@ export class AgentRuntimeController {
         }
       } finally {
         const revision = this.turnController.finishTurn(turn.id);
-        // Durable request runners commit and enqueue Plan execution at the Thread boundary.
-        // The legacy runInput path still needs the controller-owned compatibility follow-up.
-        const completedPlan = this.runner.runRequest
-          ? undefined
-          : (this.agentModeLifecycle.completedPlanSince(planCompletionBeforeRequest) ?? undefined);
-        this.applyPendingAgentMode(Boolean(completedPlan));
-        try {
-          await this.options.runtime.sessionComposerControls?.applyPendingAtLogicalBoundary();
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          this.emitAppend({
-            role: 'error',
-            title: 'composer controls',
-            content: `Deferred Composer control failed: ${message}`,
-            errorLayer: 'runtime',
-          });
-          this.emitStatus(`Composer control rollback: ${message}`);
-        }
+        if (settingsReady) {
+          // Durable request runners commit and enqueue Plan execution at the Thread boundary.
+          // The legacy runInput path still needs the controller-owned compatibility follow-up.
+          const completedPlan = this.runner.runRequest
+            ? undefined
+            : (this.agentModeLifecycle.completedPlanSince(planCompletionBeforeRequest) ??
+              undefined);
+          this.applyPendingAgentMode(Boolean(completedPlan));
+          try {
+            await this.options.runtime.sessionComposerControls?.applyPendingAtLogicalBoundary();
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.emitAppend({
+              role: 'error',
+              title: 'composer controls',
+              content: `Deferred Composer control failed: ${message}`,
+              errorLayer: 'runtime',
+            });
+            this.emitStatus(`Composer control rollback: ${message}`);
+          }
 
-        if (revision?.trim()) {
-          this.emitStatus(this.options.restartingStatus ?? '根据补充调整方向中…');
-          nextRequest = {
-            inputKind: 'revision',
-            text: revision,
-            sessionId: this.options.runtime.getSession()?.id ?? request.sessionId,
-            persistAsUserMessage: true,
-            echoToTranscript: true,
-            alreadyEchoed: true,
-            generation: 0,
-          };
-        } else if (completedPlan) {
-          nextRequest = {
-            inputKind: 'plan_execution',
-            text: `Execute the saved plan now. Continue autonomously from the plan and verify the result.\n\n${completedPlan}`,
-            sessionId: this.options.runtime.getSession()?.id ?? request.sessionId,
-            persistAsUserMessage: false,
-            echoToTranscript: false,
-            generation: 0,
-          };
-          this.emitStatus('Plan saved · starting execution in the selected mode.');
-        } else {
-          const queuedCommand = this.queuedCommands.shift();
-          const queuedFollowup = queuedCommand ? undefined : this.followupQueue.shift();
-          if (queuedFollowup) this.emitFollowupQueue();
-          const queuedInput = queuedCommand ?? queuedFollowup?.resolvedText;
-          nextRequest = queuedInput
-            ? {
-                inputKind: 'user',
-                text: queuedInput,
-                sessionId: this.options.runtime.getSession()?.id ?? request.sessionId,
-                persistAsUserMessage: true,
-                echoToTranscript: false,
-                alreadyEchoed: true,
-                generation: 0,
-              }
-            : undefined;
+          if (revision?.trim()) {
+            this.emitStatus(this.options.restartingStatus ?? '根据补充调整方向中…');
+            nextRequest = {
+              inputKind: 'revision',
+              text: revision,
+              sessionId: this.options.runtime.getSession()?.id ?? request.sessionId,
+              persistAsUserMessage: true,
+              echoToTranscript: true,
+              alreadyEchoed: true,
+              generation: 0,
+            };
+          } else if (completedPlan) {
+            nextRequest = {
+              inputKind: 'plan_execution',
+              text: `Execute the saved plan now. Continue autonomously from the plan and verify the result.\n\n${completedPlan}`,
+              sessionId: this.options.runtime.getSession()?.id ?? request.sessionId,
+              persistAsUserMessage: false,
+              echoToTranscript: false,
+              generation: 0,
+            };
+            this.emitStatus('Plan saved · starting execution in the selected mode.');
+          } else {
+            const queuedCommand = this.queuedCommands.shift();
+            const queuedFollowup = queuedCommand ? undefined : this.followupQueue.shift();
+            if (queuedFollowup) this.emitFollowupQueue();
+            const queuedInput = queuedCommand ?? queuedFollowup?.resolvedText;
+            nextRequest = queuedInput
+              ? {
+                  inputKind: 'user',
+                  text: queuedInput,
+                  sessionId: this.options.runtime.getSession()?.id ?? request.sessionId,
+                  persistAsUserMessage: true,
+                  echoToTranscript: false,
+                  alreadyEchoed: true,
+                  generation: 0,
+                }
+              : undefined;
+          }
         }
       }
     }
@@ -884,7 +881,11 @@ export class AgentRuntimeController {
         typeof this.options.readyStatus === 'function'
           ? this.options.readyStatus()
           : this.options.readyStatus;
-      if (readyStatus) this.emitStatus(readyStatus);
+      if (this.reportedInvalidConfigRevision) {
+        this.emitStatus('Configuration needs repair. Fix orion.yaml and retry.');
+      } else if (readyStatus) {
+        this.emitStatus(readyStatus);
+      }
       this.options.afterTurnLoop?.();
     }
   }
@@ -925,12 +926,29 @@ export class AgentRuntimeController {
     this.emitStatus(`/${command.name} failed; the active turn state was not changed.`);
   }
 
-  private async synchronizeSettingsAtLogicalBoundary(): Promise<void> {
+  private async synchronizeSettingsAtLogicalBoundary(): Promise<boolean> {
     const synchronize = this.options.runtime.synchronizeSettings;
-    if (!synchronize) return;
+    if (!synchronize) return true;
     this.settingsBoundarySynchronizations += 1;
     try {
-      await synchronize();
+      const settings = await synchronize();
+      if (
+        settings?.state !== 'invalid' ||
+        settings.diagnostic?.code !== 'settings_document_invalid'
+      ) {
+        this.reportedInvalidConfigRevision = undefined;
+        return true;
+      }
+      if (this.reportedInvalidConfigRevision !== settings.revision) {
+        this.reportedInvalidConfigRevision = settings.revision;
+        this.emitAppend({
+          role: 'error',
+          title: 'configuration',
+          errorLayer: 'runtime',
+          content: `${sanitizeTerminalText(settings.diagnostic.message)}. Fix orion.yaml and retry.`,
+        });
+      }
+      return false;
     } finally {
       this.settingsBoundarySynchronizations -= 1;
     }
@@ -1045,11 +1063,12 @@ export class AgentRuntimeController {
       this.emitStatus(message);
       return { type: 'command_handled' };
     }
+    const startsGoal = goalControl.action === 'create' || goalControl.action === 'resume';
     if (
       (this.turnController.hasActiveTurn() ||
         this.goalControlRuns.size > 0 ||
         this.goalRuntimeActive) &&
-      (goalControl.action === 'create' || goalControl.action === 'resume')
+      startsGoal
     ) {
       const message = `/goal ${goalControl.action} is unavailable while Goal work is running; use /goal pause or /goal clear first.`;
       this.emitStatus(message);
@@ -1067,17 +1086,14 @@ export class AgentRuntimeController {
     const run = Promise.resolve()
       .then(async () => {
         if (interruptedRun) await interruptedRun.catch(() => undefined);
-        if (!stopsGoal) await this.synchronizeSettingsAtLogicalBoundary();
-      })
-      .then(async () => {
+        if (startsGoal && !(await this.synchronizeSettingsAtLogicalBoundary())) return;
         this.activeGoalRuntimeTransitions += 1;
+        let result: GoalRuntimeControlResultV2;
         try {
-          return await this.runner.controlGoal!(goalControl);
+          result = await this.runner.controlGoal!(goalControl);
         } finally {
           this.activeGoalRuntimeTransitions -= 1;
         }
-      })
-      .then(async result => {
         this.observeGoalControlResult(result);
         this.renderGoalControl(result);
         // Pause/clear must remain available while Goal work is active. Reconcile
@@ -1124,78 +1140,19 @@ export class AgentRuntimeController {
   private recordPermissionDecision(
     requestId: string,
     approved: boolean,
-    scope: ToolPermissionScope = 'once'
+    scope: unknown = 'once'
   ): AgentRuntimeInputResult {
     const pending = this.pendingPermissions.get(requestId);
     if (!pending) return { type: 'permission_decision_ignored' };
-    if (!isToolPermissionScope(scope)) {
-      const reason = `Invalid permission scope: ${String(scope)}`;
+    if (scope !== 'once') {
+      const reason = `Approval applies to one operation only. Received scope: ${String(scope)}`;
       pending.finish(false);
       this.emitStatus(`Permission denied: ${reason}`);
       return { type: 'permission_decision_failed', reason };
     }
-    if (approved && scope !== 'once') {
-      try {
-        grantToolPermission(scope, this.options.runtime.cwd, pending.request.name);
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        pending.finish(false);
-        this.emitStatus(
-          `Permission was not saved; ${pending.request.name} remains denied: ${reason}`
-        );
-        return { type: 'permission_decision_failed', reason };
-      }
-    }
     pending.finish(approved);
-    if (approved) {
-      const suffix =
-        scope === 'global'
-          ? ' for all projects'
-          : scope === 'project'
-            ? ' for this project'
-            : ' once';
-      this.emitStatus(`Allowed ${pending.request.name}${suffix}`);
-    }
+    if (approved) this.emitStatus(`Allowed ${pending.request.name} once`);
     return { type: 'permission_decision_recorded' };
-  }
-
-  private applyPermissionModeChange(value: ToolConfirmationPolicy): AgentRuntimeInputResult {
-    const allowed: ToolConfirmationPolicy[] = ['allow', 'ask', 'deny'];
-    if (!allowed.includes(value)) return { type: 'permission_mode_invalid' };
-    if (
-      this.activeRun ||
-      this.turnController.hasActiveTurn() ||
-      this.goalControlRuns.size > 0 ||
-      this.goalRuntimeActive
-    ) {
-      this.emitStatus('Tool confirmation was not changed: the runtime is busy.');
-      return { type: 'command_ignored' };
-    }
-    const describeSettings = this.options.runtime.describeSettings;
-    const updateSettings = this.options.runtime.updateSettings;
-    if (!describeSettings || !updateSettings) {
-      this.emitStatus('Tool confirmation was not changed: Settings are unavailable.');
-      return { type: 'command_ignored' };
-    }
-
-    const run = (async () => {
-      const before = describeSettings();
-      await updateSettings({
-        requestId: `runtime:permission-mode:${randomUUID()}`,
-        expectedRevision: before.revision,
-        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value }],
-      });
-      this.emitStatus(`Tool confirmation → ${value}`);
-    })()
-      .catch(error => {
-        const reason = error instanceof Error ? error.message : String(error);
-        this.emitStatus(`Tool confirmation was not changed: ${reason}`);
-      })
-      .finally(() => {
-        if (this.activeRun === run) this.activeRun = null;
-      });
-    this.activeRun = run;
-    return { type: 'started' };
   }
 
   private rejectPendingPermissions(): void {

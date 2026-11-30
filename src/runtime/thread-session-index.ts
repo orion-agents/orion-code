@@ -6,6 +6,8 @@ import type { Message } from '../services/llm';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import type { RuntimeEventEnvelopeV1 } from './protocol/runtime-protocol-v1';
 import type { ThreadLogIdentityV1 } from './thread-event-store';
+import { isToolTranscriptItem, toolTranscriptEntry } from './tool-transcript-entry';
+import type { TranscriptEntry } from './ui-events';
 import type {
   ItemProjectionV1,
   PlanReviewProjectionV1,
@@ -42,6 +44,61 @@ export interface ThreadSessionTranscriptMessageV1 {
   readonly toolCallId?: string;
   readonly tool_calls?: NonNullable<Message['tool_calls']>;
   readonly appliedSkills?: readonly string[];
+}
+
+export const RESUME_TRANSCRIPT_WINDOW_MESSAGES = 50;
+
+export interface ThreadResumeDisplayV1 {
+  readonly entries: readonly TranscriptEntry[];
+  readonly totalEntries: number;
+}
+
+/** UI-only window. These entries must never be used for model history recovery. */
+export function projectThreadResumeDisplay(
+  items: Readonly<Record<string, ItemProjectionV1>>
+): ThreadResumeDisplayV1 {
+  const ordered = Object.values(items)
+    .filter(item => {
+      if (item.status === 'started') return false;
+      return (
+        (item.kind === 'message' && isMessageRole(item.role)) ||
+        item.kind === 'reasoning' ||
+        isToolTranscriptItem(item.kind)
+      );
+    })
+    .sort((left, right) => left.startedSeq - right.startedSeq);
+  return {
+    totalEntries: ordered.length,
+    entries: ordered.slice(-RESUME_TRANSCRIPT_WINDOW_MESSAGES).map(item => {
+      if (item.kind === 'message') {
+        const legacy = parseLegacyTranscriptReceipt(item.receipt);
+        const role = legacy?.role ?? (item.role as Message['role']);
+        return {
+          id: item.itemId,
+          role,
+          content: legacy?.content ?? item.content ?? item.summary ?? item.error ?? '',
+          ...(role === 'user' ? { title: 'you' } : {}),
+        };
+      }
+      if (item.kind === 'reasoning') {
+        return {
+          id: item.itemId,
+          role: 'assistant',
+          title: 'reasoning',
+          content: item.summary ?? '',
+        };
+      }
+      return {
+        id: item.itemId,
+        ...toolTranscriptEntry({
+          name: item.name ?? item.kind,
+          callId: item.itemId,
+          sequence: item.startedSeq,
+          success: item.status === 'completed',
+        }),
+      };
+    }),
+  };
 }
 
 export interface ThreadSessionTurnCommitV1 {

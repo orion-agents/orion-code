@@ -105,3 +105,348 @@ Agent 应按预估字节安排批量读取，优先读取行范围或搜索命�
 源码计划与候选修复记录位于仓库的 `docs/plan/`。
 [变更记录](../CHANGELOG.md)和[中文快速开始](../README.zh-CN.md)不承诺 npm 已发布；
 registry、tag、Release 与本地安装状态需要独立核验。
+
+## YAML 配置参数参考
+
+初始化只需配置模型连接，内置工具和已接入的扩展工具默认可用。
+
+本节按 `plan/v0.4.0-cli` 的严格校验器和生产读取链整理；不是旧版本配置迁移表。
+实际生效文件为 `~/.orion-code/orion.yaml`，设置 `ORION_CODE_CONFIG_DIR` 后改为
+`$ORION_CODE_CONFIG_DIR/orion.yaml`。配置目录建议使用绝对路径；此变量选择整个 profile，
+不只是切换一个 YAML 文件。
+
+### 最少需要填写什么
+
+要连接模型，配置至少一个 provider 和一个 model：
+
+```yaml
+schemaVersion: 1
+providers:
+  - id: main
+    protocol: openai-completions
+    baseUrl: https://api.example.com/v1
+    apiKey: $ORION_CODE_API_KEY
+models:
+  - id: coding
+    provider: main
+    model: your-api-model-name
+defaultModel: coding
+```
+
+替换地址和 API 模型名，在启动 Orion 的同一个终端设置密钥：
+
+```bash
+export ORION_CODE_API_KEY='your-api-key'
+orion doctor
+orion
+```
+
+`providers[].id/baseUrl/apiKey/protocol` 与 `models[].id/provider/model` 是模型注册的必填项。
+`providers` 和 `models` 必须成对出现，均至少一项；引用关系和 ID 必须有效。
+`schemaVersion` 可省略，目前只支持 `1`。`defaultModel` 可省略，届时取第一个启用的 model；
+建议明确填写。
+
+`coding` 是本地 profile ID，用于 `defaultModel` 和 `/model coding`；`your-api-model-name`
+才是服务端请求中的模型名。`apiKey: $ORION_CODE_API_KEY` 表示读取同名环境变量，
+不是把 `$ORION_CODE_API_KEY` 原样作为密钥发送；不要写 `${ORION_CODE_API_KEY}`。
+只有环境变量密钥而没有 provider/model 注册，不能替代这份最小配置。
+当前 `$NAME` 是 provider.apiKey 的取值约定，不是通用 YAML 字符串插值。
+`bin/orion` 默认还按顺序读取 `~/.orion-code.env`、当前目录 `.env`、安装包目录 `.env`，
+不覆盖已经存在的环境变量；`ORION_CODE_DISABLE_ENV_FILES=1` 可以禁用这些文件的加载。
+
+### 全局字段分类
+
+| 字段 | 是否需要手填 | 用途与默认行为 |
+| --- | --- | --- |
+| `schemaVersion` | 可选，建议 `1` | 配置格式版本 |
+| `providers`、`models` | 连接模型时必需 | 服务连接与本地模型档案，详见下表 |
+| `defaultModel` | 可选，建议指定 | 本地 model ID；省略取第一个启用项 |
+| `fallbackModel` | 可选 | 已注册的备用 model ID，不是第二组连接地址 |
+| `defaultEffort` | 可选 | 推理力度偏好，默认 `auto`，还取决于模型能力及适配器 |
+| `ui` | 可选 | 终端主题、动画、状态栏、快捷键 |
+| `agentLoop` | 可选 | 单轮预算、显式 Goal 续跑策略及总预算 |
+| `subagents` | 可选 | 子 Agent 设置；生效范围见后文当前实现说明 |
+| `skills.paths` | 可选 | 额外 Skill 根目录，不是逐项启用开关 |
+| `sandbox` | 可选 | Shell 隔离配置；生效范围见后文当前实现说明 |
+| `webSearch` | 可选 | 内置联网搜索服务；与已退役 Web UI 无关 |
+| `cost` | 可选 | USD／百万 tokens 的估算价格，不是消费限额 |
+| `projects` | 可选 | 按项目路径保存的覆盖项与状态 |
+
+当前严格校验器允许的**全部 14 个顶层键**如下：
+
+```text
+schemaVersion  providers     models       defaultModel   fallbackModel
+defaultEffort  webSearch    ui
+skills         agentLoop     subagents    cost           sandbox
+projects
+```
+
+没有额外隐藏的、可以任意写入 YAML 的顶层配置。各块只能填写下文列出的子字段；
+源码 TypeScript 接口、SDK 请求参数和环境变量常量的名称，并不自动成为 YAML 配置项。
+
+### 旧参数哪些还能用、哪些已不适用
+
+这里对照的是旧分支配置与当前校验／读取链，不要求导入旧文件，也不增加迁移兼容逻辑。
+大部分功能配置块仍保留：provider/model 注册、默认模型、TUI、Skills、预算、
+子 Agent、价格、sandbox、搜索和项目覆盖；下面这些需要区别处理。
+
+| 旧写法或容易沿用的字段 | 当前处理 | 当前对应入口 |
+| --- | --- | --- |
+| 全局文件 `orion.json` | 不作为新版全局文件发现或读取 | `orion.yaml`；JSON 语法本身是 YAML 子集，不代表旧文件名也会读取 |
+| 顶层 `apiKey` | 拒绝加载 | `providers[].apiKey` |
+| 顶层 `apiBaseUrl` | 拒绝加载 | `providers[].baseUrl` |
+| `web`、`web.appearance.*` | 拒绝加载，Web 产品已退役 | TUI 外观使用 `ui`，但不能把旧 `dark/light/system` 直接当作新的 theme 值 |
+| 持久化 `ui.renderer` | 拒绝加载 | 默认 TUI；诊断时使用 `--ui terminal` |
+| `userId`、`firstStartTime`、`projects.*.lastModel` | 拒绝加载 | 删除这些字段，使用 `defaultModel` 或 `/model` 选择模型 |
+| `models[].temperatureMode`、`models[].cost`、`subagents.maxTurnsPerTask` | 拒绝加载 | 删除这些字段，价格覆盖使用顶层 `cost`，子任务请求限额用 `maxModelRequestsPerTask` |
+| 原生 `anthropic-messages` | 拒绝加载 | 使用实际支持 OpenAI Chat Completions 的端点和 `openai-completions` 协议 |
+| `toolConfirmation`、全局及项目的 `allowedTools`、`ui.confirmations`、项目的 `hasTrustDialogAccepted` | 拒绝加载 | 工具默认可用，移除这些配置项即可 |
+| 顶层 `totalSessions / totalTokens / totalCost` | 拒绝加载 | 由运行时用量状态／账本维护，不是用户设置 |
+| 任意自定义顶层键或未知子键 | 拒绝加载，不再静默保留或忽略 | 只使用校验白名单中的字段 |
+| 顶层 `mcpServers` | 不属于该 YAML，拒绝加载 | profile 下独立的 `mcp.json`，不是取消 MCP 能力 |
+
+另一些名字属于内部或调用参数，不能据此认定它们过去或现在就是合法全局字段：
+`model / maxTokens / maxOutputTokens / temperature / maxTurns / retries / retryDelay / name / mode / logLevel`。
+这些名字直接写在 YAML 顶层都会报错。模型选择使用 `models / defaultModel`，预算使用
+`agentLoop`，模型输出描述放 `models[].maxOutputTokens`；其当前请求接入限制见本节末尾。
+
+旧环境变量也需要与文件字段区别开：
+
+| 环境变量 | 当前全局配置加载链 |
+| --- | --- |
+| `ORION_CODE_CONFIG_DIR` | 有效：选择整个配置／状态 profile 根目录 |
+| `ORION_CODE_CONFIG_HOME` | 当前路径解析没有把它作为 CONFIG_DIR 的替代入口 |
+| `ORION_CODE_MODEL / FALLBACK_MODEL / API_BASE_URL / BASE_URL / TOOL_CONFIRMATION` | 不作为 YAML 的自动覆盖项；这里省略的共同前缀均为 `ORION_CODE_` |
+| `ORION_CODE_UI / UI_RENDERER / UI_CONFIRMATIONS / SKILLS_PATHS / SUBAGENTS / SUBAGENT_MAX_PARALLEL` | 不作为对应设置的自动覆盖项；共同前缀同上 |
+| `ORION_CODE_MODE / NAME / LOG_LEVEL` | 不作为运行配置的自动覆盖项；共同前缀同上 |
+| `ORION_CODE_MAX_LLM_REQUESTS_PER_TURN / MAX_TOOL_CALLS_PER_TURN / MAX_READ_ONLY_FRAGMENTATION / MAX_MODEL_VISIBLE_TOOL_BYTES` | 不作为 agentLoop 的自动覆盖项；共同前缀同上 |
+| provider 中引用的 `$ENV_VAR` | 有效：显式解析凭据，变量名可以自行选择 |
+| `ORION_CODE_WEBSEARCH_*` 等搜索环境变量 | 搜索服务仍有实际读取分支，不能笼统认为所有环境变量都已取消 |
+
+### Provider 与 Model
+
+| Provider 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | 是 | 唯一连接 ID，供 `models[].provider` 引用 |
+| `baseUrl` | 是 | 该服务的 API 基址；不要把网页地址或单个 completion 路径填在这里 |
+| `apiKey` | 是 | 非空密钥或 `$ENV_VAR` 引用；引用的变量需要在启动进程中存在 |
+| `protocol` | 是 | 填写 `openai-completions`。接入支持 OpenAI Chat Completions 的服务。 |
+| `displayName` | 否 | 展示名称 |
+
+| Model 字段 | 必填 | 说明／解析默认值 |
+| --- | --- | --- |
+| `id` | 是 | 唯一本地 profile ID |
+| `provider` | 是 | 已注册 provider ID |
+| `model` | 是 | 服务端 API 的真实模型名 |
+| `displayName` | 否 | 展示名称 |
+| `enabled` | 否 | 默认启用；`false` 从可用模型列表隐藏 |
+| `aliases` | 否 | `/model` 的别名数组，不能与现有映射冲突 |
+| `contextWindow` | 否 | 正安全整数，tokens；显式配置优先，常规注册其后为内置目录、未知模型默认 `128000` |
+| `maxOutputTokens` | 否 | 正安全整数，tokens；相同解析顺序，未知模型默认 `16384`；并非所有请求链都已使用该值 |
+| `reasoning` | 否 | 模型推理属性布尔标记，不能代替 reasoning capability 声明 |
+| `reasoningCapability` | 否 | 推理档位与协议适配器的显式声明，见下一节 |
+
+显式设置上下文／输出上限时，应使用真实服务限制，不要照抄别的模型参数；两者都填写时，
+输出上限必须小于上下文窗口。注册配置描述模型能力，不证明对应服务或能力已通过实测。
+resolver API 另接受 discovery 值，优先级为配置之后、内置目录之前；当前普通 buildRegistry()
+没有传入 discovery 值，不能理解为启动时自动联网发现限制。`defaultModel / fallbackModel`
+必须使用精确 profile ID，不能使用 alias。`enabled: false` 目前主要隐藏列表，精确 ID／alias
+选择并未作为硬禁用处理。
+
+### 推理力度
+
+`defaultEffort` 接受 `auto / none / minimal / low / medium / high / xhigh / max`。
+实际优先级为请求覆盖、会话偏好、项目偏好、全局偏好、模型默认；`auto` 向下继承。
+用户不能仅通过填写 `high` 就让没有对应适配器的模型获得推理能力。
+
+`models[].reasoningCapability` 的字段为：
+
+| 字段 | 可填值 |
+| --- | --- |
+| `kind` | `effort-level / thinking-level / thinking-budget` |
+| `supportedLevels` | 支持的 effort 数组，不能包含 `auto` |
+| `defaultLevel` | 可选；必须属于 `supportedLevels` |
+| `adapter` | `openai-chat-reasoning-effort / anthropic-output-config-effort`；需与协议匹配 |
+| `source` | `config / discovery / builtin`；人工填写能力声明通常使用 `config` |
+
+当前 YAML 连接使用 OpenAI Chat Completions。推理力度在匹配的 OpenAI 适配器下发送。
+
+### 工具与项目规则
+
+内置工具和已接入的扩展工具默认可用。运行时仍校验工具参数、工作区路径和沙箱策略。
+项目可按需设置 Shell 隔离、推理力度和压缩指导。
+
+项目覆盖仍写在同一个全局 YAML 的 `projects` 下，不是项目目录中的另一份 `orion.yaml`：
+
+```yaml
+projects:
+  /absolute/path/to/project:
+    defaultEffort: auto
+    compactInstructions: 保留当前验收标准、测试结果与未完成工作。
+```
+
+项目键使用实际 cwd 路径，运行时按路径查表；不要把 `~` 或相似名称当成自动匹配。
+项目字段允许 `compactInstructions`、`sandbox`、`defaultEffort`，以及
+`lastSessionId` 状态字段由运行时写入。
+
+### 单轮预算与 Goal
+
+```yaml
+agentLoop:
+  continuation: agent
+  budget:
+    maxLlmRequestsPerUserTurn: 24
+    maxToolCallsPerUserTurn: 120
+    maxReadOnlyFragmentation: 3
+    maxModelVisibleToolBytes: 65536
+  goalBudget:
+    maxTokens: 1000000
+    maxElapsedMs: 7200000
+```
+
+| 字段 | 省略时的行为／单位 |
+| --- | --- |
+| `continuation` | 默认 `agent`；`manual` 每次 Goal 回合后暂停，等待明确 resume |
+| `budget.maxLlmRequestsPerUserTurn` | 默认档位 `24` 次请求；复杂／发布档位 `48 / 64` |
+| `budget.maxToolCallsPerUserTurn` | 默认 `120` 次工具调用；复杂／发布档位 `180 / 240` |
+| `budget.maxReadOnlyFragmentation` | 默认 `3`；连续单个只读调用后注入批量读取建议，不是并发数 |
+| `budget.maxModelVisibleToolBytes` | 默认 `65536` bytes；复杂／发布档位 `98304 / 131072`；是压缩额度，详见工具输出预算 |
+| `goalBudget.maxTokens` | 新建 Goal 默认总预算 `1000000` tokens，含模型请求累计用量 |
+| `goalBudget.maxElapsedMs` | 新建 Goal 默认 `7200000` 毫秒，即两小时活动回合累计时间 |
+
+这些数字均须为正安全整数。显式 budget 覆盖对应的自适应默认值。
+新建 Goal 使用新总预算，已保存 Goal 的预算／用量不会因修改 YAML 或重启清零。
+开启 `agent` 不会把普通对话自动变成 Goal；检查点依旧需要未完成工作与本轮成功验证证据。
+
+### TUI
+
+```yaml
+ui:
+  theme: orion-pixel
+  motion: reduced
+  mascot: true
+  statusLine: [mode, goal, model, effort, context, queue, activity]
+```
+
+| 字段 | 可填值／默认 |
+| --- | --- |
+| `theme` | `orion-pixel / classic / high-contrast / auto`；默认 `orion-pixel` |
+| `motion` | `full / reduced / off`；默认 `reduced` |
+| `mascot` | 布尔值，默认 `true` |
+| `statusLine` | 有序数组，可用项为示例中的七项，省略时按终端空间展示 |
+| `keymap` | 动作到按键数组的映射；省略使用默认快捷键 |
+
+keymap 动作为 `submit / queue / interrupt / history-search / external-editor / transcript / redraw / exit`。
+允许的绑定为 `enter / tab / escape / ctrl+c / ctrl+d / ctrl+e / ctrl+l / ctrl+o / ctrl+r`；
+配置不能重复占用同一个绑定，不接受原始 ANSI escape sequence。
+`ui.renderer` 不能写入 YAML；产品默认为 TUI，诊断界面使用 `orion --ui terminal`。
+
+### 额外能力配置
+
+| 配置块 | 允许字段 | 用途 |
+| --- | --- | --- |
+| `skills` | `paths: string[]` | 额外 Skill 根路径；发现描述与显式加载定义是不同阶段 |
+| `sandbox` | `profile / backend / allowNetwork / writableRoots / image` | Shell OS 隔离，默认 profile 为 `none`；当前生效范围见后文 |
+| `subagents` | `mode / maxParallel / maxTasksPerTurn / maxModelRequestsPerTask / maxModelRequestsPerTurn / maxToolCallsPerTask / timeoutMs / roles` | 子 Agent 配置，当前生效范围见后文 |
+| `cost` | `modelPricing / defaultPricing` | 价格估算；每个条目是 `{input, output, cachedInput?}`，数字非负，USD／百万 tokens |
+| `webSearch` | `provider / endpoint / apiKey / toolName / timeoutMs / authType / apiKeyHeader / apiKeyQueryParam / headers` | 独立联网搜索服务，可省略，由解析器选择默认服务 |
+
+`sandbox.profile` 为 `none / read-only / workspace-write`，`backend` 为
+`auto / seatbelt / bubblewrap / docker`。`allowNetwork` 为布尔值，非 none 隔离默认不允许联网；
+`writableRoots` 是字符串数组，`image` 为 Docker 镜像名。不要仅凭文件中出现这些字段，
+就认定当前执行路径已实际建立 OS 隔离。
+当前 core exec_command 会读取全局／项目 sandbox 并构建实际启动命令；后端不可用时拒绝执行。
+项目 sandbox 按字段浅合并覆盖全局值；默认 `profile: none`，后端默认自动选择。
+这不等于给整个 Orion 进程或所有工具建立 OS 沙箱。
+
+`skills.paths` 默认没有额外目录；内置 Skill、profile 下的 `skills/`、项目的
+`.orion-code/skills/` 和 `.agents/skills/` 有独立发现入口。自定义 paths 在当前生产路径确实被读取，
+相对路径以项目 cwd 为基准，支持 `~` 展开。发现描述不等于允许该 Skill 的全部请求能力。
+
+`subagents.mode` 为 `off / explicit / auto`，`roles` 允许
+`research / review / test-investigate`；其他字段为正整数，`timeoutMs` 单位毫秒。
+
+| 子 Agent 字段 | 解析默认值 | 当前归一化范围／读取方式 |
+| --- | --- | --- |
+| `mode` | `auto` | `off` 禁用委派，`explicit` 要求用户表达委派意图，`auto` 允许按任务判断 |
+| `maxParallel` | `3` | `1–3`，当前子树最大并发数 |
+| `maxTasksPerTurn` | `3` | `1–3`，同时约束每轮任务总数和排队数 |
+| `maxModelRequestsPerTurn` | `12` | `1–48`，子树累计模型请求预算 |
+| `maxToolCallsPerTask` | `24` | `1–96`，约束单任务工具调用，并参与计算子树总工具调用预算 |
+| `timeoutMs` | `120000` | `5000–600000`，传入子任务执行策略 |
+| `roles` | 上述三种角色 | 非空配置覆盖默认角色集合；空数组会恢复默认集合 |
+| `maxModelRequestsPerTask` | `6` | `1–24`，约束每项子任务预留的模型请求次数 |
+
+预算字段先校验正安全整数，再按表中范围限制。
+
+`webSearch.authType` 为 `bearer / header / query / none`；`headers` 为字符串到字符串的映射，
+`timeoutMs` 单位毫秒。`webSearch.apiKey` 与模型 provider 的凭据读取方式不能直接视为相同；
+联网搜索实际配置分支和限制见后文。
+默认超时为 `30000` 毫秒；服务配置优先，其后可读取 `ORION_CODE_WEBSEARCH_*` 的
+provider／endpoint／tool／认证环境变量，最后由内置 profile 补齐。当前内置 profile ID 为
+`bailian / zhipu / tavily-mcp`，省略或 auto 根据配置推断；内置地址是源码配置，不是在线可用性保证。
+搜索密钥可由 `ORION_CODE_WEBSEARCH_API_KEY` 及相应服务变量读取；`DASHSCOPE_API_KEY`
+还会被 loadConfig 预先作为 webSearch.apiKey 默认值。`webSearch.apiKey: $NAME` 没有模型
+provider 那套通用 `$NAME` 解析，不能直接照搬；此处使用服务环境变量或实际密钥。
+
+价格覆盖例：
+
+```yaml
+cost:
+  modelPricing:
+    your-api-model-name:
+      input: 1
+      output: 3
+      cachedInput: 0.1
+```
+
+数字仅用于说明配置结构，不是任何模型的实际报价。价格键按实际计费模型名匹配，
+不保证等于本地 profile ID。服务端返回有效 billed cost 时优先使用；否则按 modelPricing、
+内部模型价格表、defaultPricing 的顺序选择，未填 defaultPricing 时未知模型默认估算为
+input `1`／output `5` USD 每百万 tokens。
+
+### MCP、规则和状态放在哪里
+
+MCP 服务是独立的 `$ORION_CODE_CONFIG_DIR/mcp.json`，默认 `~/.orion-code/mcp.json`，
+不是 `orion.yaml.mcpServers`。最常用的 MCP 文件结构为：
+
+```json
+{
+  "mcpServers": {
+    "local-example": {
+      "command": "node",
+      "args": ["/absolute/path/to/mcp-server.js"]
+    }
+  }
+}
+```
+
+这是需替换为真实服务的结构示意；配置被发现不等于已启动该进程。Agent 指令使用 `AGENTS.md`
+等规则文件；会话、Goal、成本账本和项目索引是运行时状态，不要手工塞进 YAML。
+
+### 校验、生效与当前实现边界
+
+1. 根节点必须为 mapping。重复键、未知字段、错误类型和无效引用都会阻止加载。
+   YAML 语法错误会显示文件、行列和脱敏原因。在运行中改坏配置时，同一错误版本只提示一次，
+   修好文件后可重新提交任务。设置写回使用 YAML、原子替换和文件锁，注释不保留。
+2. 顶层不能写 `apiKey / apiBaseUrl / model / temperature / maxTokens / retries / logLevel / web / mcpServers`。
+   连接参数放 provider/model 中；旧 `orion.json` 不作为新版全局配置读取。
+3. 普通模型配置不由 `ORION_CODE_MODEL / ORION_CODE_BASE_URL / ORION_CODE_TOOL_CONFIRMATION`
+   等旧环境变量覆盖；`$ENV_VAR` 读取凭据仍有效。当前 CLI 没有 `--model` 连接参数，
+   会话内切换使用 `/model`。程序内部 loadConfig(overrides) 也不等于用户可使用同名 CLI flag。
+4. 手改 YAML 后建议重启并运行 `orion doctor`；模型和 effort 有运行时同步边界，
+   不能把所有字段都当作即时热更新。临时会话偏好和持久全局默认也需要区分。
+
+下面的接入限制按当前分支源码单独列出，避免把“能通过 YAML 校验”当成“已在产品执行链完整生效”。
+
+| 配置或能力 | 当前代码的实际状态 | 配置时如何处理 |
+| --- | --- | --- |
+| `models[].maxOutputTokens` | 注册表和切模型安全输入预算读取它；当前 LLM 请求仍固定 `max_tokens: 8192` | 不把此字段视为已贯通的服务端输出控制 |
+| `models[].reasoning` | 只是布尔能力标记 | effort 需要显式、匹配协议的 reasoningCapability；OpenAI 适配器且非 auto 偏好才发 reasoning_effort |
+
+模型注册表未知模型的 `16384` 输出元数据、实际请求的 `8192` 上限，是两个当前不同的值。
+不应通过在 YAML 顶层增加 `maxTokens` 规避这个差异，因为该键会被严格校验拒绝。
+
+本节依据：`src/services/global-config.ts`、`config.ts`、`model-registry.ts`、
+`model-client-pool.ts`、`effort.ts`、`llm.ts` 及当前 Runtime 读取链。
+这些接入缺口作为本次配置梳理的发现记录；本次文档修改不宣称已修复对应运行时能力。

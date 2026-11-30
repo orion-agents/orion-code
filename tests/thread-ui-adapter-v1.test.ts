@@ -21,6 +21,10 @@ import {
 import { ThreadEventStore, type AppendRuntimeEventV1 } from '../src/runtime/thread-event-store';
 import { ThreadToolInvocationJournalV1 } from '../src/runtime/thread-tool-journal';
 import {
+  projectThreadResumeDisplay,
+  projectTranscriptMessages,
+} from '../src/runtime/thread-session-index';
+import {
   ThreadRuntimeV1,
   type ThreadTurnExecutionContextV1,
   type ThreadTurnRunnerV1,
@@ -77,7 +81,7 @@ describe('ThreadUiAdapterV1', () => {
 
         const reasoning = context.startItem({ kind: 'reasoning' });
         context.emitDelta(reasoning, 'inspect');
-        context.completeItem(reasoning, { content: 'inspect carefully' });
+        context.completeItem(reasoning, { summary: 'inspect carefully' });
 
         const command = context.startItem({
           kind: 'command',
@@ -101,7 +105,8 @@ describe('ThreadUiAdapterV1', () => {
         return { status: 'completed', outcome: 'done' };
       },
     };
-    const runtime = new ThreadRuntimeV1({ store: createStore(), runner });
+    const store = createStore();
+    const runtime = new ThreadRuntimeV1({ store, runner });
     const adapter = new ThreadUiAdapterV1({ runtime, eventSink: sink, mode: 'auto' });
 
     await adapter.runInput('do the work');
@@ -121,6 +126,26 @@ describe('ThreadUiAdapterV1', () => {
     expect(appends.map(event => event.entry.title)).toEqual(
       expect.arrayContaining(['you', 'reasoning', 'plan', 'compact'])
     );
+    const liveTools = appends
+      .filter(event => event.entry.role === 'tool')
+      .map(event => event.entry);
+    expect(liveTools.map(entry => entry.content)).toEqual([
+      'Completed exec_command',
+      'Completed write_file',
+      'Failed mcp__docs__search',
+    ]);
+    expect(new Set(liveTools.map(entry => entry.toolActivity?.callId)).size).toBe(3);
+    const items = runtime.getProjection().items;
+    const restored = projectThreadResumeDisplay(items).entries;
+    expect(restored.filter(entry => entry.role === 'tool').map(entry => entry.content)).toEqual(
+      liveTools.map(entry => entry.content)
+    );
+    expect(restored).toContainEqual(
+      expect.objectContaining({ title: 'reasoning', content: 'inspect carefully' })
+    );
+    expect(
+      projectTranscriptMessages(items, store.replay(0).events).map(entry => entry.role)
+    ).toEqual(['user', 'assistant']);
     expect(events).toContainEqual(
       expect.objectContaining({
         type: 'transcript_finalize',

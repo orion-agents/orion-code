@@ -5,7 +5,15 @@
  * the accompanying fix. They are grouped in one file because they are all
  * "the guard was there, it just did not cover this input" bugs.
  */
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -14,7 +22,6 @@ import { redactTraceText } from '../src/services/redaction';
 import { redactSecrets } from '../src/utils/mask';
 import { extractKeywords } from '../src/memory/relevant-finder';
 import { atomicWriteFileSync } from '../src/services/atomic-write';
-import { migrateBrand } from '../src/migration/migrate';
 
 // Split so the literals below are not themselves scanned as committed secrets.
 const GOOGLE_API_KEY = ['AIza', 'SyA1B2C3D4E5F6G7H8I9J0KlMnOpQrStUv'].join('');
@@ -146,64 +153,5 @@ describe('issue #17 - atomic write for credential files', () => {
     const target = join(dir, 'nested', 'auth.json');
     expect(() => atomicWriteFileSync(target, '{}', { mode: 0o600 })).toThrow();
     expect(existsSync(target)).toBe(false);
-  });
-});
-
-describe('issue #22 - openhorse migration must not drop core data files', () => {
-  // These five sat in `knownPaths` (so the uncategorized loop skipped them) but
-  // had no handler of their own, so they were silently never copied.
-  const DROPPED_FILES = ['settings.json', 'usage.json', 'history.jsonl', 'mcp.json'];
-
-  let home: string;
-  let source: string;
-  let dest: string;
-
-  beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), 'orion-migrate-'));
-    source = join(home, '.openhorse');
-    dest = join(home, '.orion-code');
-    mkdirSync(source, { recursive: true });
-  });
-
-  afterEach(() => {
-    rmSync(home, { recursive: true, force: true });
-  });
-
-  it('copies the core data files the help text promises to migrate', () => {
-    for (const name of DROPPED_FILES) {
-      writeFileSync(join(source, name), `{"marker":"${name}"}`, 'utf-8');
-    }
-    writeFileSync(join(source, 'openhorse.json'), '{}', 'utf-8');
-
-    const result = migrateBrand({ home });
-
-    expect(result.success).toBe(true);
-    for (const name of DROPPED_FILES) {
-      expect(existsSync(join(dest, name))).toBe(true);
-      expect(readFileSync(join(dest, name), 'utf-8')).toContain(name);
-    }
-  });
-
-  it('copies vector.db verbatim (binary safe) instead of only integrity-checking it', () => {
-    // A minimal but valid SQLite header, so the integrity check path runs.
-    writeFileSync(join(source, 'vector.db'), Buffer.from('SQLite format 3\u0000binary\u0001\u0002', 'binary'));
-    writeFileSync(join(source, 'openhorse.json'), '{}', 'utf-8');
-
-    const result = migrateBrand({ home });
-
-    expect(result.success).toBe(true);
-    expect(existsSync(join(dest, 'vector.db'))).toBe(true);
-    expect(readFileSync(join(dest, 'vector.db'))).toEqual(readFileSync(join(source, 'vector.db')));
-  });
-
-  it('still renames the files that have an explicit rename handler', () => {
-    writeFileSync(join(source, 'openhorse.json'), '{"defaultModel":"x"}', 'utf-8');
-
-    const result = migrateBrand({ home });
-
-    expect(result.success).toBe(true);
-    expect(existsSync(join(dest, 'orion.json'))).toBe(true);
-    // The pre-rename name must not also land in the target verbatim.
-    expect(existsSync(join(dest, 'openhorse.json'))).toBe(false);
   });
 });

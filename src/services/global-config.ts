@@ -7,7 +7,6 @@
 
 import { existsSync, readFileSync } from 'fs';
 import { CORE_SCHEMA, load as loadYaml, dump as dumpYaml, YAMLException } from 'js-yaml';
-import { randomBytes } from 'crypto';
 import { join } from 'path';
 import { ensureConfigDir, getGlobalConfigPath, getConfigDir } from './config-dir';
 import { atomicWriteFileSync } from './atomic-write';
@@ -22,8 +21,6 @@ import { buildRegistry, type ModelRegistryConfig } from './model-registry';
 
 /** 项目级配置 */
 export interface ProjectConfig {
-  /** 允许的工具列表 */
-  allowedTools?: string[];
   /**
    * Bounded project guidance for semantic compaction. This can influence
    * emphasis, but it cannot override tool protocol, safety, or acceptance
@@ -37,10 +34,6 @@ export interface ProjectConfig {
   sandbox?: SandboxConfig;
   /** 最后会话 ID */
   lastSessionId?: string;
-  /** 最后使用的模型 */
-  lastModel?: string;
-  /** 是否已接受信任对话框 */
-  hasTrustDialogAccepted?: boolean;
   /** Project default reasoning effort. */
   defaultEffort?: EffortPreference;
 }
@@ -78,21 +71,10 @@ export interface SandboxConfig {
 /** Runtime-only UI renderer selection. TUI is the product default; Terminal is the technical fallback. */
 export type UIRenderer = 'terminal' | 'tui';
 
-/** How UI permission prompts should be handled. */
-export type UIConfirmationMode = 'config' | 'interactive';
-
 /** Stable TUI theme ids. Orion Pixel is the product default from v0.1.7. */
 export type TuiThemePreference = 'orion-pixel' | 'classic' | 'high-contrast' | 'auto';
 export type TuiMotionPreference = 'full' | 'reduced' | 'off';
-export type TuiStatusItem =
-  | 'mode'
-  | 'goal'
-  | 'model'
-  | 'effort'
-  | 'context'
-  | 'permission'
-  | 'queue'
-  | 'activity';
+export type TuiStatusItem = 'mode' | 'goal' | 'model' | 'effort' | 'context' | 'queue' | 'activity';
 
 /** Semantic keymap actions. Raw escape sequences are deliberately unsupported. */
 export type TuiKeymapAction =
@@ -109,8 +91,6 @@ export type TuiKeymapAction =
 export interface UIConfig {
   /** Runtime-only renderer override; rejected in persisted orion.yaml. */
   renderer?: UIRenderer;
-  /** Whether confirmations are handled by config fallback or interactive UI. */
-  confirmations?: UIConfirmationMode;
   /** Product theme. Existing configs without this field receive Orion Pixel. */
   theme?: TuiThemePreference;
   /** Motion policy for bounded terminal animations. */
@@ -187,7 +167,6 @@ export interface SubagentUserConfig {
   mode?: SubagentMode;
   maxParallel?: number;
   maxTasksPerTurn?: number;
-  maxTurnsPerTask?: number;
   maxModelRequestsPerTask?: number;
   maxModelRequestsPerTurn?: number;
   maxToolCallsPerTask?: number;
@@ -214,10 +193,6 @@ export interface GlobalConfig extends Partial<ModelRegistryConfig> {
   defaultModel: string;
   /** 备用模型（主模型过载时自动切换） */
   fallbackModel?: string;
-  /** Tool confirmation fallback while the current CLI cannot show prompts. */
-  toolConfirmation?: ToolConfirmationPolicy;
-  /** Machine-wide tool permission rules applied to every project. */
-  allowedTools?: string[];
   /** Global default reasoning effort. */
   defaultEffort?: EffortPreference;
   /** WebSearch MCP configuration. */
@@ -236,8 +211,6 @@ export interface GlobalConfig extends Partial<ModelRegistryConfig> {
   sandbox?: SandboxConfig;
 
   // ---- 内部标识 ----
-  userId?: string;
-  firstStartTime?: string;
 
   // ---- 项目配置 ----
   projects?: Record<string, ProjectConfig>;
@@ -250,7 +223,6 @@ export interface GlobalConfig extends Partial<ModelRegistryConfig> {
 const DEFAULT_CONFIG: GlobalConfig = {
   schemaVersion: 1,
   defaultModel: 'gpt-4o',
-  toolConfirmation: 'allow',
 };
 
 const CONFIG_SCHEMA_VERSION = 1;
@@ -262,9 +234,12 @@ export type GlobalConfigDocument = Record<string, unknown>;
 export class GlobalConfigDocumentValidationError extends Error {
   constructor(
     readonly field: string,
-    readonly configPath?: string
+    readonly configPath?: string,
+    readonly yamlReason?: string
   ) {
-    super(`Invalid Orion configuration field: ${field}${configPath ? ` in ${configPath}` : ''}`);
+    super(
+      `Invalid Orion configuration field: ${field}${configPath ? ` in ${configPath}` : ''}${yamlReason ? ` (${yamlReason})` : ''}`
+    );
     this.name = 'GlobalConfigDocumentValidationError';
   }
 }
@@ -386,23 +361,12 @@ function validateProjectDocument(value: unknown): void {
   if (!isRecord(value)) invalidField('projects.*');
   validateKnownKeys(
     value,
-    [
-      'allowedTools',
-      'compactInstructions',
-      'sandbox',
-      'lastSessionId',
-      'lastModel',
-      'hasTrustDialogAccepted',
-      'defaultEffort',
-    ],
+    ['compactInstructions', 'sandbox', 'lastSessionId', 'defaultEffort'],
     'projects.*'
   );
-  validateOptionalStringArray(value, 'allowedTools', 'projects.*.allowedTools');
   validateOptionalString(value, 'compactInstructions', 'projects.*.compactInstructions');
   validateSandboxDocument(value.sandbox, 'projects.*.sandbox');
   validateOptionalString(value, 'lastSessionId', 'projects.*.lastSessionId');
-  validateOptionalString(value, 'lastModel', 'projects.*.lastModel');
-  validateOptionalBoolean(value, 'hasTrustDialogAccepted', 'projects.*.hasTrustDialogAccepted');
   if (value.defaultEffort !== undefined && !isEffortPreference(value.defaultEffort)) {
     invalidField('projects.*.defaultEffort');
   }
@@ -440,8 +404,6 @@ export function validateGlobalConfigDocumentStrict(
     'models',
     'defaultModel',
     'fallbackModel',
-    'toolConfirmation',
-    'allowedTools',
     'defaultEffort',
     'webSearch',
     'ui',
@@ -450,8 +412,6 @@ export function validateGlobalConfigDocumentStrict(
     'subagents',
     'cost',
     'sandbox',
-    'userId',
-    'firstStartTime',
     'projects',
   ]);
   if (value.schemaVersion !== undefined && value.schemaVersion !== CONFIG_SCHEMA_VERSION) {
@@ -460,17 +420,6 @@ export function validateGlobalConfigDocumentStrict(
 
   validateOptionalString(value, 'defaultModel', 'defaultModel', false);
   validateOptionalString(value, 'fallbackModel', 'fallbackModel', false);
-  validateOptionalString(value, 'userId', 'userId', false);
-  validateOptionalString(value, 'firstStartTime', 'firstStartTime', false);
-  validateOptionalStringArray(value, 'allowedTools', 'allowedTools');
-  if (
-    value.toolConfirmation !== undefined &&
-    value.toolConfirmation !== 'ask' &&
-    value.toolConfirmation !== 'allow' &&
-    value.toolConfirmation !== 'deny'
-  ) {
-    invalidField('toolConfirmation');
-  }
   if (value.defaultEffort !== undefined && !isEffortPreference(value.defaultEffort)) {
     invalidField('defaultEffort');
   }
@@ -483,19 +432,8 @@ export function validateGlobalConfigDocumentStrict(
 
   if (value.ui !== undefined) {
     if (!isRecord(value.ui)) invalidField('ui');
-    validateKnownKeys(
-      value.ui,
-      ['confirmations', 'theme', 'motion', 'mascot', 'statusLine', 'keymap'],
-      'ui'
-    );
-    const { confirmations, theme, motion } = value.ui;
-    if (
-      confirmations !== undefined &&
-      confirmations !== 'config' &&
-      confirmations !== 'interactive'
-    ) {
-      invalidField('ui.confirmations');
-    }
+    validateKnownKeys(value.ui, ['theme', 'motion', 'mascot', 'statusLine', 'keymap'], 'ui');
+    const { theme, motion } = value.ui;
     if (theme !== undefined && !TUI_THEME_PREFERENCES.has(theme as TuiThemePreference)) {
       invalidField('ui.theme');
     }
@@ -640,7 +578,6 @@ export function validateGlobalConfigDocumentStrict(
         'mode',
         'maxParallel',
         'maxTasksPerTurn',
-        'maxTurnsPerTask',
         'maxModelRequestsPerTask',
         'maxModelRequestsPerTurn',
         'maxToolCallsPerTask',
@@ -660,7 +597,6 @@ export function validateGlobalConfigDocumentStrict(
     for (const key of [
       'maxParallel',
       'maxTasksPerTurn',
-      'maxTurnsPerTask',
       'maxModelRequestsPerTask',
       'maxModelRequestsPerTurn',
       'maxToolCallsPerTask',
@@ -717,10 +653,7 @@ export function validateGlobalConfigDocumentStrict(
       ) {
         invalidField('providers');
       }
-      if (
-        provider.protocol !== 'openai-completions' &&
-        provider.protocol !== 'anthropic-messages'
-      ) {
+      if (provider.protocol !== 'openai-completions') {
         invalidField('providers.*.protocol');
       }
     }
@@ -738,8 +671,6 @@ export function validateGlobalConfigDocumentStrict(
           'enabled',
           'reasoning',
           'reasoningCapability',
-          'temperatureMode',
-          'cost',
         ],
         'models.*'
       );
@@ -767,14 +698,6 @@ export function validateGlobalConfigDocumentStrict(
       validateOptionalStringArray(model, 'aliases', 'models.*.aliases');
       validateOptionalBoolean(model, 'enabled', 'models.*.enabled');
       validateOptionalBoolean(model, 'reasoning', 'models.*.reasoning');
-      if (
-        model.temperatureMode !== undefined &&
-        model.temperatureMode !== 'supported' &&
-        model.temperatureMode !== 'unsupported'
-      ) {
-        invalidField('models.*.temperatureMode');
-      }
-      if (model.cost !== undefined) validatePricing(model.cost, 'models.*.cost');
     }
     let validation;
     try {
@@ -795,10 +718,22 @@ export function parseGlobalConfigDocumentStrict(content: string | Buffer): Globa
     // The default duplicate-key rejection applies at every mapping depth.
     parsed = loadYaml(text, { schema: CORE_SCHEMA });
   } catch (error) {
-    invalidField(
-      error instanceof YAMLException
-        ? `yaml:${(error.mark?.line ?? 0) + 1}:${(error.mark?.column ?? 0) + 1}`
-        : '$yaml'
+    if (!(error instanceof YAMLException)) invalidField('$yaml');
+    // Some parser reasons interpolate raw tags or values. Expose only fixed diagnostics.
+    const safeReasons = new Set([
+      'bad indentation of a mapping entry',
+      'bad indentation of a sequence entry',
+      'duplicated mapping key',
+      'end of the stream or a document separator is expected',
+      'missed comma between flow collection entries',
+      'unexpected end of the stream within a flow collection',
+      'unexpected end of the stream within a quoted scalar',
+    ]);
+    const reason = safeReasons.has(error.reason) ? error.reason : 'invalid YAML syntax';
+    throw new GlobalConfigDocumentValidationError(
+      `yaml:${(error.mark?.line ?? 0) + 1}:${(error.mark?.column ?? 0) + 1}`,
+      undefined,
+      reason
     );
   }
   validateGlobalConfigDocumentStrict(parsed);
@@ -824,7 +759,6 @@ const TUI_STATUS_ITEMS = new Set<TuiStatusItem>([
   'model',
   'effort',
   'context',
-  'permission',
   'queue',
   'activity',
 ]);
@@ -854,9 +788,6 @@ function sanitizeUiConfig(value: unknown): UIConfig | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
   const ui: UIConfig = {};
-  if (raw.confirmations === 'config' || raw.confirmations === 'interactive') {
-    ui.confirmations = raw.confirmations;
-  }
   if (typeof raw.theme === 'string' && TUI_THEME_PREFERENCES.has(raw.theme as TuiThemePreference)) {
     ui.theme = raw.theme as TuiThemePreference;
   }
@@ -933,9 +864,6 @@ function sanitizeProjectConfig(value: unknown): ProjectConfig {
   const raw = value as Record<string, unknown>;
   const sanitized: ProjectConfig = {};
 
-  if (Array.isArray(raw.allowedTools) && raw.allowedTools.every(item => typeof item === 'string')) {
-    sanitized.allowedTools = [...(raw.allowedTools as string[])];
-  }
   if (typeof raw.compactInstructions === 'string') {
     const compactInstructions = raw.compactInstructions
       .replace(/\r\n?/gu, '\n')
@@ -946,10 +874,6 @@ function sanitizeProjectConfig(value: unknown): ProjectConfig {
   const sandbox = sanitizeSandboxConfig(raw.sandbox);
   if (sandbox) sanitized.sandbox = sandbox;
   if (typeof raw.lastSessionId === 'string') sanitized.lastSessionId = raw.lastSessionId;
-  if (typeof raw.lastModel === 'string') sanitized.lastModel = raw.lastModel;
-  if (typeof raw.hasTrustDialogAccepted === 'boolean') {
-    sanitized.hasTrustDialogAccepted = raw.hasTrustDialogAccepted;
-  }
   if (isEffortPreference(raw.defaultEffort)) sanitized.defaultEffort = raw.defaultEffort;
   return sanitized;
 }
@@ -957,14 +881,6 @@ function sanitizeProjectConfig(value: unknown): ProjectConfig {
 function sanitizeGlobalConfig(config: GlobalConfig): GlobalConfig {
   const { ui, ...rest } = config;
   const sanitized: GlobalConfig = { ...rest, schemaVersion: CONFIG_SCHEMA_VERSION };
-  if (
-    Array.isArray(rest.allowedTools) &&
-    rest.allowedTools.every(item => typeof item === 'string')
-  ) {
-    sanitized.allowedTools = [...new Set(rest.allowedTools)];
-  } else {
-    delete sanitized.allowedTools;
-  }
   if (!isEffortPreference(rest.defaultEffort)) delete sanitized.defaultEffort;
 
   const sandbox = sanitizeSandboxConfig(rest.sandbox);
@@ -1016,10 +932,10 @@ export function loadGlobalConfig(): GlobalConfig {
       ...parsed,
     });
   } catch (error) {
-    throw new GlobalConfigDocumentValidationError(
-      error instanceof GlobalConfigDocumentValidationError ? error.field : '$read',
-      path
-    );
+    if (error instanceof GlobalConfigDocumentValidationError) {
+      throw new GlobalConfigDocumentValidationError(error.field, path, error.yamlReason);
+    }
+    throw new GlobalConfigDocumentValidationError('$read', path);
   }
 }
 
@@ -1089,61 +1005,6 @@ export function saveProjectConfig(projectPath: string, projectConfig: ProjectCon
         [projectPath]: projectConfig,
       };
       saveGlobalConfigUnlocked(path, config);
-    },
-    { waitMs: 10_000 }
-  );
-}
-
-// ============================================================================
-// 用户 ID
-// ============================================================================
-
-export function getOrCreateUserId(): string {
-  ensureConfigDir();
-  const path = getGlobalConfigPath();
-  return withFileLockSync(
-    path,
-    () => {
-      const config = loadGlobalConfig();
-      if (config.userId) return config.userId;
-      const userId = randomBytes(16).toString('hex');
-      saveGlobalConfigUnlocked(path, { ...config, userId });
-      return userId;
-    },
-    { waitMs: 10_000 }
-  );
-}
-
-export function recordFirstStartTime(): void {
-  ensureConfigDir();
-  const path = getGlobalConfigPath();
-  withFileLockSync(
-    path,
-    () => {
-      let document: GlobalConfigDocument;
-      if (existsSync(path)) {
-        try {
-          document = parseGlobalConfigDocumentStrict(readFileSync(path));
-        } catch {
-          // Startup metadata is optional. Never replace invalid user bytes;
-          // the shared startup loader will report the configuration error.
-          return;
-        }
-      } else {
-        document = { schemaVersion: CONFIG_SCHEMA_VERSION };
-      }
-      if (typeof document.firstStartTime === 'string' && document.firstStartTime.trim()) return;
-
-      const candidate: GlobalConfigDocument = {
-        ...document,
-        schemaVersion: document.schemaVersion ?? CONFIG_SCHEMA_VERSION,
-        firstStartTime: new Date().toISOString(),
-      };
-      validateGlobalConfigDocumentStrict(candidate);
-      atomicWriteFileSync(path, serializeGlobalConfigDocumentStrict(candidate), {
-        mode: 0o600,
-        fsync: true,
-      });
     },
     { waitMs: 10_000 }
   );

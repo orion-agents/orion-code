@@ -8,7 +8,6 @@ import {
   createStatusSnapshot,
   type ModelPickerCandidate,
 } from '../runtime/ui-view-model';
-import { resolveProjectToolAllowlist } from '../services/tool-allowlist';
 import { getAutoCompact } from '../services/compact/auto-compact';
 import { compactMessages } from '../services/compact';
 import { createContextUsageSnapshot, resolveModelContext } from '../services/model-context';
@@ -314,13 +313,6 @@ function showConfig(ctx: CommandContext): CommandResult {
   console.log(HEADER('Configuration'));
   console.log(DIM('─'.repeat(40)));
 
-  const allowlist = resolveProjectToolAllowlist(ctx.cwd);
-  const allowlistSummary =
-    allowlist.rules.length === 0 && allowlist.invalid.length === 0
-      ? '(none)'
-      : `${allowlist.rules.length} rule(s)` +
-        (allowlist.invalid.length > 0 ? `, ${allowlist.invalid.length} invalid (ignored)` : '');
-
   const summary = {
     name: ctx.config.name,
     model: ctx.config.model,
@@ -328,32 +320,12 @@ function showConfig(ctx: CommandContext): CommandResult {
     apiKey: maskSecret(ctx.config.apiKey),
     mode: ctx.config.mode,
     logLevel: ctx.config.logLevel,
-    toolConfirmation: ctx.config.toolConfirmation,
-    allowedTools: allowlistSummary,
   };
 
   const llmSummary = ctx.llm?.getConfigSummary() ?? {};
 
   for (const [key, val] of Object.entries(summary)) {
     console.log(`  ${ACCENT(key.padEnd(16))} ${DIM(val)}`);
-  }
-  if (allowlist.rules.length > 0 || allowlist.invalid.length > 0) {
-    console.log();
-    for (const [label, parsed] of [
-      ['Machine-wide allowedTools', allowlist.global],
-      ['Project allowedTools', allowlist.project],
-    ] as const) {
-      if (parsed.rules.length === 0 && parsed.invalid.length === 0) continue;
-      console.log(HEADER(`  ${label}:`));
-      for (const rule of parsed.rules) {
-        console.log(
-          `  ${ACCENT(rule.effect.padEnd(6))} ${DIM(rule.tool)}${DIM(rule.pattern ? `(${rule.pattern})` : '')}`
-        );
-      }
-      for (const entry of parsed.invalid) {
-        console.log(`  ${WARN('invalid')} ${DIM(entry)}`);
-      }
-    }
   }
   console.log();
   console.log(HEADER('  LLM Settings:'));
@@ -630,71 +602,6 @@ function handleModels(ctx: CommandContext, _args: string): CommandResult {
   return { success: true, output: lines.join('\n') };
 }
 
-async function handlePermissions(ctx: CommandContext, args: string): Promise<CommandResult> {
-  const value = args.trim().toLowerCase();
-  const snapshot = ctx.store.getSnapshot();
-  if (!value || value === '?' || value === 'help' || value === 'show' || value === 'audit') {
-    const allowlist = resolveProjectToolAllowlist(ctx.cwd);
-    return {
-      success: true,
-      output: [
-        `Tool confirmation: ${ctx.config.toolConfirmation}`,
-        `Edit policy: ${snapshot.permissionMode === 'acceptEdits' ? 'allow-edits' : 'confirm'}`,
-        `Agent mode: ${snapshot.agentMode}`,
-        `Machine-wide tool rules: ${allowlist.global.rules.length} (${allowlist.global.invalid.length} invalid)`,
-        `Project tool rules: ${allowlist.project.rules.length} (${allowlist.project.invalid.length} invalid)`,
-        'Interactive approval: once | this project | all projects | deny',
-      ].join('\n'),
-    };
-  }
-
-  if (value === 'allow-edits') {
-    ctx.store.setPermissionMode('acceptEdits');
-    return { success: true, output: 'Tool edit policy changed to allow-edits.' };
-  }
-
-  if (!['allow', 'ask', 'deny', 'inherit', 'default'].includes(value)) {
-    return {
-      success: false,
-      error: `Unknown tool policy: ${value}. Use one of: show, ask, allow, deny, inherit, allow-edits, audit.`,
-    };
-  }
-
-  const toolConfirmation = ['inherit', 'default'].includes(value)
-    ? null
-    : (value as 'allow' | 'ask' | 'deny');
-  if (ctx.sessionComposerControls) {
-    try {
-      const receipt = await ctx.sessionComposerControls.setPermissionOverride(toolConfirmation);
-      if (snapshot.permissionMode === 'acceptEdits') ctx.store.setPermissionMode('default');
-      return {
-        success: true,
-        output: `Session tool confirmation changed to ${receipt.current.effective} (${receipt.current.source}).`,
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: `Tool confirmation was not changed: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-  }
-  if (toolConfirmation === null) {
-    return { success: false, error: 'Session permission inheritance is unavailable.' };
-  }
-  try {
-    await updateDurableSettings(ctx, 'permissions', [
-      { op: 'set', key: 'permissions.toolConfirmation', value: toolConfirmation },
-    ]);
-  } catch (error) {
-    return {
-      success: false,
-      error: `Tool confirmation was not changed: ${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
-  if (snapshot.permissionMode === 'acceptEdits') ctx.store.setPermissionMode('default');
-  return { success: true, output: `Tool confirmation changed to ${toolConfirmation}.` };
-}
-
 function activeEffortProfile(ctx: CommandContext): ResolvedModelProfile | undefined {
   return getProfileByModelId(ctx.config.modelRegistry, ctx.store.getSnapshot().currentModel);
 }
@@ -845,4 +752,4 @@ async function handleEffort(ctx: CommandContext, args: string): Promise<CommandR
   };
 }
 
-export { handleModel, handleModels, handlePermissions, handleEffort, showConfig };
+export { handleModel, handleModels, handleEffort, showConfig };

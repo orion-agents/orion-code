@@ -36,29 +36,7 @@ describe('SessionComposerControlServiceV1', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  test('persists and clears a Session permission override before rebinding policy', async () => {
-    const fixture = createFixture(root);
-
-    const selected = await fixture.controls.setPermissionOverride('allow');
-    expect(selected.current).toMatchObject({
-      effective: 'allow',
-      override: 'allow',
-      source: 'session',
-    });
-    expect(loadSessionMeta(fixture.session.id)?.toolConfirmationOverride).toBe('allow');
-    expect(fixture.rebind).toHaveBeenCalledTimes(1);
-
-    const inherited = await fixture.controls.setPermissionOverride(null);
-    expect(inherited.current).toMatchObject({
-      effective: 'ask',
-      override: null,
-      source: 'project',
-    });
-    expect(loadSessionMeta(fixture.session.id)?.toolConfirmationOverride).toBeUndefined();
-    expect(fixture.rebind).toHaveBeenCalledTimes(2);
-  });
-
-  test('defers models to a logical boundary but applies permission at the next tool admission', async () => {
+  test('defers model changes to a logical request boundary', async () => {
     const fixture = createFixture(root);
     fixture.setIdle(false);
 
@@ -68,14 +46,9 @@ describe('SessionComposerControlServiceV1', () => {
       appliesFrom: 'next-logical-request',
       compactPreflight: 'deferred',
     });
-    await expect(fixture.controls.setPermissionOverride('allow')).resolves.toMatchObject({
-      appliesFrom: 'next-tool-admission',
-    });
     expect(loadSessionMeta(fixture.session.id)).toMatchObject({ model: 'large' });
-    expect(loadSessionMeta(fixture.session.id)?.toolConfirmationOverride).toBe('allow');
     expect(fixture.controls.describe().pending).toEqual({
       model: { modelId: 'small', effort: 'auto' },
-      permission: null,
     });
 
     fixture.setIdle(true);
@@ -83,10 +56,9 @@ describe('SessionComposerControlServiceV1', () => {
 
     expect(loadSessionMeta(fixture.session.id)).toMatchObject({
       model: 'small',
-      toolConfirmationOverride: 'allow',
     });
     expect(fixture.controls.describe()).toMatchObject({
-      pending: { model: null, permission: null },
+      pending: { model: null },
       lastError: null,
     });
   });
@@ -126,7 +98,7 @@ describe('SessionComposerControlServiceV1', () => {
     expect(loadSessionMeta(fixture.session.id)).toMatchObject({ model: 'large' });
     expect(fixture.store.getSnapshot().currentModel).toBe('large');
     expect(fixture.controls.describe()).toMatchObject({
-      pending: { model: null, permission: null },
+      pending: { model: null },
       lastError: { code: 'model_unavailable', message: 'deferred provider rejected' },
     });
   });
@@ -230,7 +202,6 @@ function createFixture(
   readonly store: Store;
   readonly controls: SessionComposerControlServiceV1;
   readonly modelCoordinator: ModelCoordinator;
-  readonly rebind: jest.Mock<Promise<void>, []>;
   readonly setIdle: (value: boolean) => void;
 } {
   const built = buildRegistry({
@@ -292,7 +263,6 @@ function createFixture(
     modelCoordinator,
     getSession: () => session,
     ensureSession: () => session,
-    projectToolConfirmation: () => 'ask',
     applySessionState,
     rebindSessionRuntime: rebind,
     runtimeIdle: () => idle,
@@ -302,7 +272,6 @@ function createFixture(
     store,
     controls,
     modelCoordinator,
-    rebind,
     setIdle: value => void (idle = value),
   };
 }

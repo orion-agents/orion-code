@@ -650,7 +650,6 @@ def run_renderer(repo: Path, renderer: str) -> None:
                 config_dir,
                 base_url=base_url,
                 model="mock-goal-lifecycle",
-                tool_confirmation="allow",
             )
 
             process, master = spawn_orion(repo, project, config_dir, renderer)

@@ -36,11 +36,13 @@ from pty_test_config import write_mock_orion_config
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]")
-CONFIRM_APPROVE_TARGET = ".orion-code-terminal-confirm-approved.txt"
-CONFIRM_DENY_TARGET = ".orion-code-terminal-confirm-denied.txt"
+DEFAULT_WRITE_TARGET = ".orion-code-terminal-default-write.txt"
+BLOCKED_CWD = ".."
+BLOCKED_WRITE_TARGET = ".orion-code-terminal-boundary-probe.txt"
 CONTEXT_FIXTURE = ".orion-code-terminal-context-fixture.txt"
 CONTEXT_FILE_MARKER = "OC_TERMINAL_CONTEXT_FILE_MARKER_20260619"
 CONTEXT_RULE_MARKER = "OC_TERMINAL_AGENT_RULE_MARKER_20260619"
+LAYOUT_LONG_LINE = "0123456789" * 12
 
 
 class TerminalModel:
@@ -328,23 +330,36 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_text_stream([result], delay=0.05)
             elif "multi tool batch" in last_user and has_tool_result:
                 self.write_text_stream(["multi-tool-batch-complete "], delay=0.05)
-            elif "confirm deny" in last_user and has_tool_result:
-                self.write_text_stream(["confirmation-denied-final "], delay=0.05)
-            elif "confirm allow" in last_user and has_tool_result:
-                self.write_text_stream(["confirmation-allowed-final "], delay=0.05)
-            elif "confirm allow" in last_user:
-                self.write_tool_call_stream(CONFIRM_APPROVE_TARGET, "approved")
-            elif "confirm deny" in last_user:
-                self.write_tool_call_stream(CONFIRM_DENY_TARGET, "denied")
+            elif "workspace write probe" in last_user and has_tool_result:
+                self.write_text_stream(["workspace-write-final "], delay=0.05)
+            elif "workspace write probe" in last_user:
+                self.write_tool_call_stream(DEFAULT_WRITE_TARGET, "default write")
+            elif "workspace boundary probe" in last_user and has_tool_result:
+                self.write_text_stream(["workspace-boundary-final "], delay=0.05)
+            elif "workspace boundary probe" in last_user:
+                self.write_tool_calls_stream([
+                    ("exec_command", {
+                        "cwd": BLOCKED_CWD,
+                        "command": f"printf escaped > {BLOCKED_WRITE_TARGET}",
+                    }),
+                ])
             elif "revision target" in last_user:
                 self.write_text_stream(["revision-final-response "], delay=0.05)
+            elif "terminal layout probe" in last_user:
+                self.write_chunk({"reasoning_content": "private-terminal-reasoning-probe"})
+                time.sleep(0.2)
+                self.write_text_stream([
+                    "Layout line: ", "one ", "two", "\n\n", "  indented line", "\nlast line\n",
+                    LAYOUT_LONG_LINE[:70], LAYOUT_LONG_LINE[70:],
+                ], delay=0.12)
             elif "long output while typing" in last_user:
-                self.write_text_stream([f"long-output-chunk-{index} " for index in range(1, 41)], delay=0.06)
+                self.write_text_stream([f"long-output-chunk-{index}\n" for index in range(1, 41)], delay=0.06)
             elif "multi tool batch" in last_user:
                 self.write_tool_calls_stream([
                     ("read_file", {"path": "src/a.ts"}),
                     ("read_file", {"path": "src/b.ts"}),
                     ("read_file", {"path": "src/c.ts"}),
+                    ("read_file", {"path": "src/missing.ts"}),
                 ])
             elif "stream revise" in last_user:
                 self.write_text_stream([
@@ -577,14 +592,13 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
     # 7. Repeat steps 2-6 with different IME engines (e.g. Sogou, Rime, macOS
     #    built-in Pinyin) to confirm cross-IME compatibility.
     # =================================================================
-    approve_path = workspace / CONFIRM_APPROVE_TARGET
-    deny_path = workspace / CONFIRM_DENY_TARGET
+    write_path = workspace / DEFAULT_WRITE_TARGET
+    blocked_path = workspace.parent / BLOCKED_WRITE_TARGET
     mock_server, mock_base_url = start_mock_openai_server()
     write_mock_orion_config(
         config_dir,
         base_url=mock_base_url,
         model="mock-terminal",
-        tool_confirmation="ask",
     )
     seed_resume_sessions(config_dir, workspace)
     process, master = spawn_orion(repo, workspace, config_dir)
@@ -700,16 +714,47 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
         wait_for(master, output, "revision-final-response", timeout=10)
 
         # --- Multi-tool batch ordering test ---
+        batch_cursor = len(strip_ansi(b"".join(output).decode("utf-8", errors="replace")))
         os.write(master, b"\x15multi tool batch\r")
         wait_for(master, output, "requesting batch of tools", timeout=8)
-        wait_for(master, output, "Running read_file", timeout=8)
+        wait_for_after(master, output, "Tool · Running read_file", batch_cursor, timeout=8)
+        wait_for_after(master, output, "Tool · Completed read_file", batch_cursor, timeout=8)
+        wait_for_after(master, output, "Tool · Failed read_file", batch_cursor, timeout=8)
         wait_for(master, output, "multi-tool-batch-complete", timeout=10)
         plain_after_batch = strip_ansi(b"".join(output).decode("utf-8", errors="replace"))
-        assert_output_order(plain_after_batch, [
+        batch_output = plain_after_batch[batch_cursor:]
+        assert_output_order(batch_output, [
             "requesting batch of tools",
-            "Running read_file",
+            "Tool · Running read_file",
+            "Tool · Completed read_file",
             "multi-tool-batch-complete",
         ])
+        batch_view = sync_screen()
+        if not re.search(r"(?m)^Tool · Completed read_file \(\d+ms\)", batch_view):
+            raise AssertionError("Tool result did not persist on its own terminal row:\n" + batch_view)
+        starts = re.findall(r"Tool · Running read_file #(\d+)", batch_output)
+        results = re.findall(r"Tool · (?:Completed|Failed) read_file \(\d+ms\) #(\d+)", batch_output)
+        if len(set(starts)) != 4 or sorted(starts) != sorted(results):
+            raise AssertionError("Each tool invocation must have a matching result:\n" + batch_output)
+        print("TERMINAL_TOOL_ACTIVITY_OK", flush=True)
+
+        layout_cursor = len(plain_after_batch)
+        os.write(master, b"\x15terminal layout probe\r")
+        layout_end = wait_for_after(master, output, "last line", layout_cursor)
+        wait_for_after(master, output, '"finishReason":"completed"', layout_end)
+        layout_plain = strip_ansi(b"".join(output).decode("utf-8", errors="replace"))[layout_cursor:]
+        rows = sync_screen().splitlines()
+        if not any(row.rstrip() == "Layout line: one two" for row in rows):
+            raise AssertionError("Assistant stream broke a single line at chunk boundaries:\n" + "\n".join(rows))
+        first_row = next(i for i, row in enumerate(rows) if row.rstrip() == "Layout line: one two")
+        if [row.rstrip() for row in rows[first_row:first_row + 6]] != [
+            "Layout line: one two", "", "  indented line", "last line",
+            LAYOUT_LONG_LINE[:100], LAYOUT_LONG_LINE[100:],
+        ]:
+            raise AssertionError("Assistant stream changed blank lines or indentation:\n" + "\n".join(rows))
+        if "· Thinking" not in layout_plain or "private-terminal-reasoning-probe" in layout_plain:
+            raise AssertionError("Reasoning was not separated from assistant output:\n" + "\n".join(rows))
+        print("TERMINAL_STREAM_LAYOUT_OK", flush=True)
 
         os.write(master, b"\x15long output while typing\r")
         wait_for(master, output, "long-output-chunk-1", timeout=8)
@@ -741,44 +786,37 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
             )
         wait_for(master, output, "long-output-chunk-20", timeout=8)
 
-        approve_cursor = len(strip_ansi(b"".join(output).decode("utf-8", errors="replace")))
-        os.write(master, b"confirm allow\r")
-        approve_cursor = wait_for_after(
-            master, output, CONFIRM_APPROVE_TARGET, approve_cursor, timeout=8
+        write_cursor = len(strip_ansi(b"".join(output).decode("utf-8", errors="replace")))
+        os.write(master, b"workspace write probe\r")
+        write_completed = wait_for_after(
+            master, output, "workspace-write-final", write_cursor, timeout=10
         )
-        wait_for_after(master, output, "Allow tool write_file?", approve_cursor, timeout=8)
-        os.write(master, b"y\r")
-        wait_for(master, output, "confirmation-allowed-final", timeout=10)
-        # --- Tool timeline order assertion (approve path) ---
-        # Verify that tool events appear in strict timeline order:
-        #   requesting write to <target> -> Allow tool write_file? -> tool execution -> confirmation-allowed-final
-        plain_after_approve_full = strip_ansi(b"".join(output).decode("utf-8", errors="replace"))
-        assert_output_order(plain_after_approve_full, [
-            f"requesting write to {CONFIRM_APPROVE_TARGET}",
-            "Allow tool write_file?",
-            CONFIRM_APPROVE_TARGET,
-            "confirmation-allowed-final",
+        plain_after_write = strip_ansi(b"".join(output).decode("utf-8", errors="replace"))
+        write_segment = plain_after_write[write_cursor:]
+        assert_output_order(write_segment, [
+            f"requesting write to {DEFAULT_WRITE_TARGET}",
+            f"Wrote 1 lines to {DEFAULT_WRITE_TARGET}",
+            "workspace-write-final",
         ])
-        if not approve_path.exists() or approve_path.read_text(encoding="utf-8") != "approved":
-            raise AssertionError("Approved write_file confirmation did not execute the tool")
+        if "Allow tool write_file?" in write_segment:
+            raise AssertionError("Default workspace write required a permission prompt")
+        if write_path.read_text(encoding="utf-8") != "default write":
+            raise AssertionError("Default write_file did not persist the expected content")
+        wait_for_after(
+            master, output, '"finishReason":"completed"', write_completed, timeout=10
+        )
 
-        deny_cursor = len(strip_ansi(b"".join(output).decode("utf-8", errors="replace")))
-        os.write(master, b"confirm deny\r")
-        deny_cursor = wait_for_after(master, output, CONFIRM_DENY_TARGET, deny_cursor, timeout=8)
-        wait_for_after(master, output, "Allow tool write_file?", deny_cursor, timeout=8)
-        os.write(master, b"n\r")
-        wait_for(master, output, "User denied the operation.", timeout=10)
-        # --- Tool timeline order assertion (deny path) ---
-        # Verify that tool events appear in strict timeline order:
-        #   requesting write to <target> -> Allow tool write_file? -> permission was denied (user)
-        plain_after_deny_full = strip_ansi(b"".join(output).decode("utf-8", errors="replace"))
-        assert_output_order(plain_after_deny_full, [
-            f"requesting write to {CONFIRM_DENY_TARGET}",
-            "Allow tool write_file?",
-            "User denied the operation.",
-        ])
-        if deny_path.exists():
-            raise AssertionError("Denied write_file confirmation still created the target file")
+        boundary_cursor = len(strip_ansi(b"".join(output).decode("utf-8", errors="replace")))
+        os.write(master, b"workspace boundary probe\r")
+        wait_for_after(
+            master, output, "Command cwd is outside project authority.", boundary_cursor,
+            timeout=10,
+        )
+        wait_for_after(
+            master, output, '"finishReason":"blocked"', boundary_cursor, timeout=10
+        )
+        if blocked_path.exists():
+            raise AssertionError("Workspace boundary rejection still created the outside file")
 
         context_cursor = len(strip_ansi(b"".join(output).decode("utf-8", errors="replace")))
         os.write(master, f"check referenced context @{CONTEXT_FIXTURE}\r".encode("utf-8"))
@@ -798,6 +836,14 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
             context_cursor,
             timeout=10,
         )
+
+        resume_cursor = len(strip_ansi(b"".join(output).decode("utf-8", errors="replace")))
+        os.write(master, b"/resume --last\r")
+        restored = wait_for_after(master, output, "Restored conversation", resume_cursor)
+        wait_for_after(master, output, "Tool · Completed write_file", restored)
+        wait_for_after(master, output, "Tool · Failed read_file", restored)
+        wait_for_after(master, output, "Resumed session", restored)
+        print("TERMINAL_TOOL_RESUME_OK", flush=True)
 
         os.write(master, b"/resume\r")
         wait_for(master, output, "Pick a Session", timeout=8)

@@ -29,7 +29,6 @@ import {
 } from '../runtime/ui-view-model';
 import { formatBytes } from '../services/format';
 import { redactTraceText } from '../services/redaction';
-import type { ToolPermissionScope } from '../services/tool-allowlist';
 import { applyTerminalTabCompletion } from './completion';
 import { openExternalEditor } from './editor';
 import { RawTerminalEditor } from './raw-editor';
@@ -213,6 +212,9 @@ export function resolveTerminalModelPickerInput(
 }
 
 function formatTranscriptEntry(entry: TranscriptEntry): string {
+  if (entry.role === 'assistant' && entry.title === 'reasoning') {
+    return entry.content.trim() ? DIM('· Thinking') : '';
+  }
   const content = sanitizeTerminalText(stripTrailingNewlines(entry.content));
   if (!content) return '';
   if (entry.budgetStop) return WARNING(`⏸ ${content}`);
@@ -221,6 +223,14 @@ function formatTranscriptEntry(entry: TranscriptEntry): string {
     case 'user':
       return `${ACCENT('›')} ${content}`;
     case 'tool':
+      if (entry.toolActivity?.callId) {
+        const { name, state, seq } = entry.toolActivity;
+        return formatTerminalToolRecord(
+          state === 'error' ? 'Failed' : state === 'skipped' ? 'Skipped' : 'Completed',
+          name,
+          { sequence: seq }
+        );
+      }
       return TOOL(content);
     case 'error':
       return ERROR(formatTerminalErrorMessage(content, entry.errorLayer));
@@ -233,6 +243,30 @@ function formatTranscriptEntry(entry: TranscriptEntry): string {
     default:
       return content;
   }
+}
+
+function formatTerminalToolRecord(
+  state: 'Running' | 'Completed' | 'Failed' | 'Skipped',
+  name: string,
+  metadata: { details?: string; duration?: number; sequence?: number }
+): string {
+  const { details, duration, sequence } = metadata;
+  const heading = `Tool · ${state} ${formatTerminalStatusMessage(name, 120)}`;
+  const elapsed = duration === undefined ? '' : ` (${Math.round(duration)}ms)`;
+  const invocation = sequence === undefined ? '' : ` #${sequence}`;
+  const lines = details
+    ? sanitizeTerminalText(redactTraceText(details))
+        .split('\n')
+        .map(line => line.trim())
+        .filter(Boolean)
+    : [];
+  const maxSummaryLines = 8;
+  const summaryLines = lines.slice(0, maxSummaryLines).map(line => truncateTerminalText(line, 200));
+  if (lines.length > maxSummaryLines) {
+    summaryLines.push(`... (${lines.length - maxSummaryLines} more lines)`);
+  }
+  const summary = summaryLines.join('\n  ');
+  return `${state === 'Failed' ? ERROR(heading) : TOOL(heading)}${elapsed}${invocation}${summary ? ` — ${summary}` : ''}`;
 }
 
 export type TerminalErrorLayer = import('../runtime/ui-events').ErrorLayer;
@@ -361,8 +395,8 @@ export function formatTerminalSessionRestored(event: RuntimeSessionRestoredEvent
 }
 
 export interface TerminalWriter {
-  write(text: string): void;
-  writeAsync?: (text: string) => Promise<boolean>;
+  write(text: string, stream?: boolean): void;
+  writeAsync?: (text: string, stream?: boolean) => Promise<boolean>;
 }
 
 class DirectTerminalWriter implements TerminalWriter {
@@ -576,7 +610,6 @@ export function formatTerminalEditPreviewCandidate(
 export class TerminalEventSink implements UiEventSink {
   private readonly entries = new Map<string, TranscriptEntry>();
   private readonly printedContent = new Map<string, string>();
-  private readonly pendingAssistantOutput = new Map<string, string>();
   private readonly finalizedEntryIds = new Set<string>();
   private idCounter = 0;
   private pendingPicker: SessionPickerRequest | null = null;
@@ -654,30 +687,22 @@ export class TerminalEventSink implements UiEventSink {
   remove(id: string): void {
     this.entries.delete(id);
     this.printedContent.delete(id);
-    this.pendingAssistantOutput.delete(id);
     this.finalizedEntryIds.delete(id);
   }
 
   replaceTranscript(entries: TranscriptEntry[]): void {
     this.entries.clear();
     this.printedContent.clear();
-    this.pendingAssistantOutput.clear();
     if (entries.length === 0) return;
 
-    this.writer.write(`\n${BORDER('─'.repeat(terminalContentWidth(80)))}\n`);
-    this.writer.write(`${DIM('Restored conversation')}\n\n`);
-    for (const entry of entries) {
-      const formatted = formatTranscriptEntry(entry);
-      if (formatted) {
-        this.writer.write(`${formatted}\n\n`);
-      }
-    }
+    const divider = BORDER('─'.repeat(terminalContentWidth(80)));
+    const lines = entries.map(formatTranscriptEntry).filter(Boolean).join('\n');
+    this.writer.write(`\n${divider}\n${DIM('Restored conversation')}\n\n${lines}\n`);
   }
 
   clearTranscript(): void {
     this.entries.clear();
     this.printedContent.clear();
-    this.pendingAssistantOutput.clear();
     this.writer.write(`${DIM('View marker reset. Terminal scrollback is preserved.')}\n`);
   }
 
@@ -733,14 +758,19 @@ export class TerminalEventSink implements UiEventSink {
   }
 
   toolStarted(event: RuntimeToolStartedEvent): void {
-    this.writer.write(`${TOOL('Running')} ${ACCENT(event.name)}\n`);
+    this.writer.write(
+      `${formatTerminalToolRecord('Running', event.name, { sequence: event.sequence })}\n`
+    );
   }
 
   toolFinished(event: RuntimeToolFinishedEvent): void {
-    const state = event.success ? 'Completed' : 'Failed';
-    const detail = event.error ?? event.summary;
+    const state = event.skipped ? 'Skipped' : event.success ? 'Completed' : 'Failed';
     this.writer.write(
-      `${event.success ? TOOL(state) : ERROR(state)} ${ACCENT(event.name)}${detail ? ` — ${sanitizeTerminalText(detail)}` : ''}\n`
+      `${formatTerminalToolRecord(state, event.name, {
+        details: event.error ?? event.summary,
+        duration: event.duration,
+        sequence: event.sequence,
+      })}\n`
     );
   }
 
@@ -926,15 +956,20 @@ export class TerminalEventSink implements UiEventSink {
   }
 
   private printEntry(entry: TranscriptEntry, finalized: boolean): void | Promise<boolean> {
+    // Live tool events already write to this renderer. Restored rows go through
+    // replaceTranscript and can be printed without duplicating those events.
+    if (entry.role === 'tool' && entry.toolActivity?.callId) return;
     if (!entry.content) return;
 
-    if (entry.role === 'assistant') {
+    if (entry.role === 'assistant' && entry.title !== 'reasoning') {
       return this.printAssistantDelta(entry, finalized);
     }
 
     const previous = this.printedContent.get(entry.id);
+    // Reasoning is progress metadata. Emit one label for the item.
+    if (entry.role === 'assistant' && previous !== undefined) return;
     if (previous === entry.content && !finalized) return;
-    this.printedContent.set(entry.id, entry.content);
+    this.printedContent.set(entry.id, entry.role === 'assistant' ? '' : entry.content);
     // v0.2.23: bound printed content.
     this.evictIfNeeded(this.printedContent, TerminalEventSink.MAX_PRINTED_CONTENT);
     const formatted = formatTranscriptEntry(entry);
@@ -957,28 +992,17 @@ export class TerminalEventSink implements UiEventSink {
     const delta = safeNext.startsWith(safePrevious)
       ? safeNext.slice(safePrevious.length)
       : `\n${safeNext}`;
-    const pending = `${this.pendingAssistantOutput.get(entry.id) ?? ''}${delta}`;
     this.printedContent.set(entry.id, next);
     // v0.2.23: bound printed content.
     this.evictIfNeeded(this.printedContent, TerminalEventSink.MAX_PRINTED_CONTENT);
 
-    const shouldFlush = finalized || pending.length > 0;
-    if (shouldFlush) {
-      this.pendingAssistantOutput.delete(entry.id);
-      if (pending) {
-        return this.writeWithAcknowledgement(pending);
-      } else if (finalized && next && !next.endsWith('\n')) {
-        return this.writeWithAcknowledgement('\n');
-      }
-      return;
-    }
-
-    this.pendingAssistantOutput.set(entry.id, pending);
+    const end = finalized && safeNext && !safeNext.endsWith('\n') ? '\n' : '';
+    if (delta || end) return this.writeWithAcknowledgement(delta + end, true);
   }
 
-  private writeWithAcknowledgement(text: string): void | Promise<boolean> {
-    if (this.writer.writeAsync) return this.writer.writeAsync(text);
-    this.writer.write(text);
+  private writeWithAcknowledgement(text: string, stream?: boolean): void | Promise<boolean> {
+    if (this.writer.writeAsync) return this.writer.writeAsync(text, stream);
+    this.writer.write(text, stream);
   }
 
   /**
@@ -1047,7 +1071,6 @@ export class TerminalEventSink implements UiEventSink {
       content: `[scrollback:${entry.role} posted ${entry.content.length} chars]`,
     });
     this.printedContent.delete(id);
-    this.pendingAssistantOutput.delete(id);
     this.finalizedEntryIds.delete(id);
     this.finalizedEntryIds.add(id);
     while (this.finalizedEntryIds.size > TerminalEventSink.MAX_FINALIZED_METADATA) {
@@ -1143,9 +1166,7 @@ export function formatTerminalPermissionPrompt(
   const width = terminalContentWidth(120);
   const budget = Math.max(1, width);
   const base = `${ACCENT('?')} Allow tool ${ACCENT(state.toolName)}?`;
-  const options = DIM(
-    `[${state.options.once} ${state.options.project} ${state.options.global} ${state.options.deny}]`
-  );
+  const options = DIM(`[${state.options.once} ${state.options.deny}]`);
   const scope = DIM(formatTerminalPermissionScope(state));
   const cwdLabel = DIM(`cwd=${compactPermissionValue(state.cwd, Math.max(8, width - 4))}`);
   const risk = DIM(
@@ -1160,7 +1181,7 @@ export function formatTerminalPermissionPrompt(
 
 export interface TerminalPermissionDecision {
   approved: boolean;
-  scope: ToolPermissionScope;
+  scope: 'once';
 }
 
 /** Parse a deliberate response; invalid input leaves the permission prompt pending. */
@@ -1173,14 +1194,6 @@ export function parseTerminalPermissionAnswer(
     case 'yes':
     case 'once':
       return { approved: true, scope: 'once' };
-    case '2':
-    case 'p':
-    case 'project':
-      return { approved: true, scope: 'project' };
-    case '3':
-    case 'g':
-    case 'global':
-      return { approved: true, scope: 'global' };
     case 'n':
     case 'no':
     case 'deny':
@@ -1410,7 +1423,7 @@ export async function launchTerminalUI(runtime: OrionCodeUiRuntime): Promise<voi
     },
   });
   const outputAdapter: TerminalOutputWriter = {
-    write: text => editor.writeExternalBatch([text]),
+    write: (text, stream) => editor.writeExternalBatch([text], stream),
     on: (event, listener) => {
       process.stdout.on(event, listener);
     },
@@ -1420,27 +1433,21 @@ export async function launchTerminalUI(runtime: OrionCodeUiRuntime): Promise<voi
   };
   const outputQueue = new TerminalOutputQueue(outputAdapter);
   let outputBatchSequence = 0;
+  const enqueueOutput = (text: string, stream?: boolean): Promise<boolean> =>
+    outputQueue
+      .enqueue({
+        id: `terminal-output-${++outputBatchSequence}`,
+        chunks: [text],
+        releaseEntryIds: [],
+        stream,
+      })
+      .then(
+        () => true,
+        () => false
+      );
   writer = {
-    write: text => {
-      void outputQueue
-        .enqueue({
-          id: `terminal-output-${++outputBatchSequence}`,
-          chunks: [text],
-          releaseEntryIds: [],
-        })
-        .catch(() => undefined);
-    },
-    writeAsync: text =>
-      outputQueue
-        .enqueue({
-          id: `terminal-output-${++outputBatchSequence}`,
-          chunks: [text],
-          releaseEntryIds: [],
-        })
-        .then(
-          () => true,
-          () => false
-        ),
+    write: (text, stream) => void enqueueOutput(text, stream),
+    writeAsync: enqueueOutput,
   };
   const events = new TerminalEventSink(runtime, writer);
 
@@ -1475,7 +1482,7 @@ export async function launchTerminalUI(runtime: OrionCodeUiRuntime): Promise<voi
           );
           const decision = parseTerminalPermissionAnswer(answer);
           if (decision) return decision;
-          writer.write(`${WARNING('Please choose 1, 2, 3, or n.')}\n`);
+          writer.write(`${WARNING('Choose 1 to allow once or n to deny.')}\n`);
         }
         return { approved: false, scope: 'once' };
       };
@@ -1513,11 +1520,7 @@ export async function launchTerminalUI(runtime: OrionCodeUiRuntime): Promise<voi
     uiRenderer: 'terminal',
     useRuntimeToolPermissions: true,
     echoSubmittedInput: false,
-    beforeTurn: () => writer.write('\n'),
-    afterTurnLoop: () => {
-      writer.write('\n');
-      prompt();
-    },
+    afterTurnLoop: () => prompt(),
     onTurnError: error => {
       const message = error instanceof Error ? error.message : String(error);
       events.append({ role: 'error', content: message });

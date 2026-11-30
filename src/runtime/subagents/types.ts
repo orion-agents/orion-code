@@ -40,7 +40,6 @@ export interface SubagentConfig {
   /** Maximum packets accepted in a single `subtask` call. */
   maxTasksPerTurn: number;
   /** @deprecated Compatibility input; child execution is enforced by request/tool reservations. */
-  maxTurnsPerTask: number;
   /** Maximum model requests a single child may spend. */
   maxModelRequestsPerTask: number;
   /** Aggregate model requests allowed across all children in one batch. */
@@ -57,7 +56,6 @@ export const DEFAULT_SUBAGENT_CONFIG: SubagentConfig = {
   mode: 'auto',
   maxParallel: 3,
   maxTasksPerTurn: 3,
-  maxTurnsPerTask: 6,
   maxModelRequestsPerTask: 6,
   maxModelRequestsPerTurn: 12,
   maxToolCallsPerTask: 24,
@@ -69,7 +67,6 @@ export const DEFAULT_SUBAGENT_CONFIG: SubagentConfig = {
 export const SUBAGENT_LIMITS = {
   maxParallel: { min: 1, max: 3 },
   maxTasksPerTurn: { min: 1, max: 3 },
-  maxTurnsPerTask: { min: 1, max: 12 },
   maxModelRequestsPerTask: { min: 1, max: 24 },
   maxModelRequestsPerTurn: { min: 1, max: 48 },
   maxToolCallsPerTask: { min: 1, max: 96 },

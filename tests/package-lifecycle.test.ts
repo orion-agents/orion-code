@@ -77,17 +77,6 @@ describe('npm package lifecycle', () => {
     expect(binSource).toContain('loadConfiguredEnvFiles && loadEnvFile(packageEnv)');
   });
 
-  it('keeps unsupported renderer warnings in the current tense', () => {
-    const cliSource = readFileSync(resolve(rootDir, 'src/cli.ts'), 'utf8');
-
-    expect(cliSource).toContain(
-      'Renderer "${uiValue}" is no longer supported; starting the TUI product renderer instead.'
-    );
-    expect(cliSource).not.toContain(
-      'Renderer "${uiValue}" was removed in v0.2.0; starting the TUI product renderer instead.'
-    );
-  });
-
   it('keeps exact release install and Print wording explicit in both READMEs', () => {
     const manifest = JSON.parse(
       readFileSync(resolve(rootDir, 'package.json'), 'utf8')

@@ -30,8 +30,6 @@ export interface PromptContext {
   referencedFilesContent?: string;
   /** v0.2.24: Persistent goal context fragment (from GoalCoordinator). */
   goalContent?: string;
-  /** Task-scoped planning lifecycle started by /plan. */
-  planMode?: boolean;
   /** Active BUILD / PLAN / AUTO behavior contract. */
   agentMode?: AgentMode;
 }
@@ -51,8 +49,7 @@ const SECTIONS: PromptSection[] = [
   {
     name: 'intro',
     dynamic: false,
-    render: () => `You are Orion Code, a universal AI agent powered by the Orion Code Framework.
-Your core mission is to solve the user's problem — be concise, direct, and action-oriented.`,
+    render: () => `You are Orion Code, a coding agent that works in the user's repository.`,
   },
   {
     name: 'capabilities',
@@ -60,10 +57,7 @@ Your core mission is to solve the user's problem — be concise, direct, and act
     render: () => `Guidelines:
 - Be brief — explain only what's necessary
 - Persist through failures — try alternative approaches, don't give up easily
-- When blocked, diagnose the root cause and attempt at least 2 different fixes before asking
 - Ask clarifying questions only when the user's intent is genuinely ambiguous or there are multiple equally-valid paths
-- Write code, don't describe it
-- Output plans/proposals as workspace markdown files, not just text
 - When summarizing repository changes, only name files verified by tool output such as git_status, git diff, or direct file reads
 - Keep responses structured and short
 - Respond in the same language as the user
@@ -175,29 +169,13 @@ Batched tool strategy:
 - Respect explicit user boundaries, protected paths, sandbox restrictions, hard deny rules, and destructive-action safeguards.`;
       }
       if (ctx.agentMode === 'plan') {
-        return `[Plan-to-Execution Mode]
-- Produce a decision-complete plan for the current planning phase.
-- PLAN exposes the same tool registry as BUILD and uses the independently selected permission policy. Never reject a tool solely because PLAN is active.
-- Your final assistant response is the plan. The runtime atomically saves it with TaskContext, StopDecision, capability receipts, and history.
-- Do not call a mode-transition tool. After the PlanReceipt commits, the runtime restores BUILD/AUTO and starts implementation as a separate logical request.
-- Keep implementation of the completed plan in that separate execution request.`;
+        return `[Plan Mode]
+- Inspect and validate assumptions with the shared tools.
+- Return a decision-complete plan with scope, ordered changes, and verification.
+- The runtime commits a typed PlanReceipt and starts implementation as a separate logical request. Do not call a mode-transition tool.`;
       }
       return `[Build Mode]
-- Use the normal collaborative coding workflow.
-- Make reasonable progress autonomously, while using the configured permission policy for actions that require confirmation.`;
-    },
-  },
-  {
-    name: 'plan_mode',
-    dynamic: true,
-    render: ctx => {
-      if (!ctx.planMode) return '';
-      return `[Plan Mode]
-- Use any available tool needed to inspect, validate, or prepare the plan. Writes, commands, and external actions follow the current permission policy and durable grants; hard denials remain enforced.
-- Resolve material unknowns from repository evidence; ask the user only when a decision cannot be inferred safely.
-- Produce a decision-complete implementation plan with scope, ordered changes, tests, risks, and acceptance checks.
-- Return the final plan as your last assistant message. Do not call an exit or mode-transition tool.
-- The runtime commits a typed PlanReceipt, exits PLAN automatically, and starts implementation as a separate logical request.`;
+- Carry out the requested coding work and verify the result.`;
     },
   },
 ];
