@@ -206,6 +206,20 @@ describe('SessionComposerControlServiceV1', () => {
     expect(fixture.store.getSnapshot().currentModel).toBe('small');
     expect(fixture.controls.describe().contextUsage).toBeNull();
   });
+
+  test('rejects over-budget model switching without a runtime-owned compact transaction', async () => {
+    const fixture = createFixture(root);
+    const history = [{ role: 'user' as const, content: 'large context '.repeat(8_000) }];
+    fixture.store.setState({ conversationHistory: history });
+
+    await expect(fixture.controls.selectModel({ modelId: 'small' })).rejects.toMatchObject({
+      code: 'model_unavailable',
+      message: expect.stringContaining('Session runtime maintenance transaction'),
+    });
+
+    expect(loadSessionMeta(fixture.session.id)?.model).toBe('large');
+    expect(fixture.store.getSnapshot().conversationHistory).toEqual(history);
+  });
 });
 
 function createFixture(

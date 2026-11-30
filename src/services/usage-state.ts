@@ -1,7 +1,7 @@
 /**
  * Durable runtime usage accounting.
  *
- * Aggregate compatibility counters remain in usage.json. New model calls are
+ * Current aggregate counters remain in usage.json. Model calls are
  * written to an append-only JSONL ledger so totals survive sessions and can be
  * audited or rebuilt after an interrupted write.
  */
@@ -18,12 +18,7 @@ import {
 import { randomUUID } from 'crypto';
 import { atomicWriteFileSync } from './atomic-write';
 import { withFileLockSync } from './file-lock';
-import {
-  ensureConfigDir,
-  getGlobalConfigPath,
-  getUsageLedgerPath,
-  getUsageStatePath,
-} from './config-dir';
+import { ensureConfigDir, getUsageLedgerPath, getUsageStatePath } from './config-dir';
 import type { CostSource, UsageRecord } from '../core/cost-tracker';
 import { isEffortPreference, type EffortLevel, type ResolvedEffort } from './effort';
 import type { ProviderProtocol } from './model-registry';
@@ -38,7 +33,7 @@ export interface UsageState {
   estimatedCost: number;
   usageRecords: number;
   updatedAt: string;
-  /** Counters predating the ledger, retained without double-counting. */
+  /** Explicit non-ledger increments, retained without double-counting. */
   baselineTokens: number;
   baselineCost: number;
 }
@@ -102,14 +97,9 @@ export class UsageLedgerPersistenceError extends Error {
   }
 }
 
-interface LegacyUsageFields {
-  totalSessions?: unknown;
-  totalTokens?: unknown;
-  totalCost?: unknown;
-}
-
-interface StoredUsageState extends LegacyUsageFields {
+interface StoredUsageState {
   schemaVersion?: unknown;
+  totalSessions?: unknown;
   baselineTokens?: unknown;
   baselineCost?: unknown;
   updatedAt?: unknown;
@@ -141,16 +131,6 @@ function readJsonFile(path: string): unknown | null {
   } catch {
     return null;
   }
-}
-
-function hasLegacyUsageFields(value: unknown): value is LegacyUsageFields {
-  if (!value || typeof value !== 'object') return false;
-  const record = value as LegacyUsageFields;
-  return (
-    record.totalSessions !== undefined ||
-    record.totalTokens !== undefined ||
-    record.totalCost !== undefined
-  );
 }
 
 function emptyLedgerSummary(): UsageLedgerSummary {
@@ -331,15 +311,19 @@ function normalizeStoredUsage(value: unknown): {
   baselineCost: number;
   updatedAt: string;
 } {
-  if (!value || typeof value !== 'object') {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    (value as StoredUsageState).schemaVersion !== USAGE_SCHEMA_VERSION
+  ) {
     return { totalSessions: 0, baselineTokens: 0, baselineCost: 0, updatedAt: nowIso() };
   }
   const parsed = value as StoredUsageState;
-  const isV2 = parsed.schemaVersion === USAGE_SCHEMA_VERSION;
   return {
     totalSessions: toNonNegativeNumber(parsed.totalSessions),
-    baselineTokens: toNonNegativeNumber(isV2 ? parsed.baselineTokens : parsed.totalTokens),
-    baselineCost: toNonNegativeNumber(isV2 ? parsed.baselineCost : parsed.totalCost),
+    baselineTokens: toNonNegativeNumber(parsed.baselineTokens),
+    baselineCost: toNonNegativeNumber(parsed.baselineCost),
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : nowIso(),
   };
 }
@@ -365,38 +349,9 @@ function writeUsageState(state: UsageState): void {
   atomicWriteFileSync(getUsageStatePath(), JSON.stringify(state, null, 2), { mode: 0o600 });
 }
 
-function stripLegacyUsageFields(): void {
-  const path = getGlobalConfigPath();
-  const parsed = readJsonFile(path);
-  if (!hasLegacyUsageFields(parsed)) return;
-  const {
-    totalSessions: _totalSessions,
-    totalTokens: _totalTokens,
-    totalCost: _totalCost,
-    ...config
-  } = parsed as Record<string, unknown>;
-  void _totalSessions;
-  void _totalTokens;
-  void _totalCost;
-  atomicWriteFileSync(path, JSON.stringify(config, null, 2), { mode: 0o600 });
-}
-
 export function loadUsageState(): UsageState {
   ensureConfigDir();
-  const existing = readJsonFile(getUsageStatePath());
-  if (existing) return buildUsageState(normalizeStoredUsage(existing));
-
-  const legacy = readJsonFile(getGlobalConfigPath());
-  if (!hasLegacyUsageFields(legacy)) return buildUsageState(normalizeStoredUsage(null));
-
-  return withUsageStateLock(() => {
-    const current = readJsonFile(getUsageStatePath());
-    if (current) return buildUsageState(normalizeStoredUsage(current));
-    const state = buildUsageState(normalizeStoredUsage(legacy));
-    writeUsageState(state);
-    stripLegacyUsageFields();
-    return state;
-  });
+  return buildUsageState(normalizeStoredUsage(readJsonFile(getUsageStatePath())));
 }
 
 export function saveUsageState(state: UsageState): void {
@@ -413,9 +368,7 @@ export function saveUsageState(state: UsageState): void {
 
 export function updateUsageState(updates: Partial<Omit<UsageState, 'schemaVersion'>>): UsageState {
   return withUsageStateLock(() => {
-    const current = buildUsageState(
-      normalizeStoredUsage(readJsonFile(getUsageStatePath()) ?? readJsonFile(getGlobalConfigPath()))
-    );
+    const current = buildUsageState(normalizeStoredUsage(readJsonFile(getUsageStatePath())));
     const next = buildUsageState({
       totalSessions: toNonNegativeNumber(updates.totalSessions ?? current.totalSessions),
       baselineTokens: toNonNegativeNumber(updates.baselineTokens ?? current.baselineTokens),
@@ -431,7 +384,7 @@ export function incrementSessionCount(): void {
   updateUsageBaseline(state => ({ totalSessions: state.totalSessions + 1 }));
 }
 
-/** Compatibility API: adds non-ledger counters to the pre-ledger baseline. */
+/** Add explicit non-ledger counters without counting them again in the ledger. */
 export function updateTokenStats(tokens: number, cost: number): void {
   updateUsageBaseline(state => ({
     baselineTokens: state.baselineTokens + Math.max(0, tokens),
@@ -450,9 +403,7 @@ function updateUsageBaseline(
   ) => Partial<Pick<UsageState, 'totalSessions' | 'baselineTokens' | 'baselineCost'>>
 ): UsageState {
   return withUsageStateLock(() => {
-    const stored = normalizeStoredUsage(
-      readJsonFile(getUsageStatePath()) ?? readJsonFile(getGlobalConfigPath())
-    );
+    const stored = normalizeStoredUsage(readJsonFile(getUsageStatePath()));
     const current = buildUsageState(stored);
     const changes = update(current);
     const next = buildUsageState({

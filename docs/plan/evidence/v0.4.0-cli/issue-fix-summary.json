@@ -1,0 +1,60 @@
+{
+  "date": "2026-11-30",
+  "scope": "local_source_issue_fixes",
+  "branch": "plan/v0.4.0-cli",
+  "baseCommit": "650a4280640420838fff8988f04a172e16bc53f2",
+  "sourceDirty": true,
+  "version": "0.4.0",
+  "implementedIssues": [281, 282, 328, 329],
+  "retiredWebIssuesNotApplicable": [279, 280],
+  "fullTests": {
+    "exitCode": 0,
+    "suitesPassed": 300,
+    "suitesFailed": 0,
+    "testsPassed": 3805,
+    "testsSkipped": 5,
+    "testsFailed": 0,
+    "durationSeconds": 223.586,
+    "branchCoverage": {
+      "percent": 70.36,
+      "covered": 17279,
+      "total": 24557,
+      "thresholdPercent": 70
+    },
+    "report": "/tmp/orion-issue-fixes.SjiW90/full-tests-final.json"
+  },
+  "checks": {
+    "build": "passed",
+    "typecheck": "passed",
+    "lint": "passed",
+    "format": "passed",
+    "diffCheck": "passed",
+    "realTypeScriptLsp": "passed",
+    "goalLifecycleTuiPty": "passed",
+    "goalLifecycleTerminalPty": "passed",
+    "compactRestartVerifiedCompletionPty": "passed",
+    "realProductGoalCheckpointWithNpmTest": "passed",
+    "modelSwitchDurableCompactRestartNextPrompt": "passed"
+  },
+  "realLsp": {
+    "serverVersion": "5.3.0",
+    "typescriptVersion": "5.9.3",
+    "binDir": "/tmp/orion-issue281-lsp/node_modules/.bin"
+  },
+  "providerResponses": "deterministic_local_adapters_and_loopback_fixtures",
+  "remoteProviderQuality": "not_run",
+  "manualIme": "not_run",
+  "freshPackageMatrix": "not_run",
+  "committed": false,
+  "pushed": false,
+  "remoteIssuesUpdated": false,
+  "npmPublished": false,
+  "globalInstallationReplaced": false,
+  "initialFullRunFailures": {
+    "suites": 1,
+    "tests": 2,
+    "cause": "Derived criterion work items displaced ordinary-session openTodos and nextAction.",
+    "resolution": "Retained original assertions, isolated derived currentPlan from authored todos, reran full suite successfully.",
+    "report": "/tmp/orion-issue-fixes.SjiW90/full-tests-before-capsule-fix.json"
+  }
+}

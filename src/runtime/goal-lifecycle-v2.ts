@@ -39,6 +39,12 @@ export interface GoalTurnObservationV2 {
   readonly elapsedMs: number;
   readonly persistenceFailure?: string;
   readonly aborted?: boolean;
+  readonly continuationMode?: 'agent' | 'manual';
+  /** Present only at a per-turn resource boundary; these refs must be verified by TaskContext. */
+  readonly checkpoint?: {
+    readonly unfinishedPlan: boolean;
+    readonly verificationRefs: readonly string[];
+  };
 }
 
 export interface GoalTurnResolutionV2 {
@@ -161,7 +167,7 @@ export class GoalLifecycleServiceV2 {
         'stopped',
         'pause_scope',
         'goal_budget',
-        'Goal budget reached. Raise the explicit budget before resuming.',
+        'Goal budget reached. The saved budget cannot be reset by resume; inspect the receipts, then clear and explicitly create a new Goal with an appropriate budget.',
         resourceSnapshot
       );
     } else if (observation.taskContextCompletion?.canComplete === true) {
@@ -202,6 +208,46 @@ export class GoalLifecycleServiceV2 {
         `Goal made no observable progress for ${MAX_NO_PROGRESS_TURNS} turns.`,
         resourceSnapshot
       );
+    } else if (observation.continuationMode === 'manual') {
+      status = 'paused';
+      decision = goalDecision(
+        'stopped',
+        'pause_scope',
+        'goal_manual_continuation',
+        'Goal checkpoint saved. Manual continuation is enabled; use /goal resume for the next turn.',
+        resourceSnapshot
+      );
+    } else if (observation.checkpoint) {
+      const verified =
+        observation.checkpoint.unfinishedPlan && observation.checkpoint.verificationRefs.length > 0;
+      status = verified ? 'active' : 'paused';
+      decision = createStopDecision({
+        scope: 'goal',
+        status: 'stopped',
+        disposition: verified ? 'resume_allowed' : 'pause_scope',
+        reason: {
+          code: verified ? 'goal_checkpoint' : 'goal_checkpoint_unverified',
+          message: verified
+            ? 'Goal checkpoint saved with fresh successful verification and an unfinished plan; continuing automatically.'
+            : 'Goal checkpoint saved. Automatic continuation requires an unfinished plan and fresh successful verification from this turn; inspect the evidence, then use /goal resume.',
+        },
+        evidence: observation.checkpoint.verificationRefs.map(ref => ({
+          kind: 'verification' as const,
+          source: 'task-context',
+          detail: ref,
+        })),
+        evidenceRefs: [...observation.checkpoint.verificationRefs],
+        nextActions: verified
+          ? [{ kind: 'inspect', label: 'Inspect the durable checkpoint and ongoing Goal.' }]
+          : [
+              {
+                kind: 'resume',
+                label: 'Resume after inspecting the checkpoint.',
+                command: '/goal resume',
+              },
+            ],
+        resources: resourceSnapshot,
+      });
     }
 
     this.stateValue = withDigest({
@@ -234,6 +280,11 @@ export class GoalLifecycleServiceV2 {
 
   resume(): GoalLifecycleStateV2 {
     if (this.stateValue.status !== 'paused') return this.state;
+    if (
+      this.stateValue.tokensUsed >= this.stateValue.budget.maxTokens ||
+      this.stateValue.elapsedMs >= this.stateValue.budget.maxElapsedMs
+    )
+      return this.state;
     const content = {
       ...withoutDigest(this.stateValue),
       status: 'active' as const,
@@ -311,14 +362,23 @@ function goalDecision(
     disposition,
     reason: { code, message },
     evidence: [{ kind: 'runtime', source: 'goal-lifecycle-v2', detail: message }],
-    nextActions: [
-      { kind: 'inspect', label: 'Inspect the durable Goal state.' },
-      {
-        kind: 'resume',
-        label: 'Resume after resolving the stop condition.',
-        command: '/goal resume',
-      },
-    ],
+    nextActions:
+      code === 'goal_budget'
+        ? [
+            { kind: 'inspect', label: 'Inspect the saved Goal usage and receipts.' },
+            {
+              kind: 'change_input',
+              label: 'Explicitly clear and create a new Goal after configuring its total budget.',
+            },
+          ]
+        : [
+            { kind: 'inspect', label: 'Inspect the durable Goal state.' },
+            {
+              kind: 'resume',
+              label: 'Resume after resolving the stop condition.',
+              command: '/goal resume',
+            },
+          ],
     resources,
   });
 }

@@ -15,7 +15,7 @@ import {
 } from '../src/services/global-config';
 import { loadUsageState } from '../src/services/usage-state';
 import { load as loadYaml } from 'js-yaml';
-import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { spawn } from 'child_process';
@@ -45,6 +45,11 @@ describe('global-config', () => {
     }
   });
 
+  beforeEach(() => {
+    rmSync(testDir, { recursive: true, force: true });
+    mkdirSync(testDir, { recursive: true });
+  });
+
   describe('loadGlobalConfig', () => {
     test('returns default config when file does not exist', () => {
       const config = loadGlobalConfig();
@@ -59,7 +64,7 @@ describe('global-config', () => {
       const customConfig: Partial<GlobalConfig> = {
         defaultModel: 'claude-sonnet-4-6',
         fallbackModel: 'gpt-4o',
-        apiKey: 'test-key',
+
         toolConfirmation: 'deny',
         allowedTools: ['allow:exec_command'],
       };
@@ -69,19 +74,18 @@ describe('global-config', () => {
 
       expect(config.defaultModel).toBe('claude-sonnet-4-6');
       expect(config.fallbackModel).toBe('gpt-4o');
-      expect(config.apiKey).toBe('test-key');
+
       expect(config.toolConfirmation).toBe('deny');
       expect(config.allowedTools).toEqual(['allow:exec_command']);
     });
 
-    test('returns default config when file is corrupted', () => {
+    test('rejects corrupted config instead of using defaults', () => {
       // Write invalid JSON
       const path = join(testDir, 'orion.yaml');
       writeFileSync(path, 'invalid json{');
 
-      const config = loadGlobalConfig();
-
-      expect(config.defaultModel).toBe('gpt-4o'); // Default value
+      expect(() => loadGlobalConfig()).toThrow('Invalid Orion configuration field');
+      expect(readFileSync(path, 'utf8')).toBe('invalid json{');
     });
   });
 
@@ -103,118 +107,55 @@ describe('global-config', () => {
       expect(parsed.fallbackModel).toBe('qwen-plus');
     });
 
-    test('does not persist ui.renderer in openhorse.json', () => {
-      const config = loadGlobalConfig();
-      saveGlobalConfig({
-        ...config,
-        ui: {
-          renderer: 'terminal',
-          confirmations: 'interactive',
-        },
-      });
-
-      const path = join(testDir, 'orion.yaml');
-      const parsed = loadYaml(readFileSync(path, 'utf-8')) as any;
-
-      expect(parsed.ui).toEqual({ confirmations: 'interactive' });
-      expect(parsed.ui.renderer).toBeUndefined();
-      expect(loadGlobalConfig().ui).toEqual({ confirmations: 'interactive' });
+    test('rejects retired or invalid fields rather than silently normalizing them', () => {
+      for (const fragment of [
+        { ui: { renderer: 'terminal' } },
+        { totalSessions: 7 },
+        { ui: { keymap: { unknown: ['tab'] } } },
+        { ui: { keymap: { queue: ['tab'], submit: ['tab'] } } },
+        { sandbox: { profile: 'future-profile' } },
+        { defaultEffort: 'turbo' },
+      ]) {
+        expect(() => saveGlobalConfig({ defaultModel: 'fixture', ...fragment } as never)).toThrow();
+      }
+      expect(existsSync(join(testDir, 'orion.yaml'))).toBe(false);
     });
 
-    test('persists valid TUI preferences and drops invalid or conflicting key bindings', () => {
+    test('persists valid TUI, sandbox, effort and project preferences', () => {
       saveGlobalConfig({
-        ...loadGlobalConfig(),
+        defaultModel: 'fixture',
         ui: {
           theme: 'orion-pixel',
           motion: 'off',
           mascot: false,
-          statusLine: ['goal', 'model', 'queue', 'future' as any],
-          keymap: {
-            queue: ['tab', 'future-key'],
-            submit: ['tab', 'enter'],
-            unknown: ['ctrl+x'],
-          } as any,
+          statusLine: ['goal', 'model', 'queue'],
+          keymap: { queue: ['tab'], submit: ['enter'] },
+        },
+        sandbox: { profile: 'workspace-write', allowNetwork: false },
+        defaultEffort: 'high',
+        projects: {
+          '/repo': {
+            allowedTools: ['read_file'],
+            compactInstructions: ' preserve evidence ',
+            defaultEffort: 'low',
+          },
         },
       });
-
-      expect(loadGlobalConfig().ui).toEqual({
+      const config = loadGlobalConfig();
+      expect(config.ui).toEqual({
         theme: 'orion-pixel',
         motion: 'off',
         mascot: false,
         statusLine: ['goal', 'model', 'queue'],
         keymap: { queue: ['tab'], submit: ['enter'] },
       });
-    });
-
-    test('does not persist legacy usage counters in openhorse.json', () => {
-      saveGlobalConfig({
-        ...loadGlobalConfig(),
-        totalSessions: 7,
-        totalTokens: 1000,
-        totalCost: 0.25,
+      expect(config.sandbox).toEqual({ profile: 'workspace-write', allowNetwork: false });
+      expect(config.defaultEffort).toBe('high');
+      expect(getProjectConfig('/repo')).toMatchObject({
+        allowedTools: ['read_file'],
+        compactInstructions: 'preserve evidence',
+        defaultEffort: 'low',
       });
-
-      const path = join(testDir, 'orion.yaml');
-      const parsed = loadYaml(readFileSync(path, 'utf-8')) as any;
-
-      expect(parsed.totalSessions).toBeUndefined();
-      expect(parsed.totalTokens).toBeUndefined();
-      expect(parsed.totalCost).toBeUndefined();
-    });
-
-    test('sanitizes new sandbox and project fields while preserving fail-closed values', () => {
-      saveGlobalConfig({
-        ...loadGlobalConfig(),
-        sandbox: {
-          profile: 'future-profile' as any,
-          backend: 'future-backend' as any,
-          allowNetwork: true,
-          writableRoots: ['/workspace', 42 as any],
-          image: 'orion:test',
-          unknown: 'drop-me',
-        } as any,
-        projects: {
-          '/repo': {
-            allowedTools: ['read_file', 'write_file'],
-            compactInstructions: '  preserve release evidence and failed attempts  ',
-            sandbox: { profile: 'workspace-write' },
-            unknown: 'drop-me',
-          } as any,
-        },
-      });
-
-      const loaded = loadGlobalConfig();
-      expect(loaded.schemaVersion).toBe(1);
-      expect(loaded.sandbox).toEqual({
-        profile: 'future-profile',
-        backend: 'future-backend',
-        allowNetwork: true,
-        writableRoots: ['/workspace'],
-        image: 'orion:test',
-      });
-      expect(loaded.projects?.['/repo']).toEqual({
-        allowedTools: ['read_file', 'write_file'],
-        compactInstructions: 'preserve release evidence and failed attempts',
-        sandbox: { profile: 'workspace-write' },
-      });
-    });
-
-    test('persists valid effort defaults and drops unknown values', () => {
-      saveGlobalConfig({
-        ...loadGlobalConfig(),
-        defaultEffort: 'high',
-        projects: {
-          '/effort-project': { defaultEffort: 'low' },
-          '/invalid-effort-project': { defaultEffort: 'turbo' as any },
-        },
-      });
-
-      expect(loadGlobalConfig().defaultEffort).toBe('high');
-      expect(getProjectConfig('/effort-project').defaultEffort).toBe('low');
-      expect(getProjectConfig('/invalid-effort-project').defaultEffort).toBeUndefined();
-
-      saveGlobalConfig({ ...loadGlobalConfig(), defaultEffort: 'turbo' as any });
-      expect(loadGlobalConfig().defaultEffort).toBeUndefined();
     });
   });
 
@@ -349,19 +290,19 @@ describe('global-config', () => {
       expect(config2.firstStartTime).toBe(firstTime);
     });
 
-    test('preserves valid unknown fields while adding optional startup metadata', () => {
+    test('preserves known fields while writing startup metadata as YAML', () => {
       const path = join(testDir, 'orion.yaml');
       writeFileSync(
         path,
-        '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "future": { "keep": true } }\n'
+        '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "ui": { "mascot": true } }\n'
       );
 
       recordFirstStartTime();
 
-      expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({
+      expect(loadYaml(readFileSync(path, 'utf8'))).toMatchObject({
         schemaVersion: 1,
         defaultModel: 'gpt-4o',
-        future: { keep: true },
+        ui: { mascot: true },
         firstStartTime: expect.any(String),
       });
     });
@@ -378,38 +319,6 @@ describe('global-config', () => {
   });
 
   describe('stats updates', () => {
-    test('migrates legacy config counters to usage state', () => {
-      const configPath = join(testDir, 'orion.yaml');
-      const usagePath = join(testDir, 'usage.json');
-      if (existsSync(usagePath)) {
-        rmSync(usagePath);
-      }
-
-      writeFileSync(
-        configPath,
-        JSON.stringify(
-          {
-            defaultModel: 'gpt-4o',
-            totalSessions: 12,
-            totalTokens: 3456,
-            totalCost: 0.78,
-          },
-          null,
-          2
-        )
-      );
-
-      const usage = loadUsageState();
-      const config = JSON.parse(readFileSync(configPath, 'utf-8'));
-
-      expect(usage.totalSessions).toBe(12);
-      expect(usage.totalTokens).toBe(3456);
-      expect(usage.totalCost).toBe(0.78);
-      expect(config.totalSessions).toBeUndefined();
-      expect(config.totalTokens).toBeUndefined();
-      expect(config.totalCost).toBeUndefined();
-    });
-
     test('incrementSessionCount', () => {
       const before = loadUsageState().totalSessions;
       incrementSessionCount();
@@ -427,7 +336,6 @@ describe('global-config', () => {
     });
   });
 });
-
 
 describe('YAML strict validation (v0.4)', () => {
   test('rejects duplicate top-level keys', () => {

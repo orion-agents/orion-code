@@ -19,6 +19,8 @@ import {
 import { spawn, spawnSync, ChildProcess } from 'child_process';
 import { readFileSync } from 'fs';
 import { EventEmitter } from 'events';
+import { resolve } from 'path';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 // ============================================================================
 // LSP Client
@@ -36,6 +38,13 @@ interface LspLocation {
     end: LspPosition;
   };
 }
+
+interface LspLocationLink {
+  targetUri: string;
+  targetSelectionRange: { start: LspPosition; end: LspPosition };
+}
+
+type LspDefinition = LspLocation[] | LspLocation | LspLocationLink[] | null;
 
 interface LspDiagnostic {
   range: { start: LspPosition; end: LspPosition };
@@ -61,11 +70,10 @@ export class LspClient extends EventEmitter {
       timer: NodeJS.Timeout;
     }
   > = new Map();
-  private buffer: string = '';
+  private buffer: Buffer = Buffer.alloc(0);
   private initialized: boolean = false;
   private lspCommand: { cmd: string; args: string[] } | null = null;
-  /** v0.3.67 #281 — URIs already announced with textDocument/didOpen. */
-  private readonly openedDocuments = new Set<string>();
+  private readonly openedDocuments = new Map<string, { version: number; text: string }>();
 
   constructor(
     private language: string,
@@ -105,7 +113,7 @@ export class LspClient extends EventEmitter {
     });
 
     this.process.stdout?.on('data', (data: Buffer) => {
-      this.handleData(data.toString());
+      this.handleData(data);
     });
 
     // stderr should NOT go through 'error' event — that's Node's reserved
@@ -135,7 +143,7 @@ export class LspClient extends EventEmitter {
     // 初始化 LSP
     await this.sendRequest('initialize', {
       processId: process.pid,
-      rootUri: `file://${this.projectRoot}`,
+      rootUri: pathToFileURL(this.projectRoot).href,
       capabilities: {
         textDocument: {
           definition: { linkSupport: true },
@@ -181,6 +189,7 @@ export class LspClient extends EventEmitter {
       }, 500).unref?.();
       this.process = null;
     }
+    this.openedDocuments.clear();
   }
 
   /**
@@ -197,17 +206,15 @@ export class LspClient extends EventEmitter {
       reject(new Error('Client disposed'));
     });
     this.pendingRequests.clear();
+    this.openedDocuments.clear();
   }
 
-  async getDefinition(
-    uri: string,
-    position: LspPosition
-  ): Promise<LspLocation[] | LspLocation | null> {
+  async getDefinition(uri: string, position: LspPosition): Promise<LspDefinition> {
     const result = await this.sendRequest('textDocument/definition', {
       textDocument: { uri },
       position,
     });
-    return result as LspLocation[] | LspLocation | null;
+    return result as LspDefinition;
   }
 
   async getReferences(
@@ -224,17 +231,25 @@ export class LspClient extends EventEmitter {
   }
 
   /**
-   * v0.3.67 #281 — a language server cannot answer semantic queries for a
-   * document it has never seen. Announce the on-disk text before the first
-   * hover for a URI; a second didOpen for the same URI is a protocol error,
-   * so the set keeps this idempotent per client.
+   * Synchronize the current on-disk snapshot before querying a document.
+   * Open once per server lifetime; subsequent edits are full-content changes
+   * with monotonically increasing document versions.
    */
   openDocument(uri: string, languageId: string, text: string): void {
-    if (this.openedDocuments.has(uri)) return;
-    this.sendNotification('textDocument/didOpen', {
-      textDocument: { uri, languageId, version: 1, text },
-    });
-    this.openedDocuments.add(uri);
+    const previous = this.openedDocuments.get(uri);
+    if (previous?.text === text) return;
+    const version = previous ? previous.version + 1 : 1;
+    if (previous) {
+      this.sendNotification('textDocument/didChange', {
+        textDocument: { uri, version },
+        contentChanges: [{ text }],
+      });
+    } else {
+      this.sendNotification('textDocument/didOpen', {
+        textDocument: { uri, languageId, version, text },
+      });
+    }
+    this.openedDocuments.set(uri, { version, text });
   }
 
   async getHover(uri: string, position: LspPosition): Promise<LspHover | null> {
@@ -300,14 +315,16 @@ export class LspClient extends EventEmitter {
     this.process?.stdin?.write(header + message);
   }
 
-  private handleData(data: string): void {
-    this.buffer += data;
+  private handleData(data: Buffer): void {
+    // Content-Length counts bytes, including UTF-8 multibyte characters.
+    // Decode only a complete body so split chunks cannot corrupt hover docs.
+    this.buffer = Buffer.concat([this.buffer, data]);
 
     while (true) {
       const headerEnd = this.buffer.indexOf('\r\n\r\n');
       if (headerEnd === -1) break;
 
-      const header = this.buffer.slice(0, headerEnd);
+      const header = this.buffer.subarray(0, headerEnd).toString('ascii');
       const contentLengthMatch = header.match(/Content-Length: (\d+)/);
       if (!contentLengthMatch) break;
 
@@ -317,8 +334,8 @@ export class LspClient extends EventEmitter {
 
       if (this.buffer.length < contentEnd) break;
 
-      const content = this.buffer.slice(contentStart, contentEnd);
-      this.buffer = this.buffer.slice(contentEnd);
+      const content = this.buffer.subarray(contentStart, contentEnd).toString('utf8');
+      this.buffer = this.buffer.subarray(contentEnd);
 
       try {
         const response = JSON.parse(content);
@@ -424,13 +441,13 @@ function detectLanguage(filePath: string): string {
  * 转换文件路径为 URI
  */
 function pathToUri(filePath: string): string {
-  return `file://${filePath}`;
+  return pathToFileURL(filePath).href;
 }
 
 /**
  * 解析 LSP Location 结果
  */
-function formatLocationResult(location: LspLocation[] | LspLocation | null): string {
+function formatLocationResult(location: LspDefinition): string {
   if (!location) return 'No definition found';
 
   const locations = Array.isArray(location) ? location : [location];
@@ -439,9 +456,11 @@ function formatLocationResult(location: LspLocation[] | LspLocation | null): str
 
   return locations
     .map(loc => {
-      const path = loc.uri.replace('file://', '');
-      const line = loc.range.start.line + 1;
-      const char = loc.range.start.character + 1;
+      const uri = 'targetUri' in loc ? loc.targetUri : loc.uri;
+      const range = 'targetSelectionRange' in loc ? loc.targetSelectionRange : loc.range;
+      const path = uri.startsWith('file:') ? fileURLToPath(uri) : uri;
+      const line = range.start.line + 1;
+      const char = range.start.character + 1;
       return `${path}:${line}:${char}`;
     })
     .join('\n');
@@ -518,8 +537,9 @@ export const lspGetDefinitionTool: OrionCodeTool = buildTool({
       return { success: false, output: '', error: validationError };
     }
 
-    const language = detectLanguage(file_path);
-    const uri = pathToUri(file_path);
+    const filePath = resolve(context.cwd, file_path);
+    const language = detectLanguage(filePath);
+    const uri = pathToUri(filePath);
     const position = {
       line: line - 1, // LSP 使用 0-based
       character: character - 1,
@@ -527,6 +547,7 @@ export const lspGetDefinitionTool: OrionCodeTool = buildTool({
 
     try {
       const client = await lspManager.getClient(language, context.cwd);
+      client.openDocument(uri, language, readFileSync(filePath, 'utf8'));
       const result = await client.getDefinition(uri, position);
       return { success: true, output: formatLocationResult(result) };
     } catch (err) {
@@ -573,8 +594,9 @@ export const lspGetReferencesTool: OrionCodeTool = buildTool({
       return { success: false, output: '', error: validationError };
     }
 
-    const language = detectLanguage(file_path);
-    const uri = pathToUri(file_path);
+    const filePath = resolve(context.cwd, file_path);
+    const language = detectLanguage(filePath);
+    const uri = pathToUri(filePath);
     const position = {
       line: line - 1,
       character: character - 1,
@@ -582,6 +604,7 @@ export const lspGetReferencesTool: OrionCodeTool = buildTool({
 
     try {
       const client = await lspManager.getClient(language, context.cwd);
+      client.openDocument(uri, language, readFileSync(filePath, 'utf8'));
       const result = await client.getReferences(uri, position, include_declaration);
       return { success: true, output: formatLocationResult(result) };
     } catch (err) {
@@ -623,8 +646,9 @@ export const lspGetHoverTool: OrionCodeTool = buildTool({
       return { success: false, output: '', error: validationError };
     }
 
-    const language = detectLanguage(file_path);
-    const uri = pathToUri(file_path);
+    const filePath = resolve(context.cwd, file_path);
+    const language = detectLanguage(filePath);
+    const uri = pathToUri(filePath);
     const position = {
       line: line - 1,
       character: character - 1,
@@ -632,11 +656,7 @@ export const lspGetHoverTool: OrionCodeTool = buildTool({
 
     try {
       const client = await lspManager.getClient(language, context.cwd);
-      // v0.3.67 #281 — synchronise the target document before querying it.
-      // Without didOpen the server initializes fine but has no document to
-      // inspect, so hover returns success:true with an empty output.
-      const text = readFileSync(file_path, 'utf8');
-      client.openDocument(uri, language, text);
+      client.openDocument(uri, language, readFileSync(filePath, 'utf8'));
       const result = await client.getHover(uri, position);
       return { success: true, output: formatHoverResult(result) };
     } catch (err) {
@@ -668,11 +688,13 @@ export const lspGetDiagnosticsTool: OrionCodeTool = buildTool({
       return { success: false, output: '', error: validationError };
     }
 
-    const language = detectLanguage(file_path);
-    const uri = pathToUri(file_path);
+    const filePath = resolve(context.cwd, file_path);
+    const language = detectLanguage(filePath);
+    const uri = pathToUri(filePath);
 
     try {
       const client = await lspManager.getClient(language, context.cwd);
+      client.openDocument(uri, language, readFileSync(filePath, 'utf8'));
       const diagnostics = await client.getDiagnostics(uri);
 
       if (diagnostics.length === 0) {

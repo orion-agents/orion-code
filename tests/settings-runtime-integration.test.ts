@@ -202,20 +202,15 @@ describe('Settings runtime integration', () => {
     await runtime.shutdown();
   });
 
-  it('does not overwrite invalid startup bytes while exposing last-good-free invalid state', async () => {
+  it('fails startup closed without overwriting invalid configuration bytes', async () => {
     const documentPath = join(configRoot, 'orion.yaml');
     const invalidBytes = '{"apiKey":"must-not-be-overwritten"';
     writeFileSync(documentPath, invalidBytes);
 
-    const runtime = await createProductUiRuntime({ cwd: root });
-
+    await expect(createProductUiRuntime({ cwd: root })).rejects.toThrow(
+      'Invalid Orion configuration field'
+    );
     expect(readFileSync(documentPath, 'utf8')).toBe(invalidBytes);
-    expect(runtime.describeSettings!()).toMatchObject({
-      state: 'invalid',
-      writable: false,
-      diagnostic: { code: 'settings_document_invalid' },
-    });
-    await runtime.shutdown();
   });
 
   it('routes project and global effort mutations through the product Settings coordinator', async () => {
@@ -432,7 +427,7 @@ describe('Settings runtime integration', () => {
         runtime.updateSettings!({
           requestId: 'test:workspace-kernel:compensation-failure',
           expectedRevision: before.revision,
-          operations: [{ op: 'set', key: 'appearance.theme', value: 'dark' }],
+          operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
         })
       ).rejects.toMatchObject({ status: 503, code: 'settings_recovery_required' });
       expect(runtime.describeSettings!()).toMatchObject({

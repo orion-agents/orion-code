@@ -225,6 +225,11 @@ export interface StreamCallbacks {
   onChunk?: StreamCallback;
   /** 思考提示回调（流式开始前） */
   onThinking?: () => void;
+  /**
+   * 推理文本回调 — 承载 `delta.reasoning_content`（DeepSeek/Qwen/GLM/Kimi 等
+   * 推理模型的思考通道惯例）。每收到一段思考文本触发一次。
+   */
+  onThinkingText?: StreamCallback;
 }
 
 export interface StreamOptions {
@@ -494,6 +499,8 @@ interface WireStreamChunk {
   choices?: Array<{
     delta?: {
       content?: string | null;
+      /** 推理模型思考通道（DeepSeek/Qwen/GLM/Kimi 等网关惯例） */
+      reasoning_content?: string | null;
       tool_calls?: WireToolCallDelta[];
     };
     message?: {
@@ -762,6 +769,7 @@ export class LLMService {
   ): Promise<LLMResponse> {
     const onChunk = typeof callbacks === 'function' ? callbacks : callbacks?.onChunk;
     const onThinking = typeof callbacks === 'object' ? callbacks?.onThinking : undefined;
+    const onThinkingText = typeof callbacks === 'object' ? callbacks?.onThinkingText : undefined;
     const requestDiagnostics = this.createRequestDiagnostics();
     this.lastRequestDiagnostics = requestDiagnostics;
     const effortSnapshot = this.createEffortRequestSnapshot();
@@ -909,6 +917,11 @@ export class LLMService {
               if (text) {
                 content += text;
                 emitStreamText(text, bufferForRecovery, reporter);
+              }
+
+              const thinkingDelta = delta?.reasoning_content;
+              if (thinkingDelta) {
+                onThinkingText?.(thinkingDelta);
               }
 
               if ((delta?.tool_calls?.length ?? 0) > 0 || (msg?.tool_calls?.length ?? 0) > 0) {
@@ -1094,6 +1107,11 @@ export class LLMService {
               emitStreamText(text, bufferForRecovery);
             }
 
+            const thinkingDelta = delta?.reasoning_content;
+            if (thinkingDelta) {
+              onThinkingText?.(thinkingDelta);
+            }
+
             // Handle tool_calls from delta (OpenAI standard streaming format).
             // A single stream chunk may contain multiple tool call deltas.
             for (const tc of delta?.tool_calls ?? []) {
@@ -1255,6 +1273,7 @@ export class LLMService {
         {
           onChunk: callbacks?.onChunk,
           onThinking: iteration === 1 ? callbacks?.onThinking : undefined,
+          onThinkingText: callbacks?.onThinkingText,
         },
         tools
       );

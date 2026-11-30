@@ -1,4 +1,5 @@
 import { createHmac } from 'crypto';
+import { load as loadYaml } from 'js-yaml';
 import { spawn } from 'child_process';
 import {
   chmodSync,
@@ -52,7 +53,7 @@ function runChildWriter(
   documentPath: string,
   revisionKeyPath: string,
   revision: string,
-  theme: 'light' | 'dark'
+  theme: 'ask' | 'deny'
 ): Promise<number | null> {
   const script = `
     require('ts-node/register/transpile-only');
@@ -63,7 +64,7 @@ function runChildWriter(
     });
     try {
       repository.persist('/workspace', process.env.ORION_TEST_REVISION, [
-        { op: 'set', key: 'appearance.theme', value: process.env.ORION_TEST_THEME },
+        { op: 'set', key: 'permissions.toolConfirmation', value: process.env.ORION_TEST_THEME },
       ]);
     } catch (error) {
       process.exitCode = error && error.code === 'settings_revision_conflict' ? 2 : 3;
@@ -104,7 +105,7 @@ describe('SettingsDocumentRepository', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'orion-settings-repository-'));
-    documentPath = join(root, 'orion.json');
+    documentPath = join(root, 'orion.yaml');
     revisionKeyPath = join(root, SETTINGS_REVISION_KEY_FILE);
   });
 
@@ -142,28 +143,29 @@ describe('SettingsDocumentRepository', () => {
     expect(create().read().revision).toBe(expected);
   });
 
-  test('uses a stable missing sentinel and creates orion.json atomically with 0600 mode', () => {
+  test('uses a stable missing sentinel and creates orion.yaml atomically with 0600 mode', () => {
     const repository = create();
     const missing = repository.read();
     expect(missing).toMatchObject({ state: 'ready', hasDocument: false });
 
     const persisted = repository.persist('/workspace', missing.revision, [
-      { op: 'set', key: 'appearance.style', value: 'classic' },
-      { op: 'set', key: 'appearance.theme', value: 'dark' },
+      { op: 'set', key: 'defaults.model', value: 'classic' },
+      { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
     ]);
 
     expect(persisted.revision).not.toBe(missing.revision);
     expect(mode(documentPath)).toBe(0o600);
-    expect(JSON.parse(readFileSync(documentPath, 'utf8'))).toEqual({
+    expect(loadYaml(readFileSync(documentPath, 'utf8')) as any).toEqual({
       schemaVersion: 1,
-      web: { appearance: { style: 'classic', theme: 'dark' } },
+      defaultModel: 'classic',
+      toolConfirmation: 'deny',
     });
 
     const keyHex = readFileSync(revisionKeyPath).toString('hex');
     expect(readFileSync(documentPath, 'utf8')).not.toContain(keyHex);
   });
 
-  test('preserves unknown fields, credentials, arrays, and the exact caller workspace key', () => {
+  test('preserves known fields, credentials, arrays, and the exact caller workspace key', () => {
     const nestedCwd = '/repo/packages/web';
     const original = {
       schemaVersion: 1,
@@ -173,14 +175,14 @@ describe('SettingsDocumentRepository', () => {
           baseUrl: 'http://127.0.0.1:9999/v1',
           apiKey: 'top-secret',
           protocol: 'openai-completions',
-          futureProviderField: ['a', { b: true }],
+          displayName: 'Fixture provider',
         },
       ],
       models: [{ id: 'fixture-model', provider: 'fixture', model: 'fixture-wire-model' }],
       defaultModel: 'fixture-model',
-      futureRoot: { array: [3, 2, 1], secretLike: 'preserve-me' },
+      skills: { paths: ['/skills/a', '/skills/b'] },
       projects: {
-        [nestedCwd]: { allowedTools: ['read'], futureProjectField: { keep: true } },
+        [nestedCwd]: { allowedTools: ['read'], compactInstructions: 'preserve evidence' },
       },
     };
     writeFileSync(documentPath, JSON.stringify(original));
@@ -190,16 +192,16 @@ describe('SettingsDocumentRepository', () => {
     repository.persist(nestedCwd, before.revision, [
       { op: 'set', key: 'defaults.effort', value: 'high' },
       { op: 'set', key: 'permissions.toolConfirmation', value: 'ask' },
-      { op: 'set', key: 'appearance.motion', value: 'reduced' },
+      { op: 'set', key: 'defaults.globalEffort', value: 'high' },
     ]);
 
-    const after = JSON.parse(readFileSync(documentPath, 'utf8'));
+    const after = loadYaml(readFileSync(documentPath, 'utf8')) as any;
     expect(after.providers).toEqual(original.providers);
     expect(after.models).toEqual(original.models);
-    expect(after.futureRoot).toEqual(original.futureRoot);
+    expect(after.skills).toEqual(original.skills);
     expect(after.projects[nestedCwd]).toEqual({
       allowedTools: ['read'],
-      futureProjectField: { keep: true },
+      compactInstructions: 'preserve evidence',
       defaultEffort: 'high',
     });
     expect(Object.keys(after.projects)).toEqual([nestedCwd]);
@@ -212,19 +214,18 @@ describe('SettingsDocumentRepository', () => {
         schemaVersion: 1,
         defaultModel: 'gpt-4o',
         toolConfirmation: 'deny',
-        web: { appearance: { theme: 'light', motion: 'reduced' }, future: true },
+        ui: { theme: 'classic', motion: 'off' },
         projects: { '/workspace': { defaultEffort: 'medium', allowedTools: ['read'] } },
       })
     );
     const repository = create();
     const before = repository.read();
     repository.persist('/workspace', before.revision, [
-      { op: 'unset', key: 'appearance.theme' },
       { op: 'unset', key: 'defaults.effort' },
       { op: 'unset', key: 'permissions.toolConfirmation' },
     ]);
-    const after = JSON.parse(readFileSync(documentPath, 'utf8'));
-    expect(after.web).toEqual({ appearance: { motion: 'reduced' }, future: true });
+    const after = loadYaml(readFileSync(documentPath, 'utf8')) as any;
+    expect(after.ui).toEqual({ theme: 'classic', motion: 'off' });
     expect(after.projects['/workspace']).toEqual({ allowedTools: ['read'] });
     expect(after).not.toHaveProperty('toolConfirmation');
   });
@@ -235,10 +236,10 @@ describe('SettingsDocumentRepository', () => {
     const set = repository.persist('/workspace', missing.revision, [
       { op: 'set', key: 'defaults.globalEffort', value: 'medium' },
     ]);
-    expect(JSON.parse(readFileSync(documentPath, 'utf8')).defaultEffort).toBe('medium');
+    expect((loadYaml(readFileSync(documentPath, 'utf8')) as any).defaultEffort).toBe('medium');
 
     repository.persist('/workspace', set.revision, [{ op: 'unset', key: 'defaults.globalEffort' }]);
-    expect(JSON.parse(readFileSync(documentPath, 'utf8'))).not.toHaveProperty('defaultEffort');
+    expect(loadYaml(readFileSync(documentPath, 'utf8')) as any).not.toHaveProperty('defaultEffort');
   });
 
   test('keeps last-good and fails closed when external JSON or schema is invalid', () => {
@@ -256,7 +257,7 @@ describe('SettingsDocumentRepository', () => {
     expect(JSON.stringify(invalid)).not.toContain('never-log-this');
     expect(() =>
       repository.persist('/workspace', invalid.revision, [
-        { op: 'set', key: 'appearance.theme', value: 'dark' },
+        { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
       ])
     ).toThrow(SettingsDocumentRepositoryError);
     expect(readFileSync(documentPath, 'utf8')).toBe(bad);
@@ -271,15 +272,17 @@ describe('SettingsDocumentRepository', () => {
     const second = create();
     const revision = first.read().revision;
 
-    first.persist('/workspace', revision, [{ op: 'set', key: 'appearance.theme', value: 'light' }]);
+    first.persist('/workspace', revision, [
+      { op: 'set', key: 'permissions.toolConfirmation', value: 'ask' },
+    ]);
     expectRepositoryCode(
       () =>
         second.persist('/workspace', revision, [
-          { op: 'set', key: 'appearance.theme', value: 'dark' },
+          { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
         ]),
       'settings_revision_conflict'
     );
-    expect(JSON.parse(readFileSync(documentPath, 'utf8')).web.appearance.theme).toBe('light');
+    expect((loadYaml(readFileSync(documentPath, 'utf8')) as any).toolConfirmation).toBe('ask');
   });
 
   test('re-reads CAS inside the existing cross-process file lock', async () => {
@@ -288,13 +291,13 @@ describe('SettingsDocumentRepository', () => {
     const revision = repository.read().revision;
 
     const outcomes = await Promise.all([
-      runChildWriter(documentPath, revisionKeyPath, revision, 'light'),
-      runChildWriter(documentPath, revisionKeyPath, revision, 'dark'),
+      runChildWriter(documentPath, revisionKeyPath, revision, 'ask'),
+      runChildWriter(documentPath, revisionKeyPath, revision, 'deny'),
     ]);
 
     expect(outcomes.sort()).toEqual([0, 2]);
-    expect(['light', 'dark']).toContain(
-      JSON.parse(readFileSync(documentPath, 'utf8')).web.appearance.theme
+    expect(['ask', 'deny']).toContain(
+      (loadYaml(readFileSync(documentPath, 'utf8')) as any).toolConfirmation
     );
   });
 
@@ -327,8 +330,8 @@ describe('SettingsDocumentRepository', () => {
     expectRepositoryCode(
       () =>
         repository.persist('/workspace', revision, [
-          { op: 'set', key: 'appearance.theme', value: 'light' },
-          { op: 'unset', key: 'appearance.theme' },
+          { op: 'set', key: 'permissions.toolConfirmation', value: 'ask' },
+          { op: 'unset', key: 'permissions.toolConfirmation' },
         ]),
       'settings_invalid_operation'
     );

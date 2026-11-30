@@ -32,12 +32,7 @@ import {
   type SubagentRole,
   type CostConfig,
 } from './global-config';
-import {
-  buildRegistry,
-  isLegacyConfig,
-  getLegacyMigrationHint,
-  type ModelRegistry,
-} from './model-registry';
+import { buildRegistry, type ModelRegistry } from './model-registry';
 import { ModelClientPool } from './model-client-pool';
 import type { EffortPreference } from './effort';
 import { DEFAULT_SUBAGENT_CONFIG, type SubagentConfig } from '../runtime/subagents/types';
@@ -94,8 +89,6 @@ export interface OrionCodeCLIConfig {
 // ============================================================================
 // Agent internal defaults
 // ============================================================================
-
-let _legacyConfigWarned = false;
 
 const INTERNAL_DEFAULTS = {
   name: 'orion-code',
@@ -229,7 +222,17 @@ function loadAgentLoopConfig(
     ...overrides.agentLoop?.budget,
   };
 
-  return Object.keys(budget).length > 0 ? { budget } : undefined;
+  const continuation = overrides.agentLoop?.continuation ?? globalConfig.agentLoop?.continuation;
+  const goalBudget = {
+    ...globalConfig.agentLoop?.goalBudget,
+    ...overrides.agentLoop?.goalBudget,
+  };
+  const result: AgentLoopConfig = {
+    ...(Object.keys(budget).length > 0 ? { budget } : {}),
+    ...(continuation ? { continuation } : {}),
+    ...(Object.keys(goalBudget).length > 0 ? { goalBudget } : {}),
+  };
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function normalizePricing(value: unknown): CostConfig['defaultPricing'] | undefined {
@@ -343,12 +346,6 @@ export function loadConfig(overrides: Partial<OrionCodeCLIConfig> = {}): OrionCo
   }
 
   if (!modelRegistry) {
-    if (isLegacyConfig(rawConfig)) {
-      if (!_legacyConfigWarned) {
-        _legacyConfigWarned = true;
-        console.warn(`[orion-code] ${getLegacyMigrationHint().split('\n')[0]}`);
-      }
-    }
     resolvedModel =
       toNonEmptyString(overrides.model) ?? toNonEmptyString(globalConfig.defaultModel) ?? 'gpt-4o';
     resolvedFallback =
@@ -358,8 +355,8 @@ export function loadConfig(overrides: Partial<OrionCodeCLIConfig> = {}): OrionCo
   }
 
   const config: OrionCodeCLIConfig = {
-    apiKey: toNonEmptyString(overrides.apiKey) ?? globalConfig.apiKey ?? '',
-    apiBaseUrl: toNonEmptyString(overrides.apiBaseUrl) ?? globalConfig.apiBaseUrl ?? undefined,
+    apiKey: toNonEmptyString(overrides.apiKey) ?? '',
+    apiBaseUrl: toNonEmptyString(overrides.apiBaseUrl),
     model: resolvedModel,
     fallbackModel: resolvedFallback,
     modelRegistry,

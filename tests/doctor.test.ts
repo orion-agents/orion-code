@@ -457,7 +457,18 @@ describe('openhorse doctor CLI', () => {
     // and model instead of relying on ORION_CODE_* env overrides.
     writeFileSync(
       join(configDir, 'orion.yaml'),
-      JSON.stringify({ apiKey: 'sk-doctor', defaultModel: 'mock-doctor' }),
+      JSON.stringify({
+        providers: [
+          {
+            id: 'fixture',
+            apiKey: 'sk-doctor',
+            baseUrl: 'http://127.0.0.1:9999/v1',
+            protocol: 'openai-completions',
+          },
+        ],
+        models: [{ id: 'mock-doctor', provider: 'fixture', model: 'mock-doctor' }],
+        defaultModel: 'mock-doctor',
+      }),
       'utf-8'
     );
 
@@ -510,7 +521,14 @@ describe('openhorse doctor CLI', () => {
   });
 
   it('reports ok when no proxy env is set', () => {
-    for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+    for (const name of [
+      'HTTP_PROXY',
+      'HTTPS_PROXY',
+      'ALL_PROXY',
+      'http_proxy',
+      'https_proxy',
+      'all_proxy',
+    ]) {
       delete process.env[name];
     }
     const config = loadConfig();

@@ -110,13 +110,18 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     let assistantItem: ThreadItemHandleV1 | undefined;
     let assistantContent = '';
     let reasoningItem: ThreadItemHandleV1 | undefined;
+    let reasoningText = '';
     let completeEvent: Extract<QueryEvent, { type: 'complete' }> | undefined;
     let taskContextCompletion: TaskContextCompletionDecisionV1 | undefined;
 
     const finishReasoning = (): void => {
       if (!reasoningItem) return;
-      context.completeItem(reasoningItem, { summary: 'Model reasoning started' });
+      const summary = reasoningText.trim()
+        ? compactSummary(reasoningText.trim())
+        : 'Model reasoning started';
+      context.completeItem(reasoningItem, { summary });
       reasoningItem = undefined;
+      reasoningText = '';
     };
     const ensureAssistantItem = (): ThreadItemHandleV1 => {
       if (assistantItem) return assistantItem;
@@ -140,6 +145,14 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         if (!reasoningItem) {
           reasoningItem = context.startItem({ kind: 'reasoning', stepId: activeStep?.stepId });
         }
+      },
+      onThinkingText: text => {
+        this.options.streamCallbacks?.onThinkingText?.(text);
+        if (!reasoningItem) {
+          reasoningItem = context.startItem({ kind: 'reasoning', stepId: activeStep?.stepId });
+        }
+        reasoningText += text;
+        context.emitDelta(reasoningItem, text, 'reasoning');
       },
       onChunk: chunk => {
         finishReasoning();

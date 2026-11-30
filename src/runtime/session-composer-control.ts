@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 
 import type { OrionCodeCLIConfig } from '../services/config';
-import { compactMessages, type CompactCoordinator } from '../services/compact';
+import type { CompactCoordinator } from '../services/compact';
 import type { Store } from '../framework/store';
 import type { LLMService } from '../services/llm';
 import { createContextUsageSnapshot, type ContextUsageSnapshot } from '../services/model-context';
@@ -23,10 +23,8 @@ import {
   type ToolConfirmationPolicy,
 } from '../services/global-config';
 import {
-  appendSessionTraceEvent,
-  commitSessionCompactCheckpoint,
   loadSessionMeta,
-  prepareSessionCompactSourceReceipt,
+  loadSessionRestoreBundle,
   projectSessionComposerPreferences,
   SessionComposerPreferencesConflictError,
   updateSessionComposerPreferences,
@@ -141,6 +139,9 @@ export interface SessionComposerControlServiceOptionsV1 {
   readonly applySessionState: (session: SessionMeta | null) => void;
   readonly rebindSessionRuntime: () => Promise<void>;
   readonly runtimeIdle: () => boolean;
+  readonly compactForModelSwitch?: (
+    request: ModelSwitchCompactPreflightRequest
+  ) => Promise<ModelSwitchCompactPreflightReceipt>;
 }
 
 export class SessionComposerControlError extends Error {
@@ -632,113 +633,48 @@ export class SessionComposerControlServiceV1 {
   private async commitCompact(
     request: ModelSwitchCompactPreflightRequest
   ): Promise<ModelSwitchCompactPreflightReceipt> {
-    const history = this.options.store.getSnapshot().conversationHistory;
-    const currentTokens = estimateMessagesTokens(history);
-    if (currentTokens <= request.safeInputBudget) {
-      return { status: 'not_needed', currentTokens };
-    }
     const session = this.options.getSession() ?? this.options.ensureSession();
-    const prepareSource = prepareSessionCompactSourceReceipt(session.id);
-    const result = await compactMessages(history, {
-      maxMessages: 20,
-      contextCapsule: this.options.store.getSnapshot().harnessState?.capsule,
-      harnessState: this.options.store.getSnapshot().harnessState,
-      llm: this.options.llm ?? undefined,
-      compactMode: 'manual',
-      safeInputBudget: request.safeInputBudget,
-      targetRatio: 0.65,
-    });
-    if (result.afterTokens > request.targetTokens) {
+    const before = loadSessionRestoreBundle(session.id);
+    const currentTokens = Math.max(
+      estimateMessagesTokens([...before.history.messages]),
+      estimateMessagesTokens(this.options.store.getSnapshot().conversationHistory)
+    );
+    if (currentTokens <= request.safeInputBudget) return { status: 'not_needed', currentTokens };
+    const compact = this.options.compactForModelSwitch;
+    if (!compact) {
       return {
         status: 'rejected',
-        error: `Compact candidate uses ${result.afterTokens} tokens; target is ${request.targetTokens}.`,
+        error: 'Model-switch compaction requires the Session runtime maintenance transaction.',
       };
+    }
+    const receipt = await compact(request);
+    if (receipt.status !== 'committed') return receipt;
+    const restored = loadSessionRestoreBundle(session.id);
+    const history = [...restored.history.messages];
+    const afterTokens = estimateMessagesTokens(history);
+    if (
+      !restored.runtimeActivation ||
+      digestRuntimeValue(history) !== receipt.candidateFingerprint ||
+      afterTokens !== receipt.afterTokens ||
+      afterTokens > request.targetTokens
+    ) {
+      return { status: 'rejected', error: 'Committed compact history failed durable readback.' };
     }
     const afterUsage = {
       ...createContextUsageSnapshot({
         modelId: request.to.id,
-        usedTokens: result.afterTokens,
+        usedTokens: afterTokens,
         source: 'estimated',
         outputReserveTokens: request.to.resolvedMaxOutputTokens,
       }),
       contextWindow: request.to.resolvedContextWindow,
       safeInputBudget: request.safeInputBudget,
-      percent: Math.min(100, Math.floor((result.afterTokens / request.safeInputBudget) * 100)),
-      rawPercent: Math.min(
-        100,
-        Math.floor((result.afterTokens / request.to.resolvedContextWindow) * 100)
-      ),
+      percent: Math.min(100, Math.floor((afterTokens / request.safeInputBudget) * 100)),
+      rawPercent: Math.min(100, Math.floor((afterTokens / request.to.resolvedContextWindow) * 100)),
     };
-    const traceTurnId = 'composer:model-switch';
-    const traceDetails = {
-      model: request.to.id,
-      compactMode: 'manual' as const,
-      compactStrategy: 'model-switch-semantic-v2',
-      compactCandidateFingerprint: result.fingerprint,
-      compactBeforeTokens: result.beforeTokens,
-      compactAfterTokens: result.afterTokens,
-      compactTargetTokens: result.plan.targetTokens,
-      compactTargetRatio: result.plan.targetRatio,
-      compactDiagnosticsCount: result.diagnostics.length,
-      compactSourceMessageCount: prepareSource.sourceMessageCount,
-    };
-    appendSessionTraceEvent(session.id, {
-      turnId: traceTurnId,
-      type: 'compact_prepare',
-      ...traceDetails,
-    });
-    const checkpoint = commitSessionCompactCheckpoint({
-      sessionId: session.id,
-      mode: 'manual',
-      modelId: request.to.id,
-      sourceMessageCount: prepareSource.sourceMessageCount,
-      transcriptStartMessageIndex: Math.max(0, prepareSource.sourceMessageCount - 20),
-      modelHistory: result.messages,
-      summary: {
-        text: result.summary,
-        generatedAt: result.summaryGeneratedAt,
-        source: result.summarySource,
-      },
-      beforeUsage: createContextUsageSnapshot({
-        modelId: request.from.id,
-        usedTokens: currentTokens,
-        source: 'estimated',
-        outputReserveTokens: request.from.resolvedMaxOutputTokens,
-      }),
-      afterUsage,
-      strategy: 'model-switch-semantic-v2',
-      harnessState: this.options.store.getSnapshot().harnessState,
-      prepareSource,
-      candidate: {
-        fingerprint: result.fingerprint,
-        beforeTokens: result.beforeTokens,
-        afterTokens: result.afterTokens,
-        plan: result.plan,
-        semanticSummary: result.semanticSummary,
-        diagnostics: result.diagnostics,
-      },
-    });
-    for (const type of [
-      'compact_validate',
-      'compact_commit',
-      'compact_boundary',
-      'compact_completed',
-    ] as const) {
-      appendSessionTraceEvent(session.id, {
-        turnId: traceTurnId,
-        type,
-        checkpointId: checkpoint.checkpointId,
-        success: true,
-        ...traceDetails,
-      });
-    }
-    this.options.store.setState({ conversationHistory: checkpoint.modelHistory });
+    this.options.store.setState({ conversationHistory: history });
     this.options.store.setContextUsage(afterUsage);
-    return {
-      status: 'committed',
-      afterTokens: checkpoint.candidateReceipt.afterTokens,
-      candidateFingerprint: checkpoint.candidateReceipt.candidateFingerprint,
-    };
+    return receipt;
   }
 }
 

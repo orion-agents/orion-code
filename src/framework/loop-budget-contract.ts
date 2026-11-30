@@ -8,7 +8,7 @@ export interface LoopBudget {
   maxToolCallsPerUserTurn: number;
   /** Consecutive single read-only tool turns before injecting a batch_read hint. */
   maxReadOnlyFragmentation: number;
-  /** Maximum aggregate tool-result bytes exposed to the model in one user turn. */
+  /** Shared compression allowance; each result retains up to 2 KiB recovery visibility after exhaustion. */
   maxModelVisibleToolBytes: number;
   /** Budget source after config overrides are applied. */
   profile?: LoopBudgetSource;

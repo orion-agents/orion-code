@@ -507,7 +507,9 @@ function summarizeProviderConfig(ctx: DoctorContext): DoctorCheck {
   const profile =
     registry?.defaultProfile?.id === activeModel
       ? registry.defaultProfile
-      : registry?.enabledProfiles.find(item => item.id === activeModel || item.model === activeModel);
+      : registry?.enabledProfiles.find(
+          item => item.id === activeModel || item.model === activeModel
+        );
   const provider = profile ? registry?.providers.get(profile.provider) : undefined;
   const diagnostic = diagnoseProviderConfig({
     apiKey: ctx.config.apiKey || provider?.apiKey,
@@ -533,7 +535,14 @@ function summarizeProviderConfig(ctx: DoctorContext): DoctorCheck {
  * warn with the remediation command, never echoing credentials in proxy URLs.
  */
 function summarizeProxyEnvironment(): DoctorCheck {
-  const names = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
+  const names = [
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'all_proxy',
+  ];
   const present = names.filter(name => {
     const value = process.env[name]?.trim() ?? '';
     return value.length > 0 && !/^(direct|none|off)$/i.test(value);

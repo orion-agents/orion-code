@@ -168,8 +168,6 @@ describe('loadConfig', () => {
 
   test('globalConfig is used when no env or overrides', () => {
     jest.spyOn(require('../src/services/global-config'), 'loadGlobalConfig').mockReturnValue({
-      apiKey: 'global-key',
-      apiBaseUrl: 'https://custom.api.com',
       defaultModel: 'glm-5',
       fallbackModel: 'qwen-plus',
       toolConfirmation: 'deny',
@@ -193,8 +191,8 @@ describe('loadConfig', () => {
     });
 
     const config = loadConfig();
-    expect(config.apiKey).toBe('global-key');
-    expect(config.apiBaseUrl).toBe('https://custom.api.com');
+    expect(config.apiKey).toBe('');
+    expect(config.apiBaseUrl).toBeUndefined();
     expect(config.model).toBe('glm-5');
     expect(config.fallbackModel).toBe('qwen-plus');
     expect(config.toolConfirmation).toBe('deny');

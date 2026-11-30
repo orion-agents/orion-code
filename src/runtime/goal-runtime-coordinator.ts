@@ -55,7 +55,15 @@ export interface GoalRuntimeCoordinatorOptionsV2 {
   readonly restoredCommit?: TurnCommitV1;
   readonly clock?: () => number;
   readonly continuationInput?: (state: GoalLifecycleStateV2) => string;
+  readonly continuation?: 'agent' | 'manual';
+  readonly defaultBudget?: GoalLifecycleBudgetV2;
 }
+
+/** Total resource bounds for newly created Goals, independent of per-turn checkpoints. */
+export const DEFAULT_GOAL_RUNTIME_BUDGET_V2: GoalLifecycleBudgetV2 = Object.freeze({
+  maxTokens: 1_000_000,
+  maxElapsedMs: 2 * 60 * 60 * 1_000,
+});
 
 export interface GoalRuntimeCommitFieldsV2 {
   readonly goalState?: GoalRuntimePersistedStateV2;
@@ -102,9 +110,12 @@ export class GoalRuntimeCoordinatorV2 {
 
   private readonly clock: () => number;
   private readonly continuationInput: (state: GoalLifecycleStateV2) => string;
+  private readonly continuation: 'agent' | 'manual';
+  private readonly defaultBudget: GoalLifecycleBudgetV2;
   private lifecycle: GoalLifecycleServiceV2 | undefined;
   private tombstoneValue: GoalRuntimeTombstoneV2 | undefined;
   private readonly turnStartedAt = new Map<string, number>();
+  private readonly turnEvidenceAtStart = new Map<string, ReadonlySet<string>>();
   private readonly pendingContinuations = new Map<string, PendingContinuationV2>();
   private restoredContinuationAvailable = false;
   private closed = false;
@@ -112,6 +123,8 @@ export class GoalRuntimeCoordinatorV2 {
   constructor(options: GoalRuntimeCoordinatorOptionsV2 = {}) {
     this.clock = options.clock ?? Date.now;
     this.continuationInput = options.continuationInput ?? defaultContinuationInput;
+    this.continuation = options.continuation ?? 'agent';
+    this.defaultBudget = options.defaultBudget ?? DEFAULT_GOAL_RUNTIME_BUDGET_V2;
 
     const restored = parseGoalPersistence(options.restoredCommit);
     this.tombstoneValue = restored.tombstone;
@@ -184,7 +197,7 @@ export class GoalRuntimeCoordinatorV2 {
         candidate = createLifecycle(
           {
             objective,
-            budget: control.budget ?? defaultGoalBudget(),
+            budget: control.budget ?? this.defaultBudget,
           },
           this.clock
         );
@@ -214,8 +227,11 @@ export class GoalRuntimeCoordinatorV2 {
         candidate = createLifecycleFromState(current, this.clock);
         if (current.status === 'paused') candidate.resume();
         else if (current.status !== 'active') accepted = false;
+        if (candidate.state.status !== 'active') accepted = false;
         scheduleContinuation = accepted && candidate.state.status === 'active';
-        message = accepted ? 'Goal resumed.' : `Goal cannot resume from ${current.status}.`;
+        message = accepted
+          ? 'Goal resumed.'
+          : `Goal cannot resume from ${current.status}; inspect its persisted budget and stop reason. An exhausted budget requires clearing and explicitly creating a new Goal with an appropriate total budget.`;
         break;
       }
       case 'clear': {
@@ -264,10 +280,15 @@ export class GoalRuntimeCoordinatorV2 {
     return this.lifecycle.resume();
   }
 
-  markTurnStarted(turnId: string, startedAt = this.clock()): void {
+  markTurnStarted(
+    turnId: string,
+    startedAt = this.clock(),
+    existingEvidenceRefs: readonly string[] = []
+  ): void {
     if (this.closed || !this.lifecycle) return;
     if (!Number.isSafeInteger(startedAt) || startedAt < 0) return;
     this.turnStartedAt.set(turnId, startedAt);
+    this.turnEvidenceAtStart.set(turnId, new Set(existingEvidenceRefs));
   }
 
   /**
@@ -317,6 +338,7 @@ export class GoalRuntimeCoordinatorV2 {
     });
     this.tombstoneValue = undefined;
     this.turnStartedAt.delete(turn.turnId);
+    this.turnEvidenceAtStart.delete(turn.turnId);
     this.restoredContinuationAvailable = false;
     this.pendingContinuations.delete(turn.turnId);
     if (resolution.scheduleContinuation && receipt.terminal === 'completed') {
@@ -354,6 +376,7 @@ export class GoalRuntimeCoordinatorV2 {
     this.closed = true;
     this.restoredContinuationAvailable = false;
     this.turnStartedAt.clear();
+    this.turnEvidenceAtStart.clear();
     this.pendingContinuations.clear();
   }
 
@@ -411,6 +434,18 @@ export class GoalRuntimeCoordinatorV2 {
       ...(requestDecision ? { requestDecision } : {}),
       ...(turn.taskContextCompletion ? { taskContextCompletion: turn.taskContextCompletion } : {}),
       madeProgress: madeProgress(turn),
+      continuationMode: this.continuation,
+      ...(turn.queryComplete.stats?.finishReason === 'budget_exceeded'
+        ? {
+            checkpoint: checkpointEvidence(
+              turn,
+              startedAt,
+              now,
+              this.lifecycle?.state,
+              this.turnEvidenceAtStart.get(turn.turnId)
+            ),
+          }
+        : {}),
       ...(blocked ? { blocked } : {}),
       tokenDelta,
       elapsedMs: Math.max(0, now - startedAt),
@@ -511,6 +546,48 @@ function madeProgress(turn: AgentLoopTurnCommitV1): boolean {
   return turn.queryComplete.stats?.lastToolSuccess === true;
 }
 
+function checkpointEvidence(
+  turn: AgentLoopTurnCommitV1,
+  startedAt: number,
+  now: number,
+  previous: GoalLifecycleStateV2 | undefined,
+  existingEvidenceRefs: ReadonlySet<string> | undefined
+): NonNullable<GoalTurnObservationV2['checkpoint']> {
+  const consumed = new Set(previous?.lastStopDecision?.evidenceRefs ?? []);
+  const verificationRefs = turn.taskContextState.ledger
+    .filter(entry => {
+      const metadata = entry.metadata;
+      return (
+        entry.type === 'verification' &&
+        entry.ttl === 'task' &&
+        entry.source.kind === 'test' &&
+        entry.createdAt >= startedAt &&
+        entry.createdAt <= now &&
+        !consumed.has(entry.id) &&
+        !existingEvidenceRefs?.has(entry.id) &&
+        metadata?.success === true &&
+        metadata.resultTrust === 'structured' &&
+        metadata.exitCode === 0 &&
+        metadata.freshness === 'current_run' &&
+        typeof metadata.recordedAt === 'number' &&
+        metadata.recordedAt >= startedAt &&
+        metadata.recordedAt <= now
+      );
+    })
+    .map(entry => entry.id);
+  return {
+    unfinishedPlan: turn.taskContextState.ledger.some(entry => entry.type === 'todo')
+      ? (turn.taskContextState.capsule?.currentPlan.some(step => step.status !== 'completed') ??
+        false)
+      : (turn.taskContextState.contract?.criteria?.some(
+          criterion =>
+            criterion.status !== 'passed' &&
+            !(criterion.status === 'waived' && criterion.waiver?.authorizedBy === 'user')
+        ) ?? false),
+    verificationRefs,
+  };
+}
+
 function isProviderFailureDecision(decision: StopDecision | undefined): boolean {
   return Boolean(
     decision &&
@@ -583,13 +660,6 @@ function createLifecycleFromState(
   });
 }
 
-function defaultGoalBudget(): GoalLifecycleBudgetV2 {
-  return {
-    maxTokens: Number.MAX_SAFE_INTEGER,
-    maxElapsedMs: Number.MAX_SAFE_INTEGER,
-  };
-}
-
 function createGoalTombstone(
   state: GoalLifecycleStateV2,
   clearedAt: number
@@ -658,8 +728,8 @@ function controlDecision(
 function defaultContinuationInput(state: GoalLifecycleStateV2): string {
   const objective = state.objective.slice(0, 8_192);
   return [
-    'Continue the active Goal autonomously from the latest durable TaskContext and receipts.',
-    `Goal objective: ${objective}`,
+    'Continue the active Goal using saved state and receipts.',
+    `Objective: ${objective}`,
     'Do not claim completion unless the TaskContext completion gate verifies every criterion.',
   ].join('\n');
 }

@@ -12,6 +12,14 @@ import type { UiEventSink } from './ui-events';
 import type { ThreadSessionRuntimeActivationV1 } from './thread-session-view';
 import { resolvePlanReviewV1 } from './plan-review';
 import type { PlanReviewProjectionV1 } from './thread-projection';
+import type {
+  ModelSwitchCompactPreflightRequest,
+  ModelSwitchCompactPreflightReceipt,
+} from './model-coordinator';
+import type { Message } from '../services/llm';
+import { estimateMessagesTokens } from '../utils/token-estimate';
+import { digestRuntimeValue } from './protocol/canonical';
+import { loadSessionRestoreBundle } from '../services/session-storage';
 
 export interface OrionSessionRunnerOptionsV1 {
   readonly eventSink: UiEventSink;
@@ -120,6 +128,61 @@ export class OrionSessionRunnerV1 implements AgentRuntimeRunnerV1 {
     const status = await active.runtime.thread.waitForTurnTerminal(admission.turnId);
     if (this.active === active) active.adapter.flush();
     return { status, turnId: admission.turnId };
+  }
+
+  /** A committed model-switch receipt always identifies the durable Thread history. */
+  async compactForModelSwitch(
+    request: ModelSwitchCompactPreflightRequest
+  ): Promise<ModelSwitchCompactPreflightReceipt> {
+    const active = await this.ensureActive();
+    const snapshot = active.runtime.thread.getAdmissionSnapshot();
+    if (snapshot.activeTurn || snapshot.queue.length > 0) {
+      return { status: 'rejected', error: 'Model-switch compact requires an idle runtime.' };
+    }
+    const history = active.runtime.graph.compactPersistence.loadModelVisibleHistory() as
+      | Message[]
+      | undefined;
+    const currentTokens = estimateMessagesTokens(history ?? []);
+    if (currentTokens <= request.safeInputBudget) return { status: 'not_needed', currentTokens };
+    const admission = active.runtime.compact({
+      modelSwitchBudget: {
+        safeInputBudget: request.safeInputBudget,
+        targetTokens: request.targetTokens,
+      },
+    });
+    if (admission.status !== 'started') {
+      return {
+        status: 'rejected',
+        error: `Model-switch compact was not admitted: ${admission.status}.`,
+      };
+    }
+    this.startBackgroundDrain(active);
+    const status = await active.runtime.thread.waitForTurnTerminal(admission.turnId);
+    if (this.active === active) active.adapter.flush();
+    if (status !== 'completed') {
+      return { status: 'rejected', error: `Model-switch compact ended as ${status}.` };
+    }
+    const durable = active.runtime.graph.compactPersistence.loadModelVisibleHistory() as Message[];
+    const candidateFingerprint = digestRuntimeValue(durable);
+    const completed = active.runtime.graph.compactPersistence
+      .listCompactEvents()
+      .find(
+        event => event.turnId === admission.turnId && event.payload.type === 'compact.completed'
+      );
+    if (
+      completed?.payload.type !== 'compact.completed' ||
+      completed.payload.data.nextModelVisibleHistoryDigest !== candidateFingerprint
+    ) {
+      return { status: 'rejected', error: 'Model-switch compact history could not be read back.' };
+    }
+    // Session restore normalizes transport fields (for example timestamps).
+    // Return the exact provider-visible projection consumed by that path.
+    const restored = [...loadSessionRestoreBundle(active.sessionId).history.messages];
+    return {
+      status: 'committed',
+      afterTokens: estimateMessagesTokens(restored),
+      candidateFingerprint: digestRuntimeValue(restored),
+    };
   }
 
   async diagnostics(): Promise<OrionRuntimeDiagnosticsV1> {

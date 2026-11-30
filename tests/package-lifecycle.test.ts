@@ -44,6 +44,25 @@ describe('npm package lifecycle', () => {
     expect(manifest.files).toEqual(expect.arrayContaining(['dist/', '!dist/**/*.map']));
   });
 
+  it('ships only current CLI documentation and no retired Web or migration instructions', () => {
+    const manifest = JSON.parse(
+      readFileSync(resolve(rootDir, 'package.json'), 'utf8')
+    ) as PackageManifest;
+    expect(manifest.files).toEqual(
+      expect.arrayContaining(['docs/orion.example.yaml', 'docs/cli-guide.md', 'docs/readme.md'])
+    );
+    expect(manifest.files?.filter(path => path.startsWith('docs/')).sort()).toEqual([
+      'docs/cli-guide.md',
+      'docs/orion.example.yaml',
+      'docs/readme.md',
+    ]);
+    for (const name of ['README.md', 'README.zh-CN.md', 'docs/readme.md', 'docs/cli-guide.md']) {
+      const source = readFileSync(resolve(rootDir, name), 'utf8');
+      expect(source).not.toMatch(/^orion web\b/mu);
+      expect(source).not.toContain('docs/orion.example.json');
+    }
+  });
+
   it('lets isolated packaged-runtime gates disable ambient env-file loading', () => {
     const binSource = readFileSync(resolve(rootDir, 'bin/orion'), 'utf8');
 

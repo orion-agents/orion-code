@@ -37,33 +37,8 @@ const REQUIRED_PACKAGE_ENTRIES = [
   'bin/orion',
   'CHANGELOG.md',
   'docs/orion.example.yaml',
+  'docs/cli-guide.md',
   'docs/readme.md',
-  'docs/migration/v0.1.9-to-v0.2.0.md',
-  'docs/migration/v0.2.2-to-v0.3.0.md',
-  'docs/migration/v0.2.2-to-v0.3.0-settings.md',
-  'docs/migration/v0.3.0-to-v0.3.1.md',
-  'docs/migration/v0.3.1-to-v0.3.2.md',
-  'docs/migration/v0.3.2-to-v0.3.3.md',
-  'docs/migration/v0.3.3-to-v0.3.4.md',
-  'docs/architecture/v0.3.0-web-api.yaml',
-  'docs/architecture/v0.3.1-web-api.yaml',
-  'docs/architecture/v0.3.2-web-api.yaml',
-  'docs/architecture/v0.3.3-web-api.yaml',
-  'docs/architecture/v0.3.4-stabilization-contract.md',
-  'docs/architecture/agent-mode-permission-contract.md',
-  'docs/plan/v0.2.0-dsh-harness-redesign-plan.md',
-  'docs/plan/v0.2.0-release-checklist.md',
-  'docs/plan/v0.3.0-web-workbench-plan.md',
-  'docs/plan/v0.3.0-settings-integration-plan.md',
-  'docs/plan/v0.3.0-node-runtime-compatibility-plan.md',
-  'docs/plan/v0.3.1-web-workbench-professional-shell-plan.md',
-  'docs/plan/v0.3.2-web-workbench-layout-and-composer-plan.md',
-  'docs/plan/v0.3.3-plan.md',
-  'docs/plan/v0.3.4-stabilization-plan.md',
-  'docs/test/v0.3.1-web-workbench-e2e-plan.md',
-  'docs/test/v0.3.2-web-workbench-e2e-plan.md',
-  'docs/test/v0.3.3-web-workbench-e2e-plan.md',
-  'docs/test/v0.3.4-stabilization-e2e-plan.md',
   'LICENSE',
   'README.md',
   'README.zh-CN.md',
@@ -774,6 +749,10 @@ function checkPack() {
 
   const entryNames = (tarball.files || []).map(file => file.path);
   const missing = REQUIRED_PACKAGE_ENTRIES.filter(required => !entryNames.includes(required));
+  const retired = entryNames.filter(
+    name => name.startsWith('dist/web/') || name.startsWith('dist/web-client/')
+  );
+  if (retired.length) missing.push('CLI-only package: retired Web output must be absent');
   const hasDist = entryNames.some(name => name.startsWith('dist/'));
   if (!hasDist) missing.push('dist/** (build output)');
 
@@ -888,7 +867,7 @@ function checkPack() {
     );
   }
 
-  // Phase 2 intentionally runs lifecycle scripts in a different prefix. Native and Web probes
+  // Phase 2 intentionally runs lifecycle scripts in a different prefix. Native and CLI probes
   // are evidence for this consumer-realism install only; Phase 1 never claims native readiness.
   const installDir = join(packDir, 'consumer-install');
   const install = installExactTgzWithConsumerLifecycleScripts(installDir, tarballPath);
@@ -928,18 +907,16 @@ function checkPack() {
       env: smokeEnv,
     }
   );
-  const webProbe = run(
+  const cliProbe = run(
     process.execPath,
     [
       '-e',
-      "const {join}=require('path');" +
+      "const {join}=require('path');const {existsSync}=require('fs');" +
         `const root=${JSON.stringify(installedPackage)};` +
-        "const {startOrionWebServer}=require(join(root,'dist','web'));" +
-        '(async()=>{const h=await startOrionWebServer({cwd:process.cwd(),port:0});' +
-        "try{const health=await fetch(h.url+'/api/v1/health');" +
-        "const page=await fetch(h.url+'/').then(r=>r.text());" +
-        "if(!health.ok||!page.includes('Orion Code'))process.exitCode=2;" +
-        '}finally{await h.close();}})().catch(e=>{console.error(e);process.exitCode=1;});',
+        "const api=require(root);const identity=require(join(root,'dist','product','identity'));" +
+        "if(typeof api.createOrionRuntime!=='function')throw Error('missing runtime facade');" +
+        "if(identity.getProductIdentity().configFileName!=='orion.yaml')throw Error('wrong global config');" +
+        "for(const path of ['dist/web','dist/web-client'])if(existsSync(join(root,path)))throw Error('retired Web product packed');",
     ],
     { cwd: installDir, env: smokeEnv }
   );
@@ -948,7 +925,7 @@ function checkPack() {
     ['help', helpSmoke],
     ['dependency tree', treeProbe],
     ['native dependency', nativeProbe],
-    ['Web Workbench', webProbe],
+    ['CLI product', cliProbe],
   ].find(([, outcome]) => outcome.code !== 0);
   const versionMatches = versionSmoke.stdout.includes(String(tarball.version));
   const helpMatches = /Usage:|Orion Code/u.test(helpSmoke.stdout);
@@ -967,7 +944,7 @@ function checkPack() {
     'npm package artifact',
     STATUS.PASS,
     `${detail} · sha256 ${tarballSha256} · safe exact-tgz install lifecycle=disabled · ` +
-      'consumer lifecycle install/version/help/native/Web ok'
+      'consumer lifecycle install/version/help/native/CLI-only/YAML ok'
   );
 }
 

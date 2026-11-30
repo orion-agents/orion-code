@@ -300,16 +300,10 @@ export interface ResolvedToolAllowlist extends ParsedAllowlist {
  * Missing/empty configuration yields no evaluator, i.e. unchanged behaviour.
  */
 export function resolveProjectToolAllowlist(projectPath: string): ResolvedToolAllowlist {
-  let globalEntries: string[] | undefined;
-  let projectEntries: string[] | undefined;
-  try {
-    const config = loadGlobalConfig();
-    globalEntries = config.allowedTools;
-    projectEntries = config.projects?.[projectPath]?.allowedTools;
-  } catch {
-    globalEntries = undefined;
-    projectEntries = undefined;
-  }
+  // A malformed external edit must not silently remove deny rules.
+  const config = loadGlobalConfig();
+  const globalEntries = config.allowedTools;
+  const projectEntries = config.projects?.[projectPath]?.allowedTools;
   const global = parseAllowlistRules(globalEntries);
   const project = parseAllowlistRules(projectEntries);
   const rules = [...global.rules, ...project.rules];

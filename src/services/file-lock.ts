@@ -4,6 +4,7 @@ import {
   closeSync,
   existsSync,
   linkSync,
+  lstatSync,
   openSync,
   readFileSync,
   realpathSync,
@@ -66,13 +67,7 @@ function processIsAlive(pid: number): boolean {
   }
 }
 
-function shouldAttemptStaleRecovery(lockPath: string, staleMs: number): boolean {
-  let observed;
-  try {
-    observed = statSync(lockPath);
-  } catch {
-    return false;
-  }
+function shouldAttemptStaleRecovery(lockPath: string): boolean {
   const owner = readOwner(lockPath);
   if (!owner) return false;
   // v0.4.0 — a dead owner PID is deterministic evidence of an orphan lock.
@@ -256,7 +251,7 @@ function acquireLock(
 
     const remainingMs = Math.max(0, deadline - Date.now());
     let owner: LockOwner | null = null;
-    if (sentinelExists || shouldAttemptStaleRecovery(lockPath, options.staleMs)) {
+    if (sentinelExists || shouldAttemptStaleRecovery(lockPath)) {
       withRecoverySentinel(lockPath, { ...options, waitMs: remainingMs }, () => {
         owner = createLock(lockPath);
         if (!owner && recoverStaleLock(lockPath, options.staleMs)) owner = createLock(lockPath);
@@ -268,24 +263,27 @@ function acquireLock(
   }
 }
 
-/** Serialize a synchronous read-modify-write operation across Orion processes. */
 /**
- * v0.4.0 — canonicalize the lock target. macOS exposes temp dirs through
- * symlinks (`/var/folders` -> `/private/var/folders`), so the same physical
- * lock file can be addressed by two different path strings within one process
- * (cwd-dependent). Without canonicalization the reentrancy table misses and
- * the process self-deadlocks on its own lock.
+ * File-level symlinks are unsafe because atomic replacement changes the link
+ * into an ordinary file. Following it for the lock but not for the write would
+ * change lock identity during a single critical section. Reject rather than
+ * silently locking a different resource from the caller's write target.
  */
-function canonicalLockTarget(targetPath: string): string {
+function assertNotFileSymlink(targetPath: string): void {
   try {
-    return realpathSync(targetPath);
-  } catch {
-    try {
-      return join(realpathSync(dirname(targetPath)), basename(targetPath));
-    } catch {
-      return resolve(targetPath);
+    if (lstatSync(targetPath).isSymbolicLink()) {
+      throw new Error(`File lock target must not be a symbolic link: ${targetPath}`);
     }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+}
+
+/** Canonicalize directory aliases, preserving the atomic write's final path. */
+function canonicalLockTarget(targetPath: string): string {
+  const absolutePath = resolve(targetPath);
+  assertNotFileSymlink(absolutePath);
+  return join(realpathSync(dirname(absolutePath)), basename(absolutePath));
 }
 
 /**
@@ -321,6 +319,8 @@ export function withFileLockSync<T>(
   const owner = acquireLock(lockPath, resolvedOptions);
   reentrantHolds.set(lockPath, { depth: 1 });
   try {
+    // The path may have changed while waiting for another process to release.
+    assertNotFileSymlink(targetPath);
     return operation();
   } finally {
     reentrantHolds.delete(lockPath);

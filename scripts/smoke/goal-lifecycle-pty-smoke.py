@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Real PTY acceptance for the durable v0.1.2 Goal lifecycle.
+"""Real PTY acceptance for Goal V2 control, pause/resume and cleared tombstones.
 
-The scenario intentionally crosses renderer, provider, tool, persistence, compact,
-restart, resume, evidence, and completion-audit boundaries.  The default run covers
-both the product-default TUI and the technical terminal renderer; set
+This scenario does not claim compact or verified completion. Those are exercised
+by compact-resume-pty-smoke.py with real npm test evidence. The default run covers
+both the product-default TUI and technical terminal renderer; set
 ORION_GOAL_PTY_RENDERERS=tui or terminal to isolate one renderer while debugging.
 """
 

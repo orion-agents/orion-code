@@ -182,6 +182,35 @@ describe('runtime Compact production cut', () => {
     expect(turns.at(-1)?.input).toBe('run after compact');
   });
 
+  test('rejects an unachievable model-switch target before installing a compact pointer', async () => {
+    const root = temporaryRoot();
+    const model = createModelFixture();
+    const runtime = createRuntime(root, model.llm, {
+      compactCoordinator: new CompactCoordinator({ modelId: 'gpt-4', llm: model.llm }),
+      loadBaseMessages: () => [
+        { role: 'user', content: 'Preserve this context when compact fails.' },
+      ],
+    });
+    await runtime.start();
+    runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'create source', mode: 'build' },
+    });
+    await runtime.thread.waitForIdle();
+    const before = runtime.graph.compactPersistence.loadModelVisibleHistory();
+
+    const admission = runtime.compact({
+      maxMessages: 1,
+      modelSwitchBudget: { safeInputBudget: 100, targetTokens: 1 },
+    });
+    if (admission.status !== 'started') throw new Error('Expected compact admission');
+    expect(await runtime.thread.waitForTurnTerminal(admission.turnId)).toBe('failed');
+    expect(runtime.graph.compactPersistence.loadModelVisibleHistory()).toEqual(before);
+    expect(
+      runtime.graph.compactPersistence.listCompactEvents().map(event => event.payload.type)
+    ).toEqual(['compact.started', 'compact.failed']);
+  });
+
   test('runtime startup recovers an orphaned committed pointer before serving model history', async () => {
     const root = temporaryRoot();
     const eventRoot = join(root, 'events');
