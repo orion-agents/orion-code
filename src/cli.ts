@@ -30,6 +30,7 @@ function showCliHelp(): void {
   console.log(ACCENT('Usage:'));
   console.log('  orion             Start the default TUI renderer');
   console.log('  orion doctor      Run local diagnostics and exit');
+  console.log('  orion rsi         Propose, evaluate, and review local Skill improvements');
   console.log('  orion diff        Summarize current git workspace changes');
   console.log('  orion commit      Create a read-only commit plan and suggested message');
   console.log('  orion -p "task"   Run an experimental non-interactive task');
@@ -142,6 +143,16 @@ function readMaxFiles(args: readonly string[], fallback: number): number {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args[0] === 'rsi') {
+    const { runRsiCommand } = await import('./commands/rsi-command');
+    try {
+      await runRsiCommand(args.slice(1));
+    } catch (error) {
+      console.error(ERROR(error instanceof Error ? error.message : String(error)));
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (args.includes('--help') || args.includes('-h')) {
     showCliHelp();
     process.exit(0);

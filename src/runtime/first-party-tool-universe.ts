@@ -19,6 +19,7 @@ export interface ProductionFirstPartyToolUniverseV1 {
 /** Static product composition: lightweight descriptors now, exact executors on demand. */
 export function createProductionFirstPartyToolUniverseV1(options: {
   readonly context: ToolContext;
+  readonly include?: readonly string[];
 }): ProductionFirstPartyToolUniverseV1 {
   const core = createFirstPartyCoreToolProviderV1(options);
   const longTail = createFirstPartyLongTailToolProviderV1(options);
@@ -29,7 +30,7 @@ export function createProductionFirstPartyToolUniverseV1(options: {
       ...longTail.catalog.entries.map(entry => entry.tool),
       batchRead,
     ],
-    { context: options.context }
+    { context: options.context, include: options.include }
   );
   return Object.freeze({ core, longTail, catalog });
 }
