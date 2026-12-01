@@ -68,10 +68,7 @@ export function layoutTranscriptEntry(
   } else {
     switch (entry.role) {
       case 'assistant':
-        rows = layoutRichText(parseRichText(entry.content), {
-          width,
-          theme: richTextThemeResolver(theme),
-        });
+        rows = layoutAssistantEntry(entry.content, width, theme);
         break;
       case 'user':
         rows = layoutUserEntry(entry.content, width, theme);
@@ -110,6 +107,22 @@ export function layoutTranscriptEntry(
 
   const spacedRows = entry.role === 'user' && !isToolEntry(entry) ? [[], ...rows, []] : rows;
   return spacedRows.map(row => normalizeOutputRow(row, width));
+}
+
+function layoutAssistantEntry(
+  content: string,
+  width: number,
+  theme: ResolvedTuiTheme
+): StyledRow[] {
+  const gutter = width >= 6 ? 2 : 0;
+  const rows = layoutRichText(parseRichText(content), {
+    width: width - gutter,
+    theme: richTextThemeResolver(theme),
+  });
+  if (!gutter) return rows;
+  return rows.map((row, index) =>
+    row.length > 0 ? [{ text: index === 0 ? '• ' : '  ', style: theme.brand }, ...row] : row
+  );
 }
 
 /** Paint one styled transcript row into a frame using terminal cell widths. */
@@ -241,7 +254,10 @@ function layoutToolEntry(
       text: span.text,
       style: styleKey(span.style) ? span.style : theme.toolMeta,
     }));
-    rows.push(...wrapStyledSpans(body, width));
+    const previewPrefix: StyledRow = activity?.command
+      ? [{ text: '  ', style: theme.toolMeta }]
+      : [];
+    rows.push(...layoutPrefixedSpans(body, width, previewPrefix, previewPrefix));
   }
 
   if (
@@ -328,7 +344,9 @@ function toolMetadata(activity?: StructuredToolActivity): string {
       : '';
   const artifact = activity.artifactHint ? `artifact ${activity.artifactHint}` : '';
   const authorization = activity.authorization ? `auth ${activity.authorization.source}` : '';
-  return [activity.detail, activity.summary, activity.duration, output, artifact, authorization]
+  const detail = activity.detail === activity.command ? undefined : activity.detail;
+  const summary = activity.body === activity.summary ? undefined : activity.summary;
+  return [detail, summary, activity.duration, output, artifact, authorization]
     .filter((value): value is string => Boolean(value))
     .map(sanitizeInlineText)
     .join('  ');

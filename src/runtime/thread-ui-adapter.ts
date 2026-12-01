@@ -15,7 +15,11 @@ import type { RuntimeEventBufferOptionsV1, RuntimeEventBufferV1 } from './runtim
 import type { ThreadCommandAdmissionV1, ThreadTurnRequestV1 } from './thread-admission';
 import { ThreadRuntimeV1 } from './thread-runtime';
 import type { ToolInvocationReceiptV1 } from './tool-gateway';
-import { isToolTranscriptItem as isToolItem, toolTranscriptEntry } from './tool-transcript-entry';
+import {
+  isToolTranscriptItem as isToolItem,
+  toolCommandFromIntent,
+  toolTranscriptEntry,
+} from './tool-transcript-entry';
 import {
   DurableToolReceiptValidationError,
   validateDurableToolInvocationReceiptV1,
@@ -69,6 +73,7 @@ interface ItemPresentation {
   readonly role?: 'user' | 'assistant' | 'system' | 'tool';
   readonly name: string;
   readonly args: Record<string, unknown>;
+  readonly command?: string;
   readonly sequence: number;
   readonly startedAt: number;
   transcriptId?: string;
@@ -441,6 +446,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
       role: data.role,
       name: data.name?.trim() || defaultItemName(data.kind),
       args: data.inputDigest ? { inputDigest: data.inputDigest } : {},
+      command: toolCommandFromIntent(data.intent),
       sequence: event.seq,
       startedAt: event.timestamp,
       content: '',
@@ -453,6 +459,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
           callId: presentation.itemId,
           name: presentation.name,
           args: presentation.args,
+          ...(presentation.command ? { command: presentation.command } : {}),
           sequence: presentation.sequence,
         },
       });
@@ -520,6 +527,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
           callId: presentation.itemId,
           name: presentation.name,
           args: presentation.args,
+          ...(presentation.command ? { command: presentation.command } : {}),
           success,
           duration: Math.max(0, event.timestamp - presentation.startedAt),
           sequence: presentation.sequence,
@@ -545,6 +553,8 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
             sequence: presentation.sequence,
             name: presentation.name,
             success,
+            command: presentation.command,
+            output: presentation.content || terminal.error,
           }),
           live: false,
         },
@@ -592,6 +602,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
           ...(isItemRole(projected.role) ? { role: projected.role } : {}),
           ...(projected.name ? { name: projected.name } : {}),
           ...(projected.inputDigest ? { inputDigest: projected.inputDigest } : {}),
+          ...(projected.intent ? { intent: projected.intent } : {}),
         },
       },
     });

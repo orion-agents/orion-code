@@ -29,6 +29,7 @@ import {
 } from '../runtime/ui-view-model';
 import { formatBytes } from '../services/format';
 import { redactTraceText } from '../services/redaction';
+import { TerminalAnswerFormatter } from './answer-format';
 import { applyTerminalTabCompletion } from './completion';
 import { openExternalEditor } from './editor';
 import { RawTerminalEditor } from './raw-editor';
@@ -224,11 +225,11 @@ function formatTranscriptEntry(entry: TranscriptEntry): string {
       return `${ACCENT('›')} ${content}`;
     case 'tool':
       if (entry.toolActivity?.callId) {
-        const { name, state, seq } = entry.toolActivity;
+        const { name, state, seq, command } = entry.toolActivity;
         return formatTerminalToolRecord(
           state === 'error' ? 'Failed' : state === 'skipped' ? 'Skipped' : 'Completed',
           name,
-          { sequence: seq }
+          { sequence: seq, command }
         );
       }
       return TOOL(content);
@@ -240,6 +241,9 @@ function formatTranscriptEntry(entry: TranscriptEntry): string {
     case 'system':
       return content;
     case 'assistant':
+      return stripTrailingNewlines(
+        new TerminalAnswerFormatter().push(content, true, terminalContentWidth())
+      );
     default:
       return content;
   }
@@ -248,12 +252,21 @@ function formatTranscriptEntry(entry: TranscriptEntry): string {
 function formatTerminalToolRecord(
   state: 'Running' | 'Completed' | 'Failed' | 'Skipped',
   name: string,
-  metadata: { details?: string; duration?: number; sequence?: number }
+  metadata: { command?: string; details?: string; duration?: number; sequence?: number }
 ): string {
-  const { details, duration, sequence } = metadata;
-  const heading = `Tool · ${state} ${formatTerminalStatusMessage(name, 120)}`;
+  const { command, details, duration, sequence } = metadata;
   const elapsed = duration === undefined ? '' : ` (${Math.round(duration)}ms)`;
   const invocation = sequence === undefined ? '' : ` #${sequence}`;
+  const prefix = `Tool · ${state} `;
+  const title = command
+    ? sanitizeTerminalText(command).replace(/\n/gu, ' ').trim()
+    : sanitizeTerminalText(name).replace(/\n/gu, ' ').trim();
+  const heading =
+    prefix +
+    truncateTerminalText(
+      title,
+      Math.max(1, terminalContentWidth(120) - visibleLength(prefix + elapsed + invocation))
+    );
   const lines = details
     ? sanitizeTerminalText(redactTraceText(details))
         .split('\n')
@@ -266,7 +279,7 @@ function formatTerminalToolRecord(
     summaryLines.push(`... (${lines.length - maxSummaryLines} more lines)`);
   }
   const summary = summaryLines.join('\n  ');
-  return `${state === 'Failed' ? ERROR(heading) : TOOL(heading)}${elapsed}${invocation}${summary ? ` — ${summary}` : ''}`;
+  return `${state === 'Failed' ? ERROR(heading) : TOOL(heading)}${elapsed}${invocation}${summary ? `\n  ${summary}` : ''}`;
 }
 
 export type TerminalErrorLayer = import('../runtime/ui-events').ErrorLayer;
@@ -339,6 +352,62 @@ export function inferTerminalErrorLayer(message: string): TerminalErrorLayer {
 
 function shouldShowStatus(message: string): boolean {
   return Boolean(message.trim());
+}
+
+const TURN_OUTCOME_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  completed: 'Completed',
+  blocked: 'Blocked',
+  cancelled: 'Interrupted',
+  failed: 'Turn failed',
+  budget_exceeded: 'Stopped: budget limit reached',
+  completion_gate: 'Stopped: completion checks still pending',
+  compact_paused: 'Paused: context compaction needs attention',
+  tool_limit: 'Stopped: tool limit reached',
+});
+
+function describeTurnOutcome(message: string, elapsedMs: number | undefined): string {
+  if (!message.startsWith('{"finishReason"')) {
+    return message;
+  }
+  try {
+    const outcome = JSON.parse(message) as {
+      finishReason?: unknown;
+      stopDecision?: {
+        reason?: { message?: unknown };
+        resources?: { elapsedMs?: { used?: unknown } };
+      };
+    };
+    if (typeof outcome.finishReason !== 'string') return message;
+    const label = Object.prototype.hasOwnProperty.call(TURN_OUTCOME_LABELS, outcome.finishReason)
+      ? TURN_OUTCOME_LABELS[outcome.finishReason]
+      : 'Turn stopped';
+    const resourceElapsed = outcome.stopDecision?.resources?.elapsedMs?.used;
+    const elapsed =
+      elapsedMs ??
+      (typeof resourceElapsed === 'number' &&
+      Number.isFinite(resourceElapsed) &&
+      resourceElapsed >= 0
+        ? resourceElapsed
+        : undefined);
+    const duration = elapsed === undefined ? '' : ` · ${formatTurnDuration(elapsed)}`;
+    const explanation = outcome.stopDecision?.reason?.message;
+    return (
+      label +
+      duration +
+      (outcome.finishReason !== 'completed' && typeof explanation === 'string'
+        ? ` — ${redactTraceText(explanation)}`
+        : '')
+    );
+  } catch {
+    return message;
+  }
+}
+
+function formatTurnDuration(milliseconds: number): string {
+  if (milliseconds < 1000) return `${Math.round(milliseconds)}ms`;
+  if (milliseconds < 60_000) return `${(milliseconds / 1000).toFixed(1)}s`;
+  const seconds = Math.floor(milliseconds / 1000);
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
 export function formatTerminalStatusMessage(
@@ -610,6 +679,7 @@ export function formatTerminalEditPreviewCandidate(
 export class TerminalEventSink implements UiEventSink {
   private readonly entries = new Map<string, TranscriptEntry>();
   private readonly printedContent = new Map<string, string>();
+  private readonly answerFormatters = new Map<string, TerminalAnswerFormatter>();
   private readonly finalizedEntryIds = new Set<string>();
   private idCounter = 0;
   private pendingPicker: SessionPickerRequest | null = null;
@@ -618,6 +688,8 @@ export class TerminalEventSink implements UiEventSink {
   private modelPickerOffset = 0;
   private pendingEditPreview: EditPreviewRequest | null = null;
   private lastStatusMessage = '';
+  private turnStartedAt: number | undefined;
+  private elapsedTurnMs: number | undefined;
   /**
    * R8: typed subagent timeline, keyed by taskId. The chat-controller's
    * transcript summary drives the visible terminal output (so we do not
@@ -687,12 +759,14 @@ export class TerminalEventSink implements UiEventSink {
   remove(id: string): void {
     this.entries.delete(id);
     this.printedContent.delete(id);
+    this.answerFormatters.delete(id);
     this.finalizedEntryIds.delete(id);
   }
 
   replaceTranscript(entries: TranscriptEntry[]): void {
     this.entries.clear();
     this.printedContent.clear();
+    this.answerFormatters.clear();
     if (entries.length === 0) return;
 
     const divider = BORDER('─'.repeat(terminalContentWidth(80)));
@@ -703,6 +777,7 @@ export class TerminalEventSink implements UiEventSink {
   clearTranscript(): void {
     this.entries.clear();
     this.printedContent.clear();
+    this.answerFormatters.clear();
     this.writer.write(`${DIM('View marker reset. Terminal scrollback is preserved.')}\n`);
   }
 
@@ -714,7 +789,9 @@ export class TerminalEventSink implements UiEventSink {
     if (!shouldShowStatus(message)) return;
     if (message === this.lastStatusMessage) return;
     this.lastStatusMessage = message;
-    this.writer.write(`${DIM(formatTerminalStatusMessage(message))}\n`);
+    this.writer.write(
+      `${DIM(formatTerminalStatusMessage(describeTurnOutcome(message, this.elapsedTurnMs)))}\n`
+    );
   }
 
   showSessionPicker(request: SessionPickerRequest): void {
@@ -759,7 +836,10 @@ export class TerminalEventSink implements UiEventSink {
 
   toolStarted(event: RuntimeToolStartedEvent): void {
     this.writer.write(
-      `${formatTerminalToolRecord('Running', event.name, { sequence: event.sequence })}\n`
+      `${formatTerminalToolRecord('Running', event.name, {
+        command: event.command,
+        sequence: event.sequence,
+      })}\n`
     );
   }
 
@@ -767,6 +847,7 @@ export class TerminalEventSink implements UiEventSink {
     const state = event.skipped ? 'Skipped' : event.success ? 'Completed' : 'Failed';
     this.writer.write(
       `${formatTerminalToolRecord(state, event.name, {
+        command: event.command,
         details: event.error ?? event.summary,
         duration: event.duration,
         sequence: event.sequence,
@@ -774,8 +855,14 @@ export class TerminalEventSink implements UiEventSink {
     );
   }
 
-  setProcessing(_processing: boolean): void {
-    // The technical terminal UI is append-only, so there is no live spinner state.
+  setProcessing(processing: boolean): void {
+    if (processing && this.turnStartedAt === undefined) {
+      this.turnStartedAt = performance.now();
+      this.elapsedTurnMs = undefined;
+    } else if (!processing && this.turnStartedAt !== undefined) {
+      this.elapsedTurnMs = performance.now() - this.turnStartedAt;
+      this.turnStartedAt = undefined;
+    }
   }
 
   consumePendingSelection(input: string): string | AgentRuntimeInput | null {
@@ -959,6 +1046,7 @@ export class TerminalEventSink implements UiEventSink {
     // Live tool events already write to this renderer. Restored rows go through
     // replaceTranscript and can be printed without duplicating those events.
     if (entry.role === 'tool' && entry.toolActivity?.callId) return;
+    if (entry.role === 'user' && !finalized) return;
     if (!entry.content) return;
 
     if (entry.role === 'assistant' && entry.title !== 'reasoning') {
@@ -997,7 +1085,15 @@ export class TerminalEventSink implements UiEventSink {
     this.evictIfNeeded(this.printedContent, TerminalEventSink.MAX_PRINTED_CONTENT);
 
     const end = finalized && safeNext && !safeNext.endsWith('\n') ? '\n' : '';
-    if (delta || end) return this.writeWithAcknowledgement(delta + end, true);
+    let formatter = this.answerFormatters.get(entry.id);
+    if (!formatter) {
+      formatter = new TerminalAnswerFormatter();
+      this.answerFormatters.set(entry.id, formatter);
+      this.evictIfNeeded(this.answerFormatters, TerminalEventSink.MAX_PRINTED_CONTENT);
+    }
+    const visible = formatter.push(delta + end, finalized, terminalContentWidth());
+    if (finalized) this.answerFormatters.delete(entry.id);
+    if (visible) return this.writeWithAcknowledgement(visible, true);
   }
 
   private writeWithAcknowledgement(text: string, stream?: boolean): void | Promise<boolean> {
@@ -1071,6 +1167,7 @@ export class TerminalEventSink implements UiEventSink {
       content: `[scrollback:${entry.role} posted ${entry.content.length} chars]`,
     });
     this.printedContent.delete(id);
+    this.answerFormatters.delete(id);
     this.finalizedEntryIds.delete(id);
     this.finalizedEntryIds.add(id);
     while (this.finalizedEntryIds.size > TerminalEventSink.MAX_FINALIZED_METADATA) {

@@ -1,6 +1,7 @@
 import type { ToolContext, ToolResult } from '../framework/tool';
 import { digestRuntimeValue } from './protocol/canonical';
 import { isRuntimeId } from './protocol/runtime-protocol-v1';
+import { toolCommandForDisplay } from './tool-transcript-entry';
 import {
   ExecutionService,
   type BoundToolExecutionResultV1,
@@ -80,6 +81,7 @@ export interface ToolInvocationIntentV1 {
   readonly snapshotDigest: string;
   readonly argsDigest: string;
   readonly requestDigest: string;
+  readonly displayCommand?: string;
   readonly startedAt: number;
   readonly digest: string;
 }
@@ -497,6 +499,10 @@ function computeRequestDigest(invocation: ToolInvocationV1): string {
 
 function createIntent(invocation: ToolInvocationV1, startedAt: number): ToolInvocationIntentV1 {
   const requestDigest = computeRequestDigest(invocation);
+  const displayCommand =
+    invocation.toolName === 'exec_command'
+      ? toolCommandForDisplay(invocation.args.command)
+      : undefined;
   const content = {
     version: 1 as const,
     invocationId: invocation.invocationId,
@@ -508,6 +514,7 @@ function createIntent(invocation: ToolInvocationV1, startedAt: number): ToolInvo
     snapshotDigest: invocation.snapshot.digest,
     argsDigest: digestRuntimeValue(invocation.args),
     requestDigest,
+    ...(displayCommand ? { displayCommand } : {}),
     startedAt,
   };
   return deepFreeze({ ...content, digest: digestRuntimeValue(content) });

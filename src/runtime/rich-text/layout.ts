@@ -24,11 +24,20 @@ interface StyledUnit {
   width: number;
 }
 
+type WrapMode = 'hard' | 'word' | 'code';
+
 /** Every returned row has a visual width less than or equal to options.width. */
 export function layoutRichText(doc: RichTextDocument, options: RichTextLayoutOptions): StyledRow[] {
   const width = normalizeWidth(options.width);
   const indent = normalizeIndent(options.indent ?? 0, width);
-  return doc.blocks.flatMap(block => layoutBlock(block, width, options.theme, indent));
+  const rows: StyledRow[] = [];
+  for (const block of doc.blocks) {
+    const blockRows = layoutBlock(block, width, options.theme, indent);
+    if (blockRows.length === 0) continue;
+    if (rows.length > 0) rows.push([]);
+    for (const row of blockRows) rows.push(row);
+  }
+  return rows;
 }
 
 function layoutBlock(
@@ -76,7 +85,7 @@ function layoutInline(
     text: span.text,
     style: resolveSpanStyle(span, baseStyle, theme),
   }));
-  return layoutPrefixedSpans(styled, width, prefix, prefix, true);
+  return layoutPrefixedSpans(styled, width, prefix, prefix, 'word');
 }
 
 function layoutList(
@@ -106,7 +115,7 @@ function layoutList(
           text: span.text,
           style: resolveSpanStyle(span, base, theme),
         }));
-        rows.push(...layoutPrefixedSpans(styled, width, firstPrefix, continuationPrefix, true));
+        rows.push(...layoutPrefixedSpans(styled, width, firstPrefix, continuationPrefix, 'word'));
         return;
       }
 
@@ -175,10 +184,15 @@ function layoutCode(
   }
 
   for (const line of lines.length > 0 ? lines : ['']) {
-    const wrapped = wrapStyledSpans([{ text: line, style }], available, false);
-    for (const row of wrapped) {
-      rows.push(clampRow([...prefix, ...padRow(row, available, style)], width));
-    }
+    const gutter = available >= 6 && stringWidth(line) > available ? 2 : 0;
+    const wrapped = wrapStyledSpans([{ text: line, style }], available - gutter, 'code');
+    wrapped.forEach((row, index) => {
+      const continuation: StyledRow =
+        gutter > 0
+          ? [{ text: index === 0 ? '  ' : '↳ ', style: mergeStyles(style, theme('muted')) }]
+          : [];
+      rows.push([...prefix, ...padRow([...continuation, ...row], available, style)]);
+    });
   }
 
   return rows;
@@ -204,7 +218,7 @@ function layoutDiff(
         width,
         firstPrefix,
         continuationPrefix,
-        false
+        'hard'
       )
     );
   }
@@ -237,40 +251,55 @@ function layoutTable(
   const columnCount = Math.max(block.headers.length, ...block.rows.map(row => row.length));
   if (columnCount === 0) return [];
 
-  const columnWidth = Math.floor(available / columnCount);
-  if (columnWidth < 4) return layoutTableAsKeyValue(block, width, theme, safeIndent);
-
-  const rows: StyledRow[] = [];
-  const indentSpan: StyledSpan[] =
-    safeIndent > 0 ? [{ text: ' '.repeat(safeIndent), style: theme('assistantText') }] : [];
-
-  const header: StyledRow = [...indentSpan];
-  for (let column = 0; column < columnCount; column++) {
-    const text = block.headers[column]?.map(span => span.text).join('') ?? '';
-    header.push({
-      text: padText(truncateToWidth(text, columnWidth - 1), columnWidth),
-      style: theme('heading'),
+  const gap = 2;
+  const cellBudget = available - gap * (columnCount - 1);
+  const tableRows = [block.headers, ...block.rows];
+  const natural = Array.from({ length: columnCount }, (_, index) =>
+    Math.max(1, ...tableRows.map(row => cellWidth(row[index] ?? [])))
+  );
+  const widths = natural.map(cells => Math.min(4, cells));
+  let remaining = cellBudget - widths.reduce((sum, cells) => sum + cells, 0);
+  if (remaining < 0) return layoutTableAsKeyValue(block, width, theme, safeIndent);
+  while (remaining > 0) {
+    const growable = widths.map((used, index) => natural[index] - used).filter(value => value > 0);
+    if (growable.length === 0) break;
+    const share = Math.max(1, Math.floor(remaining / growable.length));
+    widths.forEach((used, index) => {
+      const growth = Math.min(share, remaining, natural[index] - used);
+      widths[index] += growth;
+      remaining -= growth;
     });
   }
-  rows.push(clampRow(header, width));
-  rows.push([
+
+  const indentSpan: StyledRow =
+    safeIndent > 0 ? [{ text: ' '.repeat(safeIndent), style: theme('assistantText') }] : [];
+  const separator: StyledRow = [
     ...indentSpan,
-    { text: '─'.repeat(columnWidth * columnCount), style: theme('muted') },
-  ]);
+    { text: widths.map(cells => '─'.repeat(cells)).join(' '.repeat(gap)), style: theme('muted') },
+  ];
+  return tableRows.flatMap((row, index) => {
+    const baseStyle = theme(index === 0 ? 'heading' : 'assistantText');
+    const columns = widths.map((cells, column) =>
+      layoutInline(row[column] ?? [], cells, theme, baseStyle, 0)
+    );
+    const height = Math.max(...columns.map(column => column.length));
+    const rendered = Array.from({ length: height }, (_, line) => [
+      ...indentSpan,
+      ...columns.flatMap((column, cell) => {
+        const part = column[line] ?? [];
+        return cell === columnCount - 1 ? part : padRow(part, widths[cell] + gap, baseStyle);
+      }),
+    ]);
+    return index === 0 ? [...rendered, separator] : rendered;
+  });
+}
 
-  for (const sourceRow of block.rows) {
-    const row: StyledRow = [...indentSpan];
-    for (let column = 0; column < columnCount; column++) {
-      const text = sourceRow[column]?.map(span => span.text).join('') ?? '';
-      row.push({
-        text: padText(truncateToWidth(text, columnWidth - 1), columnWidth),
-        style: theme('assistantText'),
-      });
-    }
-    rows.push(clampRow(row, width));
-  }
-
-  return rows;
+function cellWidth(spans: RichTextSpan[]): number {
+  return spans
+    .map(span => span.text)
+    .join('')
+    .split('\n')
+    .reduce((width, line) => Math.max(width, stringWidth(line)), 0);
 }
 
 function layoutTableAsKeyValue(
@@ -281,11 +310,23 @@ function layoutTableAsKeyValue(
 ): StyledRow[] {
   const rows: StyledRow[] = [];
   const prefixIndent = ' '.repeat(normalizeIndent(indent, width));
+  if (block.rows.length === 0) {
+    return block.headers.flatMap(cell =>
+      layoutInline(cell, width, theme, theme('heading'), indent)
+    );
+  }
 
   for (const sourceRow of block.rows) {
-    for (let column = 0; column < block.headers.length; column++) {
+    const columnCount = Math.max(block.headers.length, sourceRow.length);
+    for (let column = 0; column < columnCount; column++) {
       const key = block.headers[column]?.map(span => span.text).join('') || `col${column + 1}`;
       const value = sourceRow[column] ?? [];
+      if (width - stringWidth(prefixIndent + key) < 5) {
+        const keyRows = layoutInline([{ text: `${key}:` }], width, theme, theme('heading'), indent);
+        const valueRows = layoutInline(value, width, theme, theme('assistantText'), indent);
+        for (const row of [...keyRows, ...valueRows]) rows.push(row);
+        continue;
+      }
       const prefix: StyledRow = [{ text: `${prefixIndent}${key}: `, style: theme('heading') }];
       const safePrefix = clampRow(prefix, Math.max(1, width - 1));
       const continuation: StyledRow = [
@@ -295,7 +336,9 @@ function layoutTableAsKeyValue(
         text: span.text,
         style: resolveSpanStyle(span, theme('assistantText'), theme),
       }));
-      rows.push(...layoutPrefixedSpans(styledValue, width, safePrefix, continuation, true));
+      for (const row of layoutPrefixedSpans(styledValue, width, safePrefix, continuation, 'word')) {
+        rows.push(row);
+      }
     }
   }
 
@@ -307,23 +350,23 @@ function layoutPrefixedSpans(
   width: number,
   firstPrefix: StyledRow,
   continuationPrefix: StyledRow,
-  softWrap: boolean
+  mode: WrapMode
 ): StyledRow[] {
   const prefixWidth = Math.max(rowWidth(firstPrefix), rowWidth(continuationPrefix));
   if (prefixWidth >= width) {
     const prefixRow = clampRow(firstPrefix, width);
-    const body = wrapStyledSpans(spans, width, softWrap);
+    const body = wrapStyledSpans(spans, width, mode);
     const hasContent = spans.some(span => span.text.length > 0);
     return hasContent ? [prefixRow, ...body.map(row => clampRow(row, width))] : [prefixRow];
   }
 
-  const bodyRows = wrapStyledSpans(spans, width - prefixWidth, softWrap);
+  const bodyRows = wrapStyledSpans(spans, width - prefixWidth, mode);
   return bodyRows.map((row, index) =>
     clampRow([...(index === 0 ? firstPrefix : continuationPrefix), ...row], width)
   );
 }
 
-function wrapStyledSpans(spans: StyledSpan[], width: number, softWrap: boolean): StyledRow[] {
+function wrapStyledSpans(spans: StyledSpan[], width: number, mode: WrapMode): StyledRow[] {
   const safeWidth = normalizeWidth(width);
   const lines = splitStyledUnitsIntoLines(spans);
   const rows: StyledRow[] = [];
@@ -334,38 +377,41 @@ function wrapStyledSpans(spans: StyledSpan[], width: number, softWrap: boolean):
       continue;
     }
 
-    let remaining = units;
-    while (remaining.length > 0) {
+    let start = 0;
+    while (start < units.length) {
       let used = 0;
-      let take = 0;
-      let lastWhitespace = -1;
+      let end = start;
+      let whitespace = -1;
+      let seenWord = false;
 
-      while (take < remaining.length && used + remaining[take].width <= safeWidth) {
-        used += remaining[take].width;
-        if (/^\s+$/u.test(remaining[take].text)) lastWhitespace = take;
-        take += 1;
+      while (end < units.length && used + units[end].width <= safeWidth) {
+        used += units[end].width;
+        if (/^\s+$/u.test(units[end].text)) {
+          if (seenWord) whitespace = end;
+        } else {
+          seenWord = true;
+        }
+        end += 1;
       }
 
-      if (take === remaining.length) {
-        rows.push(unitsToRow(remaining));
+      if (end === units.length) {
+        rows.push(unitsToRow(units.slice(start)));
         break;
       }
 
-      if (take === 0) {
-        rows.push([{ text: '…', style: remaining[0].style }]);
-        remaining = remaining.slice(1);
+      if (end === start) {
+        rows.push([{ text: '…', style: units[start].style }]);
+        start += 1;
         continue;
       }
 
-      const breakAt = softWrap && lastWhitespace > 0 ? lastWhitespace : take;
-      rows.push(unitsToRow(remaining.slice(0, breakAt)));
-      let consumed = softWrap && lastWhitespace > 0 ? lastWhitespace + 1 : take;
-      if (softWrap) {
-        while (consumed < remaining.length && /^\s+$/u.test(remaining[consumed].text)) {
-          consumed += 1;
-        }
+      const wordBreak = mode !== 'hard' && whitespace !== -1;
+      const breakAt = wordBreak ? whitespace + Number(mode === 'code') : end;
+      rows.push(unitsToRow(units.slice(start, breakAt)));
+      start = breakAt;
+      if (mode === 'word') {
+        while (start < units.length && /^\s+$/u.test(units[start].text)) start += 1;
       }
-      remaining = remaining.slice(consumed);
     }
   }
 
@@ -457,10 +503,6 @@ function truncateToWidth(text: string, maxWidth: number): string {
     result += grapheme.segment;
   }
   return `${result}…`;
-}
-
-function padText(text: string, width: number): string {
-  return text + ' '.repeat(Math.max(0, width - stringWidth(text)));
 }
 
 function rowWidth(row: StyledRow): number {

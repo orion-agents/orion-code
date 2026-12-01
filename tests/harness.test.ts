@@ -149,6 +149,79 @@ describe('Context Harness', () => {
     ).toMatchObject({ canComplete: true, missing: [] });
   });
 
+  test.each(['可执行', '可运行'])(
+    'a line-count request with a %s example does not retry a completed answer',
+    async qualifier => {
+      const input = `检查 fixture.tsv，跑一次行数统计，然后给出结论、结果表和${qualifier}示例。`;
+      const command = 'wc -l < fixture.tsv';
+      const harness = createContextHarness({
+        cwd: '/repo',
+        modelId: 'gpt-4o',
+        config: { completionGate: 'block' },
+      });
+      harness.updateContractFromUserInput(input);
+      const llm = makeMockLLM([
+        {
+          content: '',
+          model: 'gpt-4o',
+          toolCalls: [
+            {
+              id: 'count-rows',
+              type: 'function',
+              function: { name: 'bash', arguments: JSON.stringify({ command }) },
+            },
+          ],
+        },
+        { content: '核对完成，文件共 3 行。', model: 'gpt-4o' },
+      ]);
+
+      for await (const _event of query({
+        messages: [{ role: 'user', content: input }],
+        tools: [bashTool],
+        toolExecutor: async () => JSON.stringify({ success: true, output: '3' }),
+        llm,
+        harness,
+      })) {
+        // Consume the complete turn.
+      }
+
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(harness.beforeComplete()).toMatchObject({ canComplete: true, missing: [] });
+      expect(harness.toJSON().ledger).toContainEqual(
+        expect.objectContaining({
+          type: 'tool_result',
+          metadata: expect.objectContaining({ command, verificationKind: 'generic' }),
+        })
+      );
+    }
+  );
+
+  test('a successful line count does not satisfy a required npm test', () => {
+    const harness = createContextHarness({
+      cwd: '/repo',
+      modelId: 'gpt-4o',
+      config: { completionGate: 'block' },
+    });
+    harness.updateContractFromUserInput(
+      '检查 fixture.tsv，跑一次行数统计，然后给出可执行示例。\n必须运行 npm test，确保测试通过。'
+    );
+    harness.recordToolResult({
+      name: 'exec_command',
+      args: { command: 'wc -l < fixture.tsv' },
+      result: JSON.stringify({ success: true, output: '3' }),
+      duration: 1,
+      success: true,
+    });
+
+    expect(harness.beforeComplete()).toMatchObject({
+      canComplete: false,
+      criterionResults: [
+        expect.objectContaining({ applicable: false }),
+        expect.objectContaining({ requiredKinds: ['test'], missingKinds: ['test'] }),
+      ],
+    });
+  });
+
   test('completion gate does not lock the exact #150 bare-test smoke input', () => {
     const harness = createContextHarness({
       cwd: '/repo',

@@ -254,7 +254,7 @@ function renderTimeline(
     items.push(`${mark} #${sequence} ${t.role} · ${truncateCells(label, 34)} · ${t.state}`);
   }
   for (const e of activeToolStarts(state)) {
-    items.push(`⚙ #${e.sequence} ${e.name} running`);
+    items.push(`⚙ #${e.sequence} ${e.command ?? e.name} running`);
   }
   const visible = items.slice(-maxRows);
   visible.forEach((line, index) => {

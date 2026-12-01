@@ -67,11 +67,13 @@ export function requiredVerificationKinds(statement: string): VerificationKind[]
     ) ||
     /\b(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|build|lint|typecheck)\b/u.test(normalized) ||
     /\bgit\s+(?:diff\s+--check|commit|push|merge|rebase)\b/u.test(normalized);
+  // Runnable examples (可运行/可执行示例) describe the deliverable. They
+  // do not add an obligation to pass a separate verification command.
   const chineseAction =
-    /(?:必须|需要|要求|确保|请|运行|执行|通过|完成|成功).{0,60}(?:测试|验证|构建|编译|检查|发布|提交|推送|流水线)/u.test(
+    /(?:必须|需要|要求|确保|请|(?<!可)(?:运行|执行)|通过|完成|成功).{0,60}(?:测试|验证|构建|编译|检查|发布|提交|推送|流水线)/u.test(
       statement
     ) ||
-    /(?:测试|验证|构建|编译|检查|发布|提交|推送|流水线).{0,60}(?:必须|需要|要求|确保|通过|成功|运行|执行|完成)/u.test(
+    /(?:测试|验证|构建|编译|检查|发布|提交|推送|流水线).{0,60}(?:必须|需要|要求|确保|通过|成功|(?<!可)(?:运行|执行)|完成)/u.test(
       statement
     );
   if (!englishAction && !chineseAction) return [];

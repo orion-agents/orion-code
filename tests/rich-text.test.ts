@@ -252,11 +252,37 @@ describe('rich-text layout', () => {
     expect(rows.length).toBeGreaterThan(0);
   });
 
-  it('layouts code block with continuation markers', () => {
-    const longLine = 'x'.repeat(50);
-    const doc = parseRichText('```\n' + longLine + '\n```');
+  it('separates visible Markdown blocks without adding leading or trailing blank rows', () => {
+    const doc = parseRichText('# Heading\n\nBody\n\n```\nx\n```\n');
+    const rows = layoutRichText(doc, { width: 24, theme: themeResolver });
+    expect(
+      rows.map(row =>
+        row
+          .map(span => span.text)
+          .join('')
+          .trimEnd()
+      )
+    ).toEqual(['Heading', '', 'Body', '', 'x']);
+  });
+
+  it('wraps code at a word boundary and preserves the source text across continuation rows', () => {
+    const identifier = 'x'.repeat(50);
+    const line = `printf '%s'  ${identifier}`;
+    const doc = parseRichText('```\n' + line + '\n```');
     const rows = layoutRichText(doc, { width: 20, theme: themeResolver });
-    expect(rows.length).toBeGreaterThan(1);
+    const textRows = rows.map(row => row.map(span => span.text).join(''));
+
+    expect(textRows[0]).toBe(`  ${"printf '%s'  ".padEnd(18)}`);
+    expect(textRows.slice(1).every(text => text.startsWith('↳ '))).toBe(true);
+    const code = textRows[0].slice(2, 2 + "printf '%s'  ".length);
+    expect(
+      code +
+        textRows
+          .slice(1)
+          .map(text => text.slice(2).trimEnd())
+          .join('')
+    ).toBe(line);
+    expect(textRows.every(text => stringWidth(text) === 20)).toBe(true);
   });
 
   it('fills code block rows with a semantic background', () => {
@@ -321,6 +347,32 @@ describe('rich-text layout', () => {
       const rowWidth = stringWidth(row.map(s => s.text).join(''));
       expect(rowWidth).toBeLessThanOrEqual(40);
     }
+  });
+
+  it('sizes a table to its contents and preserves cell emphasis and inline code', () => {
+    const doc = parseRichText(
+      '| 项目 | 结果 | 文件 |\n|---|---|---|\n| 数据 | **通过** | `fixture.tsv` |'
+    );
+    const rows = layoutRichText(doc, { width: 100, theme: themeResolver });
+    const cells = rows.flat();
+    expect(rows).toHaveLength(3);
+    expect(rows.every(row => stringWidth(row.map(span => span.text).join('')) < 30)).toBe(true);
+    expect(cells.find(span => span.text === '通过')?.style.bold).toBe(true);
+    expect(cells.find(span => span.text === 'fixture.tsv')?.style.background).toBeDefined();
+  });
+
+  it('wraps a long table cell without dropping its content', () => {
+    const name = 'fixture_layout_output.json';
+    const doc = parseRichText(`| X | 文件 |\n|---|---|\n| y | \`${name}\` |`);
+    const rows = layoutRichText(doc, { width: 12, theme: themeResolver });
+    expect(
+      rows
+        .flat()
+        .filter(span => span.style.background)
+        .map(span => span.text)
+        .join('')
+    ).toBe(name);
+    expect(rows.every(row => stringWidth(row.map(span => span.text).join('')) <= 12)).toBe(true);
   });
 
   it('falls back to key/value layout at narrow widths', () => {
