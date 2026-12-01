@@ -361,6 +361,10 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_default_exec_stream()
             elif "config repaired probe" in last_user:
                 self.write_text_stream(["config-repaired-answer"], delay=0.35)
+            elif last_user == "narrow status probe":
+                self.write_chunk({"content": "narrow-status-active "})
+                time.sleep(1.1)
+                self.write_text_stream(["narrow-status-complete"], delay=0.01)
             elif "修正目标" in last_user:
                 self.write_text_stream(["revision-final-response "], delay=0.05)
             elif last_user == "long session reasoning-only probe":
@@ -709,6 +713,35 @@ def main() -> int:
         wait_for(master, output, "MODE BUILD", timeout=5)
         os.write(master, b"\x15")
         expect_prompt_frame("after mode cycle")
+
+        model.resize(rows=16, cols=42)
+        set_window_size(slave, rows=16, cols=42)
+        os.killpg(process.pid, signal.SIGWINCH)
+        expect_prompt_frame("at 42 columns")
+        head = "prefix-" * 15 + "LEFT"
+        tail = "RIGHT" + " following-text" * 5
+        os.write(master, b"\x1b[200~" + (head + tail).encode("ascii") + b"\x1b[201~")
+        expect_prompt_frame("with a long narrow draft")
+        os.write(master, b"\x1b[D" * len(tail))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            narrow = sync_screen()
+            if any("LEFT" in line and "RIGHT" in line and "…" in line for line in narrow.splitlines()):
+                break
+        else:
+            raise AssertionError(f"TUI hid the right side of a narrow draft:\n{narrow}")
+
+        narrow_start = len(b"".join(output))
+        os.write(master, b"\x15narrow status probe\r")
+        wait_for(master, output, "narrow-status-active", timeout=8, start_offset=narrow_start)
+        narrow = sync_screen()
+        if not any(line.startswith("MODE BUILD") and "Working" in line for line in narrow.splitlines()):
+            raise AssertionError(f"TUI hid the running state at 42 columns:\n{narrow}")
+        wait_for(master, output, "narrow-status-complete", timeout=8, start_offset=narrow_start)
+        model.resize(rows=24, cols=100)
+        set_window_size(slave, rows=24, cols=100)
+        os.killpg(process.pid, signal.SIGWINCH)
+        expect_prompt_frame("after restoring wide layout")
 
         os.write(master, "开源小？事收到".encode("utf-8"))
         wait_for(master, output, "开源小？事收到", timeout=5)

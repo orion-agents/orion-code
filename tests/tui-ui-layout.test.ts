@@ -92,6 +92,69 @@ describe('tui-ui layout', () => {
     expect(status).toContain('CTX=14%');
   });
 
+  it('keeps live activity and context visible with a long model name at 42 columns', () => {
+    const state = reduce([
+      { type: 'setProcessing', processing: true },
+      {
+        type: 'setStatusSnapshot',
+        phase: 'running',
+        snapshot: createStatusSnapshot({
+          renderer: 'tui',
+          model: 'orion-long-model-profile-evidence',
+          context: {
+            modelId: 'orion-long-model-profile-evidence',
+            usedTokens: 6_000,
+            contextWindow: 100_000,
+            percent: 6,
+            source: 'estimated',
+            warningThresholdPercent: 80,
+            autoCompactThresholdPercent: 95,
+            autoCompactEnabled: true,
+          },
+        }),
+      },
+      { type: 'setStatus', message: 'A verbose activity update\nmust stay inside its row' },
+    ]);
+    const rows = renderFrameRows(renderTuiUiFrame(state, { width: 42, height: 8 }));
+    expect(rows[4]).toContain('MODE BUILD │ Working │ CTX=6%');
+    expect(rows[4]).toContain('model=');
+    expect(rows[4]).toContain('…');
+    expect(rows[5]).toBe(`┌${'─'.repeat(40)}┐`);
+  });
+
+  it('keeps compaction visible alongside the live request in a narrow frame', () => {
+    const state = reduce([
+      { type: 'setProcessing', processing: true },
+      {
+        type: 'setStatusSnapshot',
+        phase: 'running',
+        snapshot: createStatusSnapshot({
+          renderer: 'tui',
+          model: 'orion-long-model-profile-evidence',
+          backgroundCompact: { state: 'preparing', elapsedMs: 500, summaryAttempts: 1 },
+        }),
+      },
+    ]);
+    const status = renderFrameRows(renderTuiLiveFrame(state, { width: 41, height: 8 }))[4];
+    expect(status).toContain('COMPACTING');
+    expect(status).toContain('Working');
+  });
+
+  it('keeps wide graphemes on both sides of a middle cursor in a long draft', () => {
+    const before = '前文 '.repeat(25) + 'LEFT';
+    const after = '👩‍💻右边文字 ' + '后续 '.repeat(25);
+    const value = before + after;
+    const state = reduce([{ type: 'setPrompt', value, cursor: before.length }]);
+    const frame = renderTuiLiveFrame(state, { width: 42, height: 8 });
+    const prompt = renderFrameRows(frame)[frame.cursor.row];
+
+    expect(prompt).toContain('…');
+    expect(prompt).toContain('LEFT👩‍💻右边');
+    expect(prompt.trimEnd()).toMatch(/…\s*│$/u);
+    expect(frame.rows[frame.cursor.row][frame.cursor.column].char).toBe('👩‍💻');
+    expect(state.prompt.value).toBe(value);
+  });
+
   it.each([
     ['interactive', 'MODE BUILD', { r: 248, g: 250, b: 252 }],
     ['plan', 'MODE PLAN', { r: 88, g: 190, b: 255 }],
