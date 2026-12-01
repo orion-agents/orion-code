@@ -556,16 +556,22 @@ export async function launchTuiUI(
         model: runtimeSnapshot.currentModel || runtime.config.model,
         sessionId: runtime.getSession()?.id,
         context: runtimeSnapshot.contextUsage ?? undefined,
+        backgroundCompact: runtimeSnapshot.backgroundCompact,
         runningState: phase,
         tokens: tokensFromRuntime(runtime),
       });
       runner.dispatch({ type: 'setStatusSnapshot', snapshot, phase });
       return statusSnapshotString(runtime);
     };
-    let lastContextUsage = runtime.store.getSnapshot().contextUsage;
+    let lastSnapshot = runtime.store.getSnapshot();
     unsubscribeRuntimeStore = runtime.store.subscribe(snapshot => {
-      if (stopping || snapshot.contextUsage === lastContextUsage) return;
-      lastContextUsage = snapshot.contextUsage;
+      if (
+        stopping ||
+        (snapshot.contextUsage === lastSnapshot.contextUsage &&
+          snapshot.backgroundCompact === lastSnapshot.backgroundCompact)
+      )
+        return;
+      lastSnapshot = snapshot;
       dispatchStatusSnapshot(snapshot.isProcessing ? 'running' : 'ready');
     });
     controller = new AgentRuntimeController({

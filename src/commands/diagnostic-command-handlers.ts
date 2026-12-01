@@ -78,6 +78,14 @@ function formatLoopStatsLines(stats: LoopStats, detail = false): string[] {
   if (stats.budgetExceededReason) {
     lines.push(`Budget     ${stats.budgetExceededReason}`);
   }
+  if (stats.loopBudgetRequestPolicy) {
+    lines.push(`Policy     ${stats.loopBudgetRequestPolicy}`);
+  }
+  if (stats.stopDecision) {
+    lines.push(
+      `Stop       ${stats.stopDecision.reason.code} — ${stats.stopDecision.reason.message}`
+    );
+  }
   if (stats.continuationActions && stats.continuationActions.length > 0) {
     lines.push(`Next       ${stats.continuationActions.join(', ')}`);
   }
@@ -123,7 +131,7 @@ function formatLoopStatsLines(stats: LoopStats, detail = false): string[] {
   ) {
     const caps = [
       typeof stats.loopBudgetMaxLlmRequests === 'number'
-        ? `${stats.llmRequests}/${stats.loopBudgetMaxLlmRequests} LLM`
+        ? `${stats.llmRequests}/${stats.loopBudgetMaxLlmRequests} LLM${stats.loopBudgetRequestPolicy === 'adaptive' ? ' (safety)' : ''}`
         : undefined,
       typeof stats.loopBudgetMaxToolCalls === 'number'
         ? `${stats.toolCalls}/${stats.loopBudgetMaxToolCalls} tools`

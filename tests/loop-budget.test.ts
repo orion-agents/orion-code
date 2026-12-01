@@ -119,6 +119,23 @@ describe('runtime loop budget', () => {
     });
   });
 
+  it('keeps fixed request limits explicit and leaves tool-only overrides adaptive', () => {
+    expect(
+      resolveRuntimeLoopBudget('work on it', { agentLoop: { budgetPolicy: 'fixed' } })
+    ).toMatchObject({ requestPolicy: 'fixed', maxLlmRequestsPerUserTurn: 24 });
+    expect(
+      resolveRuntimeLoopBudget('work on it', {
+        agentLoop: { budget: { maxToolCallsPerUserTurn: 300 } },
+      })
+    ).toMatchObject({ requestPolicy: 'adaptive', maxToolCallsPerUserTurn: 300 });
+    expect(
+      resolveRuntimeLoopBudget('work on it', {
+        agentLoop: { budgetPolicy: 'adaptive', budget: { maxLlmRequestsPerUserTurn: 12 } },
+      })
+    ).toMatchObject({ requestPolicy: 'fixed', maxLlmRequestsPerUserTurn: 12 });
+    expect(resolveAutonomousGoalLoopBudget({}).requestPolicy).toBe('fixed');
+  });
+
   it('resolves autonomous Goal budgets without promoting model-authored objective text', () => {
     expect(resolveAutonomousGoalLoopBudget({})).toMatchObject({
       profile: 'default',

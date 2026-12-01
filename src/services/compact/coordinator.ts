@@ -1,8 +1,9 @@
 import type { ContextCapsule, HarnessState } from '../../harness';
-import type { LLMService, Message } from '../llm';
+import type { CompactSummaryTransport, LLMService, Message } from '../llm';
 import { resolveContextBudget } from '../model-context';
 import { AutoCompact, type AutoCompactConfig } from './auto-compact';
-import { compactMessages, type CompactResult } from './compact';
+import type { CompactResult } from './compact';
+import { canonicalMessagesFingerprint } from './fingerprint';
 import { DEFAULT_COMPACT_TARGET_RATIO } from './planner';
 
 export interface CompactCoordinatorConfig {
@@ -15,6 +16,8 @@ export interface CompactCoordinatorConfig {
   compactInstructions?: string;
   getContextCapsule?: () => ContextCapsule | undefined | null;
   getHarnessState?: () => HarnessState | undefined | null;
+  backgroundSummaryTransport?: () => CompactSummaryTransport | undefined;
+  onBackgroundStatus?: AutoCompactConfig['onBackgroundStatus'];
 }
 
 /**
@@ -40,6 +43,10 @@ export class CompactCoordinator {
     return this.automatic;
   }
 
+  cancelBackground(reason: string): void {
+    this.automatic.cancelBackground(reason);
+  }
+
   async compactManual(
     messages: Message[],
     maxMessages: number,
@@ -47,21 +54,29 @@ export class CompactCoordinator {
     budget?: { readonly safeInputBudget: number; readonly targetTokens: number },
     abortSignal?: AbortSignal
   ): Promise<CompactResult> {
-    return compactMessages(messages, {
-      maxMessages,
-      summaryOptions: { focus, instructions: this.config.compactInstructions },
-      contextCapsule: this.config.getContextCapsule?.() ?? undefined,
-      harnessState: this.config.getHarnessState?.() ?? undefined,
-      llm: this.config.llm ?? undefined,
-      compactMode: 'manual',
-      abortSignal,
-      safeInputBudget:
-        budget?.safeInputBudget ??
-        resolveContextBudget(this.config.modelId, this.config.outputReserveTokens).safeInputBudget,
-      targetRatio: budget
-        ? budget.targetTokens / budget.safeInputBudget
-        : (this.config.targetRatio ?? DEFAULT_COMPACT_TARGET_RATIO),
-    });
+    const { result } = await this.automatic.compactAtCheckpoint(
+      messages,
+      canonicalMessagesFingerprint(messages),
+      {
+        maxMessages,
+        summaryOptions: { focus, instructions: this.config.compactInstructions },
+        contextCapsule: this.config.getContextCapsule?.() ?? undefined,
+        harnessState: this.config.getHarnessState?.() ?? undefined,
+        llm: this.config.llm ?? undefined,
+        compactMode: 'manual',
+        abortSignal,
+        safeInputBudget:
+          budget?.safeInputBudget ??
+          resolveContextBudget(this.config.modelId, this.config.outputReserveTokens)
+            .safeInputBudget,
+        targetRatio: budget
+          ? budget.targetTokens / budget.safeInputBudget
+          : (this.config.targetRatio ?? DEFAULT_COMPACT_TARGET_RATIO),
+      },
+      undefined,
+      !focus && !budget
+    );
+    return result;
   }
 
   private toAutoConfig(config: CompactCoordinatorConfig): AutoCompactConfig {
@@ -73,6 +88,9 @@ export class CompactCoordinator {
       maxConsecutiveNoProgressAttempts: config.maxConsecutiveNoProgressAttempts,
       compactInstructions: config.compactInstructions,
       maxMessages: 20,
+      ...(config.backgroundSummaryTransport ? { preCompactThreshold: 0.68 } : {}),
+      backgroundSummaryTransport: config.backgroundSummaryTransport,
+      onBackgroundStatus: config.onBackgroundStatus,
       getContextCapsule: config.getContextCapsule,
       getHarnessState: config.getHarnessState,
     };

@@ -93,6 +93,18 @@ export class ProviderRequestGate {
     });
   }
 
+  /** Admit optional maintenance only when it cannot queue ahead of foreground work. */
+  tryAcquireSpeculative(providerKey: string): GateLease | undefined {
+    this.clearExpiredCooldowns();
+    if (
+      this.waiters.length > 0 ||
+      this.cooldowns.has(providerKey) ||
+      this.activeCount + 1 >= this.maxConcurrent
+    )
+      return undefined;
+    return this.occupy(providerKey);
+  }
+
   /**
    * Enter cooldown for one provider key. Other providers may continue to use
    * the shared concurrency budget. Existing requests are not aborted.
@@ -132,23 +144,26 @@ export class ProviderRequestGate {
       if (next.request.abortSignal && next.onAbort) {
         next.request.abortSignal.removeEventListener('abort', next.onAbort);
       }
-      this.activeCount++;
-      const providerKey = next.request.providerKey;
-      this.activeByProvider.set(providerKey, (this.activeByProvider.get(providerKey) ?? 0) + 1);
-      let released = false;
-      next.resolve({
-        release: () => {
-          if (released) return;
-          released = true;
-          this.activeCount = Math.max(0, this.activeCount - 1);
-          const providerActive = Math.max(0, (this.activeByProvider.get(providerKey) ?? 1) - 1);
-          if (providerActive === 0) this.activeByProvider.delete(providerKey);
-          else this.activeByProvider.set(providerKey, providerActive);
-          this.tryDispatch();
-        },
-      });
+      next.resolve(this.occupy(next.request.providerKey));
     }
     this.scheduleCooldownWake();
+  }
+
+  private occupy(providerKey: string): GateLease {
+    this.activeCount++;
+    this.activeByProvider.set(providerKey, (this.activeByProvider.get(providerKey) ?? 0) + 1);
+    let released = false;
+    return {
+      release: () => {
+        if (released) return;
+        released = true;
+        this.activeCount--;
+        const providerActive = (this.activeByProvider.get(providerKey) ?? 1) - 1;
+        if (providerActive === 0) this.activeByProvider.delete(providerKey);
+        else this.activeByProvider.set(providerKey, providerActive);
+        this.tryDispatch();
+      },
+    };
   }
 
   private clearExpiredCooldowns(): void {

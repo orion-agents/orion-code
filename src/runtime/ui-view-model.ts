@@ -17,6 +17,7 @@ import type { CommandCategory, SlashCommand } from '../commands/types';
 import { formatBytes } from '../services/format';
 import { classifyCommandSafety } from '../services/verification-profile';
 import type { ContextUsageSnapshot } from '../services/model-context';
+import type { BackgroundCompactStatus } from '../services/compact/background-candidate';
 import type { EffortLevel, EffortPreference } from '../services/effort';
 import type {
   ResearchLifecycleEvent,
@@ -458,6 +459,7 @@ export interface StatusSnapshot {
   };
   costUsd?: number;
   context?: ContextUsageSnapshot;
+  backgroundCompact?: BackgroundCompactStatus;
   runningState?: string;
   permissionMode?: string;
   loop?: Pick<
@@ -482,6 +484,13 @@ export function contextUsageStatusText(usage: ContextUsageSnapshot | null | unde
     return `${label} /compact`;
   }
   return label;
+}
+
+export function backgroundCompactStatusText(status?: BackgroundCompactStatus): string {
+  if (status?.state === 'preparing') {
+    return status.summaryAttempts ? 'Compacting history' : 'Preparing compact';
+  }
+  return status?.state === 'ready' ? 'Compact ready' : '';
 }
 
 export interface RuntimeCapabilityTool {
@@ -1364,6 +1373,7 @@ export function createStatusSnapshot(
     tokens?: StatusSnapshot['tokens'];
     costUsd?: number;
     context?: ContextUsageSnapshot;
+    backgroundCompact?: BackgroundCompactStatus;
     runningState?: string;
     permissionMode?: string;
     loop?: StatusSnapshot['loop'];
@@ -1379,6 +1389,7 @@ export function createStatusSnapshot(
     tokens: input.tokens,
     costUsd: input.costUsd,
     context: input.context,
+    ...(input.backgroundCompact ? { backgroundCompact: input.backgroundCompact } : {}),
     runningState: input.runningState,
     permissionMode: input.permissionMode,
     loop: input.loop,

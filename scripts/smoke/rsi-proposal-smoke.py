@@ -56,6 +56,8 @@ class FixtureProvider(BaseHTTPRequestHandler):
             "Selected Skill: caller-check" in str(message.get("content", ""))
             for message in messages
         )
+        if self.server.mode == "empty":
+            return {}, "stop"
         if "RSI_CASE_" not in user:
             if not has_result:
                 return tool_calls([("read_file", {"path": "contract.ts"})])
@@ -376,6 +378,26 @@ def main():
             assert status(created)["phase"] == "rollback_verified"
             assert not (new_review / new_path).exists()
             print("RSI_NEW_SKILL_WITH_ABSENCE_READBACK_OK")
+
+            # The actual Orion runtime commits a typed provider failure. Triage
+            # must use that receipt and leave the prompt and provider text local.
+            server.mode = "empty"
+            empty = subprocess.run(
+                [*command, "--print", "--output-format", "json", "--",
+                 "Check this RSI_PRIVATE_EMPTY_TASK fixture."],
+                cwd=project, env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert empty.returncode == 1, (empty.stdout, empty.stderr)
+            crashed_session = json.loads(empty.stdout)["sessionId"]
+            triage_text = run([*rsi, "triage", "--repo", str(project), "--limit", "16"])
+            findings = json.loads(triage_text)["findings"]
+            finding = next(item for item in findings if item["code"] == "provider_empty_output")
+            assert finding["route"] == "operator" and finding["affectedTurns"] == 1, finding
+            assert finding["evidence"][0]["sessionId"] == crashed_session, finding
+            assert "RSI_PRIVATE_EMPTY_TASK" not in triage_text
+            assert "PRIVATE_FIXTURE_PROOF" not in triage_text
+            assert run(["git", "status", "--porcelain"]) == ""
+            print("RSI_DURABLE_PROVIDER_FAILURE_TRIAGE_OK")
     finally:
         server.shutdown()
         server.server_close()

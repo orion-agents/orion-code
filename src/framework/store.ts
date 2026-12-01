@@ -14,6 +14,7 @@ import type { TodoItem } from './tool-state';
 import type { HarnessState } from '../harness';
 import type { LoopStats } from './query';
 import type { ContextUsageSnapshot } from '../services/model-context';
+import type { BackgroundCompactStatus } from '../services/compact/background-candidate';
 import type { EffortPreference, ResolvedEffort } from '../services/effort';
 
 // ============================================================================
@@ -29,6 +30,8 @@ export interface AppState {
   tokenUsage: { promptTokens: number; completionTokens: number } | null;
   /** Current request context pressure. This is not cumulative session usage. */
   contextUsage: ContextUsageSnapshot | null;
+  /** Ephemeral status of session-owned compaction work. */
+  backgroundCompact?: BackgroundCompactStatus;
   /** Agent working mode. */
   agentMode: AgentMode;
   effortPreference: EffortPreference;
@@ -90,6 +93,7 @@ export class Store {
       isProcessing: false,
       tokenUsage: null,
       contextUsage: null,
+      backgroundCompact: undefined,
       agentMode: 'interactive',
       effortPreference: initial.config.defaultEffort ?? 'auto',
       resolvedEffort: null,
@@ -133,6 +137,7 @@ export class Store {
       conversationHistory: [],
       tokenUsage: null,
       contextUsage: null,
+      backgroundCompact: undefined,
     });
   }
 

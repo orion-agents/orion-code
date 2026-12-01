@@ -6,10 +6,11 @@
  */
 
 import type { Message } from '../llm';
-import type { LLMService } from '../llm';
+import type { CompactSummaryTransport, LLMService } from '../llm';
 import {
   CompactCandidateValidationError,
   compactMessages,
+  type CompactOptions,
   type CompactValidationError,
 } from './compact';
 import {
@@ -22,6 +23,7 @@ import type { ContextCapsule, HarnessState } from '../../harness';
 import { estimateMessagesTokens } from '../../utils/token-estimate';
 import { canonicalMessagesFingerprint } from './fingerprint';
 import { DEFAULT_COMPACT_TARGET_RATIO } from './planner';
+import { BackgroundCompactCandidate, type BackgroundCompactStatus } from './background-candidate';
 
 // ============================================================================
 // 类型定义
@@ -61,6 +63,8 @@ export interface AutoCompactConfig {
   maxConsecutiveNoProgressAttempts?: number;
   /** Project-level summary guidance; validated semantic invariants take precedence. */
   compactInstructions?: string;
+  backgroundSummaryTransport?: () => CompactSummaryTransport | undefined;
+  onBackgroundStatus?: (status: BackgroundCompactStatus) => void;
 }
 
 export type CompactPauseCode =
@@ -112,7 +116,7 @@ interface AutoCompactAttemptBase {
 export type AutoCompactAttempt =
   | (AutoCompactAttemptBase & {
       status: 'not_needed';
-      reason: 'disabled' | 'below_threshold';
+      reason: 'disabled' | 'below_threshold' | 'cancelled';
     })
   | (AutoCompactAttemptBase & { status: 'compacted'; result: CompactResult })
   | (AutoCompactAttemptBase & { status: 'duplicate'; reason: 'unchanged_history' })
@@ -143,7 +147,12 @@ export class AutoCompact {
     getHarnessState?: AutoCompactConfig['getHarnessState'];
     compactInstructions?: string;
     llm?: LLMService;
+    backgroundSummaryTransport?: AutoCompactConfig['backgroundSummaryTransport'];
+    onBackgroundStatus?: AutoCompactConfig['onBackgroundStatus'];
   };
+  private readonly background = new BackgroundCompactCandidate(status =>
+    this.config.onBackgroundStatus?.(status)
+  );
   private lastCompactTime: number = 0;
   private compactCount: number = 0;
   /** 最后一次计算的 token 使用量 */
@@ -180,6 +189,8 @@ export class AutoCompact {
       getHarnessState: config?.getHarnessState,
       compactInstructions: config?.compactInstructions,
       llm: config?.llm ?? undefined,
+      backgroundSummaryTransport: config?.backgroundSummaryTransport,
+      onBackgroundStatus: config?.onBackgroundStatus,
     };
   }
 
@@ -198,6 +209,9 @@ export class AutoCompact {
         normalizeTargetRatio(config.targetRatio) !== this.config.targetRatio) ||
       ('compactInstructions' in config &&
         config.compactInstructions !== this.config.compactInstructions) ||
+      ('backgroundSummaryTransport' in config &&
+        config.backgroundSummaryTransport !== this.config.backgroundSummaryTransport) ||
+      ('llm' in config && (config.llm ?? undefined) !== this.config.llm) ||
       (config.enabled !== undefined && config.enabled !== this.config.enabled);
     if (config.threshold !== undefined) this.config.threshold = config.threshold;
     if (config.modelId !== undefined) this.setModel(config.modelId);
@@ -226,6 +240,10 @@ export class AutoCompact {
       this.config.compactInstructions = config.compactInstructions;
     }
     if ('llm' in config) this.config.llm = config.llm ?? undefined;
+    if ('backgroundSummaryTransport' in config) {
+      this.config.backgroundSummaryTransport = config.backgroundSummaryTransport;
+    }
+    if ('onBackgroundStatus' in config) this.config.onBackgroundStatus = config.onBackgroundStatus;
     if (policyChanged) this.resetAttemptPolicyState();
   }
 
@@ -282,14 +300,16 @@ export class AutoCompact {
   async checkAndCompactOutcome(
     messages: Message[],
     usedTokens?: number,
-    postValidate?: CompactPostValidator
+    postValidate?: CompactPostValidator,
+    abortSignal?: AbortSignal
   ): Promise<AutoCompactAttempt> {
     return this.compactIfNeeded(
       messages,
       usedTokens,
       this.config.threshold,
       'threshold',
-      postValidate
+      postValidate,
+      abortSignal
     );
   }
 
@@ -301,14 +321,16 @@ export class AutoCompact {
   async ensureHeadroomAndCompactOutcome(
     messages: Message[],
     usedTokens?: number,
-    postValidate?: CompactPostValidator
+    postValidate?: CompactPostValidator,
+    abortSignal?: AbortSignal
   ): Promise<AutoCompactAttempt> {
     return this.compactIfNeeded(
       messages,
       usedTokens,
       this.config.targetRatio,
       'threshold',
-      postValidate
+      postValidate,
+      abortSignal
     );
   }
 
@@ -325,14 +347,16 @@ export class AutoCompact {
   async checkPredictiveCompactOutcome(
     messages: Message[],
     predictedTokens?: number,
-    postValidate?: CompactPostValidator
+    postValidate?: CompactPostValidator,
+    abortSignal?: AbortSignal
   ): Promise<AutoCompactAttempt> {
     return this.compactIfNeeded(
       messages,
       predictedTokens,
       this.config.predictiveCompactThreshold,
       'predictive',
-      postValidate
+      postValidate,
+      abortSignal
     );
   }
 
@@ -341,10 +365,114 @@ export class AutoCompact {
   async compactForToolPressure(
     messages: Message[],
     predictedTokens: number,
-    postValidate: CompactPostValidator
+    postValidate: CompactPostValidator,
+    abortSignal?: AbortSignal
   ): Promise<AutoCompactAttempt> {
-    const local = new AutoCompact({ ...this.config, llm: undefined, onCompact: undefined });
-    return local.compactIfNeeded(messages, predictedTokens, 0, 'predictive', postValidate);
+    const local = new AutoCompact({
+      ...this.config,
+      llm: undefined,
+      onCompact: undefined,
+      backgroundSummaryTransport: undefined,
+    });
+    return local.compactIfNeeded(
+      messages,
+      predictedTokens,
+      0,
+      'predictive',
+      postValidate,
+      abortSignal
+    );
+  }
+
+  cancelBackground(reason: string): void {
+    this.background.cancel(reason);
+  }
+
+  private compatibility(transport: CompactSummaryTransport, options: CompactOptions): string {
+    return JSON.stringify([
+      transport.revision,
+      this.config.modelId,
+      this.getSafeInputBudget(),
+      this.config.targetRatio,
+      options.maxMessages,
+      options.summaryOptions?.instructions,
+      options.harnessState?.taskEpoch ?? options.contextCapsule?.contract?.taskEpoch,
+      options.contextCapsule?.contract?.objective,
+    ]);
+  }
+
+  async compactAtCheckpoint(
+    messages: Message[],
+    fingerprint: string,
+    options: CompactOptions,
+    postValidate?: CompactPostValidator,
+    allowReuse = true
+  ): Promise<{ result: CompactResult; validation?: CompactPostValidation }> {
+    if (!this.config.backgroundSummaryTransport) {
+      const result = await compactMessages(messages, options);
+      return { result, validation: postValidate?.(result) };
+    }
+
+    const transport = this.config.backgroundSummaryTransport();
+    const prepared =
+      transport && allowReuse
+        ? this.background.take(messages, fingerprint, this.compatibility(transport, options))
+        : undefined;
+    if (!prepared) this.background.cancel('foreground_required');
+    if (prepared) {
+      try {
+        // Rebuild the current plan and its authoritative semantic data. The
+        // historical hint can only replace its own verified atomic prefix.
+        const result = await compactMessages(messages, {
+          ...options,
+          preparedSummary: prepared,
+          llm: undefined,
+        });
+        const validation = postValidate?.(result);
+        if (
+          result.diagnostics.some(entry => entry.code === 'background_summary_reused') &&
+          (!validation || validation.valid)
+        ) {
+          this.background.recordRoute('adopted');
+          return { result, validation };
+        }
+      } catch (error) {
+        if (!(error instanceof CompactCandidateValidationError)) throw error;
+      }
+    }
+    // Context is already due. A pending provider call must never delay it.
+    this.background.recordRoute('foreground', prepared ? 'candidate_revalidation' : undefined);
+    if (options.compactMode === 'manual') {
+      const result = transport
+        ? await this.compactManualWithProvider(messages, options, transport)
+        : await compactMessages(messages, options);
+      return { result, validation: postValidate?.(result) };
+    }
+    const result = await compactMessages(messages, { ...options, llm: undefined });
+    return { result, validation: postValidate?.(result) };
+  }
+
+  private async compactManualWithProvider(
+    messages: Message[],
+    options: CompactOptions,
+    transport: CompactSummaryTransport
+  ): Promise<CompactResult> {
+    const timeout = AbortSignal.timeout(8_000);
+    const abortSignal = options.abortSignal
+      ? AbortSignal.any([timeout, options.abortSignal])
+      : timeout;
+    try {
+      return await compactMessages(messages, {
+        ...options,
+        llm: transport.llm,
+        summaryOptions: { ...options.summaryOptions, singleProviderRequest: true },
+        abortSignal,
+      });
+    } catch (error) {
+      if (!timeout.aborted || options.abortSignal?.aborted) throw error;
+      this.background.recordRoute('foreground', 'summary_timeout');
+      return compactMessages(messages, { ...options, llm: undefined });
+    }
   }
 
   private async compactIfNeeded(
@@ -352,10 +480,15 @@ export class AutoCompact {
     usedTokens: number | undefined,
     threshold: number,
     mode: 'predictive' | 'threshold',
-    postValidate?: CompactPostValidator
+    postValidate?: CompactPostValidator,
+    abortSignal?: AbortSignal
   ): Promise<AutoCompactAttempt> {
     const beforeTokens = estimateMessagesTokens(messages);
     const fingerprint = canonicalMessagesFingerprint(messages);
+    if (abortSignal?.aborted) {
+      this.cancelBackground('cancelled');
+      return this.unchangedAttempt('not_needed', messages, mode, fingerprint, 'cancelled');
+    }
     if (!this.config.enabled) {
       return this.unchangedAttempt('not_needed', messages, mode, fingerprint, 'disabled');
     }
@@ -370,9 +503,37 @@ export class AutoCompact {
     const harnessState = shouldCaptureSemanticAuthority
       ? (this.config.getHarnessState?.() ?? undefined)
       : undefined;
+    const options: CompactOptions = {
+      maxMessages: this.config.maxMessages,
+      summaryOptions: { instructions: this.config.compactInstructions },
+      contextCapsule,
+      harnessState,
+      llm: this.config.llm,
+      compactMode: 'auto_pre_turn',
+      safeInputBudget: this.getPlannerSafeInputBudget(),
+      targetRatio: this.config.targetRatio,
+      abortSignal,
+    };
 
     // 达到阈值才触发
     if (!shouldCompact) {
+      const transport =
+        this.preCompactArmed && mode === 'predictive'
+          ? this.config.backgroundSummaryTransport?.()
+          : undefined;
+      if (transport) {
+        this.background.offer(
+          messages,
+          fingerprint,
+          this.compatibility(transport, options),
+          {
+            ...options,
+            llm: transport.llm,
+            summaryOptions: { ...options.summaryOptions, singleProviderRequest: true },
+          },
+          abortSignal
+        );
+      }
       this.resetNoProgressAttempts();
       return this.unchangedAttempt('not_needed', messages, mode, fingerprint, 'below_threshold');
     }
@@ -404,18 +565,18 @@ export class AutoCompact {
     }
 
     let result: CompactResult;
+    let postValidation: CompactPostValidation | undefined;
     try {
-      result = await compactMessages(messages, {
-        maxMessages: this.config.maxMessages,
-        summaryOptions: { instructions: this.config.compactInstructions },
-        contextCapsule,
-        harnessState,
-        llm: this.config.llm,
-        compactMode: 'auto_pre_turn',
-        safeInputBudget: this.getPlannerSafeInputBudget(),
-        targetRatio: this.config.targetRatio,
-      });
+      ({ result, validation: postValidation } = await this.compactAtCheckpoint(
+        messages,
+        fingerprint,
+        options,
+        postValidate
+      ));
     } catch (error) {
+      if (abortSignal?.aborted) {
+        return this.unchangedAttempt('not_needed', messages, mode, fingerprint, 'cancelled');
+      }
       if (!(error instanceof CompactCandidateValidationError)) throw error;
       this.rejectedAttemptCount++;
       this.consecutiveNoProgressAttempts++;
@@ -435,7 +596,6 @@ export class AutoCompact {
       return this.pausedAttempt(messages, mode, failure);
     }
 
-    const postValidation = postValidate?.(result);
     if (postValidation && !postValidation.valid) {
       this.rejectedAttemptCount++;
       this.consecutiveNoProgressAttempts++;
@@ -503,7 +663,7 @@ export class AutoCompact {
     messages: Message[],
     mode: 'predictive' | 'threshold',
     fingerprint: string,
-    reason: 'disabled' | 'below_threshold'
+    reason: 'disabled' | 'below_threshold' | 'cancelled'
   ): AutoCompactAttempt {
     return {
       status,
@@ -589,6 +749,7 @@ export class AutoCompact {
   }
 
   private resetAttemptPolicyState(): void {
+    this.cancelBackground('policy_changed');
     this.lastCompactFingerprint = null;
     this.lastRejectedFingerprint = null;
     this.resetNoProgressAttempts();
@@ -690,6 +851,7 @@ export class AutoCompact {
     consecutiveNoProgressAttempts: number;
     duplicateAttemptCount: number;
     rejectedAttemptCount: number;
+    backgroundCompact?: BackgroundCompactStatus;
   } {
     const model = resolveModelContext(this.config.modelId);
     return {
@@ -713,6 +875,7 @@ export class AutoCompact {
       consecutiveNoProgressAttempts: this.consecutiveNoProgressAttempts,
       duplicateAttemptCount: this.duplicateAttemptCount,
       rejectedAttemptCount: this.rejectedAttemptCount,
+      backgroundCompact: this.background.getStatus(),
     };
   }
 
@@ -725,6 +888,7 @@ export class AutoCompact {
    */
   setEnabled(enabled: boolean): void {
     this.config.enabled = enabled;
+    if (!enabled) this.cancelBackground('disabled');
   }
 }
 

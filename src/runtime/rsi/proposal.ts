@@ -9,10 +9,12 @@ import {
   RSI_CATEGORIES,
   RSI_POLICY_PATH,
   type RsiCategory,
+  type RsiDiagnosticCode,
   type RsiPolicyV1,
   type RsiSelectionV1,
   type RsiTurnEvidenceV1,
 } from './contracts';
+import { RSI_DIAGNOSES } from './diagnosis';
 
 const SKILL_ROOTS = ['.agents/skills', '.orion-code/skills'] as const;
 const MAX_BLOB_BYTES = 64 * 1024;
@@ -35,7 +37,16 @@ export type RsiProposalV1 = {
 } & (
   | {
       readonly decision: 'skip';
-      readonly reason: 'no_corrections' | 'unrepeated_problem' | 'rule_already_present';
+      readonly reason:
+        | 'no_corrections'
+        | 'unrepeated_problem'
+        | 'rule_already_present'
+        | 'runtime_review_required';
+    }
+  | {
+      readonly decision: 'harness_proposal';
+      readonly diagnosis: RsiDiagnosticCode;
+      readonly verification: string;
     }
   | {
       readonly decision: 'tool_proposal';
@@ -285,13 +296,37 @@ export async function proposeRsiSkill(
   };
   if (corrections.length === 0) return { ...common, decision: 'skip', reason: 'no_corrections' };
 
+  const runtimeGroups = new Map<RsiDiagnosticCode, RsiTurnEvidenceV1[]>();
   const groups = new Map<string, RsiTurnEvidenceV1[]>();
   for (const turn of corrections) {
+    if (turn.diagnosis) {
+      const { code } = turn.diagnosis;
+      const { route } = RSI_DIAGNOSES[code];
+      if (route === 'harness') {
+        const observed = runtimeGroups.get(code) ?? [];
+        runtimeGroups.set(code, [...observed, turn]);
+      }
+      if (route !== 'needs_feedback') continue;
+    }
     const key = `${turn.category}:${turn.skill ?? ''}`;
     const group = groups.get(key) ?? [];
     group.push(turn);
     groups.set(key, group);
   }
+  const harness = [...runtimeGroups].sort(
+    ([left, a], [right, b]) => b.length - a.length || left.localeCompare(right)
+  )[0];
+  if (harness && (groups.size === 0 || harness[1].length >= policy.minimumRepeat)) {
+    const [diagnosis, observed] = harness;
+    return {
+      ...common,
+      decision: 'harness_proposal',
+      diagnosis,
+      evidenceDigests: observed.map(turn => turn.turnCommitDigest),
+      verification: RSI_DIAGNOSES[diagnosis].verify,
+    };
+  }
+  if (groups.size === 0) return { ...common, decision: 'skip', reason: 'runtime_review_required' };
   const ranked = [...groups.values()].sort(
     (left, right) =>
       right.length - left.length ||

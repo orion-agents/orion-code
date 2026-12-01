@@ -14,7 +14,7 @@ export interface RsiProposalReceiptV1 {
   readonly version: 1;
   readonly repository: string;
   readonly inputDigest: string;
-  readonly phase: 'awaiting_evaluation' | 'skipped' | 'tool_proposal';
+  readonly phase: 'awaiting_evaluation' | 'skipped' | 'tool_proposal' | 'harness_proposal';
   readonly evaluation: 'not_run';
   readonly evidence: readonly RsiTurnEvidenceV1[];
   readonly proposal: RsiProposalV1;
@@ -62,8 +62,8 @@ export function buildRsiReceipt(
     phase:
       proposal.decision === 'skip'
         ? ('skipped' as const)
-        : proposal.decision === 'tool_proposal'
-          ? ('tool_proposal' as const)
+        : proposal.decision === 'tool_proposal' || proposal.decision === 'harness_proposal'
+          ? proposal.decision
           : ('awaiting_evaluation' as const),
     evaluation: 'not_run' as const,
     evidence,

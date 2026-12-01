@@ -203,11 +203,13 @@ function loadAgentLoopConfig(
   };
 
   const continuation = overrides.agentLoop?.continuation ?? globalConfig.agentLoop?.continuation;
+  const budgetPolicy = overrides.agentLoop?.budgetPolicy ?? globalConfig.agentLoop?.budgetPolicy;
   const goalBudget = {
     ...globalConfig.agentLoop?.goalBudget,
     ...overrides.agentLoop?.goalBudget,
   };
   const result: AgentLoopConfig = {
+    ...(budgetPolicy ? { budgetPolicy } : {}),
     ...(Object.keys(budget).length > 0 ? { budget } : {}),
     ...(continuation ? { continuation } : {}),
     ...(Object.keys(goalBudget).length > 0 ? { goalBudget } : {}),

@@ -216,6 +216,10 @@ export async function createProductUiRuntime(
       llm,
       outputReserveTokens: llm?.getMaxTokens?.(),
       compactInstructions: getProjectConfig(cwd).compactInstructions,
+      backgroundSummaryTransport: llm
+        ? () => llm?.captureCompactSummaryTransport(workspaceRuntimeKernel.providerRequestGate)
+        : undefined,
+      onBackgroundStatus: backgroundCompact => store.setState({ backgroundCompact }),
       getContextCapsule: () => store.getSnapshot().harnessState?.capsule,
       getHarnessState: () => store.getSnapshot().harnessState,
     });
@@ -260,6 +264,10 @@ export async function createProductUiRuntime(
       });
     };
     const setSession = (session: SessionMeta | null): void => {
+      if (currentSession?.id !== session?.id) {
+        compactCoordinator.cancelBackground('session_changed');
+        store.setState({ backgroundCompact: undefined });
+      }
       applySessionState(session);
       currentSession = session;
     };
@@ -435,6 +443,7 @@ export async function createProductUiRuntime(
       if (shutdownResult) return shutdownResult;
       shutdownResult = (async () => {
         releaseSettingsRuntime?.();
+        compactCoordinator.cancelBackground('shutdown');
         try {
           await sessionRunner?.close(options.shutdownReason ?? 'Orion product runtime shutdown');
           if (currentSession) {

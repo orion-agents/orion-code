@@ -35,6 +35,7 @@ import {
   type ResolvedEffort,
 } from './effort';
 import type { ProviderProtocol } from './model-registry';
+import type { ProviderRequestGate } from './provider-resilience/request-gate';
 
 type RequestOptions = OpenAI.RequestOptions;
 
@@ -169,7 +170,12 @@ export interface LLMUsage {
 export interface LLMUsageEvent {
   usage: LLMUsage;
   model: string;
-  operation: 'chat' | 'chat_stream';
+  operation: 'chat' | 'chat_stream' | 'compact_summary';
+}
+
+export interface CompactSummaryTransport {
+  readonly revision: number;
+  readonly llm: Pick<LLMService, 'chat'>;
 }
 
 export interface LLMResponse {
@@ -530,6 +536,7 @@ interface WireChatCompletion {
 
 export class LLMService {
   private client: OpenAI;
+  private compactTransportRevision = 0;
   private config: {
     model: string;
     fallbackModel: string;
@@ -1328,15 +1335,57 @@ export class LLMService {
    * 切换模型
    */
   setModel(model: string): void {
+    if (model !== this.config.model) this.compactTransportRevision++;
     this.config.model = model;
   }
 
   /** Replace the active provider transport after a validated profile switch. */
   setProviderClient(client: OpenAI): void {
+    if (client !== this.client) this.compactTransportRevision++;
     this.client = client;
     this.consecutive529Errors = 0;
     this.usingFallback = false;
     this.lastRequestDiagnostics = this.createRequestDiagnostics();
+  }
+
+  /** Capture the current model and auth transport for one opportunistic summary.
+   * This path has its own timing, no model retry or fallback, and no turn budget. */
+  captureCompactSummaryTransport(gate: ProviderRequestGate): CompactSummaryTransport {
+    const client = this.client;
+    const model = this.config.model;
+    const revision = this.compactTransportRevision;
+    return {
+      revision,
+      llm: {
+        chat: async (messages, _tools, options) => {
+          const signal = options?.abortSignal;
+          signal?.throwIfAborted();
+          if (revision !== this.compactTransportRevision || model !== this.config.model) {
+            throw new Error('Compact summary provider changed.');
+          }
+          // Root requests currently use the same provider key.
+          const lease = gate.tryAcquireSpeculative('default');
+          if (!lease) throw new Error('No idle provider slot for compact summary.');
+          try {
+            const response = (await client.chat.completions.create(
+              { model, messages: this.toOpenAIMessages(messages), max_tokens: 768 },
+              { signal, timeout: 8_000, maxRetries: 0 }
+            )) as unknown as WireChatCompletion;
+            signal?.throwIfAborted();
+            if (revision !== this.compactTransportRevision || model !== this.config.model) {
+              throw new Error('Compact summary provider changed.');
+            }
+            const usage = response.usage
+              ? extractLLMUsage(response.usage, response, response.id)
+              : undefined;
+            if (usage) this.publishUsage(usage, response.model ?? model, 'compact_summary');
+            return { content: response.choices?.[0]?.message?.content ?? '', model, usage };
+          } finally {
+            lease.release();
+          }
+        },
+      },
+    };
   }
 
   setEffortContext(input: {

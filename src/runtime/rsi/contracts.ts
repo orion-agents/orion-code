@@ -8,6 +8,18 @@ export const RSI_CATEGORIES = [
 export type RsiCategory = (typeof RSI_CATEGORIES)[number];
 export type RsiFeedbackResult = 'corrected' | 'failed' | 'accepted';
 
+export type RsiDiagnosticCode =
+  | 'adaptive_no_progress'
+  | 'request_safety_limit'
+  | 'automatic_compaction_paused'
+  | 'provider_empty_output'
+  | 'request_budget_reached'
+  | 'capability_not_exposed'
+  | 'tool_gate_denied'
+  | 'tool_execution_failed'
+  | 'completion_needs_verification'
+  | 'unclassified_failure';
+
 export interface RsiSelectedTurnV1 {
   readonly sessionId: string;
   readonly turnId: string;
@@ -34,6 +46,10 @@ export interface RsiTurnEvidenceV1 extends RsiSelectedTurnV1 {
     readonly success: boolean;
   }[];
   readonly loadedSkillDigests: readonly string[];
+  readonly diagnosis?: {
+    readonly code: RsiDiagnosticCode;
+    readonly at: number;
+  };
   readonly skillProof?: {
     readonly verified: boolean;
     readonly startedAt: number;

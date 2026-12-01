@@ -38,6 +38,55 @@ describe('runtime Compact production cut', () => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
+  test('closing a Thread with a speculative summary leaves no durable checkpoint to recover', async () => {
+    const root = temporaryRoot();
+    const eventRoot = join(root, 'events');
+    const threadId = randomUUID();
+    let signal: AbortSignal | undefined;
+    const chat: LLMService['chat'] = async (_messages, _tools, options) =>
+      new Promise((_, reject) => {
+        signal = options?.abortSignal;
+        signal?.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+      });
+    const coordinator = new CompactCoordinator({
+      modelId: 'gpt-4',
+      backgroundSummaryTransport: () => ({ revision: 1, llm: { chat } }),
+    });
+    const history: Message[] = Array.from({ length: 26 }, (_, index) => ({
+      role: 'user',
+      content: `Source group ${index}. ${'x'.repeat(120)}`,
+    }));
+    const model = createModelFixture();
+    const first = createRuntime(root, model.llm, {
+      eventRoot,
+      threadId,
+      compactCoordinator: coordinator,
+      loadBaseMessages: () => history,
+    });
+    await first.start();
+    const auto = coordinator.getAutomatic();
+    await auto.checkPredictiveCompactOutcome(
+      history,
+      Math.ceil(auto.getStats().safeInputBudget * 0.75)
+    );
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(auto.getStats().backgroundCompact?.state).toBe('preparing');
+    expect(signal?.aborted).toBe(false);
+    expect(first.graph.compactPersistence.listCompactEvents()).toEqual([]);
+    await first.close('restart');
+    expect(signal?.aborted).toBe(true);
+    expect(auto.getStats().backgroundCompact?.reason).toBe('runtime_closed');
+
+    const fresh = createRuntime(root, model.llm, {
+      eventRoot,
+      threadId,
+      loadBaseMessages: () => history,
+    });
+    await fresh.start();
+    expect(fresh.graph.compactRecovery).toMatchObject({ completed: 0, failed: 0 });
+    expect(fresh.graph.compactPersistence.listCompactEvents()).toEqual([]);
+  });
+
   test('automatic compact commits raw history, then installs its candidate in a maintenance turn', async () => {
     const root = temporaryRoot();
     const model = createModelFixture();

@@ -89,6 +89,8 @@ function formatLoopStatsLines(stats: LoopStats): string[] {
   }
   if (stats.compactTrigger) lines.push(`Compact    ${stats.compactTrigger}`);
   if (stats.budgetExceededReason) lines.push(`Budget     ${stats.budgetExceededReason}`);
+  if (stats.loopBudgetRequestPolicy) lines.push(`Policy     ${stats.loopBudgetRequestPolicy}`);
+  if (stats.stopDecision) lines.push(`Stop       ${stats.stopDecision.reason.code}`);
   if ((stats.providerRetryCount ?? 0) > 0) {
     lines.push(
       `Provider   ${stats.providerRetryCount} retries, delay ${formatDurationMs(stats.providerRetryDelayMs ?? 0)}`
@@ -101,7 +103,7 @@ function formatLoopStatsLines(stats: LoopStats): string[] {
   ) {
     const caps = [
       typeof stats.loopBudgetMaxLlmRequests === 'number'
-        ? `${stats.llmRequests}/${stats.loopBudgetMaxLlmRequests} LLM`
+        ? `${stats.llmRequests}/${stats.loopBudgetMaxLlmRequests} LLM${stats.loopBudgetRequestPolicy === 'adaptive' ? ' (safety)' : ''}`
         : undefined,
       typeof stats.loopBudgetMaxToolCalls === 'number'
         ? `${stats.toolCalls}/${stats.loopBudgetMaxToolCalls} tools`

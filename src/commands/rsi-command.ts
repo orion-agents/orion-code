@@ -10,9 +10,11 @@ import {
   type RsiProposalReceiptV1,
 } from '../runtime/rsi/receipt';
 import { collectRsiEvidence, parseRsiSelection } from '../runtime/rsi/trajectory';
+import { triageRsiProject } from '../runtime/rsi/triage';
 
 const HELP = `Orion RSI Skill optimization
 
+  orion rsi triage [--repo <project-root>] [--limit <1–48>]
   orion rsi propose --input <selection.json> --out <run>
   orion rsi run --target skill --input <selection.json> --suite <suite.json> --out <run>
   orion rsi evaluate --run <run> --suite <suite.json>
@@ -58,6 +60,8 @@ function formatReceipt(receipt: RsiProposalReceiptV1, phase: string, evaluation:
     `Proposal receipt ${receipt.digest}`,
   ];
   if ('reason' in receipt.proposal) lines.push(`Reason ${receipt.proposal.reason}`);
+  if ('diagnosis' in receipt.proposal) lines.push(`Evidence ${receipt.proposal.diagnosis}`);
+  if ('verification' in receipt.proposal) lines.push(`Verify ${receipt.proposal.verification}`);
   if ('path' in receipt.proposal) {
     lines.push(
       `Skill ${receipt.proposal.path}`,
@@ -116,6 +120,12 @@ export async function runRsiCommand(args: readonly string[]): Promise<void> {
   const [action, ...flags] = args;
   if (!action || action === '--help' || action === '-h') {
     process.stdout.write(`${HELP}\n`);
+    return;
+  }
+  if (action === 'triage') {
+    const options = readFlags(flags, [], ['--repo', '--limit']);
+    const report = triageRsiProject(options.get('--repo'), Number(options.get('--limit') ?? '16'));
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     return;
   }
   if (action === 'status') {

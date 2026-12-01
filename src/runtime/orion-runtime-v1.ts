@@ -1192,6 +1192,7 @@ export class OrionRuntimeV1 {
         // Failed start already rolled back the same ResourceScope.
       }
     }
+    this.options.loop?.compactCoordinator?.cancelBackground('runtime_closed');
     const report = await this.scope.close({ reason });
     this.releaseOwnership();
     this.stateValue = 'closed';

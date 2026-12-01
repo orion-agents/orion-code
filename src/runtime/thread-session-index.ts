@@ -89,7 +89,7 @@ export function projectThreadResumeDisplay(
           id: item.itemId,
           role: 'assistant',
           title: 'reasoning',
-          content: item.summary ?? '',
+          content: item.content ?? item.summary ?? '',
         };
       }
       return {

@@ -52,11 +52,14 @@ import {
 } from '../services/model-context';
 import type { ToolExternalAssertion } from './external-assertion';
 import { createStopDecision, type StopDecision, type StopDecisionStatus } from './stop-decision';
+import { ADAPTIVE_CHECKPOINT_REQUESTS, LoopProgress } from './loop-progress';
 import {
+  ADAPTIVE_REQUEST_SAFETY_LIMIT,
   DEFAULT_LOOP_BUDGET,
   type LoopBudget,
   type LoopBudgetBaseProfile,
   type LoopBudgetSource,
+  type RequestBudgetPolicy,
 } from './loop-budget-contract';
 
 export { DEFAULT_LOOP_BUDGET } from './loop-budget-contract';
@@ -159,8 +162,6 @@ const COMPLEX_LOOP_BUDGET: Pick<
 };
 
 const TOOL_PRESSURE_COMPACT_RATIO = 0.9;
-const MAX_BUDGET_RECOVERY_REQUESTS = 8;
-
 export interface LoopStats {
   turnsStarted: number;
   llmRequests: number;
@@ -183,6 +184,8 @@ export interface LoopStats {
   loopBudgetBaseLlmRequests?: number;
   missingAssistantOutput?: 'empty_output' | 'no_visible_output';
   loopBudgetSource?: LoopBudgetSource;
+  loopBudgetRequestPolicy?: RequestBudgetPolicy;
+  adaptiveStop?: 'no_progress_after_recovery' | 'request_safety_limit';
   loopBudgetBaseProfile?: LoopBudgetBaseProfile;
   loopBudgetMaxLlmRequests?: number;
   loopBudgetMaxToolCalls?: number;
@@ -306,6 +309,7 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
             : 'stopped';
   const reasonCode =
     missingOutput ??
+    (finishReason === 'budget_exceeded' ? stats.adaptiveStop : undefined) ??
     (budgetWithoutProgress
       ? 'budget_exhausted_without_progress'
       : finishReason === 'budget_exceeded'
@@ -389,7 +393,7 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
       message: missingOutput
         ? missingAssistantOutputMessage(stats.toolCalls)
         : budgetWithoutProgress
-          ? REQUEST_BUDGET_WITHOUT_PROGRESS
+          ? (stats.adaptiveStop && stats.budgetExceededReason) || REQUEST_BUDGET_WITHOUT_PROGRESS
           : finishReason === 'budget_exceeded'
             ? budgetStopReason(stats)
             : `Request finished with ${finishReason}`,
@@ -492,6 +496,11 @@ function resolveLoopBudget(partial?: Partial<LoopBudget>): LoopBudget {
   return {
     ...DEFAULT_LOOP_BUDGET,
     ...numericOverrides,
+    requestPolicy:
+      partial?.requestPolicy ??
+      (configOverride && numericOverrides.maxLlmRequestsPerUserTurn !== undefined
+        ? 'fixed'
+        : 'adaptive'),
     profile: isLoopBudgetSource(partial?.profile)
       ? partial.profile
       : configOverride
@@ -506,9 +515,13 @@ function resolveLoopBudget(partial?: Partial<LoopBudget>): LoopBudget {
 
 function applyLoopBudgetStats(stats: LoopStats, budget: LoopBudget): void {
   stats.loopBudgetSource = budget.profile ?? 'default';
+  stats.loopBudgetRequestPolicy = budget.requestPolicy;
   stats.loopBudgetBaseProfile =
     budget.baseProfile ?? (budget.profile === 'config' ? 'default' : (budget.profile ?? 'default'));
-  stats.loopBudgetMaxLlmRequests = budget.maxLlmRequestsPerUserTurn;
+  stats.loopBudgetMaxLlmRequests =
+    budget.requestPolicy === 'adaptive'
+      ? ADAPTIVE_REQUEST_SAFETY_LIMIT
+      : budget.maxLlmRequestsPerUserTurn;
   stats.loopBudgetMaxToolCalls = budget.maxToolCallsPerUserTurn;
   stats.loopBudgetMaxReadOnlyFragmentation = budget.maxReadOnlyFragmentation;
   stats.loopBudgetMaxModelVisibleBytes = budget.maxModelVisibleToolBytes;
@@ -516,7 +529,12 @@ function applyLoopBudgetStats(stats: LoopStats, budget: LoopBudget): void {
 }
 
 function shouldPromoteDefaultBudget(stats: LoopStats, budget: LoopBudget): boolean {
-  if (budget.configOverride === true || budget.profile !== 'default') return false;
+  if (
+    budget.requestPolicy !== 'adaptive' ||
+    budget.configOverride === true ||
+    budget.profile !== 'default'
+  )
+    return false;
   if (stats.llmRequests < budget.maxLlmRequestsPerUserTurn) return false;
 
   return (
@@ -613,7 +631,7 @@ function budgetExceededEvent(
   return {
     type: 'complete',
     content: withoutProgress
-      ? `${REQUEST_BUDGET_WITHOUT_PROGRESS} Session history was saved. ${continuationHint}`
+      ? `${stats.adaptiveStop ? reason : REQUEST_BUDGET_WITHOUT_PROGRESS} Session history was saved. ${continuationHint}`
       : [
           `Agent loop budget reached: ${reason}.`,
           'I stopped this turn to avoid unnecessary model requests and preserved the current session state.',
@@ -811,7 +829,7 @@ function summarizeModelVisibleToolResult(
 
 export type QueryEvent =
   | { type: 'request_start'; model: string; turn: number }
-  | { type: 'budget_recovery'; additionalRequests: number }
+  | { type: 'budget_recovery'; additionalRequests: number; reason: 'progress' | 'recovery' }
   | {
       type: 'prompt_assembly';
       modelId: string;
@@ -1244,10 +1262,16 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
   let loopBudget = resolveLoopBudget({
     ...params.loopBudget,
     ...(params.loopBudget?.maxLlmRequestsPerUserTurn === undefined && legacyRequestBudget
-      ? { maxLlmRequestsPerUserTurn: legacyRequestBudget }
+      ? { maxLlmRequestsPerUserTurn: legacyRequestBudget, requestPolicy: 'fixed' }
       : {}),
   });
+  if (params.allowBudgetRecovery === false) loopBudget = { ...loopBudget, requestPolicy: 'fixed' };
   applyLoopBudgetStats(stats, loopBudget);
+  const progress =
+    loopBudget.requestPolicy === 'adaptive'
+      ? new LoopProgress(params.toolContext?.cwd ?? process.cwd())
+      : undefined;
+  let nextProgressCheckpoint = loopBudget.maxLlmRequestsPerUserTurn;
   const maxModelVisibleToolResultBytes = Math.max(
     512,
     params.maxModelVisibleToolResultBytes ?? DEFAULT_MAX_MODEL_VISIBLE_TOOL_RESULT_BYTES
@@ -1281,12 +1305,60 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
 
-    if (shouldPromoteDefaultBudget(stats, loopBudget)) {
+    if (
+      progress?.recentlyAdvanced(stats.llmRequests) &&
+      shouldPromoteDefaultBudget(stats, loopBudget)
+    ) {
       loopBudget = promoteDefaultBudgetToComplex(loopBudget);
       applyLoopBudgetStats(stats, loopBudget);
     }
 
-    const requestLimitReached = stats.llmRequests >= loopBudget.maxLlmRequestsPerUserTurn;
+    if (progress) {
+      const checkpoint = progress.checkpoint(stats.llmRequests);
+      const safetyLimitReached = stats.llmRequests >= ADAPTIVE_REQUEST_SAFETY_LIMIT;
+      if (safetyLimitReached || checkpoint === 'stop') {
+        const adaptiveStop = safetyLimitReached
+          ? 'request_safety_limit'
+          : 'no_progress_after_recovery';
+        const reason = safetyLimitReached
+          ? `Adaptive loop reached its emergency ceiling of ${ADAPTIVE_REQUEST_SAFETY_LIMIT} model requests`
+          : 'No new tool evidence was observed after attempting a narrower recovery step.';
+        yield attachCompactCommit(
+          budgetExceededEvent(llm, { ...stats, adaptiveStop }, reason, !safetyLimitReached),
+          pendingCompact,
+          messages,
+          aggregateUsage
+        );
+        return;
+      }
+      if (checkpoint === 'recover') {
+        appendMessage({
+          role: 'system',
+          content:
+            '[Orion Code loop] No new tool evidence was observed recently. Try one materially different, bounded check that advances the user objective, or report the verified blocker without repeating earlier calls.',
+        });
+        yield {
+          type: 'budget_recovery',
+          additionalRequests: ADAPTIVE_CHECKPOINT_REQUESTS,
+          reason: 'recovery',
+        };
+      } else if (
+        stats.llmRequests >= nextProgressCheckpoint &&
+        progress.recentlyAdvanced(stats.llmRequests)
+      ) {
+        yield {
+          type: 'budget_recovery',
+          additionalRequests: ADAPTIVE_CHECKPOINT_REQUESTS,
+          reason: 'progress',
+        };
+      }
+      if (stats.llmRequests >= nextProgressCheckpoint) {
+        nextProgressCheckpoint = stats.llmRequests + ADAPTIVE_CHECKPOINT_REQUESTS;
+      }
+    }
+
+    const requestLimitReached =
+      !progress && stats.llmRequests >= loopBudget.maxLlmRequestsPerUserTurn;
     const toolOutputPressure =
       params.allowBudgetRecovery === true &&
       successfulToolCalls > 0 &&
@@ -1296,16 +1368,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         Math.ceil(loopBudget.maxModelVisibleToolBytes * TOOL_PRESSURE_COMPACT_RATIO);
     const shouldTryBudgetCompact =
       toolOutputPressure && !pendingCompact && stats.budgetCompaction === undefined;
-    const mayExtendRequestBudget =
-      toolOutputPressure &&
-      !loopBudget.configOverride &&
-      (loopBudget.profile === 'complex' || loopBudget.profile === 'release') &&
-      stats.loopBudgetBaseLlmRequests === undefined;
-    if (
-      requestLimitReached &&
-      !shouldTryBudgetCompact &&
-      !(mayExtendRequestBudget && pendingCompact)
-    ) {
+    if (requestLimitReached && !shouldTryBudgetCompact) {
       yield requestBudgetStop();
       return;
     }
@@ -1395,11 +1458,17 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       );
     };
     const preCompactAttempt = budgetCompactDue
-      ? await autoCompact.compactForToolPressure(messages, predictedTokens, validatePreCompact)
+      ? await autoCompact.compactForToolPressure(
+          messages,
+          predictedTokens,
+          validatePreCompact,
+          abortSignal
+        )
       : await autoCompact.checkPredictiveCompactOutcome(
           messages,
           predictedTokens,
-          validatePreCompact
+          validatePreCompact,
+          abortSignal
         );
     if (budgetCompactDue) {
       stats.budgetCompaction =
@@ -1496,29 +1565,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     }
 
     if (requestLimitReached) {
-      const observedTokens = autoCompact.adjustTokenEstimate(
-        requestEstimatedTokens,
-        llm.getModel()
-      );
-      if (
-        !mayExtendRequestBudget ||
-        !pendingCompact ||
-        !predictiveStats.enabled ||
-        observedTokens > Math.floor(predictiveStats.safeInputBudget * predictiveStats.targetRatio)
-      ) {
-        yield requestBudgetStop();
-        return;
-      }
-      stats.loopBudgetBaseLlmRequests = loopBudget.maxLlmRequestsPerUserTurn;
-      loopBudget = {
-        ...loopBudget,
-        maxLlmRequestsPerUserTurn:
-          loopBudget.maxLlmRequestsPerUserTurn + MAX_BUDGET_RECOVERY_REQUESTS,
-      };
-      applyLoopBudgetStats(stats, loopBudget);
-      yield { type: 'budget_recovery', additionalRequests: MAX_BUDGET_RECOVERY_REQUESTS };
-      yield { type: 'request_start', model: llm.getModel(), turn };
-      stats.turnsStarted = turn;
+      yield requestBudgetStop();
+      return;
     }
 
     const assemblyStats = harness?.toJSON().promptAssemblyStats;
@@ -1797,9 +1845,33 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           error: executed.error,
           summary: executed.summary,
         });
-        if (harness && tc.function.name === 'batch_read') {
+        if (
+          progress &&
+          prepared.tool &&
+          executed.resultTrust === 'structured' &&
+          executed.success &&
+          tc.function.name !== 'batch_read'
+        ) {
+          progress.observe(
+            {
+              name: tc.function.name,
+              args,
+              output: parseToolResultEnvelope(executed.result).output ?? '',
+              fileEdit: prepared.tool.isFileEdit?.(args) === true,
+              assertion: executed.externalAssertion,
+            },
+            stats.llmRequests
+          );
+        }
+        if ((harness || progress) && tc.function.name === 'batch_read' && prepared.tool) {
           for (const step of parseBatchReadEvidenceSteps(executed.result)) {
-            harness.recordToolResult({
+            if (step.success) {
+              progress?.observe(
+                { name: step.tool, args: step.args, output: step.output },
+                stats.llmRequests
+              );
+            }
+            harness?.recordToolResult({
               name: step.tool,
               args: step.args,
               result: JSON.stringify({
@@ -2045,12 +2117,14 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       ? await autoCompact.ensureHeadroomAndCompactOutcome(
           messages,
           currentContextTokens,
-          validatePostCompact
+          validatePostCompact,
+          abortSignal
         )
       : await autoCompact.checkAndCompactOutcome(
           messages,
           currentContextTokens,
-          validatePostCompact
+          validatePostCompact,
+          abortSignal
         );
     if (postCompactAttempt.status === 'paused') {
       yield attachCompactCommit(

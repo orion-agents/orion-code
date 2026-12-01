@@ -15,6 +15,7 @@ import { createLoopBudgetStopView } from './ui-view-model';
 import type { OrionCodeTool, ToolContext } from '../framework/tool';
 import { serializeToolResult } from '../framework/tool-serializer';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
+import { redactTraceText } from '../services/redaction';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import { createThreadCompactCandidateDraftV1 } from './thread-compact-persistence';
 import type { TaskContextCompletionDecisionV1, TaskContextService } from './task-context-service';
@@ -35,6 +36,8 @@ import type {
   ToolPermissionDecision,
 } from '../framework/tool-call-orchestrator';
 import { ToolGateway } from './tool-gateway';
+
+const MAX_REASONING_TRANSCRIPT_CHARS = 16 * 1024;
 
 export interface AgentLoopPreparedStepV1 {
   readonly stepId: string;
@@ -140,10 +143,17 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
 
     const finishReasoning = (): void => {
       if (!reasoningItem) return;
-      const summary = reasoningText.trim()
-        ? compactSummary(reasoningText.trim())
-        : 'Model reasoning started';
-      context.completeItem(reasoningItem, { summary });
+      const text = redactTraceText(reasoningText.trim());
+      // Reasoning is display-only. Bound the durable item without losing the
+      // final text that the renderer receives from ephemeral stream events.
+      const content =
+        text.length > MAX_REASONING_TRANSCRIPT_CHARS
+          ? text.slice(0, MAX_REASONING_TRANSCRIPT_CHARS - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…'
+          : text;
+      context.completeItem(reasoningItem, {
+        ...(content ? { content } : {}),
+        summary: content ? compactSummary(content) : 'Model reasoning started',
+      });
       reasoningItem = undefined;
       reasoningText = '';
     };
@@ -245,7 +255,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         },
         loopBudget: this.options.loopBudget,
         allowBudgetRecovery:
-          this.options.allowBudgetRecovery && (context.mode === 'build' || context.mode === 'auto'),
+          this.options.allowBudgetRecovery === true &&
+          (context.mode === 'build' || context.mode === 'auto'),
         onContextUsage: this.options.onContextUsage,
         compactCoordinator: this.options.compactCoordinator,
       })) {
@@ -261,8 +272,11 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
             completeAssistant(event.content);
             break;
           case 'budget_recovery': {
-            const content = `Context compacted. Continuing with up to ${event.additionalRequests} more model requests.`;
-            const item = context.startItem({ kind: 'compact', name: 'compact:budget-recovery' });
+            const content =
+              event.reason === 'progress'
+                ? 'Observed new tool evidence. Continuing the task.'
+                : 'No new tool evidence yet. Trying a different step before pausing.';
+            const item = context.startItem({ kind: 'reasoning', name: 'loop:progress-checkpoint' });
             context.completeItem(item, { content, summary: content });
             break;
           }

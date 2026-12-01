@@ -630,6 +630,7 @@ describe('/status context diagnostics', () => {
       loopBudgetSource: 'config',
       loopBudgetBaseProfile: 'release',
       loopBudgetMaxLlmRequests: 96,
+      loopBudgetRequestPolicy: 'fixed',
       loopBudgetMaxToolCalls: 360,
       loopBudgetMaxReadOnlyFragmentation: 4,
       loopBudgetMaxModelVisibleBytes: 128 * 1024,
@@ -671,6 +672,7 @@ describe('/status context diagnostics', () => {
     expect(rendered).toContain('Fallback   final fallback-model');
     expect(rendered).toContain('Verify     node required=yes passed=1 failed=1 missing=1 claim=no');
     expect(rendered).toContain('Budget     LLM request budget 96 reached');
+    expect(rendered).toContain('Policy     fixed');
     expect(rendered).toContain(
       'Next       reply_continue, narrow_instruction, inspect_loop_stats, raise_budget'
     );
@@ -1454,10 +1456,7 @@ describe('/status context diagnostics', () => {
       expect(readFileSync(target, 'utf-8')).toBe('after\n');
 
       logs = [];
-      const restoreResult = await findCommand('rewind')!.execute(
-        ctx,
-        'restore turn-rest --yes'
-      );
+      const restoreResult = await findCommand('rewind')!.execute(ctx, 'restore turn-rest --yes');
       rendered = stripAnsi(logs.join('\n'));
       expect(restoreResult.success).toBe(true);
       expect(rendered).toContain('Restored 1 file(s)');
