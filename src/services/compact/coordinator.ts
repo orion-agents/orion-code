@@ -44,7 +44,8 @@ export class CompactCoordinator {
     messages: Message[],
     maxMessages: number,
     focus?: string,
-    budget?: { readonly safeInputBudget: number; readonly targetTokens: number }
+    budget?: { readonly safeInputBudget: number; readonly targetTokens: number },
+    abortSignal?: AbortSignal
   ): Promise<CompactResult> {
     return compactMessages(messages, {
       maxMessages,
@@ -53,6 +54,7 @@ export class CompactCoordinator {
       harnessState: this.config.getHarnessState?.() ?? undefined,
       llm: this.config.llm ?? undefined,
       compactMode: 'manual',
+      abortSignal,
       safeInputBudget:
         budget?.safeInputBudget ??
         resolveContextBudget(this.config.modelId, this.config.outputReserveTokens).safeInputBudget,

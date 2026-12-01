@@ -1809,9 +1809,12 @@ describe('query generator', () => {
       // consume
     }
 
-    expect(llm.chatStream).toHaveBeenCalledWith(expect.any(Array), undefined, expect.any(Array), {
-      abortSignal: controller.signal,
-    });
+    expect(llm.chatStream).toHaveBeenCalledWith(
+      expect.any(Array),
+      expect.objectContaining({ onThinkingText: expect.any(Function) }),
+      expect.any(Array),
+      { abortSignal: controller.signal }
+    );
   });
 
   test('does not emit assistant message when aborted after stream returns', async () => {

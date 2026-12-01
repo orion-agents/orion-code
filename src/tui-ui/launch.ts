@@ -333,7 +333,7 @@ export async function launchTuiUI(
     };
   };
 
-  const submit = (rawInput: string): void => {
+  const submit = (rawInput: string): boolean | void => {
     const selectedInput = consumeModelPickerSelection(consumeSessionPickerSelection(rawInput));
     const runtimeInput: AgentRuntimeInput =
       typeof selectedInput === 'string'
@@ -344,6 +344,9 @@ export async function launchTuiUI(
     const result = controller.handle(runtimeInput);
     if (result.type === 'exit_requested') {
       void stop();
+    }
+    if (result.type === 'followup_queue_full' || result.type === 'followup_queue_rejected') {
+      return false;
     }
   };
 
@@ -483,9 +486,9 @@ export async function launchTuiUI(
       height,
       cwd: runtime.cwd,
       onSubmit: submit,
-      onQueueSubmit: text => {
-        controller.handle({ type: 'queue_followup', text, source: 'composer' });
-      },
+      onQueueSubmit: text =>
+        controller.handle({ type: 'queue_followup', text, source: 'composer' }).type ===
+        'followup_queued',
       onCtrlC: handleCtrlC,
       onInterrupt: () => {
         const result = controller.handle({ type: 'interrupt', source: 'keyboard' });
@@ -496,6 +499,9 @@ export async function launchTuiUI(
         });
       },
       onExit: stop,
+      onQueueResume: () => {
+        controller.handle({ type: 'manage_followup_queue', action: 'resume', source: 'command' });
+      },
       onQueueClear: () => {
         controller.handle({ type: 'manage_followup_queue', action: 'clear', source: 'command' });
       },

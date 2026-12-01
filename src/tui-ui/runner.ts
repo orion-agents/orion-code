@@ -67,12 +67,13 @@ export interface TuiRunnerOptions {
   width: number;
   height: number;
   cwd?: string;
-  onSubmit?: (input: string) => void | Promise<void>;
-  onQueueSubmit?: (input: string) => void | Promise<void>;
+  onSubmit?: (input: string) => void | boolean | Promise<void>;
+  onQueueSubmit?: (input: string) => void | boolean | Promise<void>;
   onCtrlC?: () => void;
   onInterrupt?: () => void;
   onExit?: () => void | Promise<void>;
   onQueueClear?: () => void | Promise<void>;
+  onQueueResume?: () => void;
   onPermissionDecision?: (
     requestId: string,
     approved: boolean,
@@ -109,6 +110,7 @@ export interface TuiRunnerCounters {
 export class TuiRunner {
   readonly events: UiEventSink;
   private readonly parser = new TuiInputParser();
+  private escapeTimer?: ReturnType<typeof setTimeout>;
   private readonly inputOwnership = new TuiInputOwnershipController();
   private readonly scheduler: TuiRenderScheduler;
   private readonly surface: InlineTerminalSurface | null;
@@ -182,6 +184,7 @@ export class TuiRunner {
   }
 
   stop(): void {
+    clearTimeout(this.escapeTimer);
     this.stopAnimation();
     this.scheduler.stop();
   }
@@ -264,9 +267,17 @@ export class TuiRunner {
   }
 
   feedInput(chunk: Buffer | string): TuiInputEvent[] {
+    clearTimeout(this.escapeTimer);
     const events = this.parser.feed(chunk, { detectUnbracketedMultilinePaste: true });
     for (const event of events) {
       this.applyInputEvent(event);
+    }
+    if (this.parser.hasPendingEscape()) {
+      // A bare Esc shares its prefix with cursor keys and bracketed paste.
+      this.escapeTimer = setTimeout(() => {
+        const event = this.parser.flushStandaloneEscape();
+        if (event) this.applyInputEvent(event);
+      }, 50);
     }
     return events;
   }
@@ -866,12 +877,13 @@ export class TuiRunner {
   private queuePrompt(): void {
     const input = this.state.prompt.value.trim();
     if (!input) return;
-    this.history = pushHistoryEntry(this.history, input);
-    this.dispatch({ type: 'setPrompt', value: '', cursor: 0 });
-    this.dispatch({ type: 'closeOverlay' });
     try {
       const queued = this.options.onQueueSubmit?.(input);
-      if (queued) void queued.catch(() => this.reportSubmitFailure());
+      if (queued === false) return;
+      this.history = pushHistoryEntry(this.history, input);
+      this.dispatch({ type: 'setPrompt', value: '', cursor: 0 });
+      this.dispatch({ type: 'closeOverlay' });
+      if (queued instanceof Promise) void queued.catch(() => this.reportSubmitFailure());
     } catch {
       this.reportSubmitFailure();
     }
@@ -1006,15 +1018,17 @@ export class TuiRunner {
   }
 
   private submitPrompt(options: { allowEmpty?: boolean } = {}): void {
-    const input = this.state.prompt.value;
+    const { value: input, cursor } = this.state.prompt;
     if (!input.trim() && !options.allowEmpty) return;
-    // Push to history before clearing.
-    this.history = pushHistoryEntry(this.history, input);
     this.dispatch({ type: 'setPrompt', value: '', cursor: 0 });
-    if (this.handleLocalCommand(input)) return;
     try {
-      const submission = this.options.onSubmit?.(input);
-      if (submission) {
+      const submission = this.handleLocalCommand(input) || this.options.onSubmit?.(input);
+      if (submission === false) {
+        this.dispatch({ type: 'setPrompt', value: input, cursor });
+        return;
+      }
+      this.history = pushHistoryEntry(this.history, input);
+      if (submission instanceof Promise) {
         void submission.catch(() => this.reportSubmitFailure());
       }
     } catch {
@@ -1042,6 +1056,10 @@ export class TuiRunner {
               .join(' · ')}`
           : 'Follow-up queue is empty.',
       });
+      return true;
+    }
+    if (command === '/queue resume') {
+      this.options.onQueueResume?.();
       return true;
     }
     if (command === '/queue clear') {

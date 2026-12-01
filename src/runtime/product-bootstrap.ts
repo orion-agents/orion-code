@@ -1,3 +1,4 @@
+import { sessionFollowupQueueStore } from './followup-queue-store';
 import { resolve } from 'path';
 
 import { buildMemoryPromptContext } from '../memory/prompt-context';
@@ -528,6 +529,7 @@ export async function createProductUiRuntime(
       modelCoordinator,
       sessionComposerControls,
       workspaceRuntimeKernel,
+      followupQueueStore: sessionFollowupQueueStore,
       createAgentRunner,
       getHarnessDiagnostics: async () => sessionRunner?.diagnostics(),
       inspectSkills,

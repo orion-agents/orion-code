@@ -1,3 +1,4 @@
+import type { FollowupQueueStore } from './followup-queue-store';
 import type { Store } from '../framework/store';
 import type { LoopContinuationAction, LoopStats } from '../framework/query';
 import type { LLMService } from '../services/llm';
@@ -384,6 +385,7 @@ export interface OrionCodeUiRuntime extends RuntimeSessionAccessors {
   store: Store;
   llm: LLMService | null;
   compactCoordinator?: CompactCoordinator;
+  followupQueueStore?: FollowupQueueStore;
   modelCoordinator?: ModelCoordinator;
   /** Sole Session-scoped mode/model/effort/permission control authority. */
   sessionComposerControls?: SessionComposerControlServiceV1;

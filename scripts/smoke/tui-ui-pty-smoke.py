@@ -363,6 +363,15 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_text_stream(["config-repaired-answer"], delay=0.35)
             elif "修正目标" in last_user:
                 self.write_text_stream(["revision-final-response "], delay=0.05)
+            elif last_user == "long session reasoning-only probe":
+                self.write_chunk({"reasoning_content": "reasoning-only-session-probe"})
+                self.write_chunk(
+                    {},
+                    finish_reason="stop",
+                    usage={"prompt_tokens": 12, "completion_tokens": 4},
+                )
+            elif last_user == "long session recovery probe":
+                self.write_text_stream(["long-session-visible-reply"], delay=0.05)
             elif "queued follow-up" in last_user:
                 self.write_text_stream(["queued-followup-response "], delay=0.05)
             else:
@@ -769,6 +778,24 @@ def main() -> int:
         if "Restored 60 model-context messages / 60 transcript messages" not in visible:
             raise AssertionError(f"TUI did not retain the bounded resume summary:\n{visible}")
         expect_prompt_frame("after resume long history")
+
+        # Run the restored session through an actual reasoning-only SSE turn.
+        # A turn that yields no visible output must explain the failure and leave
+        # the next input usable through the same PTY and session.
+        empty_start = len(b"".join(output))
+        os.write(master, b"\x15long session reasoning-only probe\r")
+        wait_for(
+            master, output, "Model returned no visible response", timeout=8, start_offset=empty_start
+        )
+        wait_for_retained("Model returned no visible response", "TUI hid the failed turn")
+        expect_prompt_frame("after reasoning-only turn")
+
+        recovery_start = len(b"".join(output))
+        os.write(master, b"\x15long session recovery probe\r")
+        wait_for(master, output, "long-session-visible-reply", timeout=8, start_offset=recovery_start)
+        wait_for_retained("long-session-visible-reply", "TUI did not recover in the same session")
+        expect_prompt_frame("after visible recovery response")
+        print("LONG_SESSION_VISIBLE_RECOVERY_OK", flush=True)
 
         revision_start = len(b"".join(output))
         os.write(master, b"\x15stream revise\r")

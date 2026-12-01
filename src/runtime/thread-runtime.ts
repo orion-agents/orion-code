@@ -13,6 +13,7 @@ import {
 } from './thread-event-store';
 import {
   createRuntimeId,
+  isRuntimeId,
   type AgentRuntimeCommandV1,
   type RuntimeEventEnvelopeV1,
 } from './protocol/runtime-protocol-v1';
@@ -305,6 +306,32 @@ export class ThreadRuntimeV1 {
           }
           break;
       }
+      return result;
+    } catch (error) {
+      this.admission.restore(before);
+      throw error;
+    }
+  }
+
+  /** A pending user input and its admitted turn share one identity across crashes. */
+  startPendingFollowup(
+    turnId: string,
+    input: string,
+    mode: Exclude<ThreadTurnRequestV1['mode'], 'goal' | 'maintenance'>
+  ): ThreadCommandAdmissionV1 | { status: 'already_admitted' } {
+    if (this.closed) return { status: 'rejected', reason: 'shutdown' };
+    if (!isRuntimeId(turnId)) return { status: 'rejected', reason: 'invalid_input' };
+    if (Object.prototype.hasOwnProperty.call(this.getProjection().turns, turnId)) {
+      return { status: 'already_admitted' };
+    }
+    if (this.activeRun) return { status: 'rejected', reason: 'overloaded' };
+    const before = this.admission.getSnapshot();
+    const result = this.admission.start({ input, mode, kind: 'regular' }, turnId);
+    if (result.status !== 'started') return result;
+    try {
+      const active = this.requiredActiveTurn(result.turnId);
+      this.persistTurnStart(active);
+      this.scheduleTurn(active);
       return result;
     } catch (error) {
       this.admission.restore(before);

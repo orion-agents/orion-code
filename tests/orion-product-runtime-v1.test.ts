@@ -129,6 +129,174 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     await runtime.close('typed activation verified');
   });
 
+  test.each([
+    {
+      label: 'empty build response',
+      mode: 'build',
+      content: '',
+      reasoning: '',
+      code: 'empty_output',
+    },
+    {
+      label: 'reasoning-only build response',
+      mode: 'build',
+      content: '',
+      reasoning: 'Checking history',
+      code: 'no_visible_output',
+    },
+    {
+      label: 'invisible plan response',
+      mode: 'plan',
+      content: '\x1b[0m\u200b \n',
+      reasoning: '',
+      code: 'no_visible_output',
+    },
+  ] as const)(
+    'persists a failed turn for $label and allows recovery',
+    async ({ mode, content, reasoning, code }) => {
+      const session = createLegacySession('previous conversation');
+      const llm = createFakeLlm([{ content: 'Recovered response', model: 'model-test' }]);
+      llm.chatStream.mockImplementationOnce(async (_messages, callbacks) => {
+        if (typeof callbacks !== 'function') {
+          if (reasoning) callbacks?.onThinkingText?.(reasoning);
+          if (content) callbacks?.onChunk?.(content);
+        }
+        return {
+          content,
+          finishReason: 'stop',
+          model: 'model-test',
+          usage: { promptTokens: 44, completionTokens: 12 },
+        };
+      });
+      const fixture = createProductFixture(llm);
+      const runtime = createProductOrionRuntimeV1(fixture, session.id);
+      await runtime.start();
+      try {
+        const admission = runtime.thread.dispatch({
+          type: 'turn.start',
+          data: { input: 'Continue from the saved state', mode },
+        });
+        if (admission.status !== 'started') throw new Error('Expected a started turn');
+        await runtime.thread.waitForIdle();
+
+        expect(llm.chatStream).toHaveBeenCalledTimes(1);
+        const { turnId } = admission;
+        const projection = runtime.thread.getProjection();
+        expect(projection.turns[turnId]).toMatchObject({
+          status: 'failed',
+          commit: { terminal: 'failed' },
+        });
+        const receipt = parseTurnCommitV1(projection.turns[turnId]!.commit!.receipt);
+        expect(receipt.error).toContain('Model returned no visible response');
+        expect(receipt.planReceipt).toBeUndefined();
+        expect(JSON.parse(receipt.stopDecision!)).toMatchObject({
+          status: 'failed',
+          disposition: 'resume_allowed',
+          reason: { code },
+          resources: { llmRequests: { used: 1 }, toolCalls: { used: 0 } },
+          nextActions: expect.arrayContaining([expect.objectContaining({ kind: 'retry' })]),
+        });
+        expect(
+          Object.values(projection.items).filter(
+            item => item.turnId === turnId && item.kind === 'message' && item.role === 'assistant'
+          )
+        ).toEqual([]);
+        expect(
+          fixture.store
+            .getSnapshot()
+            .conversationHistory.filter(message => message.role !== 'system')
+            .map(message => message.role)
+        ).toEqual(['user', 'user']);
+        expect(
+          runtime.graph.eventStore
+            .replay(0)
+            .events.filter(event => event.turnId === turnId && event.payload.type === 'turn.failed')
+        ).toHaveLength(1);
+
+        const next = runtime.thread.dispatch({
+          type: 'turn.start',
+          data: { input: 'Give a short checkpoint first', mode: 'build' },
+        });
+        if (next.status !== 'started') throw new Error('Expected a new turn after the failure');
+        await runtime.thread.waitForIdle();
+        expect(llm.chatStream).toHaveBeenCalledTimes(2);
+        expect(runtime.thread.getProjection().turns[next.turnId]).toMatchObject({
+          status: 'completed',
+          commit: { terminal: 'completed' },
+        });
+      } finally {
+        await runtime.close('empty-output regression checked');
+      }
+    }
+  );
+
+  test.each([
+    { label: 'empty output after tool work', success: true, requests: 2, code: 'empty_output' },
+    {
+      label: 'request budget without tool progress',
+      success: false,
+      requests: 1,
+      code: 'budget_exhausted_without_progress',
+    },
+  ])('keeps the tool receipt and fails on $label', async ({ success, requests, code }) => {
+    const session = createSession(projectPath, 'model-test');
+    const llm = createFakeLlm([
+      {
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id: 'partial-tool',
+            type: 'function',
+            function: { name: 'read_file', arguments: '{"path":"README.md"}' },
+          },
+        ],
+      },
+      { content: '', model: 'model-test' },
+    ]);
+    const execute = jest.fn(async () =>
+      success ? { success, output: 'read evidence' } : { success, output: '', error: 'read failed' }
+    );
+    const fixture = createProductFixture(llm, readFileTool(execute));
+    if (!success) fixture.config.agentLoop = { budget: { maxLlmRequestsPerUserTurn: 1 } };
+    const runtime = createProductOrionRuntimeV1(fixture, session.id);
+    await runtime.start();
+    try {
+      const admission = runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Read README.md', mode: 'build' },
+      });
+      if (admission.status !== 'started') throw new Error('Expected a started turn');
+      await runtime.thread.waitForIdle();
+
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(llm.chatStream).toHaveBeenCalledTimes(requests);
+      const { turnId } = admission;
+      const projection = runtime.thread.getProjection();
+      expect(projection.turns[turnId]).toMatchObject({
+        status: 'failed',
+        commit: { terminal: 'failed' },
+      });
+      const receipt = parseTurnCommitV1(projection.turns[turnId]!.commit!.receipt);
+      expect(JSON.parse(receipt.stopDecision!)).toMatchObject({
+        status: 'failed',
+        reason: { code },
+        resources: { llmRequests: { used: requests }, toolCalls: { used: 1 } },
+        nextActions: expect.arrayContaining([expect.objectContaining({ kind: 'inspect' })]),
+      });
+      expect(
+        runtime.graph.eventStore
+          .replay(0)
+          .events.filter(event => event.turnId === turnId && event.payload.type === 'tool.receipt')
+      ).toHaveLength(1);
+      const history = fixture.store.getSnapshot().conversationHistory;
+      expect(history.at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'partial-tool' });
+      assertToolCallGroups(history);
+    } finally {
+      await runtime.close('partial-turn regression checked');
+    }
+  });
+
   test('repairs an interrupted imported tool group before the next provider request', async () => {
     const session = createSession(projectPath, 'model-test');
     appendSessionMessages(session.id, [
@@ -180,6 +348,45 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
 
     await runtime.close('repaired import verified');
+  });
+
+  test('persists interruption when the provider stream aborts before visible output', async () => {
+    const session = createSession(projectPath, 'model-test');
+    const llm = createFakeLlm([]);
+    let signalStarted!: () => void;
+    const started = new Promise<void>(resolve => {
+      signalStarted = resolve;
+    });
+    llm.chatStream.mockImplementationOnce(async (_messages, _callbacks, _tools, options) => {
+      const signal = options?.abortSignal;
+      if (!signal) throw new Error('Expected a cancellable request');
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        signalStarted();
+      });
+    });
+    const runtime = createProductOrionRuntimeV1(createProductFixture(llm), session.id);
+    await runtime.start();
+    try {
+      const admission = runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Wait for the provider', mode: 'build' },
+      });
+      if (admission.status !== 'started') throw new Error('Expected a started turn');
+      await started;
+      runtime.thread.dispatch({ type: 'turn.interrupt', data: { reason: 'user stopped' } });
+      await runtime.thread.waitForIdle();
+
+      const turn = runtime.thread.getProjection().turns[admission.turnId]!;
+      expect(turn).toMatchObject({ status: 'interrupted', commit: { terminal: 'interrupted' } });
+      const receipt = parseTurnCommitV1(turn.commit!.receipt);
+      expect(JSON.parse(receipt.stopDecision!)).toMatchObject({
+        status: 'cancelled',
+        reason: { code: 'cancelled' },
+      });
+    } finally {
+      await runtime.close('interruption regression checked');
+    }
   });
 
   test('switches Session ownership only after the previous Thread has drained and closed', async () => {
@@ -530,6 +737,46 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     });
 
     await runtime.close('auto deny complete');
+  });
+
+  test('pauses autonomous Goal continuation after an empty provider response', async () => {
+    const session = createSession(projectPath, 'model-test');
+    const llm = createFakeLlm([
+      {
+        content: '',
+        model: 'model-test',
+        usage: { promptTokens: 10, completionTokens: 5 },
+      },
+    ]);
+    const fixture = createProductFixture(llm);
+    fixture.config.agentLoop = { continuation: 'agent' };
+    const runtime = createProductOrionRuntimeV1(fixture, session.id);
+    await runtime.start();
+    try {
+      await runtime.controlGoal({
+        action: 'create',
+        objective: 'Inspect the code and write a report',
+      });
+      await runtime.thread.waitForIdle();
+
+      expect(llm.chatStream).toHaveBeenCalledTimes(1);
+      expect(runtime.graph.goal.state).toMatchObject({
+        status: 'paused',
+        tokensUsed: 15,
+        lastStopDecision: {
+          status: 'failed',
+          disposition: 'pause_scope',
+          reason: { code: 'empty_output' },
+        },
+      });
+      const turns = Object.values(runtime.thread.getProjection().turns).filter(
+        turn => turn.mode === 'goal'
+      );
+      expect(turns).toHaveLength(1);
+      expect(turns[0]).toMatchObject({ status: 'failed', commit: { terminal: 'failed' } });
+    } finally {
+      await runtime.close('empty Goal regression checked');
+    }
   });
 
   test('continues a verified budget checkpoint through the real product loop and pauses a read-only checkpoint', async () => {
@@ -1223,7 +1470,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     return session;
   }
 
-  function createProductFixture(llm: jest.Mocked<LLMService>) {
+  function createProductFixture(llm: jest.Mocked<LLMService>, tool = readFileTool()) {
     const config: OrionCodeCLIConfig = {
       apiKey: 'test-only',
       model: 'model-test',
@@ -1232,7 +1479,6 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       mode: 'development',
       logLevel: 'error',
     };
-    const tool = readFileTool();
     const store = new Store({ config, tools: [tool], currentModel: 'model-test' });
     return {
       cwd: projectPath,

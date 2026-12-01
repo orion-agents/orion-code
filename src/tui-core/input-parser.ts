@@ -89,6 +89,12 @@ export class TuiInputParser {
     return this.state.pendingEscape.length > 0;
   }
 
+  flushStandaloneEscape(): TuiInputEvent | undefined {
+    if (this.state.pendingEscape !== '\x1b') return undefined;
+    this.state.pendingEscape = '';
+    return { type: 'key', key: 'escape', raw: '\x1b' };
+  }
+
   /** v0.2.23: Deep-copy the parser state for modal draft snapshots. */
   getState(): TuiInputParserState {
     return {
