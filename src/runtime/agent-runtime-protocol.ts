@@ -37,7 +37,7 @@ export type AgentRuntimeInput =
     }
   | {
       type: 'manage_followup_queue';
-      action: 'clear' | 'remove';
+      action: 'clear' | 'remove' | 'resume';
       itemId?: string;
       source?: 'command' | 'programmatic';
     }
@@ -83,7 +83,10 @@ export type AgentRuntimeSubmitResult =
   | { type: 'revision_requested' }
   | { type: 'command_queued'; commandId: string }
   | { type: 'command_rejected_busy'; commandId: string }
-  | { type: 'command_ignored' };
+  | { type: 'command_ignored' }
+  | { type: 'followup_queued'; itemId: string }
+  | { type: 'followup_queue_full' }
+  | { type: 'followup_queue_rejected' };
 
 export type AgentRuntimeInterruptResult =
   | { type: 'exit_requested' }
@@ -102,8 +105,6 @@ export type AgentRuntimeInputResult =
       snapshot: AgentModeSnapshot;
       appliesFrom: 'immediate' | 'next-logical-request';
     }
-  | { type: 'followup_queued'; itemId: string }
-  | { type: 'followup_queue_full' }
   | { type: 'followup_queue_changed' };
 
 export type AgentRuntimeEvent =

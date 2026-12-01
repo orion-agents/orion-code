@@ -649,7 +649,12 @@ export class LLMService {
   /**
    * 非流式对话
    */
-  async chat(messages: Message[], tools?: Tool[]): Promise<LLMResponse> {
+  async chat(
+    messages: Message[],
+    tools?: Tool[],
+    options?: { abortSignal?: AbortSignal }
+  ): Promise<LLMResponse> {
+    throwIfAborted(options?.abortSignal);
     const requestDiagnostics = this.createRequestDiagnostics();
     this.lastRequestDiagnostics = requestDiagnostics;
     const effortSnapshot = this.createEffortRequestSnapshot();
@@ -664,8 +669,10 @@ export class LLMService {
             providerKey: 'default',
             requestedModel: this.config.model,
             fallbackModel: this.config.fallbackModel || undefined,
+            abortSignal: options?.abortSignal,
           },
           async (attempt, signal, model = this.config.model) => {
+            throwIfAborted(signal);
             await this.assertProviderRequestAllowed('chat', attempt, messages, model);
             const params: Record<string, unknown> = {
               model,
@@ -697,8 +704,10 @@ export class LLMService {
           ),
         };
         if (tools && tools.length > 0) params.tools = tools as ChatCompletionTool[];
+        const signal = options?.abortSignal;
         response = (await this.client.chat.completions.create(
-          params as unknown as ChatCompletionCreateParams
+          params as unknown as ChatCompletionCreateParams,
+          signal ? { signal } : undefined
         )) as unknown as WireChatCompletion;
       }
     } catch (error) {

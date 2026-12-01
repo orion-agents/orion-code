@@ -142,7 +142,8 @@ export function createTuiChromeViewModel(
     all.set('queue', {
       id: 'queue',
       label: `QUEUE ${state.followupQueue.items.length}/${state.followupQueue.limit}`,
-      priority: 80,
+      // Show the queue receipt before a long Goal label can fill the row.
+      priority: 125,
       critical: true,
     });
   }

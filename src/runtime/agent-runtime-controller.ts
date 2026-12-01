@@ -42,6 +42,12 @@ import {
 } from '../framework/agent-mode';
 import { isSensitiveFieldName, redactTraceText } from '../services/redaction';
 import { sanitizeTerminalText } from '../tui-core/style';
+import {
+  FOLLOWUP_INPUT_BYTES,
+  FOLLOWUP_QUEUE_LIMIT,
+  type QueuedFollowupItem,
+} from './followup-queue-store';
+import { createRuntimeId } from './protocol/runtime-protocol-v1';
 
 export type {
   AgentRuntimeInput,
@@ -66,13 +72,6 @@ export interface AgentRuntimePendingPermissionSnapshot {
   readonly name: string;
   readonly reason?: string;
   readonly args: Readonly<Record<string, unknown>>;
-}
-
-interface QueuedFollowupItem extends FollowupQueueItem {
-  /** Prompt text after bounded Host Context resolution; never exposed to renderers. */
-  resolvedText: string;
-  /** Stable suffix reapplied when a user edits only the visible queue text. */
-  contextSuffix: string;
 }
 
 /** Item-local queue CAS failure used by Web and renderer adapters. */
@@ -177,8 +176,10 @@ export class AgentRuntimeController {
   private stopping = false;
   private nextPermissionRequestId = 1;
   private readonly queuedCommands: string[] = [];
-  private readonly followupQueue: QueuedFollowupItem[] = [];
-  private readonly followupQueueLimit = 16;
+  private followupQueue: QueuedFollowupItem[] = [];
+  private followupSessionId?: string;
+  private followupsPaused = false;
+  private compacting = false;
   private nextFollowupId = 1;
   constructor(private readonly options: AgentRuntimeControllerOptions) {
     if (!options.events && !options.eventSink) {
@@ -193,10 +194,11 @@ export class AgentRuntimeController {
         if (event.type === 'goal_event') this.observeGoalRuntimeEvent(event.event);
         const result = downstream.emit(event);
         if (event.type === 'session_restored') {
-          if (this.followupQueue.length > 0) {
-            this.followupQueue.splice(0);
-            this.emitFollowupQueue();
+          const warning = this.runner.compactRecoveryWarning?.(event.event.sessionId);
+          if (warning) {
+            this.emitAppend({ role: 'system', title: 'compact recovery', content: warning });
           }
+          this.loadFollowupQueue(true);
         }
         return result;
       },
@@ -223,11 +225,12 @@ export class AgentRuntimeController {
         replayHistoryOnRestore: false,
       }) ??
       createUnavailableRunner();
+    this.loadFollowupQueue();
     this.emitAgentModeSnapshot();
   }
 
   hasActiveTurn(): boolean {
-    return this.turnController.hasActiveTurn();
+    return this.compacting || this.turnController.hasActiveTurn();
   }
 
   getFollowupQueue(): readonly FollowupQueueItem[] {
@@ -241,7 +244,7 @@ export class AgentRuntimeController {
   getFollowupQueueSnapshot(): FollowupQueueSnapshot {
     return Object.freeze({
       items: Object.freeze(this.followupQueue.map(item => projectFollowupQueueItem(item))),
-      limit: this.followupQueueLimit,
+      limit: FOLLOWUP_QUEUE_LIMIT,
     });
   }
 
@@ -257,13 +260,16 @@ export class AgentRuntimeController {
       throw new FollowupQueueConflictError('The queued message changed before it was edited.');
     }
     const current = this.followupQueue[index];
-    this.followupQueue[index] = {
+    const resolvedText = `${next}${current.contextSuffix}`;
+    if (!this.checkFollowupSize(resolvedText)) return { type: 'command_ignored' };
+    const items = [...this.followupQueue];
+    items[index] = {
       ...current,
       text: next,
-      resolvedText: `${next}${current.contextSuffix}`,
+      resolvedText,
       revision: current.revision + 1,
     };
-    this.emitFollowupQueue();
+    this.saveFollowupQueue(items);
     return { type: 'followup_queue_changed' };
   }
 
@@ -281,9 +287,10 @@ export class AgentRuntimeController {
       throw new FollowupQueueConflictError('The queued message changed before it was moved.');
     }
     const bounded = Math.max(0, Math.min(this.followupQueue.length - 1, targetIndex));
-    const [item] = this.followupQueue.splice(index, 1);
-    this.followupQueue.splice(bounded, 0, { ...item, revision: item.revision + 1 });
-    this.emitFollowupQueue();
+    const items = [...this.followupQueue];
+    const [item] = items.splice(index, 1);
+    items.splice(bounded, 0, { ...item, revision: item.revision + 1 });
+    this.saveFollowupQueue(items);
     return { type: 'followup_queue_changed' };
   }
 
@@ -292,8 +299,7 @@ export class AgentRuntimeController {
     if (index < 0 || this.followupQueue[index].revision !== expectedRevision) {
       throw new FollowupQueueConflictError('The queued message changed before it was removed.');
     }
-    this.followupQueue.splice(index, 1);
-    this.emitFollowupQueue();
+    this.saveFollowupQueue(this.followupQueue.filter(item => item.id !== itemId));
     return { type: 'followup_queue_changed' };
   }
 
@@ -412,44 +418,138 @@ export class AgentRuntimeController {
     };
   }
 
-  private queueFollowup(input: string, resolvedInput?: string): AgentRuntimeInputResult {
+  private queueFollowup(input: string, resolvedInput?: string): AgentRuntimeSubmitResult {
     const text = input.trim();
     if (!text) return { type: 'empty' };
-    if (!this.turnController.hasActiveTurn()) {
+    if (!this.hasActiveTurn()) {
       this.emitStatus('Nothing is running; press Enter to submit this message now.');
       return { type: 'command_ignored' };
     }
-    if (this.followupQueue.length >= this.followupQueueLimit) {
-      this.emitStatus(`Follow-up queue is full (${this.followupQueueLimit}).`);
+    this.loadFollowupQueue();
+    if (this.followupQueue.length >= FOLLOWUP_QUEUE_LIMIT) {
+      this.emitStatus(`Follow-up queue is full (${FOLLOWUP_QUEUE_LIMIT}).`);
       return { type: 'followup_queue_full' };
     }
     const resolvedText = resolvedInput?.trim() || text;
+    if (!this.checkFollowupSize(resolvedText)) return { type: 'followup_queue_rejected' };
     const contextSuffix = resolvedText.startsWith(text) ? resolvedText.slice(text.length) : '';
     const item: QueuedFollowupItem = {
-      id: `followup-${this.nextFollowupId++}`,
+      id: this.options.runtime.followupQueueStore
+        ? createRuntimeId()
+        : `followup-${this.nextFollowupId++}`,
       text,
       resolvedText,
       contextSuffix,
       queuedAt: Date.now(),
       revision: 1,
     };
-    this.followupQueue.push(item);
-    this.emitFollowupQueue();
-    this.emitStatus(`Queued follow-up ${this.followupQueue.length}/${this.followupQueueLimit}.`);
+    try {
+      this.saveFollowupQueue([...this.followupQueue, item]);
+    } catch (error) {
+      this.reportFollowupFailure(error);
+      return { type: 'followup_queue_rejected' };
+    }
+    this.emitStatus(`Queued follow-up ${this.followupQueue.length}/${FOLLOWUP_QUEUE_LIMIT}.`);
     return { type: 'followup_queued', itemId: item.id };
   }
 
+  private checkFollowupSize(text: string): boolean {
+    if (Buffer.byteLength(text, 'utf8') <= FOLLOWUP_INPUT_BYTES) return true;
+    this.emitStatus('Follow-up input exceeds 256 KiB.');
+    return false;
+  }
+
+  private loadFollowupQueue(force = false): void {
+    const session = this.options.runtime.getSession();
+    if (!force && session?.id === this.followupSessionId) return;
+    const hadItems = this.followupQueue.length > 0;
+    this.followupSessionId = session?.id;
+    this.followupQueue = [];
+    this.followupsPaused = false;
+    const store = this.options.runtime.followupQueueStore;
+    if (session && store) {
+      try {
+        const saved = store.load(session);
+        this.followupQueue = saved;
+        const admitted = this.runner.admittedFollowups?.(
+          session.id,
+          saved.map(item => item.id)
+        );
+        const remaining = admitted ? saved.filter(item => !admitted.has(item.id)) : saved;
+        if (remaining.length !== saved.length) this.saveFollowupQueue(remaining);
+        this.followupsPaused = remaining.length > 0;
+        if (this.followupsPaused) {
+          const message = `Recovered ${remaining.length} queued follow-up(s). Use /queue resume to run or /queue clear to remove.`;
+          this.emitAppend({ role: 'system', title: 'follow-up recovery', content: message });
+          this.emitStatus(message);
+        }
+      } catch (error) {
+        this.reportFollowupFailure(error);
+      }
+    }
+    if (hadItems || this.followupQueue.length > 0) this.emitFollowupQueue();
+  }
+
+  private saveFollowupQueue(next: QueuedFollowupItem[]): void {
+    const store = this.options.runtime.followupQueueStore;
+    if (store) {
+      const session = this.options.runtime.getSession();
+      if (!session || session.id !== this.followupSessionId) {
+        throw new Error('The session changed before the follow-up queue was saved.');
+      }
+      store.replace(session, this.followupQueue, next);
+    }
+    this.followupQueue = next;
+    if (next.length === 0) this.followupsPaused = false;
+    this.emitFollowupQueue();
+  }
+
+  private reportFollowupFailure(error: unknown): void {
+    this.followupsPaused = true;
+    this.emitStatus(`Follow-up queue: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  private nextPendingFollowup(): { request: AgentTurnRequest; id: string } | undefined {
+    const sessionId = this.options.runtime.getSession()?.id;
+    const item = this.followupQueue[0];
+    if (this.followupsPaused || !item || sessionId !== this.followupSessionId) return;
+    return {
+      id: item.id,
+      request: {
+        inputKind: 'user',
+        text: item.resolvedText,
+        sessionId: sessionId ?? 'pending-session',
+        persistAsUserMessage: true,
+        echoToTranscript: false,
+        alreadyEchoed: true,
+        generation: 0,
+      },
+    };
+  }
+
   private manageFollowupQueue(
-    action: 'clear' | 'remove',
+    action: 'clear' | 'remove' | 'resume',
     itemId?: string
   ): AgentRuntimeInputResult {
-    if (action === 'clear') {
-      this.followupQueue.splice(0);
-    } else if (itemId) {
-      const index = this.followupQueue.findIndex(item => item.id === itemId);
-      if (index >= 0) this.followupQueue.splice(index, 1);
+    this.loadFollowupQueue();
+    if (action === 'resume') {
+      if (this.hasActiveTurn() || this.activeRun || this.goalRuntimeActive) {
+        this.emitStatus('Wait for the current work to finish before resuming the follow-up queue.');
+        return { type: 'command_ignored' };
+      }
+      this.followupsPaused = false;
+      const pending = this.nextPendingFollowup();
+      if (pending) return this.submitTurnRequest(pending.request, pending.id);
+    } else if (this.followupQueue.length > 0) {
+      try {
+        this.saveFollowupQueue(
+          action === 'clear' ? [] : this.followupQueue.filter(item => item.id !== itemId)
+        );
+      } catch (error) {
+        this.reportFollowupFailure(error);
+        return { type: 'command_ignored' };
+      }
     }
-    this.emitFollowupQueue();
     this.emitStatus(
       this.followupQueue.length > 0
         ? `${this.followupQueue.length} follow-up(s) queued.`
@@ -487,8 +587,11 @@ export class AgentRuntimeController {
 
     if (parsedInput.isCommand) {
       const command = findCommand(parsedInput.name) as RegisteredSlashCommand;
-      if (this.turnController.hasActiveTurn()) {
-        if (command.busyPolicy === 'reject-busy') {
+      if (this.hasActiveTurn()) {
+        if (
+          command.busyPolicy === 'reject-busy' ||
+          (this.compacting && command.busyPolicy !== 'immediate')
+        ) {
           this.emitStatus(`/${command.name} rejected: an agent turn is active.`);
           return { type: 'command_rejected_busy', commandId: command.id };
         }
@@ -514,6 +617,8 @@ export class AgentRuntimeController {
       this.activeRun = run;
       return { type: 'command_handled' };
     }
+
+    if (this.compacting) return this.queueFollowup(submitted);
 
     if (this.turnController.hasActiveTurn()) {
       this.turnController.clearExitIntent();
@@ -632,6 +737,11 @@ export class AgentRuntimeController {
       this.eventSink.emit({ type: 'effort_event', event: result.effortEvent });
     }
 
+    if (command.name === 'compact' && !this.stopping) {
+      const pending = this.nextPendingFollowup();
+      if (pending) await this.runTurn(pending.request, pending.id);
+    }
+
     if (result.continueAsChat) {
       const session = this.options.runtime.getSession() ?? this.options.runtime.ensureSession();
       await this.runTurn({
@@ -683,7 +793,7 @@ export class AgentRuntimeController {
       settingsCoordinator: this.options.runtime.settingsCoordinator,
       describeSettings: this.options.runtime.describeSettings,
       updateSettings: this.options.runtime.updateSettings,
-      compact: this.runner.compact ? input => this.runner.compact!(input) : undefined,
+      compact: this.runner.compact ? input => this.runTrackedCompact(input) : undefined,
       reviewPlan: this.runner.reviewPlan ? input => this.runner.reviewPlan!(input) : undefined,
       getPlanReviewState: this.runner.planReviewState
         ? () => this.runner.planReviewState!()
@@ -691,11 +801,14 @@ export class AgentRuntimeController {
     };
   }
 
-  private submitTurnRequest(request: AgentTurnRequest): AgentRuntimeSubmitResult {
-    if (this.turnController.hasActiveTurn()) return { type: 'command_ignored' };
+  private submitTurnRequest(
+    request: AgentTurnRequest,
+    followupId?: string
+  ): AgentRuntimeSubmitResult {
+    if (this.hasActiveTurn()) return { type: 'command_ignored' };
     if (!this.requestIsCurrent(request)) return { type: 'command_ignored' };
 
-    this.activeRun = this.runTurn(request)
+    this.activeRun = this.runTurn(request, followupId)
       .catch(error => {
         this.handleRunLoopError(error);
       })
@@ -707,7 +820,7 @@ export class AgentRuntimeController {
 
   interrupt(): AgentRuntimeInterruptResult {
     const shouldExit = this.turnController.registerExitIntent();
-    if (this.turnController.hasActiveTurn() || this.goalControlRuns.size > 0) {
+    if (this.hasActiveTurn() || this.goalControlRuns.size > 0) {
       this.turnController.interruptActiveTurn();
       this.runner.interrupt?.('user interrupted');
       if (shouldExit) return { type: 'exit_requested' };
@@ -735,10 +848,34 @@ export class AgentRuntimeController {
   }
 
   async compactContext(): Promise<import('./agent-runtime-runner').AgentRuntimeCompactResultV1> {
-    if (this.turnController.hasActiveTurn() || !this.runner.compact) {
+    if (this.hasActiveTurn() || !this.runner.compact) {
       return { status: 'rejected', reason: 'runtime_busy' };
     }
-    return this.runner.compact({});
+    const result = await this.runTrackedCompact({});
+    const pending = this.nextPendingFollowup();
+    if (pending && !this.stopping) this.submitTurnRequest(pending.request, pending.id);
+    return result;
+  }
+
+  private async runTrackedCompact(
+    input: import('./agent-runtime-runner').AgentRuntimeCompactInputV1
+  ): Promise<import('./agent-runtime-runner').AgentRuntimeCompactResultV1> {
+    if (this.hasActiveTurn() || !this.runner.compact) {
+      return { status: 'rejected', reason: 'runtime_busy' };
+    }
+    this.options.runtime.ensureSession();
+    this.loadFollowupQueue();
+    this.compacting = true;
+    try {
+      const result = await this.runner.compact(input);
+      if (result.status === 'interrupted' && this.followupQueue.length > 0) {
+        this.followupsPaused = true;
+        this.emitStatus('Compaction interrupted. Use /queue resume to run queued follow-ups.');
+      }
+      return result;
+    } finally {
+      this.compacting = false;
+    }
   }
 
   canCompactContext(): boolean {
@@ -760,12 +897,25 @@ export class AgentRuntimeController {
     return this.runner.reviewPlan(input);
   }
 
-  private async runTurn(firstRequest: AgentTurnRequest): Promise<void> {
+  private async runTurn(firstRequest: AgentTurnRequest, firstFollowupId?: string): Promise<void> {
     let nextRequest: AgentTurnRequest | undefined = firstRequest;
+    let nextFollowupId = firstFollowupId;
 
     while (nextRequest && !this.stopping) {
       if (!this.requestIsCurrent(nextRequest)) break;
       const request: AgentTurnRequest = nextRequest;
+      const followupId = nextFollowupId;
+      nextFollowupId = undefined;
+      let followupAdmitted = false;
+      const onFollowupAdmitted = () => {
+        if ((this.followupSessionId ?? 'pending-session') !== request.sessionId) return;
+        try {
+          this.saveFollowupQueue(this.followupQueue.filter(item => item.id !== followupId));
+          followupAdmitted = true;
+        } catch (error) {
+          this.reportFollowupFailure(error);
+        }
+      };
       const planCompletionBeforeRequest = this.agentModeLifecycle.completionRevision();
       const nextInput = request.text?.trim() || 'Continue from the latest durable context.';
       if (
@@ -788,19 +938,33 @@ export class AgentRuntimeController {
         this.emitProcessing(true);
         const runningStatus = statusText(this.options.runningStatus, nextInput);
         if (runningStatus) this.emitStatus(runningStatus);
+        const durableFollowup = followupId && this.options.runtime.followupQueueStore;
+        const options: AgentRuntimeRunInputOptionsV1 = {
+          abortSignal: turn.abortSignal,
+          turnId: turn.id,
+          ...(durableFollowup && {
+            followup: {
+              id: followupId,
+              sessionId: request.sessionId,
+              isPending: () =>
+                !this.stopping &&
+                this.requestIsCurrent(request) &&
+                this.followupQueue[0]?.id === followupId &&
+                this.followupQueue[0].resolvedText === request.text,
+              onAdmitted: onFollowupAdmitted,
+            },
+          }),
+        };
         if (this.runner.runRequest) {
-          await this.runner.runRequest(request, {
-            abortSignal: turn.abortSignal,
-            turnId: turn.id,
-          });
+          await this.runner.runRequest(request, options);
         } else {
           await this.runner.runInput(nextInput, {
-            abortSignal: turn.abortSignal,
-            turnId: turn.id,
+            ...options,
             persistAsUserMessage: request.persistAsUserMessage,
             inputKind: request.inputKind,
           });
         }
+        if (followupId && !durableFollowup) onFollowupAdmitted();
       } catch (error) {
         if (!turn.abortSignal.aborted) {
           if (this.options.onTurnError) this.options.onTurnError(error);
@@ -811,6 +975,7 @@ export class AgentRuntimeController {
         }
       } finally {
         const revision = this.turnController.finishTurn(turn.id);
+        if (followupId && !followupAdmitted) this.followupsPaused = true;
         if (settingsReady) {
           // Durable request runners commit and enqueue Plan execution at the Thread boundary.
           // The legacy runInput path still needs the controller-owned compatibility follow-up.
@@ -855,20 +1020,19 @@ export class AgentRuntimeController {
             this.emitStatus('Plan saved · starting execution in the selected mode.');
           } else {
             const queuedCommand = this.queuedCommands.shift();
-            const queuedFollowup = queuedCommand ? undefined : this.followupQueue.shift();
-            if (queuedFollowup) this.emitFollowupQueue();
-            const queuedInput = queuedCommand ?? queuedFollowup?.resolvedText;
-            nextRequest = queuedInput
+            const pending = queuedCommand ? undefined : this.nextPendingFollowup();
+            nextFollowupId = pending?.id;
+            nextRequest = queuedCommand
               ? {
                   inputKind: 'user',
-                  text: queuedInput,
-                  sessionId: this.options.runtime.getSession()?.id ?? request.sessionId,
+                  text: queuedCommand,
+                  sessionId: request.sessionId,
                   persistAsUserMessage: true,
                   echoToTranscript: false,
                   alreadyEchoed: true,
                   generation: 0,
                 }
-              : undefined;
+              : pending?.request;
           }
         }
       }
@@ -971,7 +1135,7 @@ export class AgentRuntimeController {
       type: 'followup_queue_changed',
       snapshot: {
         items: this.followupQueue.map(item => projectFollowupQueueItem(item)),
-        limit: this.followupQueueLimit,
+        limit: FOLLOWUP_QUEUE_LIMIT,
       },
     });
   }
@@ -1065,9 +1229,7 @@ export class AgentRuntimeController {
     }
     const startsGoal = goalControl.action === 'create' || goalControl.action === 'resume';
     if (
-      (this.turnController.hasActiveTurn() ||
-        this.goalControlRuns.size > 0 ||
-        this.goalRuntimeActive) &&
+      (this.hasActiveTurn() || this.goalControlRuns.size > 0 || this.goalRuntimeActive) &&
       startsGoal
     ) {
       const message = `/goal ${goalControl.action} is unavailable while Goal work is running; use /goal pause or /goal clear first.`;

@@ -180,8 +180,8 @@ export class ThreadAdmissionControllerV1 {
     }
   }
 
-  start(request: ThreadTurnRequestV1): TurnAdmissionV1 {
-    return this.admitTurn(request, 'start');
+  start(request: ThreadTurnRequestV1, pendingFollowupId?: string): TurnAdmissionV1 {
+    return this.admitTurn(request, 'start', pendingFollowupId);
   }
 
   followUp(request: ThreadTurnRequestV1): TurnAdmissionV1 {
@@ -316,9 +316,14 @@ export class ThreadAdmissionControllerV1 {
 
   private admitTurn(
     request: ThreadTurnRequestV1,
-    source: QueuedThreadTurnV1['source']
+    source: QueuedThreadTurnV1['source'],
+    pendingFollowupId?: string
   ): TurnAdmissionV1 {
     if (this.shutdown) return rejected('shutdown');
+    if (pendingFollowupId !== undefined) {
+      if (!isRuntimeId(pendingFollowupId)) return rejected('invalid_input');
+      if (this.activeTurn || this.queue.length > 0) return rejected('overloaded');
+    }
     const now = this.clock();
     this.dropExpired(now);
     const inputBytes = Buffer.byteLength(request.input, 'utf8');
@@ -328,7 +333,7 @@ export class ThreadAdmissionControllerV1 {
     }
     const kind = request.kind ?? (request.mode === 'maintenance' ? 'maintenance' : 'regular');
     if (!this.activeTurn) {
-      const active = this.begin({ ...request, kind }, now);
+      const active = this.begin({ ...request, kind }, now, pendingFollowupId);
       return { status: 'started', turnId: active.turnId };
     }
 
@@ -361,10 +366,11 @@ export class ThreadAdmissionControllerV1 {
 
   private begin(
     request: Pick<ThreadTurnRequestV1, 'input' | 'mode'> & { readonly kind: ThreadTurnKindV1 },
-    now: number
+    now: number,
+    pendingFollowupId?: string
   ): ActiveThreadTurnV1 {
     const active: ActiveThreadTurnV1 = {
-      turnId: this.nextId('turn'),
+      turnId: pendingFollowupId ?? this.nextId('turn'),
       input: request.input,
       mode: request.mode,
       kind: request.kind,

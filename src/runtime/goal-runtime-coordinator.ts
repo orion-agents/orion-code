@@ -506,6 +506,7 @@ function parseGoalPersistence(commit: TurnCommitV1 | undefined): {
 
 function requestDecisionForGoal(turn: AgentLoopTurnCommitV1): StopDecision | undefined {
   const current = turn.queryComplete.stats?.stopDecision;
+  if (current?.status === 'failed' && current.disposition === 'resume_allowed') return current;
   const stats = turn.queryComplete.stats;
   const providerFailure =
     stats?.finishReason === 'failed' &&

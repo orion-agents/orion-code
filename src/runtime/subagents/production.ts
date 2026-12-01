@@ -17,7 +17,7 @@ import {
   type Message,
   type ProviderRequestPreflight,
 } from '../../services/llm';
-import { AgentLoopV1, type AgentLoopTurnCommitV1 } from '../agent-loop';
+import { AgentLoopV1, isFailedLoopStats, type AgentLoopTurnCommitV1 } from '../agent-loop';
 import type { BuiltinToolCatalogV1 } from '../builtin-tool-provider';
 import { CapabilityReceiptJournalV1 } from '../capability-receipt-journal';
 import {
@@ -504,7 +504,7 @@ function commitAgentLoopTurn(
 
 function terminalFromAgentCommit(commit: AgentLoopTurnCommitV1): TurnCommitTerminalV1 {
   const finishReason = commit.queryComplete.stats?.finishReason;
-  if (finishReason === 'failed') {
+  if (isFailedLoopStats(commit.queryComplete.stats)) {
     return { status: 'failed', error: commit.queryComplete.content || 'Child AgentLoop failed.' };
   }
   if (finishReason === 'cancelled') {

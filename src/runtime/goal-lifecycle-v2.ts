@@ -148,13 +148,16 @@ export class GoalLifecycleServiceV2 {
       );
     } else if (
       observation.requestDecision?.status === 'failed' &&
-      isProviderFailure(observation.requestDecision)
+      (observation.requestDecision.disposition === 'resume_allowed' ||
+        isProviderFailure(observation.requestDecision))
     ) {
       status = 'paused';
       decision = goalDecision(
         'failed',
         'pause_scope',
-        'provider_failure',
+        observation.requestDecision.disposition === 'resume_allowed'
+          ? observation.requestDecision.reason.code
+          : 'provider_failure',
         observation.requestDecision.reason.message,
         resourceSnapshot
       );

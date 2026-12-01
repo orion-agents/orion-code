@@ -61,6 +61,7 @@ export class OrionSessionRunnerV1 implements AgentRuntimeRunnerV1 {
 
   async runInput(input: string, options?: AgentRuntimeRunInputOptionsV1): Promise<void> {
     const active = await this.ensureActive();
+    this.assertFollowupSession(active, options);
     return active.adapter.runInput(input, options);
   }
 
@@ -69,7 +70,39 @@ export class OrionSessionRunnerV1 implements AgentRuntimeRunnerV1 {
     options?: AgentRuntimeRunInputOptionsV1
   ): Promise<void> {
     const active = await this.ensureActive();
+    this.assertFollowupSession(active, options);
     return active.adapter.runRequest(request, options);
+  }
+
+  admittedFollowups(sessionId: string, ids: readonly string[]): ReadonlySet<string> {
+    if (this.active?.sessionId !== sessionId || ids.length === 0) return new Set();
+    const turns = this.active.runtime.thread.getProjection().turns;
+    return new Set(ids.filter(id => Object.prototype.hasOwnProperty.call(turns, id)));
+  }
+
+  compactRecoveryWarning(sessionId: string): string | undefined {
+    if (this.active?.sessionId !== sessionId) return;
+    const events = this.active.runtime.thread.getProjection().compactEvents;
+    const latest = events?.[events.length - 1]?.payload;
+    if (
+      latest?.type === 'compact.failed' &&
+      latest.data.failureCode === 'orphaned_before_checkpoint_commit'
+    ) {
+      return 'Previous compaction was interrupted before its checkpoint committed. Using the last committed context.';
+    }
+  }
+
+  private assertFollowupSession(
+    active: ActiveSessionRuntimeV1,
+    options?: AgentRuntimeRunInputOptionsV1
+  ): void {
+    if (
+      options?.followup &&
+      (active.sessionId !== options.followup.sessionId ||
+        active.sessionId !== this.options.getSessionId())
+    ) {
+      throw new Error('Queued follow-up belongs to another session.');
+    }
   }
 
   async restoreSession(activation?: ThreadSessionRuntimeActivationV1): Promise<void> {

@@ -215,7 +215,16 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
   ): Promise<void> {
     this.assertOpen();
     throwIfAborted(options.abortSignal);
-    const admission = this.runtime.dispatch({ type: 'turn.start', data: { input, mode } });
+    const pending = options.followup;
+    // Maintenance reports a terminal fact before releasing the execution
+    // lease. The pending input must wait for that release before handoff.
+    const admission = pending
+      ? await this.admitPendingFollowup(pending, input, mode, options.abortSignal)
+      : this.runtime.dispatch({ type: 'turn.start', data: { input, mode } });
+    if (admission.status === 'already_admitted') {
+      pending?.onAdmitted();
+      return;
+    }
     if (admission.status === 'rejected') {
       throw new ThreadUiAdmissionError(admission.reason);
     }
@@ -225,10 +234,25 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
 
     const detachAbort = forwardAbort(options.abortSignal, reason => this.interrupt(reason));
     try {
+      pending?.onAdmitted();
       await this.waitForIdleAndFlush();
     } finally {
       detachAbort();
     }
+  }
+
+  private async admitPendingFollowup(
+    pending: NonNullable<AgentRuntimeRunInputOptionsV1['followup']>,
+    input: string,
+    mode: ThreadUiDispatchModeV1,
+    signal?: AbortSignal
+  ) {
+    if (mode === 'goal') throw new ThreadUiAdapterError('A pending follow-up must be user input.');
+    await this.runtime.waitForIdle();
+    this.assertOpen();
+    throwIfAborted(signal);
+    if (!pending.isPending()) throw new ThreadUiAdmissionError('pending follow-up changed');
+    return this.runtime.startPendingFollowup(pending.id, input, mode);
   }
 
   private async waitForIdleAndFlush(): Promise<void> {

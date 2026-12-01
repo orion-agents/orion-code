@@ -4,7 +4,7 @@ import type { ToolContext } from '../framework/tool';
 import type { StopDecision } from '../framework/stop-decision';
 import type { HarnessState } from '../harness/types';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
-import { AgentLoopV1, type AgentLoopTurnCommitV1 } from './agent-loop';
+import { AgentLoopV1, isFailedLoopStats, type AgentLoopTurnCommitV1 } from './agent-loop';
 import type { BuiltinToolCatalogV1 } from './builtin-tool-provider';
 import { BatchReadExecutionServiceV1 } from './batch-read-service';
 import type { CapabilityReceiptV1, CapabilityToolCandidateV1 } from './capabilities';
@@ -695,7 +695,13 @@ export class OrionRuntimeV1 {
       ) => {
         throwIfAborted(signal);
         const messages = parseModelVisibleHistory(history);
-        const result = await coordinator.compactManual(messages, maxMessages, input.focus, budget);
+        const result = await coordinator.compactManual(
+          messages,
+          maxMessages,
+          input.focus,
+          budget,
+          signal
+        );
         throwIfAborted(signal);
         if (budget && result.afterTokens > budget.targetTokens) {
           throw new Error(
@@ -1540,7 +1546,7 @@ function terminalFromAgentCommit(
   if (complete.stats?.finishReason === 'cancelled') {
     return { status: 'interrupted', reason: complete.content || 'AgentLoop interrupted' };
   }
-  if (complete.stats?.finishReason === 'failed') {
+  if (isFailedLoopStats(complete.stats)) {
     return { status: 'failed', error: complete.content || 'AgentLoop failed' };
   }
   return {

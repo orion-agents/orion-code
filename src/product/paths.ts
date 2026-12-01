@@ -450,6 +450,10 @@ export function getProjectSessionGoalPath(projectPath: string, sessionId: string
   return join(getProjectSessionsDir(projectPath), `${sessionId}.goal.json`);
 }
 
+export function getProjectSessionFollowupQueuePath(projectPath: string, sessionId: string): string {
+  return join(getProjectSessionsDir(projectPath), `${sessionId}.followups.v1.json`);
+}
+
 /** Side-by-side v2 Thread facts. Legacy Session files remain under sessions/. */
 export function getProjectThreadsV2Dir(projectPath: string): string {
   return join(getProjectDir(projectPath), 'threads-v2');

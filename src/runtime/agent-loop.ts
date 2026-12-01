@@ -2,14 +2,17 @@ import { createHash } from 'crypto';
 
 import {
   query,
+  withLoopFinishReason,
+  type LoopBudget,
+  type LoopStats,
   type QueryEvent,
   type QueryModelRequestBindingInput,
   type QueryParams,
   type QueryTaskContext,
 } from '../framework/query';
+import { hasVisibleAssistantText } from '../utils/terminal-text';
 import type { OrionCodeTool, ToolContext } from '../framework/tool';
 import { serializeToolResult } from '../framework/tool-serializer';
-import type { LoopBudget } from '../framework/query';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import { createThreadCompactCandidateDraftV1 } from './thread-compact-persistence';
@@ -63,6 +66,10 @@ export interface AgentLoopTurnCommitV1 {
   readonly taskContextCompletion?: TaskContextCompletionDecisionV1;
   readonly history: readonly Message[];
   readonly digest: string;
+}
+
+export function isFailedLoopStats(stats?: LoopStats): boolean {
+  return stats?.finishReason === 'failed' || stats?.stopDecision?.status === 'failed';
 }
 
 export interface AgentLoopOptionsV1 {
@@ -133,11 +140,11 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       return assistantItem;
     };
     const completeAssistant = (content: string): void => {
-      if (!assistantItem && !content) return;
+      assistantContent = '';
+      if (!assistantItem && !hasVisibleAssistantText(content)) return;
       const item = ensureAssistantItem();
       context.completeItem(item, { content, summary: compactSummary(content) });
       assistantItem = undefined;
-      assistantContent = '';
     };
     const streamCallbacks: StreamCallbacks = {
       onThinking: () => {
@@ -157,8 +164,14 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       onChunk: chunk => {
         finishReasoning();
         assistantContent += chunk;
-        context.emitDelta(ensureAssistantItem(), chunk, 'content');
-        this.options.streamCallbacks?.onChunk?.(chunk);
+        if (
+          !assistantItem &&
+          (!hasVisibleAssistantText(chunk) || !hasVisibleAssistantText(assistantContent))
+        )
+          return;
+        const text = assistantItem ? chunk : assistantContent;
+        context.emitDelta(ensureAssistantItem(), text, 'content');
+        this.options.streamCallbacks?.onChunk?.(text);
       },
     };
 
@@ -224,12 +237,9 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
             activeStep = undefined;
             break;
           case 'assistant_tool_calls':
-            finishReasoning();
-            completeAssistant(assistantContent || event.content);
-            break;
           case 'message':
             finishReasoning();
-            completeAssistant(assistantContent || event.content);
+            completeAssistant(event.content);
             break;
           case 'warning':
           case 'strategy_exhausted': {
@@ -257,7 +267,24 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     }
 
     finishReasoning();
-    completeAssistant(assistantContent);
+    const stats = completeEvent?.stats;
+    // Commit the same terminal result that ThreadRuntime will publish.
+    if (
+      completeEvent &&
+      stats &&
+      context.abortSignal.aborted &&
+      stats.finishReason !== 'cancelled'
+    ) {
+      completeEvent = {
+        ...completeEvent,
+        content: 'Operation cancelled.',
+        stats: withLoopFinishReason(stats, 'cancelled'),
+      };
+    }
+    const failed = isFailedLoopStats(completeEvent?.stats);
+    const failureMessage = completeEvent?.content || 'AgentLoop failed';
+    if (failed && assistantItem) context.failItem(assistantItem, failureMessage);
+    else completeAssistant(assistantContent);
     if (!completeEvent) {
       return context.abortSignal.aborted
         ? { status: 'interrupted', reason: abortReason(context.abortSignal) }
@@ -280,11 +307,11 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       digest: digestRuntimeValue(commitContent),
     });
 
-    if (context.abortSignal.aborted || completeEvent.stats?.finishReason === 'cancelled') {
+    if (completeEvent.stats?.finishReason === 'cancelled') {
       return { status: 'interrupted', reason: abortReason(context.abortSignal) };
     }
-    if (completeEvent.stats?.finishReason === 'failed') {
-      return { status: 'failed', error: completeEvent.content || 'AgentLoop failed' };
+    if (failed) {
+      return { status: 'failed', error: failureMessage };
     }
     const maintenance = completeEvent.compact
       ? createAutomaticCompactMaintenance(completeEvent.compact)

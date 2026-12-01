@@ -43,6 +43,7 @@ import {
   type ToolPermissionDecision,
 } from './tool-call-orchestrator';
 import { estimateMessagesTokens } from '../utils/token-estimate';
+import { hasVisibleAssistantText } from '../utils/terminal-text';
 import { parseToolResultEnvelope, serializeToolResult } from './tool-serializer';
 import {
   createContextUsageSnapshot,
@@ -173,6 +174,8 @@ export interface LoopStats {
   /** Structured compact failure when the request pauses to protect context integrity. */
   compactFailure?: CompactPauseFailure;
   budgetExceededReason?: string;
+  budgetExhaustedWithoutProgress?: true;
+  missingAssistantOutput?: 'empty_output' | 'no_visible_output';
   loopBudgetSource?: LoopBudgetSource;
   loopBudgetBaseProfile?: LoopBudgetBaseProfile;
   loopBudgetMaxLlmRequests?: number;
@@ -282,36 +285,50 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
       },
     });
   }
+  const budgetWithoutProgress =
+    finishReason === 'budget_exceeded' && stats.budgetExhaustedWithoutProgress;
+  const missingOutput = finishReason === 'failed' ? stats.missingAssistantOutput : undefined;
   const status: StopDecisionStatus =
     finishReason === 'completed'
       ? 'completed'
       : finishReason === 'cancelled'
         ? 'cancelled'
-        : finishReason === 'failed'
+        : finishReason === 'failed' || budgetWithoutProgress
           ? 'failed'
           : finishReason === 'blocked'
             ? 'blocked'
             : 'stopped';
   const reasonCode =
-    finishReason === 'budget_exceeded'
-      ? /LLM request budget/iu.test(stats.budgetExceededReason ?? '')
-        ? 'llm_request_budget'
-        : /tool call budget/iu.test(stats.budgetExceededReason ?? '')
-          ? 'tool_call_budget'
-          : /preflight|provider/iu.test(stats.budgetExceededReason ?? '')
-            ? 'provider_preflight_budget'
-            : 'resource_budget'
-      : finishReason;
+    missingOutput ??
+    (budgetWithoutProgress
+      ? 'budget_exhausted_without_progress'
+      : finishReason === 'budget_exceeded'
+        ? /LLM request budget/iu.test(stats.budgetExceededReason ?? '')
+          ? 'llm_request_budget'
+          : /tool call budget/iu.test(stats.budgetExceededReason ?? '')
+            ? 'tool_call_budget'
+            : /preflight|provider/iu.test(stats.budgetExceededReason ?? '')
+              ? 'provider_preflight_budget'
+              : 'resource_budget'
+        : finishReason);
   const resumable =
     finishReason === 'budget_exceeded' ||
     finishReason === 'completion_gate' ||
-    finishReason === 'blocked';
+    finishReason === 'blocked' ||
+    missingOutput !== undefined;
   const evidence = [] as StopDecision['evidence'];
   if (finishReason === 'budget_exceeded') {
     evidence.push({
       kind: 'resource_limit',
       source: 'query',
       detail: stats.budgetExceededReason ?? 'request resource budget reached',
+    });
+  }
+  if (missingOutput) {
+    evidence.push({
+      kind: 'provider',
+      source: 'query',
+      detail: 'The provider returned successfully without visible final assistant text.',
     });
   }
   if (stats.lastToolName) {
@@ -323,6 +340,20 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
   }
 
   const nextActions: StopDecision['nextActions'] = [];
+  if (missingOutput) {
+    if (stats.toolCalls > 0) {
+      nextActions.push({
+        kind: 'inspect',
+        label: 'Inspect the tool results already saved for this turn',
+      });
+    } else {
+      nextActions.push({ kind: 'retry', label: 'Retry the request or select another model' });
+    }
+    nextActions.push({
+      kind: 'change_input',
+      label: 'Ask for a brief checkpoint or a narrower next step',
+    });
+  }
   for (const action of stats.continuationActions ?? []) {
     if (action === 'reply_continue') {
       nextActions.push({ kind: 'continue', label: 'Continue the same objective', command: '继续' });
@@ -345,10 +376,13 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
     disposition: resumable ? 'resume_allowed' : 'finish_scope',
     reason: {
       code: reasonCode,
-      message:
-        finishReason === 'budget_exceeded'
-          ? (stats.budgetExceededReason ?? 'Request resource budget reached')
-          : `Request finished with ${finishReason}`,
+      message: missingOutput
+        ? missingAssistantOutputMessage(stats.toolCalls)
+        : budgetWithoutProgress
+          ? REQUEST_BUDGET_WITHOUT_PROGRESS
+          : finishReason === 'budget_exceeded'
+            ? (stats.budgetExceededReason ?? 'Request resource budget reached')
+            : `Request finished with ${finishReason}`,
     },
     evidence,
     nextActions,
@@ -535,32 +569,44 @@ function applyLlmRequestDiagnostics(
   }
 }
 
+const REQUEST_BUDGET_WITHOUT_PROGRESS =
+  'Agent loop exhausted its request budget without successful tool work.';
+
+function missingAssistantOutputMessage(toolCalls: number): string {
+  const recovery = toolCalls
+    ? 'Inspect the recorded tool results and ask for a checkpoint before repeating work.'
+    : 'Retry the request, select another model, or ask for a brief checkpoint.';
+  return `Model returned no visible response. ${recovery}`;
+}
+
 function budgetExceededEvent(
   llm: LLMService,
   stats: LoopStats,
-  reason: string
+  reason: string,
+  withoutProgress = false
 ): Extract<QueryEvent, { type: 'complete' }> {
-  const continuationActions: LoopContinuationAction[] = [
-    'reply_continue',
-    'narrow_instruction',
-    'inspect_loop_stats',
-    'raise_budget',
-  ];
-  const continuationHint =
-    'Reply `继续` to continue the same objective, give a narrower next step, inspect /usage, or raise agentLoop.budget for intentional long work.';
+  const continuationActions: LoopContinuationAction[] = withoutProgress
+    ? ['inspect_loop_stats', 'narrow_instruction']
+    : ['reply_continue', 'narrow_instruction', 'inspect_loop_stats', 'raise_budget'];
+  const continuationHint = withoutProgress
+    ? 'Inspect /usage and give a narrower next step or ask for a brief checkpoint.'
+    : 'Reply `继续` to continue the same objective, give a narrower next step, inspect /usage, or raise agentLoop.budget for intentional long work.';
   return {
     type: 'complete',
-    content: [
-      `Agent loop budget reached: ${reason}.`,
-      'I stopped this turn to avoid unnecessary model requests and preserved the current session state.',
-      'To continue the same objective, reply `继续` or provide the next concrete step.',
-      'Use /usage to inspect request/tool counts. For intentional long work, raise agentLoop.budget in orion.yaml.',
-    ].join('\n'),
+    content: withoutProgress
+      ? `${REQUEST_BUDGET_WITHOUT_PROGRESS} Session history was saved. ${continuationHint}`
+      : [
+          `Agent loop budget reached: ${reason}.`,
+          'I stopped this turn to avoid unnecessary model requests and preserved the current session state.',
+          'To continue the same objective, reply `继续` or provide the next concrete step.',
+          'Use /usage to inspect request/tool counts. For intentional long work, raise agentLoop.budget in orion.yaml.',
+        ].join('\n'),
     model: llm.getModel(),
     stats: cloneLoopStats(
       {
         ...stats,
         budgetExceededReason: reason,
+        ...(withoutProgress ? { budgetExhaustedWithoutProgress: true } : {}),
         continuationActions,
         continuationHint,
       },
@@ -1143,6 +1189,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
   let turn = 0;
   let consecutiveCompletionGateBlocks = 0;
+  let successfulToolCalls = 0;
   const stats = createLoopStats();
   let pendingCompact: QueryCompactCommit | undefined;
   const uncompactedMessages = messages.map(message => ({ ...message }));
@@ -1209,7 +1256,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         budgetExceededEvent(
           llm,
           stats,
-          `LLM request budget ${loopBudget.maxLlmRequestsPerUserTurn} reached`
+          `LLM request budget ${loopBudget.maxLlmRequestsPerUserTurn} reached`,
+          successfulToolCalls === 0 && consecutiveCompletionGateBlocks === 0
         ),
         pendingCompact,
         messages,
@@ -1443,11 +1491,21 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     }
 
     let response: Awaited<ReturnType<LLMService['chatStream']>>;
+    let sawReasoning = false;
     try {
       stats.llmRequests++;
-      response = await llm.chatStream(requestMessages, streamCallbacks, openaiTools, {
-        abortSignal,
-      });
+      response = await llm.chatStream(
+        requestMessages,
+        {
+          ...streamCallbacks,
+          onThinkingText: text => {
+            sawReasoning ||= text.trim().length > 0;
+            streamCallbacks?.onThinkingText?.(text);
+          },
+        },
+        openaiTools,
+        { abortSignal }
+      );
       applyLlmRequestDiagnostics(stats, getLlmRequestDiagnostics(llm));
       if (response.usage) {
         autoCompact.recordProviderUsage(
@@ -1458,6 +1516,15 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       }
     } catch (error) {
       applyLlmRequestDiagnostics(stats, getLlmRequestDiagnostics(llm));
+      if (isAborted(abortSignal)) {
+        yield attachCompactCommit(
+          cancelledCompleteEvent(llm, stats),
+          pendingCompact,
+          messages,
+          aggregateUsage
+        );
+        return;
+      }
       if (error instanceof ProviderRequestPreflightError) {
         stats.llmRequests = Math.max(0, stats.llmRequests - 1);
         yield attachCompactCommit(
@@ -1496,6 +1563,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
 
+    const visibleContent = hasVisibleAssistantText(response.content) ? response.content : '';
+
     // Handle tool calls
     if (response.toolCalls && response.toolCalls.length > 0) {
       const toolCalls = response.toolCalls;
@@ -1517,15 +1586,15 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       // requests never inherit unresolved tool calls if this turn is stopped.
       const assistantMsg: Message = {
         role: 'assistant',
-        content: response.content,
+        content: visibleContent,
         tool_calls: toolCalls,
       };
       appendMessage(assistantMsg);
-      harness?.recordAssistantResponse(response);
+      harness?.recordAssistantResponse({ ...response, content: visibleContent });
 
       yield {
         type: 'assistant_tool_calls',
-        content: response.content,
+        content: visibleContent,
         toolCalls,
       };
 
@@ -1614,6 +1683,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           .trim()
           .slice(0, 240);
         stats.lastToolSuccess = executed.success;
+        if (executed.success) successfulToolCalls++;
 
         strategyTracker.recordResult(
           attemptId,
@@ -1774,6 +1844,25 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
       // Continue to next turn
       continue;
+    }
+
+    // A clean provider stop may consist entirely of reasoning or invisible text.
+    // Do not persist it or hand it to the completion gate as a final answer.
+    if (!visibleContent) {
+      stats.missingAssistantOutput =
+        response.content.length === 0 && !sawReasoning ? 'empty_output' : 'no_visible_output';
+      yield attachCompactCommit(
+        {
+          type: 'complete',
+          content: missingAssistantOutputMessage(stats.toolCalls),
+          model: response.model || llm.getModel(),
+          stats: cloneLoopStats(stats, 'failed'),
+        },
+        pendingCompact,
+        messages,
+        aggregateUsage
+      );
+      return;
     }
 
     const assistantMsg: Message = {

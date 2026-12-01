@@ -119,6 +119,22 @@ describe('tui-ui runner', () => {
     expect(runner.getState().prompt.value).toBe('');
   });
 
+  it.each(['\t', '\r'])('retains a rejected queue draft on %p', key => {
+    const { output } = createOutput();
+    const runner = new TuiRunner({
+      output,
+      width: 60,
+      height: 10,
+      onQueueSubmit: () => false,
+      onSubmit: () => false,
+    });
+    runner.events.setProcessing(true);
+    runner.feedInput(Buffer.from('keep this draft'));
+    runner.feedInput(Buffer.from(key));
+
+    expect(runner.getState().prompt).toMatchObject({ value: 'keep this draft', cursor: 15 });
+  });
+
   it('uses Shift+Tab to cycle mode without changing the draft, cursor, history, or Tab queue', () => {
     const { output } = createOutput();
     const onCycleAgentMode = jest.fn();
@@ -162,11 +178,22 @@ describe('tui-ui runner', () => {
     const onInterrupt = jest.fn();
     const onCtrlC = jest.fn();
     const runner = new TuiRunner({ output, width: 60, height: 10, onInterrupt, onCtrlC });
-    runner.events.setProcessing(true);
-    runner.feedInput(Buffer.from('\x1bX'));
+    jest.useFakeTimers();
+    try {
+      runner.events.setProcessing(true);
+      runner.feedInput(Buffer.from('\x1b'));
+      runner.feedInput(Buffer.from('[D'));
+      jest.advanceTimersByTime(100);
+      expect(onInterrupt).not.toHaveBeenCalled();
 
-    expect(onInterrupt).toHaveBeenCalledTimes(1);
-    expect(onCtrlC).not.toHaveBeenCalled();
+      runner.feedInput(Buffer.from('\x1b'));
+      jest.advanceTimersByTime(100);
+      expect(onInterrupt).toHaveBeenCalledTimes(1);
+      expect(onCtrlC).not.toHaveBeenCalled();
+    } finally {
+      runner.stop();
+      jest.useRealTimers();
+    }
   });
 
   it('cycles matching input history with repeated Ctrl+R', () => {

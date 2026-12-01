@@ -48,6 +48,7 @@ export interface CompactOptions {
   harnessState?: HarnessState;
   goalObjective?: string;
   llm?: LLMService;
+  abortSignal?: AbortSignal;
   compactMode?: 'manual' | 'auto_pre_turn' | 'mid_turn';
   /** Safe provider input budget used by the semantic headroom validator. */
   safeInputBudget?: number;
@@ -494,7 +495,12 @@ export async function prepareCompactCandidate(
   let diagnostics: SummaryDiagnostic[] = [];
   if (plan.evictedGroups.length > 0) {
     if (opts.llm) {
-      const generated = await generateSummaryWithSource(oldMessages, opts.llm, opts.summaryOptions);
+      const generated = await generateSummaryWithSource(
+        oldMessages,
+        opts.llm,
+        opts.summaryOptions,
+        opts.abortSignal
+      );
       summary = generated.text;
       summarySource = generated.source;
       diagnostics = generated.diagnostics;

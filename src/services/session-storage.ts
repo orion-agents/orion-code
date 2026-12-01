@@ -33,6 +33,7 @@ import {
   getProjectsDir,
   resolveProjectStoragePath,
 } from './config-dir';
+import { getProjectSessionFollowupQueuePath } from '../product/paths';
 import { atomicWriteFileSync } from './atomic-write';
 import { withFileLockSync } from './file-lock';
 import { deleteSessionIndex, updateSessionIndex, updateSessionIndexBatch } from './session-index';
@@ -3473,6 +3474,7 @@ export function deleteSession(sessionId: string): boolean {
         getProjectSessionMetaPath(session.projectPath, sessionId),
         getProjectSessionMessagesPath(session.projectPath, sessionId),
         getProjectSessionHarnessPath(session.projectPath, sessionId),
+        getProjectSessionFollowupQueuePath(session.projectPath, sessionId),
         compactPath,
         compactCandidatePath(compactPath),
         compactPreviousPath(compactPath),

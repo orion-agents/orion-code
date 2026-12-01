@@ -273,7 +273,13 @@ export function createProductOrionRuntimeV1(
       onContextUsage: usage => options.store.setContextUsage(usage),
       prepareTurnCommit: commit => {
         const active = promptState;
-        if (!active || active.turnId !== commit.turnId || active.mode !== 'plan') return {};
+        if (
+          !active ||
+          active.turnId !== commit.turnId ||
+          active.mode !== 'plan' ||
+          commit.queryComplete.stats?.finishReason !== 'completed'
+        )
+          return {};
         const plan = extractDecisionCompletePlan(commit);
         return {
           stopDecision: createPlanStopDecision(commit, active.receipt.digest),

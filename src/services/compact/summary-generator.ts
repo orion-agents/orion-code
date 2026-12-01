@@ -393,8 +393,10 @@ function mergeChunkOutputs(outputs: string[], maxLength: number): string {
 export async function generateSummaryWithSource(
   messages: Message[],
   llm: LLMService,
-  options?: SummaryOptions
+  options?: SummaryOptions,
+  abortSignal?: AbortSignal
 ): Promise<GeneratedSummary> {
+  abortSignal?.throwIfAborted();
   const opts = { ...DEFAULT_OPTIONS, ...options };
   if (messages.length === 0) {
     return {
@@ -465,7 +467,10 @@ ${chunk}
 Summary:`;
 
     try {
-      const response = await llm.chat([{ role: 'user', content: prompt }]);
+      abortSignal?.throwIfAborted();
+      const response = await llm.chat([{ role: 'user', content: prompt }], undefined, {
+        abortSignal,
+      });
       if (!response.content?.trim()) {
         diagnostics.push({
           code: 'llm_empty_response',
@@ -478,6 +483,7 @@ Summary:`;
       }
       outputs.push(response.content.trim());
     } catch (error) {
+      abortSignal?.throwIfAborted();
       diagnostics.push({
         code: 'llm_request_failed',
         message: redactTraceText(error instanceof Error ? error.message : String(error)),

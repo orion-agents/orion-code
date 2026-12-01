@@ -10,6 +10,12 @@ export interface AgentRuntimeRunInputOptionsV1 {
   readonly turnId?: number | string;
   readonly persistAsUserMessage?: boolean;
   readonly inputKind?: AgentInputKind;
+  readonly followup?: {
+    readonly id: string;
+    readonly sessionId: string;
+    readonly isPending: () => boolean;
+    readonly onAdmitted: () => void;
+  };
 }
 
 /** Explicit compact request routed through the runtime-owned maintenance transaction. */
@@ -29,6 +35,9 @@ export interface AgentRuntimeRunnerV1 {
   runRequest?(request: AgentTurnRequest, options?: AgentRuntimeRunInputOptionsV1): Promise<void>;
   /** Rebind the selected Session and replay its durable Thread facts without starting a turn. */
   restoreSession?(activation?: ThreadSessionRuntimeActivationV1): Promise<void>;
+  /** Find the pending inputs that already crossed the durable turn.start boundary. */
+  admittedFollowups?(sessionId: string, ids: readonly string[]): ReadonlySet<string>;
+  compactRecoveryWarning?(sessionId: string): string | undefined;
   controlGoal?(control: GoalRuntimeControlV2): Promise<GoalRuntimeControlResultV2>;
   compact?(input?: AgentRuntimeCompactInputV1): Promise<AgentRuntimeCompactResultV1>;
   planReviewState?(): Promise<PlanReviewProjectionV1 | undefined>;

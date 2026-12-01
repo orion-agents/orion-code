@@ -27,6 +27,9 @@ assert spec and spec.loader
 helpers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
 
+HISTORY_PROBE = "compact history seed"
+QUEUED_INPUT = "Reply with the recovered marker."
+QUEUED_REPLY = "RECOVERED_COMPACT_FOLLOWUP"
 SUMMARY = "Compact checkpoint: read lifecycle-fixture.txt and run npm test; npm test must pass. Preserve the paused Goal. No file has been modified."
 
 
@@ -39,6 +42,11 @@ def handler_for(scenario):
             request = json.loads(raw or b"{}")
             with scenario.lock:
                 scenario.http_requests += 1
+            if scenario.get_phase() == "interrupt_compact":
+                scenario.compact_requested.set()
+                scenario.release_compact.wait(timeout=20)
+                self.close_connection = True
+                return
             # The actual summarizer uses a non-streaming chat request.
             if scenario.get_phase() == "compact" and not request.get("stream"):
                 body = json.dumps({
@@ -59,6 +67,16 @@ def handler_for(scenario):
             super().do_POST()
 
         def respond(self, messages):
+            latest_user = next((m for m in reversed(messages) if m.get("role") == "user"), {})
+            content = latest_user.get("content") or ""
+            if isinstance(content, str) and content.startswith(HISTORY_PROBE):
+                self.finish_text(f"COMPACT_HISTORY_SEEDED_{content.rsplit(' ', 1)[-1]}")
+                return
+            if content == QUEUED_INPUT:
+                with scenario.lock:
+                    scenario.queued_requests += 1
+                self.finish_text(QUEUED_REPLY)
+                return
             if scenario.get_phase() == "compact":
                 self.finish_text(SUMMARY)
                 return
@@ -91,7 +109,7 @@ def owned_draft_visible(plain, value):
     return bool(rows) and value[-48:] in rows[-1]
 
 
-def send(output, value):
+def send(output, value, key=b"\r"):
     # The startup banner precedes raw mode/input ownership. A kernel echo or an
     # older intermediate frame is not an acknowledgement of an editable draft.
     deadline = time.monotonic() + 12
@@ -109,7 +127,7 @@ def send(output, value):
     while time.monotonic() < deadline:
         output.drain(0.01)
         if owned_draft_visible(output.plain(mark), value):
-            os.write(output.fd, b"\r")
+            os.write(output.fd, key)
             return
     raise AssertionError(f"Current owned composer never acknowledged {value!r}: {output.plain(mark)[-1500:]}")
 
@@ -137,12 +155,112 @@ def wait_goal(config, status, output, seconds=25):
     raise AssertionError(f"Goal did not reach {status}: {output.plain()[-2500:]}")
 
 
+def start_blocked_compact(config, scenario, output):
+    scenario.compact_requested.clear()
+    scenario.release_compact.clear()
+    scenario.set_phase("interrupt_compact")
+    send(output, "/compact 2")
+    deadline = time.monotonic() + 20
+    while not scenario.compact_requested.is_set():
+        if time.monotonic() >= deadline:
+            events = [e["payload"]["type"] for e in committed_records(config)[-12:]]
+            raise AssertionError(f"Orion did not request compaction. Events: {events}\n{output.plain()[-1800:]}")
+        output.drain()
+    return next(
+        e for e in reversed(committed_records(config)) if e["payload"]["type"] == "compact.started"
+    )
+
+
+def verify_interrupt_cancels_compact(config, scenario, output):
+    started = start_blocked_compact(config, scenario, output)
+    mark = output.mark()
+    os.write(output.fd, b"\x1b")
+    try:
+        # The server is still holding the response. Waiting for its response,
+        # retry window, or deadline would leave the composer stuck here.
+        output.wait("Compact maintenance turn", timeout=5, start=mark)
+        events = [
+            e["payload"]["type"]
+            for e in committed_records(config)
+            if e.get("turnId") == started["turnId"]
+        ]
+        if not {"compact.failed", "turn.interrupted"}.issubset(events) or "compact.completed" in events:
+            raise AssertionError(f"Interrupted compact did not preserve the last checkpoint: {events}")
+        print("COMPACT_REQUEST_CANCELLED_OK", flush=True)
+    finally:
+        scenario.release_compact.set()
+
+
+def verify_interrupted_compact(repo, project, config, scenario, process, output, session_id):
+    started = start_blocked_compact(config, scenario, output)
+    mark = output.mark()
+    send(output, QUEUED_INPUT, key=b"\t")
+    output.wait("QUEUE 1/16", start=mark)
+    requests_before_restart = scenario.http_requests
+    helpers.stop_without_goal_shutdown(process, output)
+    scenario.release_compact.set()
+    scenario.set_phase("queued_recovery")
+    helpers.stop_process(process, output.fd)
+
+    process, master = helpers.spawn_orion(repo, project, config, "tui")
+    output = helpers.PtyOutput(master, "tui")
+    try:
+        output.wait("ORION CODE | 猎户座", timeout=30)
+        send(output, f"/resume {session_id}")
+        output.wait("Previous compaction was interrupted", timeout=20)
+        output.wait("/queue resume", timeout=20)
+        output.wait("Resumed session", timeout=20)
+        events = committed_records(config)
+        transaction_id = started["payload"]["data"]["transactionId"]
+        failures = [
+            e for e in events if e["payload"]["type"] == "compact.failed"
+            and e["payload"]["data"]["transactionId"] == transaction_id
+        ]
+        if len(failures) != 1 or failures[0]["payload"]["data"]["failureCode"] != "orphaned_before_checkpoint_commit":
+            raise AssertionError("Restart did not record one failure for the interrupted compact")
+        if scenario.http_requests != requests_before_restart:
+            raise AssertionError("Resume started provider work before the user chose to recover")
+
+        mark = output.mark()
+        send(output, "/queue resume")
+        output.wait(QUEUED_REPLY, timeout=20, start=mark)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            events = committed_records(config)
+            admitted = [
+                e for e in events if e["payload"]["type"] == "turn.started"
+                and e["payload"]["data"]["input"] == QUEUED_INPUT
+            ]
+            if len(admitted) == 1 and any(
+                e["payload"]["type"] == "turn.completed" and e["turnId"] == admitted[0]["turnId"]
+                for e in events
+            ):
+                break
+            output.drain(0.05)
+        else:
+            turns = [(e["payload"]["type"], e["payload"]["data"]) for e in events[-10:]
+                     if e["payload"]["type"].startswith("turn.") and e["payload"]["type"] != "turn.committed"]
+            raise AssertionError(
+                f"Recovered input did not complete exactly one durable turn: {turns}\n{output.plain(mark)[-1400:]}"
+            )
+        if scenario.queued_requests != 1 or admitted[0]["seq"] <= failures[0]["seq"]:
+            raise AssertionError("Recovered input ran more than once or before compact recovery")
+        print("COMPACT_ORPHAN_QUEUE_RECOVERED_OK", flush=True)
+        return process, master, output
+    except BaseException:
+        helpers.stop_process(process, master)
+        raise
+
+
 def main():
     repo = SCRIPT.parents[2]
     scenario = helpers.GoalScenario()
     scenario.http_requests = 0
     scenario.real_read = threading.Event()
     scenario.real_test = threading.Event()
+    scenario.compact_requested = threading.Event()
+    scenario.release_compact = threading.Event()
+    scenario.queued_requests = 0
     scenario.set_phase("hold")
     server = helpers.ThreadingHTTPServer(("127.0.0.1", 0), handler_for(scenario))
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -162,12 +280,24 @@ def main():
             process, master = helpers.spawn_orion(repo, project, config, "tui")
             output = helpers.PtyOutput(master, "tui")
             output.wait("ORION CODE | 猎户座", timeout=30)
+            # Create several independent durable turns so manual compact must
+            # evict records and call the provider for a summary.
+            for index in range(3):
+                mark = output.mark()
+                send(output, f"{HISTORY_PROBE} {index}")
+                output.wait(f"COMPACT_HISTORY_SEEDED_{index}", start=mark)
+            session_id = helpers.thread_id_from_log(config)
+            process, master, output = verify_interrupted_compact(
+                repo, project, config, scenario, process, output, session_id
+            )
+            verify_interrupt_cancels_compact(config, scenario, output)
+
+            scenario.set_phase("hold")
             send(output, "/goal Read lifecycle-fixture.txt and run npm test to verify its marker. npm test must pass.")
             output.wait("READY_FOR_COMPACT", timeout=25)
             send(output, "/goal pause")
             output.wait("Goal paused.", timeout=20)
             before = wait_goal(config, "paused", output)
-            session_id = helpers.thread_id_from_log(config)
 
             scenario.set_phase("compact")
             mark = output.mark()
@@ -273,6 +403,7 @@ def main():
             process = master = None
             print("COMPACT_RESUME_PTY_OK", flush=True)
     finally:
+        scenario.release_compact.set()
         if process is not None:
             helpers.stop_process(process, master)
         server.shutdown()
