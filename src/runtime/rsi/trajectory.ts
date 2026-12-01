@@ -1,11 +1,16 @@
 import { lstatSync } from 'fs';
 import { isAbsolute, join } from 'path';
 import { getProjectThreadsV2Dir } from '../../product/paths';
-import { loadThreadCutoverIndexV1, openSessionStorageV1 } from '../legacy-thread-materializer';
+import {
+  loadThreadCutoverIndexV1,
+  openSessionStorageV1,
+  type ThreadCutoverIndexEntryV1,
+} from '../legacy-thread-materializer';
 import { digestRuntimeValue } from '../protocol/canonical';
 import { isRuntimeId } from '../protocol/runtime-protocol-v1';
 import { validateDurableToolInvocationReceiptV1 } from '../tool-receipt-validator';
 import { parseTurnCommitV1 } from '../turn-commit';
+import { diagnoseRsiTurn } from './diagnosis';
 import {
   RSI_CATEGORIES,
   type RsiCategory,
@@ -89,174 +94,279 @@ export interface RsiExpectedSkill {
   readonly descriptor?: { readonly id: string; readonly digest: string };
 }
 
+function openRsiSource(repository: string, identity: ThreadCutoverIndexEntryV1) {
+  if (!isRuntimeId(identity.sessionId) || !isRuntimeId(identity.threadId)) {
+    throw new Error('Invalid RSI Session or Thread identity.');
+  }
+  const log = lstatSync(
+    join(getProjectThreadsV2Dir(repository), `${identity.threadId}.events.v1.jsonl`)
+  );
+  if (!log.isFile() || log.size > MAX_THREAD_BYTES) {
+    throw new Error('Selected Thread must have a regular log within the RSI size limit.');
+  }
+  const opened = openSessionStorageV1(repository, identity.sessionId);
+  if (!('store' in opened) || opened.resolution.threadId !== identity.threadId) {
+    throw new Error('Selected Session no longer resolves to the same durable Thread.');
+  }
+  return { store: opened.store, projection: opened.store.loadProjection() };
+}
+
 export function collectRsiEvidence(
   selection: RsiSelectionV1,
   expectedSkill?: RsiExpectedSkill
 ): RsiTurnEvidenceV1[] {
   const index = loadThreadCutoverIndexV1(selection.repository);
-  const sources = new Map<string, ReturnType<typeof openSessionStorageV1>>();
+  const sources = new Map<string, ReturnType<typeof openRsiSource>>();
   return selection.turns.map(selected => {
     const identity = index.sessions[selected.sessionId];
-    if (!identity || !isRuntimeId(identity.threadId)) {
+    if (!identity || identity.sessionId !== selected.sessionId) {
       throw new Error(`Session ${selected.sessionId} has no durable Thread in this repository.`);
     }
-    let opened = sources.get(selected.sessionId);
-    if (!opened) {
-      const log = lstatSync(
-        join(getProjectThreadsV2Dir(selection.repository), `${identity.threadId}.events.v1.jsonl`)
-      );
-      if (!log.isFile() || log.size > MAX_THREAD_BYTES) {
-        throw new Error('Selected Thread must have a regular log within the RSI size limit.');
-      }
-      opened = openSessionStorageV1(selection.repository, selected.sessionId);
-      sources.set(selected.sessionId, opened);
+    let source = sources.get(selected.sessionId);
+    if (!source) {
+      source = openRsiSource(selection.repository, identity);
+      sources.set(selected.sessionId, source);
     }
-    if (!('store' in opened) || opened.resolution.threadId !== identity.threadId) {
-      throw new Error('Selected Session no longer resolves to the same durable Thread.');
-    }
-    const projection = opened.store.loadProjection();
-    const turn = projection.turns[selected.turnId];
-    if (
-      !turn?.commit ||
-      !turn.terminalSeq ||
-      (turn.status !== 'completed' && turn.status !== 'failed')
-    ) {
-      throw new Error(
-        `Selected turn ${selected.turnId} needs a completed or failed durable turn commit.`
-      );
-    }
-    const commit = parseTurnCommitV1(turn.commit.receipt);
-    if (
-      commit.threadId !== identity.threadId ||
-      commit.turnId !== selected.turnId ||
-      commit.terminal !== turn.status ||
-      commit.digest !== turn.commit.digest
-    ) {
-      throw new Error('Selected turn does not match its verified commit.');
-    }
-    const eventSpan = turn.terminalSeq - turn.startedSeq + 1;
-    if (eventSpan <= 0 || eventSpan > MAX_TURN_EVENTS) {
-      throw new Error('Selected turn exceeds the RSI evidence window.');
-    }
-    const { events } = opened.store.replay(turn.startedSeq - 1, eventSpan);
-    if (
-      !events.some(
-        event =>
-          event.seq === turn.terminalSeq &&
-          event.turnId === selected.turnId &&
-          event.payload.type === `turn.${turn.status}`
-      )
-    ) {
-      throw new Error('Selected turn terminal event is missing from the verified replay.');
-    }
-
-    const bySequence = new Map(events.map(event => [event.seq, event]));
-    const skillDigests = new Set<string>();
-    const promptDigests = new Set<string>();
-    const capabilityDigests = new Set<string>();
-    let skillMismatch = false;
-    const start = bySequence.get(turn.startedSeq);
-    const explicitSkill =
-      start?.payload.type === 'turn.started'
-        ? /^\$([a-z0-9-]+)(?:\s|$)/iu.exec(start.payload.data.input.trim())?.[1]?.toLowerCase()
-        : undefined;
-    const toolReceipts: RsiTurnEvidenceV1['toolReceipts'][number][] = [];
-    for (const event of events) {
-      if (event.turnId !== selected.turnId) continue;
-      if (event.payload.type === 'capability.receipt') {
-        const capability = record(JSON.parse(event.payload.data.receipt));
-        const { digest, loadedSkillDigests, ...rest } = capability;
-        if (
-          digest !== event.payload.data.digest ||
-          typeof digest !== 'string' ||
-          !commit.capabilityReceiptDigests.includes(digest) ||
-          digestRuntimeValue({ ...rest, loadedSkillDigests }) !== digest ||
-          !loadedSkillDigests ||
-          typeof loadedSkillDigests !== 'object' ||
-          Array.isArray(loadedSkillDigests) ||
-          !Object.values(loadedSkillDigests).every(
-            value => typeof value === 'string' && SHA256.test(value)
-          )
-        ) {
-          throw new Error('Selected turn contains an invalid Skill capability receipt.');
-        }
-        for (const skillDigest of Object.values(loadedSkillDigests))
-          skillDigests.add(skillDigest as string);
-        if (expectedSkill) {
-          const descriptor = expectedSkill.descriptor;
-          const entries = Object.entries(loadedSkillDigests);
-          const sections = Array.isArray(rest.promptManifest)
-            ? rest.promptManifest.filter(
-                (entry): entry is { id: string; selected: true; digest: string } =>
-                  typeof entry?.id === 'string' &&
-                  entry.id.startsWith('skill.selected-') &&
-                  entry.selected === true &&
-                  typeof entry.digest === 'string' &&
-                  SHA256.test(entry.digest)
-              )
-            : [];
-          const matched = descriptor
-            ? entries.length === 1 &&
-              entries[0][0] === descriptor.id &&
-              entries[0][1] === descriptor.digest &&
-              sections.length === 1
-            : entries.length === 0 && sections.length === 0;
-          if (matched) {
-            capabilityDigests.add(digest);
-            for (const section of sections) promptDigests.add(section.digest);
-          } else {
-            skillMismatch = true;
-          }
-        }
-      }
-      if (event.payload.type === 'tool.receipt') {
-        const itemId = event.itemId;
-        const item = itemId ? projection.items[itemId] : undefined;
-        const terminalEvent = bySequence.get(event.seq + 1);
-        if (!itemId || !item?.name || !TOOL_NAME.test(item.name) || !terminalEvent) {
-          throw new Error('Selected turn contains an incomplete tool receipt.');
-        }
-        const receipt = validateDurableToolInvocationReceiptV1({
-          terminalEvent,
-          factEvent: event,
-          item: { itemId, toolName: item.name },
-        });
-        if (!commit.toolReceiptDigests.includes(receipt.digest)) {
-          throw new Error('Tool receipt is outside the selected turn commit.');
-        }
-        toolReceipts.push({
-          digest: receipt.digest,
-          name: receipt.toolName,
-          success: receipt.success,
-        });
-      }
-    }
-    return {
-      ...selected,
-      threadId: identity.threadId,
-      turnCommitDigest: commit.digest,
-      terminal: turn.status,
-      toolReceipts,
-      loadedSkillDigests: [...skillDigests].sort(),
-      ...(expectedSkill
-        ? {
-            skillProof: {
-              verified:
-                explicitSkill === expectedSkill.name &&
-                capabilityDigests.size > 0 &&
-                !skillMismatch &&
-                capabilityDigests.size === commit.capabilityReceiptDigests.length,
-              startedAt: start?.timestamp ?? 0,
-              elapsedMs: Math.max(
-                0,
-                (bySequence.get(turn.terminalSeq)?.timestamp ?? 0) - (start?.timestamp ?? 0)
-              ),
-              descriptorDigest: expectedSkill.descriptor?.digest ?? null,
-              capabilityReceiptDigests: [...capabilityDigests].sort(),
-              promptDigests: [...promptDigests].sort(),
-            },
-          }
-        : {}),
-    };
+    return readRsiTurn(selected, source, expectedSkill);
   });
+}
+
+function readRsiTurn(
+  selected: RsiSelectedTurnV1,
+  { store, projection }: ReturnType<typeof openRsiSource>,
+  expectedSkill?: RsiExpectedSkill
+): RsiTurnEvidenceV1 {
+  const turn = projection.turns[selected.turnId];
+  if (
+    !turn?.commit ||
+    !turn.terminalSeq ||
+    (turn.status !== 'completed' && turn.status !== 'failed')
+  ) {
+    throw new Error(
+      `Selected turn ${selected.turnId} needs a completed or failed durable turn commit.`
+    );
+  }
+  const commit = parseTurnCommitV1(turn.commit.receipt);
+  if (
+    commit.threadId !== store.threadId ||
+    commit.turnId !== selected.turnId ||
+    commit.terminal !== turn.status ||
+    commit.digest !== turn.commit.digest
+  ) {
+    throw new Error('Selected turn does not match its verified commit.');
+  }
+  const eventSpan = turn.terminalSeq - turn.startedSeq + 1;
+  if (eventSpan <= 0 || eventSpan > MAX_TURN_EVENTS) {
+    throw new Error('Selected turn exceeds the RSI evidence window.');
+  }
+  const { events } = store.replay(turn.startedSeq - 1, eventSpan);
+  if (
+    !events.some(
+      event =>
+        event.seq === turn.terminalSeq &&
+        event.turnId === selected.turnId &&
+        event.payload.type === `turn.${turn.status}`
+    )
+  ) {
+    throw new Error('Selected turn terminal event is missing from the verified replay.');
+  }
+
+  const bySequence = new Map(events.map(event => [event.seq, event]));
+  const skillDigests = new Set<string>();
+  const promptDigests = new Set<string>();
+  const capabilityDigests = new Set<string>();
+  let skillMismatch = false;
+  const start = bySequence.get(turn.startedSeq);
+  const explicitSkill =
+    start?.payload.type === 'turn.started'
+      ? /^\$([a-z0-9-]+)(?:\s|$)/iu.exec(start.payload.data.input.trim())?.[1]?.toLowerCase()
+      : undefined;
+  const toolReceipts: RsiTurnEvidenceV1['toolReceipts'][number][] = [];
+  const failurePhases = new Set<string>();
+  for (const event of events) {
+    if (event.turnId !== selected.turnId) continue;
+    if (event.payload.type === 'capability.receipt') {
+      const capability = record(JSON.parse(event.payload.data.receipt));
+      const { digest, loadedSkillDigests, ...rest } = capability;
+      if (
+        digest !== event.payload.data.digest ||
+        typeof digest !== 'string' ||
+        !commit.capabilityReceiptDigests.includes(digest) ||
+        digestRuntimeValue({ ...rest, loadedSkillDigests }) !== digest ||
+        !loadedSkillDigests ||
+        typeof loadedSkillDigests !== 'object' ||
+        Array.isArray(loadedSkillDigests) ||
+        !Object.values(loadedSkillDigests).every(
+          value => typeof value === 'string' && SHA256.test(value)
+        )
+      ) {
+        throw new Error('Selected turn contains an invalid Skill capability receipt.');
+      }
+      for (const skillDigest of Object.values(loadedSkillDigests))
+        skillDigests.add(skillDigest as string);
+      if (expectedSkill) {
+        const descriptor = expectedSkill.descriptor;
+        const entries = Object.entries(loadedSkillDigests);
+        const sections = Array.isArray(rest.promptManifest)
+          ? rest.promptManifest.filter(
+              (entry): entry is { id: string; selected: true; digest: string } =>
+                typeof entry?.id === 'string' &&
+                entry.id.startsWith('skill.selected-') &&
+                entry.selected === true &&
+                typeof entry.digest === 'string' &&
+                SHA256.test(entry.digest)
+            )
+          : [];
+        const matched = descriptor
+          ? entries.length === 1 &&
+            entries[0][0] === descriptor.id &&
+            entries[0][1] === descriptor.digest &&
+            sections.length === 1
+          : entries.length === 0 && sections.length === 0;
+        if (matched) {
+          capabilityDigests.add(digest);
+          for (const section of sections) promptDigests.add(section.digest);
+        } else {
+          skillMismatch = true;
+        }
+      }
+    }
+    if (event.payload.type === 'tool.receipt') {
+      const itemId = event.itemId;
+      const item = itemId ? projection.items[itemId] : undefined;
+      const terminalEvent = bySequence.get(event.seq + 1);
+      if (!itemId || !item?.name || !TOOL_NAME.test(item.name) || !terminalEvent) {
+        throw new Error('Selected turn contains an incomplete tool receipt.');
+      }
+      const receipt = validateDurableToolInvocationReceiptV1({
+        terminalEvent,
+        factEvent: event,
+        item: { itemId, toolName: item.name },
+      });
+      if (!commit.toolReceiptDigests.includes(receipt.digest)) {
+        throw new Error('Tool receipt is outside the selected turn commit.');
+      }
+      toolReceipts.push({
+        digest: receipt.digest,
+        name: receipt.toolName,
+        success: receipt.success,
+      });
+      if (!receipt.success) failurePhases.add(receipt.terminalPhase);
+    }
+  }
+  const diagnosticCode = diagnoseRsiTurn(commit, failurePhases);
+  return {
+    ...selected,
+    threadId: store.threadId,
+    turnCommitDigest: commit.digest,
+    terminal: turn.status,
+    toolReceipts,
+    loadedSkillDigests: [...skillDigests].sort(),
+    ...(diagnosticCode ? { diagnosis: { code: diagnosticCode, at: commit.createdAt } } : {}),
+    ...(expectedSkill
+      ? {
+          skillProof: {
+            verified:
+              explicitSkill === expectedSkill.name &&
+              capabilityDigests.size > 0 &&
+              !skillMismatch &&
+              capabilityDigests.size === commit.capabilityReceiptDigests.length,
+            startedAt: start?.timestamp ?? 0,
+            elapsedMs: Math.max(
+              0,
+              (bySequence.get(turn.terminalSeq)?.timestamp ?? 0) - (start?.timestamp ?? 0)
+            ),
+            descriptorDigest: expectedSkill.descriptor?.digest ?? null,
+            capabilityReceiptDigests: [...capabilityDigests].sort(),
+            promptDigests: [...promptDigests].sort(),
+          },
+        }
+      : {}),
+  };
+}
+
+/** Bounded, project-local inspection of recent closed turns. */
+export function scanRsiProject(repository: string, limit: number) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 48) {
+    throw new Error('RSI triage limit must be between 1 and 48 turns.');
+  }
+  const index = loadThreadCutoverIndexV1(repository);
+  const root = getProjectThreadsV2Dir(repository);
+  let unreadableSessions = 0;
+  let unreadableTurns = 0;
+  const entries = Object.values(index.sessions)
+    .sort((left, right) => right.cutoverAt - left.cutoverAt)
+    .slice(0, 128);
+  const active = entries
+    .flatMap(identity => {
+      if (!isRuntimeId(identity.threadId)) {
+        unreadableSessions++;
+        return [];
+      }
+      try {
+        const file = lstatSync(join(root, `${identity.threadId}.events.v1.jsonl`));
+        if (file.isFile() && file.size <= MAX_THREAD_BYTES) {
+          return [{ identity, updatedAt: file.mtimeMs }];
+        }
+      } catch {
+        // An index from a concurrently removed Session is harmless for triage.
+      }
+      unreadableSessions++;
+      return [];
+    })
+    .sort(
+      (left, right) =>
+        right.updatedAt - left.updatedAt ||
+        left.identity.sessionId.localeCompare(right.identity.sessionId)
+    );
+
+  const evidence: RsiTurnEvidenceV1[] = [];
+  const inspected = new Set<string>();
+  const sources = active.slice(0, Math.min(12, limit)).flatMap(({ identity }) => {
+    let source;
+    try {
+      source = openRsiSource(repository, identity);
+    } catch {
+      unreadableSessions++;
+      return [];
+    }
+    const closed = Object.values(source.projection.turns)
+      .filter(turn => turn.commit && (turn.status === 'failed' || turn.status === 'completed'))
+      .sort((left, right) => right.startedSeq - left.startedSeq);
+    return [{ identity, source, closed }];
+  });
+  const pending = sources.filter(item => item.closed.length > 0);
+  const inspectedSessions = sources.length;
+  // Sample one recent turn per Session before reading deeper into any single long Thread.
+  for (let depth = 0; pending.length > 0 && inspected.size < limit; depth++) {
+    for (let index = 0; index < pending.length && inspected.size < limit; ) {
+      const { identity, source, closed } = pending[index];
+      const turn = closed[depth];
+      if (closed.length === depth + 1) pending.splice(index, 1);
+      else index++;
+      if (inspected.has(turn.turnId)) continue;
+      inspected.add(turn.turnId);
+      try {
+        const result = readRsiTurn(
+          {
+            sessionId: identity.sessionId,
+            turnId: turn.turnId,
+            category: 'missing_verification',
+            result: turn.status === 'failed' ? 'failed' : 'accepted',
+          },
+          source
+        );
+        if (result.diagnosis) evidence.push(result);
+      } catch {
+        unreadableTurns++;
+      }
+    }
+  }
+  return {
+    inspectedSessions,
+    inspectedTurns: inspected.size,
+    unreadableSessions,
+    unreadableTurns,
+    evidence,
+  };
 }
