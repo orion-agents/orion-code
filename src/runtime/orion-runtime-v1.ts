@@ -4,7 +4,12 @@ import type { ToolContext } from '../framework/tool';
 import type { StopDecision } from '../framework/stop-decision';
 import type { HarnessState } from '../harness/types';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
-import { AgentLoopV1, isFailedLoopStats, type AgentLoopTurnCommitV1 } from './agent-loop';
+import {
+  AgentLoopV1,
+  isFailedLoopStats,
+  serializeAgentLoopOutcome,
+  type AgentLoopTurnCommitV1,
+} from './agent-loop';
 import type { BuiltinToolCatalogV1 } from './builtin-tool-provider';
 import { BatchReadExecutionServiceV1 } from './batch-read-service';
 import type { CapabilityReceiptV1, CapabilityToolCandidateV1 } from './capabilities';
@@ -39,7 +44,7 @@ import {
   type McpCatalogSnapshotV1,
 } from './mcp';
 import { PromptRegistryV1 } from './prompts';
-import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
+import { digestRuntimeValue } from './protocol/canonical';
 import type { RuntimeEventEnvelopeV1 } from './protocol/runtime-protocol-v1';
 import { CURRENT_TOOL_SCHEMA_BASELINE_V1 } from './harness-metrics';
 import { ResourceScope, type ResourceScopeCloseReport } from './resource-scope';
@@ -986,6 +991,7 @@ export class OrionRuntimeV1 {
             ? loopOptions.resolveLoopBudget(activeTurnContext, goal)
             : loopOptions?.loopBudget;
         },
+        allowBudgetRecovery: true,
         onContextUsage: this.options.loop?.onContextUsage,
         compactCoordinator: this.options.loop?.compactCoordinator,
         commitTurn: commit => {
@@ -1011,7 +1017,10 @@ export class OrionRuntimeV1 {
               history: committed.history,
               taskContextState: committed.taskContextState,
               taskContextRevision: committed.taskContextRevision,
-              terminal: terminalFromAgentCommit(committed.queryComplete),
+              terminal: terminalFromAgentCommit(
+                committed.queryComplete,
+                activeTurnContext?.mode !== 'goal'
+              ),
               ...(fields.goalState ? { goalState: fields.goalState } : {}),
               ...(fields.stopDecision ? { stopDecision: fields.stopDecision } : {}),
               ...(prepared?.plan ? { plan: prepared.plan } : {}),
@@ -1541,7 +1550,8 @@ function withStopDecision(
 function terminalFromAgentCommit(
   complete: Parameters<
     NonNullable<ConstructorParameters<typeof AgentLoopV1>[0]['commitTurn']>
-  >[0]['queryComplete']
+  >[0]['queryComplete'],
+  showBudgetStop: boolean
 ): TurnCommitTerminalV1 {
   if (complete.stats?.finishReason === 'cancelled') {
     return { status: 'interrupted', reason: complete.content || 'AgentLoop interrupted' };
@@ -1551,10 +1561,7 @@ function terminalFromAgentCommit(
   }
   return {
     status: 'completed',
-    outcome: canonicalRuntimeJson({
-      finishReason: complete.stats?.finishReason ?? 'completed',
-      stopDecision: complete.stats?.stopDecision,
-    }),
+    outcome: serializeAgentLoopOutcome(complete.stats, showBudgetStop),
   };
 }
 

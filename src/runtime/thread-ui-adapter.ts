@@ -25,7 +25,9 @@ import {
   validateDurableToolInvocationReceiptV1,
 } from './tool-receipt-validator';
 import { parseTurnCommitV1 } from './turn-commit';
+import { formatLoopBudgetStopView } from './ui-view-model';
 import type {
+  LoopBudgetStopView,
   ToolAuthorizationView,
   TranscriptAppendEntry,
   TranscriptRole,
@@ -78,6 +80,25 @@ interface ItemPresentation {
   readonly startedAt: number;
   transcriptId?: string;
   content: string;
+}
+
+function budgetStopFromOutcome(outcome?: string): LoopBudgetStopView | undefined {
+  if (!outcome?.startsWith('{')) return undefined;
+  try {
+    const parsed = JSON.parse(outcome) as { budgetStop?: LoopBudgetStopView };
+    const stop = parsed.budgetStop;
+    if (
+      stop?.schemaVersion === 1 &&
+      typeof stop.reason === 'string' &&
+      Number.isSafeInteger(stop.llmRequests?.current) &&
+      Number.isSafeInteger(stop.toolCalls?.current)
+    ) {
+      return stop;
+    }
+  } catch {
+    // Outcomes from other Thread runners need not use the agent-loop format.
+  }
+  return undefined;
 }
 
 type ItemKind = 'message' | 'reasoning' | 'command' | 'file_change' | 'mcp' | 'plan' | 'compact';
@@ -336,14 +357,27 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
       case 'turn.interrupt_requested':
         this.emit({ type: 'status_changed', message: 'Interrupt requested…' });
         return;
-      case 'turn.completed':
+      case 'turn.completed': {
         this.emit({ type: 'processing_changed', processing: false });
+        const budgetStop = budgetStopFromOutcome(event.payload.data.outcome);
+        if (budgetStop) {
+          this.emit({
+            type: 'transcript_append',
+            entry: {
+              role: 'status',
+              title: 'execution budget',
+              content: formatLoopBudgetStopView(budgetStop),
+              budgetStop,
+            },
+          });
+        }
         this.emit({
           type: 'status_changed',
-          message: event.payload.data.outcome?.trim() || 'Ready',
+          message: budgetStop?.reason ?? (event.payload.data.outcome?.trim() || 'Ready'),
         });
         this.projectCompletedPlanMode(event);
         return;
+      }
       case 'turn.failed':
         this.emit({
           type: 'transcript_append',
@@ -514,7 +548,13 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
   private finishItem(event: RuntimeEventEnvelopeV1): void {
     const presentation = this.ensurePresentation(event);
     const terminal = terminalItemData(event);
-    if (terminal.content !== undefined) presentation.content = terminal.content;
+    // The compact item owns a durable receipt. Its short summary keeps the
+    // preceding result or budget pause visible in an interactive transcript.
+    if (presentation.kind === 'compact' && terminal.summary) {
+      presentation.content = terminal.summary;
+    } else if (terminal.content !== undefined) {
+      presentation.content = terminal.content;
+    }
     if (!presentation.content && terminal.summary) presentation.content = terminal.summary;
 
     if (isToolItem(presentation.kind)) {
