@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
+import { version as packageVersion } from '../package.json';
 import { loadCodingTaskCorpus, runCodingTaskEvalV1 } from '../scripts/bench/coding-task-eval';
 
 describe('coding-task-eval (T22-04)', () => {
@@ -62,7 +63,7 @@ describe('coding-task-eval (T22-04)', () => {
   test('records the source metadata required for A/B comparison', async () => {
     const receipt = await runCodingTaskEvalV1({ mode: 'fake', workspaceRoot: root });
     expect(receipt.source.gitSha).toBeTruthy();
-    expect(receipt.source.packageVersion).toBe('0.4.0');
+    expect(receipt.source.packageVersion).toBe(packageVersion);
     expect(receipt.fixtureVersion).toBe(1);
     expect(receipt.createdAt).toBeTruthy();
   });
