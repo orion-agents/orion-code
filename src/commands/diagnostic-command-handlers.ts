@@ -137,6 +137,12 @@ function formatLoopStatsLines(stats: LoopStats, detail = false): string[] {
     ].filter(Boolean);
     lines.push(`Budget cap ${caps.join(', ')} (${formatLoopBudgetSource(stats)})`);
   }
+  if (stats.loopBudgetBaseLlmRequests !== undefined) {
+    lines.push(
+      `Budget recovery ${stats.loopBudgetBaseLlmRequests} → ${stats.loopBudgetMaxLlmRequests} LLM after compaction`
+    );
+  }
+  if (stats.budgetCompaction) lines.push(`Tool-output compact ${stats.budgetCompaction}`);
   if (stats.singleReadOnlyStreak > 0 || stats.batchReadSuggestionCount > 0) {
     lines.push(
       `Read-only  streak ${stats.singleReadOnlyStreak}, batch_read hints ${stats.batchReadSuggestionCount}`

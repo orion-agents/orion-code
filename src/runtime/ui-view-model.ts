@@ -29,7 +29,10 @@ export type BudgetStopLocale = 'en' | 'zh-CN';
 
 /** Build the renderer-neutral recovery card for a recoverable loop-budget stop. */
 export function createLoopBudgetStopView(stats: RuntimeLoopStats): LoopBudgetStopView {
-  const reason = sanitizeTerminalText(stats.budgetExceededReason ?? 'agent loop budget reached', 1)
+  const reason = sanitizeTerminalText(
+    stats.stopDecision?.reason.message ?? stats.budgetExceededReason ?? 'agent loop budget reached',
+    1
+  )
     .replace(/\s+/gu, ' ')
     .trim();
   const kind: LoopBudgetStopView['kind'] = /LLM request budget/iu.test(reason)
@@ -50,6 +53,7 @@ export function createLoopBudgetStopView(stats: RuntimeLoopStats): LoopBudgetSto
     schemaVersion: 1,
     kind,
     reason,
+    ...(stats.stopDecision ? { reasonCode: stats.stopDecision.reason.code } : {}),
     recoverable: true,
     statePreserved: true,
     source: stats.loopBudgetSource,
@@ -65,6 +69,13 @@ export function createLoopBudgetStopView(stats: RuntimeLoopStats): LoopBudgetSto
         ? { maximum: stats.loopBudgetMaxToolCalls }
         : {}),
     },
+    modelVisibleToolBytes: {
+      current: stats.modelVisibleToolBytes,
+      maximum: stats.loopBudgetMaxModelVisibleBytes,
+    },
+    ...(stats.loopBudgetBaseLlmRequests === undefined
+      ? {}
+      : { baseLlmRequestLimit: stats.loopBudgetBaseLlmRequests }),
     ...(tool
       ? {
           stopPoint: {
@@ -104,6 +115,10 @@ export function formatLoopBudgetStopView(
     view.toolCalls.maximum,
     locale === 'zh-CN' ? '次工具调用' : 'tool calls'
   );
+  const visibleToolBytes = view.modelVisibleToolBytes;
+  const pressure = visibleToolBytes
+    ? count(visibleToolBytes.current, visibleToolBytes.maximum, 'bytes')
+    : undefined;
   const stopPoint = view.stopPoint
     ? `${view.stopPoint.tool}${view.stopPoint.summary ? ` — ${view.stopPoint.summary}` : ''}`
     : undefined;
@@ -113,6 +128,8 @@ export function formatLoopBudgetStopView(
       `本轮已暂停：达到单次响应的执行预算（${llm}，${tools}）。`,
       '这不是任务失败；当前会话状态已保存。',
     ];
+    lines.push(view.reason);
+    if (pressure) lines.push(`模型可见工具输出 ${pressure}（${view.source ?? 'default'}）`);
     if (stopPoint) lines.push(`停止位置：${stopPoint}`);
     lines.push(
       '下一步：',
@@ -128,6 +145,8 @@ export function formatLoopBudgetStopView(
     `Turn paused: the per-response execution budget was reached (${llm}, ${tools}).`,
     'This is recoverable, not a task failure; the current session state is saved.',
   ];
+  lines.push(view.reason);
+  if (pressure) lines.push(`Model-visible tool output ${pressure} (${view.source ?? 'default'})`);
   if (stopPoint) lines.push(`Stopped after: ${stopPoint}`);
   lines.push(
     'Next:',

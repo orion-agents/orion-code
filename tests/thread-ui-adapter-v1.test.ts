@@ -101,7 +101,10 @@ describe('ThreadUiAdapterV1', () => {
         context.completeItem(plan, { content: '1. inspect\n2. implement' });
 
         const compact = context.startItem({ kind: 'compact' });
-        context.completeItem(compact, { content: 'durable summary' });
+        context.completeItem(compact, {
+          content: '{"historyDigest":"durable-compact-receipt"}',
+          summary: 'Compact checkpoint committed',
+        });
         return { status: 'completed', outcome: 'done' };
       },
     };
@@ -126,6 +129,15 @@ describe('ThreadUiAdapterV1', () => {
     expect(appends.map(event => event.entry.title)).toEqual(
       expect.arrayContaining(['you', 'reasoning', 'plan', 'compact'])
     );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'transcript_finalize',
+        patch: expect.objectContaining({ content: 'Compact checkpoint committed' }),
+      })
+    );
+    expect(JSON.stringify(events)).not.toContain('durable-compact-receipt');
+    expect(JSON.stringify(store.replay(0).events)).toContain('durable-compact-receipt');
+
     const liveTools = appends
       .filter(event => event.entry.role === 'tool')
       .map(event => event.entry);

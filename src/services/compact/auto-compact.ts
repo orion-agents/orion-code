@@ -336,6 +336,17 @@ export class AutoCompact {
     );
   }
 
+  /** Try optional local compaction without latching a failure into the
+   * token-pressure policy or spending an extra provider request. */
+  async compactForToolPressure(
+    messages: Message[],
+    predictedTokens: number,
+    postValidate: CompactPostValidator
+  ): Promise<AutoCompactAttempt> {
+    const local = new AutoCompact({ ...this.config, llm: undefined, onCompact: undefined });
+    return local.compactIfNeeded(messages, predictedTokens, 0, 'predictive', postValidate);
+  }
+
   private async compactIfNeeded(
     messages: Message[],
     usedTokens: number | undefined,

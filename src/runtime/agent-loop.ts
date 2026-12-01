@@ -11,6 +11,7 @@ import {
   type QueryTaskContext,
 } from '../framework/query';
 import { hasVisibleAssistantText } from '../utils/terminal-text';
+import { createLoopBudgetStopView } from './ui-view-model';
 import type { OrionCodeTool, ToolContext } from '../framework/tool';
 import { serializeToolResult } from '../framework/tool-serializer';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
@@ -72,6 +73,21 @@ export function isFailedLoopStats(stats?: LoopStats): boolean {
   return stats?.finishReason === 'failed' || stats?.stopDecision?.status === 'failed';
 }
 
+export function serializeAgentLoopOutcome(
+  stats: LoopStats | undefined,
+  showBudgetStop: boolean
+): string {
+  return canonicalRuntimeJson({
+    finishReason: stats?.finishReason ?? 'completed',
+    stopDecision: stats?.stopDecision,
+    ...(showBudgetStop &&
+    stats?.finishReason === 'budget_exceeded' &&
+    stats.stopDecision?.status === 'stopped'
+      ? { budgetStop: createLoopBudgetStopView(stats) }
+      : {}),
+  });
+}
+
 export interface AgentLoopOptionsV1 {
   readonly llm: LLMService;
   readonly taskContext: TaskContextService;
@@ -87,6 +103,7 @@ export interface AgentLoopOptionsV1 {
   ) => ToolContext;
   readonly streamCallbacks?: StreamCallbacks;
   readonly loopBudget?: Partial<LoopBudget>;
+  readonly allowBudgetRecovery?: boolean;
   /** Publish the latest model-context pressure without giving UI code loop ownership. */
   readonly onContextUsage?: QueryParams['onContextUsage'];
   readonly onStepCaptured?: (snapshot: StepSnapshotV1) => void | Promise<void>;
@@ -227,6 +244,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
           config: { name: 'orion-code', mode: context.mode },
         },
         loopBudget: this.options.loopBudget,
+        allowBudgetRecovery:
+          this.options.allowBudgetRecovery && (context.mode === 'build' || context.mode === 'auto'),
         onContextUsage: this.options.onContextUsage,
         compactCoordinator: this.options.compactCoordinator,
       })) {
@@ -241,6 +260,12 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
             finishReasoning();
             completeAssistant(event.content);
             break;
+          case 'budget_recovery': {
+            const content = `Context compacted. Continuing with up to ${event.additionalRequests} more model requests.`;
+            const item = context.startItem({ kind: 'compact', name: 'compact:budget-recovery' });
+            context.completeItem(item, { content, summary: content });
+            break;
+          }
           case 'warning':
           case 'strategy_exhausted': {
             const content = event.type === 'warning' ? event.message : event.suggestion;
@@ -318,10 +343,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       : undefined;
     return {
       status: 'completed',
-      outcome: canonicalRuntimeJson({
-        finishReason: completeEvent.stats?.finishReason ?? 'completed',
-        stopDecision: completeEvent.stats?.stopDecision,
-      }),
+      outcome: serializeAgentLoopOutcome(completeEvent.stats, context.mode !== 'goal'),
       ...(maintenance ? { maintenance } : {}),
     };
   }

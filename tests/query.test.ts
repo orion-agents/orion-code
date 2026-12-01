@@ -13,6 +13,7 @@ import { resetAutoCompact } from '../src/services/compact/auto-compact';
 import { CompactCoordinator } from '../src/services/compact/coordinator';
 import { canonicalMessagesFingerprint } from '../src/services/compact/fingerprint';
 import { CostTracker } from '../src/core/cost-tracker';
+import { resolveRuntimeLoopBudget } from '../src/runtime/loop-budget';
 import { estimateMessagesTokens } from '../src/utils/token-estimate';
 import { createContextHarness } from '../src/harness';
 
@@ -1039,6 +1040,130 @@ describe('query generator', () => {
         loopBudgetBaseProfile: 'complex',
         loopBudgetMaxLlmRequests: 48,
         loopBudgetMaxToolCalls: 180,
+      },
+    });
+  });
+
+  test.each([
+    {
+      name: 'continues adaptive work',
+      responses: 49,
+      limit: 56,
+      requests: 50,
+      reason: 'completed',
+    },
+    {
+      name: 'limits recovery to one window',
+      responses: 57,
+      limit: 56,
+      requests: 56,
+      reason: 'budget_paused_compact_pending',
+    },
+    {
+      name: 'observes a configured hard cap',
+      responses: 49,
+      limit: 48,
+      requests: 48,
+      configured: true,
+      reason: 'budget_paused_compact_pending',
+    },
+    {
+      name: 'reports disabled compaction',
+      responses: 49,
+      limit: 48,
+      requests: 48,
+      disabled: true,
+      reason: 'context_compact_disabled',
+    },
+    {
+      name: 'leaves other loop owners unchanged',
+      responses: 49,
+      limit: 48,
+      requests: 48,
+      otherOwner: true,
+      reason: 'llm_request_budget',
+    },
+  ])('$name when tool output approaches its allowance', async fixture => {
+    const input = 'Review the implementation across 50 files';
+    const coordinator = new CompactCoordinator({ modelId: 'test-model' });
+    if (fixture.disabled) coordinator.getAutomatic().configure({ enabled: false });
+    const replies: LLMResponse[] = Array.from({ length: fixture.responses }, (_, index) => ({
+      content: '',
+      model: 'test-model',
+      toolCalls: [
+        {
+          id: `read-${index}`,
+          type: 'function',
+          function: {
+            name: 'read_file',
+            arguments: JSON.stringify({ path: `fixture-${index}.ts` }),
+          },
+        },
+      ],
+    }));
+    const llm = makeMockLLM([...replies, { content: 'Reviewed all files', model: 'test-model' }]);
+    const originalChat = llm.chatStream.getMockImplementation()!;
+    const providerHistory: Message[][] = [];
+    llm.chatStream.mockImplementation((messages, ...args) => {
+      providerHistory.push(messages.map(message => ({ ...message })));
+      return originalChat(messages, ...args);
+    });
+    const toolExecutor = jest.fn(async (_tool: string, args: Record<string, unknown>) =>
+      JSON.stringify({
+        success: true,
+        output: `${args.path}: ${'f'.repeat(1805)}`,
+      })
+    );
+
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages: [{ role: 'user', content: input }],
+      tools: [mockTool],
+      toolExecutor,
+      llm,
+      input,
+      compactCoordinator: coordinator,
+      allowBudgetRecovery: !fixture.otherOwner,
+      loopBudget: resolveRuntimeLoopBudget(
+        input,
+        fixture.configured ? { agentLoop: { budget: { maxLlmRequestsPerUserTurn: 48 } } } : {}
+      ),
+    })) {
+      events.push(event);
+    }
+
+    const complete = events[events.length - 1] as Extract<QueryEvent, { type: 'complete' }>;
+    const compacted = !fixture.disabled && !fixture.otherOwner;
+    if (compacted) {
+      expect(
+        complete.compact?.modelHistory.some(item => item.content.startsWith('[Context Summary]'))
+      ).toBe(true);
+      expect(
+        complete.compact?.uncompactedHistory.filter(item => item.role === 'tool')
+      ).toHaveLength(toolExecutor.mock.calls.length);
+      const firstCompactedRequest = providerHistory.findIndex(messages =>
+        messages.some(item => item.content.startsWith('[Context Summary]'))
+      );
+      expect(firstCompactedRequest).toBeGreaterThan(0);
+      expect(firstCompactedRequest).toBeLessThan(48);
+      const pressureBytes = providerHistory[firstCompactedRequest - 1]
+        .filter(item => item.role === 'tool')
+        .reduce((total, item) => total + Buffer.byteLength(item.content), 0);
+      expect(complete.stats?.modelVisibleToolBytes).toBeGreaterThan(pressureBytes);
+    } else {
+      expect(complete.compact).toBeUndefined();
+    }
+    expect(llm.chat).not.toHaveBeenCalled();
+    expect(llm.chatStream).toHaveBeenCalledTimes(fixture.requests);
+    expect(events.filter(event => event.type === 'budget_recovery')).toEqual(
+      fixture.limit === 56 ? [{ type: 'budget_recovery', additionalRequests: 8 }] : []
+    );
+    expect(complete.stats?.stopDecision).toMatchObject({
+      reason: { code: fixture.reason },
+      resources: {
+        llmRequests: { used: fixture.requests, limit: fixture.limit },
+        toolCalls: { used: toolExecutor.mock.calls.length, limit: 180 },
+        modelVisibleToolBytes: { limit: 98304 },
       },
     });
   });

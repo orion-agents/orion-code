@@ -17,6 +17,11 @@ from pty_runner_identity import resolve_orion_command
 from pty_test_config import write_mock_orion_config
 
 
+BUDGET_MODELS = {"mock-budget-adaptive", "mock-budget-configured"}
+BUDGET_PROMPT = "Review the implementation across 50 fixture files."
+BUDGET_REPLY = "BUDGET_RECOVERY_COMPLETED"
+
+
 class MockOpenAIHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -40,6 +45,11 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
+
+        model = request.get("model")
+        if model in BUDGET_MODELS:
+            self.respond_budget(model, request)
+            return
 
         tool_probe = last_user in {"workspace write probe", "workspace boundary probe"}
         if tool_probe and not has_tool_result:
@@ -117,8 +127,46 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+    def respond_budget(self, model, request):
+        requests = self.server.budget_requests.setdefault(model, [])
+        messages = request.get("messages", [])
+        requests.append({
+            "stream": request.get("stream"),
+            "compacted": any(
+                isinstance(m.get("content"), str) and m["content"].startswith("[Context Summary]")
+                for m in messages
+            ),
+        })
+        number = len(requests)
+        if number < 50:
+            delta = {"tool_calls": [{
+                "index": 0,
+                "id": f"budget-read-{number}",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json.dumps({"path": f"budget-{number}.txt"}),
+                },
+            }]}
+            finish_reason = "tool_calls"
+        else:
+            delta = {"content": BUDGET_REPLY}
+            finish_reason = "stop"
+
+        for chunk, finish in ((delta, None), ({}, finish_reason)):
+            result = {
+                "id": "chatcmpl-orion-budget-test", "object": "chat.completion.chunk",
+                "created": int(time.time()), "model": model,
+                "choices": [{"index": 0, "delta": chunk, "finish_reason": finish}],
+            }
+            self.wfile.write(f"data: {json.dumps(result)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
 def start_mock_server() -> tuple[ThreadingHTTPServer, str]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), MockOpenAIHandler)
+    server.budget_requests = {}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     host, port = server.server_address
@@ -153,6 +201,81 @@ def assert_success(result: subprocess.CompletedProcess[str], label: str) -> None
         raise AssertionError(
             f"{label} failed with {result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
         )
+
+
+def verify_budget_recovery(server, base_url, workspace, scratch, base_command, env):
+    for number in range(1, 50):
+        # Vary contents and paths so every real read is a distinct tool call.
+        (workspace / f"budget-{number}.txt").write_text(
+            f"Fixture {number}: " + "x" * 1780 + "\n", encoding="utf-8"
+        )
+
+    for model, expected_requests in (("mock-budget-adaptive", 50), ("mock-budget-configured", 48)):
+        config = scratch / model
+        write_mock_orion_config(config, base_url=base_url, model=model)
+        if model == "mock-budget-configured":
+            # Set the same numeric cap as the adaptive profile through actual YAML.
+            (config / "orion.yaml").write_text(
+                f"""schemaVersion: 1
+providers:
+  - id: budget-fixture
+    baseUrl: {base_url}
+    apiKey: "$ORION_CODE_API_KEY"
+    protocol: openai-completions
+models:
+  - id: {model}
+    provider: budget-fixture
+    model: {model}
+defaultModel: {model}
+agentLoop:
+  budget:
+    maxLlmRequestsPerUserTurn: 48
+""",
+                encoding="utf-8",
+            )
+        result = run_cli(
+            workspace, base_command, env,
+            ["--print", "--output-format", "json", BUDGET_PROMPT],
+            extra_env={"ORION_CODE_CONFIG_DIR": str(config)},
+        )
+        assert_success(result, model)
+        payload = json.loads(result.stdout)
+        requests = server.budget_requests.get(model, [])
+        if len(requests) != expected_requests or not all(r["stream"] for r in requests):
+            raise AssertionError(f"{model} made unexpected inference or summary requests: {requests[-5:]}")
+        if not any(r["compacted"] for r in requests[:47]):
+            raise AssertionError(f"{model} never sent compacted history before the base cap")
+        tools = [
+            event for event in payload["toolEvents"]
+            if event["type"] == "finished" and event["name"] == "read_file" and event["success"]
+        ]
+        if len(tools) != min(expected_requests, 49):
+            raise AssertionError(f"{model} lost tool receipts: {len(tools)} successful reads")
+
+        stops = payload["budgetStops"]
+        if model == "mock-budget-adaptive":
+            if payload["content"] != BUDGET_REPLY or stops:
+                raise AssertionError(f"Adaptive recovery did not finish: {payload['content']}, {stops}")
+        else:
+            stop = stops[0] if len(stops) == 1 else {}
+            if (
+                stop.get("reasonCode") != "budget_paused_compact_pending"
+                or stop.get("source") != "config"
+                or stop.get("llmRequests") != {"current": 48, "maximum": 48}
+                or "reply_continue" not in stop.get("actions", [])
+            ):
+                raise AssertionError(f"The configured cap did not produce a recoverable stop: {stops}")
+
+        events = [
+            json.loads(line)["event"]
+            for log in config.glob("projects/*/threads-v2/*.events.v1.jsonl")
+            for line in log.read_text(encoding="utf-8").splitlines()
+        ]
+        compact_events = [event["payload"]["type"] for event in events if event["payload"]["type"].startswith("compact.")]
+        if compact_events != ["compact.started", "compact.completed"]:
+            raise AssertionError(f"{model} did not install one durable compact checkpoint: {compact_events}")
+
+    print("PRINT_BUDGET_RECOVERY_OK", flush=True)
 
 
 def main() -> int:
@@ -259,6 +382,7 @@ def main() -> int:
         if not any('"status":"blocked"' in status for status in boundary_statuses):
             raise AssertionError(f"print did not expose a blocked StopDecision:\n{boundary.stdout}")
 
+        verify_budget_recovery(server, base_url, workspace, scratch, base_command, env)
         print("PRINT_MODE_SMOKE_OK")
         return 0
     except Exception as exc:

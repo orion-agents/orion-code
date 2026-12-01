@@ -144,11 +144,14 @@ export interface LoopBudgetStopView {
   schemaVersion: 1;
   kind: 'llm_request_limit' | 'tool_call_limit' | 'provider_preflight_limit' | 'other';
   reason: string;
+  reasonCode?: string;
   recoverable: true;
   statePreserved: true;
   source?: LoopStats['loopBudgetSource'];
   llmRequests: { current: number; maximum?: number };
   toolCalls: { current: number; maximum?: number };
+  modelVisibleToolBytes?: { current: number; maximum?: number };
+  baseLlmRequestLimit?: number;
   stopPoint?: {
     tool: string;
     summary?: string;
