@@ -134,6 +134,19 @@ function summarizeAutoCompact(ctx: DoctorContext): DoctorCheck {
       `preCompactArmed=${stats.preCompactArmed}`,
       `compactCount=${stats.compactCount}`,
       `lastCompactMode=${stats.lastCompactMode ?? 'none'}`,
+      ...(stats.backgroundCompact
+        ? [
+            `backgroundCompact=${stats.backgroundCompact.state}${stats.backgroundCompact.reason ? ` (${stats.backgroundCompact.reason})` : ''}`,
+            `backgroundElapsedMs=${stats.backgroundCompact.elapsedMs}`,
+            `backgroundSummaryAttempts=${stats.backgroundCompact.summaryAttempts ?? 0}`,
+            ...(stats.backgroundCompact.promptTokens === undefined
+              ? []
+              : [
+                  `backgroundPromptTokens=${stats.backgroundCompact.promptTokens}`,
+                  `backgroundCompletionTokens=${stats.backgroundCompact.completionTokens}`,
+                ]),
+          ]
+        : []),
     ].join('\n'),
   };
 }

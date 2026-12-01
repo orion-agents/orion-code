@@ -68,6 +68,8 @@ Goal 总预算、连续无进展、持续阻塞、Provider 故障和用户中断
 
 RSI 从已结束的任务提取证据，用同一套宿主检查比较原 Skill 和候选 Skill。通过后进入人工评审，运行记录保留在 `--out` 指定的本地目录。
 
+先用 `orion rsi triage` 查看当前仓库最近完成的回合。可用 `--repo` 指向另一个项目根目录，用 `--limit` 调整扫描回合数（默认 16，最高 48）。结果按涉及会话数、受影响回合数和最近发生时间排序，并给出建议的复现验证。压缩暂停、持续无进展和工具路由问题进入 Harness 分流；配置上限、审批和 Provider 输出异常由操作者复核。人工确认是项目规则问题的回合可进入 Skill 配对评估。报告包含证据摘要和回合 ID。
+
 ```sh
 orion rsi run --target skill --input selection.json --suite suite.json --out ./rsi-run
 orion rsi status --run ./rsi-run --json
@@ -122,6 +124,12 @@ orion rsi observe --run ./rsi-run --input rollback-follow-up.json
 每个模型可见结果的 `metadata` 包含 `budgetLimitBytes`、`budgetRemainingBytes`、
 `budgetExhausted` 和 `budgetSnapshot: before_result`，明确表示该结果加入前的余额。
 Agent 应按预估字节安排批量读取，优先读取行范围或搜索命中，避免反复请求超大输出。
+
+## 后台上下文压缩
+
+当预计上下文达到安全输入额度的 68% 时，Orion 可以在会话内提前准备压缩摘要。主任务继续执行，TUI 和技术终端会短暂显示准备或就绪状态。摘要最多使用一次限时模型请求，过长的历史使用本地结构化摘要。
+
+达到正式压缩阈值后，Runtime 核对历史前缀、模型、服务凭据和当前任务，保留后续的完整消息与工具调用组，再验证压缩后的上下文额度。摘要尚未就绪、来源变化或剩余额度不足时，Runtime 立即尝试本地压缩。主动执行 `/compact` 仍可传入摘要重点，必要时使用一次限时模型请求。`/doctor` 可查看当前会话最近的准备结果、耗时和已报告的用量。
 
 ## 分层验收
 
@@ -337,6 +345,7 @@ projects:
 ```yaml
 agentLoop:
   continuation: agent
+  budgetPolicy: fixed
   budget:
     maxLlmRequestsPerUserTurn: 24
     maxToolCallsPerUserTurn: 120
@@ -350,14 +359,15 @@ agentLoop:
 | 字段 | 省略时的行为／单位 |
 | --- | --- |
 | `continuation` | 默认 `agent`；`manual` 每次 Goal 回合后暂停，等待明确 resume |
-| `budget.maxLlmRequestsPerUserTurn` | 默认档位 `24` 次请求；复杂／发布档位 `48 / 64` |
+| `budgetPolicy` | BUILD / AUTO 默认 `adaptive`，依据实际工具结果判断是否继续。`fixed` 按设定的请求上限停止 |
+| `budget.maxLlmRequestsPerUserTurn` | 显式填写即启用硬上限。默认 `24`、复杂 `48`、发布 `64` 在自适应模式下用作进度检查点 |
 | `budget.maxToolCallsPerUserTurn` | 默认 `120` 次工具调用；复杂／发布档位 `180 / 240` |
 | `budget.maxReadOnlyFragmentation` | 默认 `3`；连续单个只读调用后注入批量读取建议，不是并发数 |
 | `budget.maxModelVisibleToolBytes` | 默认 `65536` bytes；复杂／发布档位 `98304 / 131072`；是压缩额度，详见工具输出预算 |
 | `goalBudget.maxTokens` | 新建 Goal 默认总预算 `1000000` tokens，含模型请求累计用量 |
 | `goalBudget.maxElapsedMs` | 新建 Goal 默认 `7200000` 毫秒，即两小时活动回合累计时间 |
 
-这些数字均须为正安全整数。显式 budget 覆盖对应的自适应默认值。
+这些数字均须为正安全整数。自适应模式连续 8 次请求未获得新工具证据时提示改变做法，再尝试一个同样长度的窗口，仍无进展则暂停。单回合最多 256 次模型请求以保护资源，工具调用上限继续生效。`/usage` 显示本轮策略和停止原因。
 新建 Goal 使用新总预算，已保存 Goal 的预算／用量不会因修改 YAML 或重启清零。
 开启 `agent` 不会把普通对话自动变成 Goal；检查点依旧需要未完成工作与本轮成功验证证据。
 

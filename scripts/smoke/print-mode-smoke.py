@@ -17,8 +17,9 @@ from pty_runner_identity import resolve_orion_command
 from pty_test_config import write_mock_orion_config
 
 
-BUDGET_MODELS = {"mock-budget-adaptive", "mock-budget-configured"}
-BUDGET_PROMPT = "Review the implementation across 50 fixture files."
+BUDGET_MODELS = {"mock-budget-adaptive", "mock-budget-configured", "mock-budget-stalled"}
+BUDGET_FILE_COUNT = 66
+BUDGET_PROMPT = "Review the implementation across 66 fixture files."
 BUDGET_REPLY = "BUDGET_RECOVERY_COMPLETED"
 
 
@@ -138,14 +139,15 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             ),
         })
         number = len(requests)
-        if number < 50:
+        if number <= BUDGET_FILE_COUNT:
+            path_number = 1 if model == "mock-budget-stalled" else number
             delta = {"tool_calls": [{
                 "index": 0,
                 "id": f"budget-read-{number}",
                 "type": "function",
                 "function": {
                     "name": "read_file",
-                    "arguments": json.dumps({"path": f"budget-{number}.txt"}),
+                    "arguments": json.dumps({"path": f"budget-{path_number}.txt"}),
                 },
             }]}
             finish_reason = "tool_calls"
@@ -204,13 +206,18 @@ def assert_success(result: subprocess.CompletedProcess[str], label: str) -> None
 
 
 def verify_budget_recovery(server, base_url, workspace, scratch, base_command, env):
-    for number in range(1, 50):
+    for number in range(1, BUDGET_FILE_COUNT + 1):
         # Vary contents and paths so every real read is a distinct tool call.
         (workspace / f"budget-{number}.txt").write_text(
             f"Fixture {number}: " + "x" * 1780 + "\n", encoding="utf-8"
         )
 
-    for model, expected_requests in (("mock-budget-adaptive", 50), ("mock-budget-configured", 48)):
+    cases = (
+        ("mock-budget-adaptive", BUDGET_FILE_COUNT + 1),
+        ("mock-budget-configured", 48),
+        ("mock-budget-stalled", 17),
+    )
+    for model, expected_requests in cases:
         config = scratch / model
         write_mock_orion_config(config, base_url=base_url, model=model)
         if model == "mock-budget-configured":
@@ -238,25 +245,29 @@ agentLoop:
             ["--print", "--output-format", "json", BUDGET_PROMPT],
             extra_env={"ORION_CODE_CONFIG_DIR": str(config)},
         )
-        assert_success(result, model)
+        if model == "mock-budget-stalled":
+            if result.returncode != 1:
+                raise AssertionError(f"Stalled run should stop without completion: {result.stdout}")
+        else:
+            assert_success(result, model)
         payload = json.loads(result.stdout)
         requests = server.budget_requests.get(model, [])
         if len(requests) != expected_requests or not all(r["stream"] for r in requests):
             raise AssertionError(f"{model} made unexpected inference or summary requests: {requests[-5:]}")
-        if not any(r["compacted"] for r in requests[:47]):
+        if model != "mock-budget-stalled" and not any(r["compacted"] for r in requests[:47]):
             raise AssertionError(f"{model} never sent compacted history before the base cap")
         tools = [
             event for event in payload["toolEvents"]
             if event["type"] == "finished" and event["name"] == "read_file" and event["success"]
         ]
-        if len(tools) != min(expected_requests, 49):
+        if len(tools) != min(expected_requests, BUDGET_FILE_COUNT):
             raise AssertionError(f"{model} lost tool receipts: {len(tools)} successful reads")
 
         stops = payload["budgetStops"]
         if model == "mock-budget-adaptive":
             if payload["content"] != BUDGET_REPLY or stops:
                 raise AssertionError(f"Adaptive recovery did not finish: {payload['content']}, {stops}")
-        else:
+        elif model == "mock-budget-configured":
             stop = stops[0] if len(stops) == 1 else {}
             if (
                 stop.get("reasonCode") != "budget_paused_compact_pending"
@@ -272,7 +283,12 @@ agentLoop:
             for line in log.read_text(encoding="utf-8").splitlines()
         ]
         compact_events = [event["payload"]["type"] for event in events if event["payload"]["type"].startswith("compact.")]
-        if compact_events != ["compact.started", "compact.completed"]:
+        if model == "mock-budget-stalled":
+            turn = next(event["payload"]["data"] for event in events if event["payload"]["type"] == "turn.committed")
+            decision = json.loads(json.loads(turn["receipt"])["stopDecision"])
+            if turn["terminal"] != "failed" or decision["reason"]["code"] != "no_progress_after_recovery":
+                raise AssertionError(f"Missing durable no-progress outcome: {decision}")
+        elif compact_events != ["compact.started", "compact.completed"]:
             raise AssertionError(f"{model} did not install one durable compact checkpoint: {compact_events}")
 
     print("PRINT_BUDGET_RECOVERY_OK", flush=True)

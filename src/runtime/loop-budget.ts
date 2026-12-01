@@ -22,18 +22,21 @@ function applyConfigOverrides(
   budget: LoopBudget,
   overrides: OrionCodeCLIConfig['agentLoop'] | undefined
 ): LoopBudget {
-  const configured = overrides?.budget;
-  if (!configured) return budget;
   const numericOverrides = Object.fromEntries(
-    Object.entries(configured).filter(
+    Object.entries(overrides?.budget ?? {}).filter(
       ([, value]) => typeof value === 'number' && Number.isFinite(value) && value > 0
     )
   );
-  if (Object.keys(numericOverrides).length === 0) return budget;
+  const requestPolicy =
+    overrides?.budgetPolicy === 'fixed' || numericOverrides.maxLlmRequestsPerUserTurn !== undefined
+      ? 'fixed'
+      : 'adaptive';
+  if (Object.keys(numericOverrides).length === 0) return { ...budget, requestPolicy };
 
   return {
     ...budget,
     ...numericOverrides,
+    requestPolicy,
     profile: 'config',
     baseProfile: budget.baseProfile ?? toBaseProfile(budget.profile),
     configOverride: true,
@@ -113,6 +116,7 @@ export function resolveRuntimeLoopBudget(
 export function capAutonomousGoalLoopBudget(budget: LoopBudget): LoopBudget {
   return {
     ...budget,
+    requestPolicy: 'fixed',
     maxLlmRequestsPerUserTurn: Math.min(
       budget.maxLlmRequestsPerUserTurn,
       GOAL_INVARIANTS.maxAutonomousLlmRequestsPerTurn

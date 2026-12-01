@@ -1,5 +1,9 @@
 import type { TuiStatusItem } from '../services/global-config';
-import { contextUsageStatusText, researchProjectionLabel } from '../runtime/ui-view-model';
+import {
+  backgroundCompactStatusText,
+  contextUsageStatusText,
+  researchProjectionLabel,
+} from '../runtime/ui-view-model';
 import type { TuiUiState } from './state';
 import type { PixelHunterPose } from './pixel-mascot';
 
@@ -129,7 +133,12 @@ export function createTuiChromeViewModel(
     const value = 'effective' in state.effort ? (state.effort.effective ?? 'auto') : 'off';
     all.set('effort', { id: 'effort', label: `EFFORT ${value}`, priority: 35 });
   }
-  const context = contextUsageStatusText(snapshot?.context);
+  const context = [
+    contextUsageStatusText(snapshot?.context),
+    backgroundCompactStatusText(snapshot?.backgroundCompact),
+  ]
+    .filter(Boolean)
+    .join(' ');
   if (context) {
     all.set('context', {
       id: 'context',

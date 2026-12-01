@@ -24,6 +24,7 @@ defaultModel: example-model
 
 # Optional: only explicitly created Goals may continue autonomously.
 # agentLoop:
+#   budgetPolicy: adaptive # fixed uses the selected profile's request cap
 #   continuation: agent # manual pauses after each Goal turn
 #   goalBudget:
 #     maxTokens: 1000000

@@ -14,6 +14,7 @@ import {
   createSessionRestoredView,
   createSessionPickerState,
   contextUsageStatusText,
+  backgroundCompactStatusText,
   formatResearchLifecycleEvent,
   movePickerPageOffset,
   permissionRiskDisplayValue,
@@ -1549,6 +1550,13 @@ export async function launchTerminalUI(runtime: OrionCodeUiRuntime): Promise<voi
   const events = new TerminalEventSink(runtime, writer);
 
   let stopping = false;
+  let lastCompactStatus = '';
+  const unsubscribeCompactStatus = runtime.store.subscribe(snapshot => {
+    if (stopping) return;
+    const next = backgroundCompactStatusText(snapshot.backgroundCompact);
+    if (next && next !== lastCompactStatus) events.setStatus(next);
+    lastCompactStatus = next;
+  });
   let settled = false;
   let resolveLaunch: (() => void) | null = null;
   const composer = new TerminalInputComposer();
@@ -1766,6 +1774,7 @@ export async function launchTerminalUI(runtime: OrionCodeUiRuntime): Promise<voi
       resolveLaunch = resolve;
     });
   } finally {
+    unsubscribeCompactStatus();
     if (!stopping) {
       stopping = true;
       try {

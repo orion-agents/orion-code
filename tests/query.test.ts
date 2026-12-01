@@ -1038,7 +1038,7 @@ describe('query generator', () => {
         toolCalls: 24,
         loopBudgetSource: 'complex',
         loopBudgetBaseProfile: 'complex',
-        loopBudgetMaxLlmRequests: 48,
+        loopBudgetMaxLlmRequests: 256,
         loopBudgetMaxToolCalls: 180,
       },
     });
@@ -1046,17 +1046,19 @@ describe('query generator', () => {
 
   test.each([
     {
-      name: 'continues adaptive work',
-      responses: 49,
-      limit: 56,
-      requests: 50,
+      name: 'continues adaptive work past both old 48- and 64-request limits',
+      responses: 70,
+      limit: 256,
+      requests: 71,
       reason: 'completed',
+      adaptive: true,
     },
     {
-      name: 'limits recovery to one window',
-      responses: 57,
-      limit: 56,
-      requests: 56,
+      name: 'preserves the profile ceiling in explicit fixed mode',
+      responses: 49,
+      limit: 48,
+      requests: 48,
+      fixedPolicy: true,
       reason: 'budget_paused_compact_pending',
     },
     {
@@ -1068,12 +1070,13 @@ describe('query generator', () => {
       reason: 'budget_paused_compact_pending',
     },
     {
-      name: 'reports disabled compaction',
+      name: 'continues useful work if compaction is disabled and context has room',
       responses: 49,
-      limit: 48,
-      requests: 48,
+      limit: 256,
+      requests: 50,
       disabled: true,
-      reason: 'context_compact_disabled',
+      reason: 'completed',
+      adaptive: true,
     },
     {
       name: 'leaves other loop owners unchanged',
@@ -1126,7 +1129,11 @@ describe('query generator', () => {
       allowBudgetRecovery: !fixture.otherOwner,
       loopBudget: resolveRuntimeLoopBudget(
         input,
-        fixture.configured ? { agentLoop: { budget: { maxLlmRequestsPerUserTurn: 48 } } } : {}
+        fixture.configured
+          ? { agentLoop: { budget: { maxLlmRequestsPerUserTurn: 48 } } }
+          : fixture.fixedPolicy
+            ? { agentLoop: { budgetPolicy: 'fixed' } }
+            : {}
       ),
     })) {
       events.push(event);
@@ -1155,15 +1162,149 @@ describe('query generator', () => {
     }
     expect(llm.chat).not.toHaveBeenCalled();
     expect(llm.chatStream).toHaveBeenCalledTimes(fixture.requests);
-    expect(events.filter(event => event.type === 'budget_recovery')).toEqual(
-      fixture.limit === 56 ? [{ type: 'budget_recovery', additionalRequests: 8 }] : []
-    );
+    const windows = events.filter(event => event.type === 'budget_recovery');
+    expect(windows).toHaveLength(fixture.adaptive ? Math.ceil((fixture.requests - 48) / 8) : 0);
+    expect(windows.every(window => window.reason === 'progress')).toBe(true);
+    expect(complete.stats?.loopBudgetRequestPolicy).toBe(fixture.adaptive ? 'adaptive' : 'fixed');
     expect(complete.stats?.stopDecision).toMatchObject({
       reason: { code: fixture.reason },
       resources: {
         llmRequests: { used: fixture.requests, limit: fixture.limit },
         toolCalls: { used: toolExecutor.mock.calls.length, limit: 180 },
         modelVisibleToolBytes: { limit: 98304 },
+      },
+    });
+  });
+
+  test.each([
+    { success: true, expectedRequests: 17 },
+    { success: false, expectedRequests: 16 },
+  ])('stops after one corrective step for stagnant tool responses ($success)', async fixture => {
+    const responses: LLMResponse[] = Array.from({ length: 25 }, (_, index) => ({
+      content: `I am making progress, attempt ${index}`,
+      model: 'test-model',
+      toolCalls: [
+        {
+          id: `read-${index}`,
+          type: 'function',
+          function: {
+            name: 'read_file',
+            arguments: JSON.stringify({ path: index % 2 ? './file.ts' : 'file.ts' }),
+          },
+        },
+      ],
+    }));
+    const llm = makeMockLLM(responses);
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages: [{ role: 'user', content: 'Implement the requested change' }],
+      tools: [mockTool],
+      toolExecutor: async () =>
+        JSON.stringify({
+          success: fixture.success,
+          output: fixture.success ? 'unchanged file' : '',
+          ...(fixture.success ? {} : { error: 'path not found' }),
+        }),
+      llm,
+    }))
+      events.push(event);
+
+    expect(llm.chatStream).toHaveBeenCalledTimes(fixture.expectedRequests);
+    expect(events.filter(event => event.type === 'budget_recovery')).toEqual([
+      { type: 'budget_recovery', additionalRequests: 8, reason: 'recovery' },
+    ]);
+    expect(events.at(-1)).toMatchObject({
+      type: 'complete',
+      stats: {
+        finishReason: 'budget_exceeded',
+        stopDecision: { status: 'failed', reason: { code: 'no_progress_after_recovery' } },
+      },
+    });
+  });
+
+  test('resets the stall window after fresh tool evidence and reaches a verified completion', async () => {
+    const freshPath = 'verified.ts';
+    const responses: LLMResponse[] = Array.from({ length: 14 }, (_, index) => ({
+      content: '',
+      model: 'test-model',
+      toolCalls: [
+        {
+          id: `read-${index}`,
+          type: 'function',
+          function: {
+            name: 'read_file',
+            arguments: JSON.stringify({ path: index === 11 ? freshPath : 'existing.ts' }),
+          },
+        },
+      ],
+    }));
+    const llm = makeMockLLM([...responses, { content: 'Complete', model: 'test-model' }]);
+    let verified = false;
+    const harness = {
+      assembleMessages: jest.fn((messages: Message[]) => messages),
+      getCapsule: jest.fn(),
+      toJSON: jest.fn(() => ({})),
+      beforeToolUse: jest.fn(),
+      recordAssistantResponse: jest.fn(),
+      beforeComplete: jest.fn(() => ({ canComplete: verified })),
+      recordToolResult: jest.fn(),
+    } as unknown as NonNullable<Parameters<typeof query>[0]['harness']>;
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages: [{ role: 'user', content: 'Verify the change' }],
+      tools: [mockTool],
+      toolExecutor: async (_name, args) => {
+        if (args.path === freshPath) verified = true;
+        return JSON.stringify({ success: true, output: 'observed tool result' });
+      },
+      llm,
+      harness,
+    }))
+      events.push(event);
+
+    expect(llm.chatStream).toHaveBeenCalledTimes(15);
+    expect(events.filter(event => event.type === 'budget_recovery')).toEqual([
+      { type: 'budget_recovery', additionalRequests: 8, reason: 'recovery' },
+    ]);
+    expect(harness.beforeComplete).toHaveBeenCalledTimes(1);
+    expect(events.at(-1)).toMatchObject({
+      type: 'complete',
+      stats: { stopDecision: { status: 'completed', reason: { code: 'completed' } } },
+    });
+  });
+
+  test('keeps an emergency safety ceiling when real progress continues', async () => {
+    const responses: LLMResponse[] = Array.from({ length: 257 }, (_, index) => ({
+      content: '',
+      model: 'test-model',
+      toolCalls: [
+        {
+          id: `read-${index}`,
+          type: 'function',
+          function: {
+            name: 'read_file',
+            arguments: JSON.stringify({ path: `fixture-${index}.ts` }),
+          },
+        },
+      ],
+    }));
+    const llm = makeMockLLM(responses);
+    let complete: QueryEvent | undefined;
+    for await (const event of query({
+      messages: [{ role: 'user', content: 'Inspect the fixture files' }],
+      tools: [mockTool],
+      toolExecutor: async () => JSON.stringify({ success: true, output: 'file contents' }),
+      llm,
+      loopBudget: { maxToolCallsPerUserTurn: 300 },
+    })) {
+      if (event.type === 'complete') complete = event;
+    }
+    expect(llm.chatStream).toHaveBeenCalledTimes(256);
+    expect(complete).toMatchObject({
+      type: 'complete',
+      stats: {
+        loopBudgetRequestPolicy: 'adaptive',
+        stopDecision: { status: 'stopped', reason: { code: 'request_safety_limit' } },
       },
     });
   });
@@ -1259,7 +1400,8 @@ describe('query generator', () => {
         toolCalls: 0,
         loopBudgetSource: 'default',
         loopBudgetBaseProfile: 'default',
-        loopBudgetMaxLlmRequests: 24,
+        loopBudgetRequestPolicy: 'adaptive',
+        loopBudgetMaxLlmRequests: 256,
       },
     });
     expect(complete.content).toContain('Completion gate stopped this turn');

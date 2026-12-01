@@ -58,7 +58,7 @@ export const RSI_DIAGNOSES = {
 const STOP_CODES: ReadonlyMap<string, RsiDiagnosticCode> = new Map([
   ['no_progress_after_recovery', 'adaptive_no_progress'],
   ['request_safety_limit', 'request_safety_limit'],
-  ['budget_paused_compact_pending', 'automatic_compaction_paused'],
+  ['budget_paused_compact_pending', 'request_budget_reached'],
   ['empty_output', 'provider_empty_output'],
   ['no_visible_output', 'provider_empty_output'],
   ['llm_request_budget', 'request_budget_reached'],

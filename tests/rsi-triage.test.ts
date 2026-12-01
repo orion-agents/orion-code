@@ -29,7 +29,7 @@ describe('RSI evidence triage', () => {
     ['request_safety_limit', 'request_safety_limit'],
     ['empty_output', 'provider_empty_output'],
     ['llm_request_budget', 'request_budget_reached'],
-    ['budget_paused_compact_pending', 'automatic_compaction_paused'],
+    ['budget_paused_compact_pending', 'request_budget_reached'],
   ])('reads runtime reason %s from a durable request boundary', (code, diagnostic) => {
     expect(diagnoseRsiTurn({ terminal: 'failed', stopDecision: typed(code) }, new Set())).toBe(
       diagnostic

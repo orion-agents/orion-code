@@ -144,6 +144,8 @@ export interface AgentLoopBudgetConfig {
 }
 
 export interface AgentLoopConfig {
+  /** Fixed uses the selected profile or explicitly configured request maximum. */
+  budgetPolicy?: 'adaptive' | 'fixed';
   /** Optional budget overrides. Orion Code may still raise defaults for complex tasks. */
   budget?: AgentLoopBudgetConfig;
   /** Whether an explicitly created Goal may schedule another turn without user input. */
@@ -520,7 +522,18 @@ export function validateGlobalConfigDocumentStrict(
   }
   if (value.agentLoop !== undefined) {
     if (!isRecord(value.agentLoop)) invalidField('agentLoop');
-    validateKnownKeys(value.agentLoop, ['budget', 'continuation', 'goalBudget'], 'agentLoop');
+    validateKnownKeys(
+      value.agentLoop,
+      ['budgetPolicy', 'budget', 'continuation', 'goalBudget'],
+      'agentLoop'
+    );
+    if (
+      value.agentLoop.budgetPolicy !== undefined &&
+      value.agentLoop.budgetPolicy !== 'adaptive' &&
+      value.agentLoop.budgetPolicy !== 'fixed'
+    ) {
+      invalidField('agentLoop.budgetPolicy');
+    }
     if (
       value.agentLoop.continuation !== undefined &&
       value.agentLoop.continuation !== 'agent' &&

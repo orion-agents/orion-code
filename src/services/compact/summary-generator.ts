@@ -36,6 +36,8 @@ export interface SummaryOptions {
    * secondary to protocol, safety, criteria, evidence, and pending-work rules.
    */
   instructions?: string;
+  /** Optional foreground/speculative provider budget. Larger inputs use typed local projection. */
+  singleProviderRequest?: boolean;
 }
 
 // ============================================================================
@@ -303,6 +305,8 @@ export type SummaryDiagnosticCode =
   | 'llm_request_failed'
   | 'llm_empty_response'
   | 'llm_chunked_input'
+  | 'llm_summary_budget'
+  | 'background_summary_reused'
   | 'heuristic_fallback'
   | 'deterministic_projection';
 
@@ -392,7 +396,7 @@ function mergeChunkOutputs(outputs: string[], maxLength: number): string {
 
 export async function generateSummaryWithSource(
   messages: Message[],
-  llm: LLMService,
+  llm: Pick<LLMService, 'chat'>,
   options?: SummaryOptions,
   abortSignal?: AbortSignal
 ): Promise<GeneratedSummary> {
@@ -441,8 +445,17 @@ export async function generateSummaryWithSource(
     });
   }
   const outputs: string[] = [];
+  const providerChunks = opts.singleProviderRequest && chunks.length > 1 ? [] : chunks;
+  if (providerChunks.length !== chunks.length) {
+    diagnostics.push({
+      code: 'llm_summary_budget',
+      message: 'Used local projection because the summary would require multiple provider calls.',
+      fallbackUsed: true,
+      chunkCount: chunks.length,
+    });
+  }
 
-  for (const [chunkIndex, chunk] of chunks.entries()) {
+  for (const [chunkIndex, chunk] of providerChunks.entries()) {
     const priorSummarySection =
       chunkIndex === 0 && prepared.priorSummary
         ? `Prior durable summary (merge it with only the new conversation below):\n${prepared.priorSummary}\n\n`

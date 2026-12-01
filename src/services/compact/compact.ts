@@ -47,8 +47,10 @@ export interface CompactOptions {
   contextCapsule?: ContextCapsule;
   harnessState?: HarnessState;
   goalObjective?: string;
-  llm?: LLMService;
+  llm?: Pick<LLMService, 'chat'>;
   abortSignal?: AbortSignal;
+  /** An owner-validated prepared result may reuse exactly its evicted prefix. */
+  preparedSummary?: CompactResult;
   compactMode?: 'manual' | 'auto_pre_turn' | 'mid_turn';
   /** Safe provider input budget used by the semantic headroom validator. */
   safeInputBudget?: number;
@@ -452,6 +454,23 @@ function resultFromCandidate(candidate: CompactCandidate): CompactResult {
   };
 }
 
+function prepareReusePlan(plan: CompactPlan, prepared: CompactResult): CompactPlan | undefined {
+  const evicted = prepared.plan.evictedGroups;
+  if (
+    evicted.length === 0 ||
+    evicted.length >= plan.groups.length ||
+    evicted.some((group, index) => plan.groups[index].id !== group.id)
+  )
+    return undefined;
+  const recentGroups = plan.groups.slice(evicted.length);
+  return {
+    ...plan,
+    evictedGroups: plan.groups.slice(0, evicted.length),
+    recentGroups,
+    recentStartIndex: recentGroups[0].startIndex,
+  };
+}
+
 /** Prepare a model-context projection without mutating or persisting its source. */
 export async function prepareCompactCandidate(
   messages: readonly Message[],
@@ -471,13 +490,15 @@ export async function prepareCompactCandidate(
     { role: 'user', content: CONTEXT_SUMMARY_PREFIX },
     { role: 'assistant', content: SUMMARY_ACK },
   ]);
-  const plan = planCompactMessages(conversation, {
+  const currentPlan = planCompactMessages(conversation, {
     maxMessages: opts.maxMessages,
     safeInputBudget: opts.safeInputBudget,
     targetRatio: opts.targetRatio ?? DEFAULT_COMPACT_TARGET_RATIO,
     fixedTokens: estimateMessagesTokens([...systemMessages, ...pinned]) + framingTokens,
     summaryReserveTokens: opts.summaryReserveTokens,
   });
+  const reused = opts.preparedSummary && prepareReusePlan(currentPlan, opts.preparedSummary);
+  const plan = reused ?? currentPlan;
   const evictedMessages = flattenCompactGroups(plan.evictedGroups);
   const oldMessages = priorSummary ? [{ ...priorSummary }, ...evictedMessages] : evictedMessages;
   let semanticSummary = extractCompactSummary(plan.evictedGroups, {
@@ -494,7 +515,17 @@ export async function prepareCompactCandidate(
   let summarySource: CompactCandidate['summarySource'] = 'heuristic';
   let diagnostics: SummaryDiagnostic[] = [];
   if (plan.evictedGroups.length > 0) {
-    if (opts.llm) {
+    if (reused && opts.preparedSummary) {
+      ({ summary, summarySource, diagnostics } = opts.preparedSummary);
+      diagnostics = [
+        ...diagnostics,
+        {
+          code: 'background_summary_reused',
+          message: 'Reused the verified background summary; subsequent messages were retained.',
+          fallbackUsed: false,
+        },
+      ];
+    } else if (opts.llm) {
       const generated = await generateSummaryWithSource(
         oldMessages,
         opts.llm,
