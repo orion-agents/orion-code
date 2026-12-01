@@ -47,6 +47,7 @@ import {
 
 export interface CreateWorkspaceRuntimeKernelOptionsV1 {
   readonly cwd: string;
+  readonly toolNames?: readonly string[];
   readonly uiRenderer?: UIRenderer;
   readonly onSettingsInvalidated?: (event: SettingsInvalidationV1) => void;
 }
@@ -65,6 +66,7 @@ export function createWorkspaceRuntimeKernelV1(
     options.uiRenderer ? { ui: { renderer: options.uiRenderer } } : {}
   );
   const kernelTools = createProductionFirstPartyToolUniverseV1({
+    include: options.toolNames,
     context: {
       cwd: canonicalCwd,
       config: { name: kernelConfig.name, mode: kernelConfig.mode },

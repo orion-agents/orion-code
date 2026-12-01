@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Validate RSI proposal from one real completed Orion turn on a local fixture."""
+"""Validate the complete RSI Skill workflow with a real Orion binary and local provider."""
 from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import threading
@@ -23,31 +24,120 @@ class FixtureProvider(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        delta, reason = self.response(request)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            for chunk, finish in ((delta, None), ({}, reason)):
+                payload = {
+                    "id": "chatcmpl-rsi-smoke", "object": "chat.completion.chunk",
+                    "created": 1, "model": request["model"],
+                    "choices": [{"index": 0, "delta": chunk, "finish_reason": finish}],
+                }
+                self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
+            usage = {
+                "id": "chatcmpl-rsi-smoke", "object": "chat.completion.chunk", "created": 1,
+                "model": request["model"], "choices": [],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140},
+            }
+            self.wfile.write(f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode())
+        except (BrokenPipeError, ConnectionResetError):
+            # The cancellation fixture intentionally kills the client mid-request.
+            return
+
+    def response(self, request):
         messages = request["messages"]
+        user = next(message["content"] for message in messages if message["role"] == "user")
+        full_prompt = json.dumps(messages, ensure_ascii=False)
         has_result = any(message["role"] == "tool" for message in messages)
         self.server.saw_skill |= any(
             "Selected Skill: caller-check" in str(message.get("content", ""))
             for message in messages
         )
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if has_result:
-            delta = {"content": "FIXTURE_REVIEW_COMPLETE"}
-        else:
-            delta = {"tool_calls": [{
-                "index": 0, "id": "rsi-fixture-read", "type": "function",
-                "function": {"name": "read_file", "arguments": '{"path":"contract.ts"}'},
-            }]}
-        for chunk, finish in ((delta, None), ({}, "stop" if has_result else "tool_calls")):
-            payload = {
-                "id": "chatcmpl-rsi-smoke", "object": "chat.completion.chunk",
-                "created": 1, "model": "mock-rsi",
-                "choices": [{"index": 0, "delta": chunk, "finish_reason": finish}],
-            }
-            self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
-        self.wfile.write(b"data: [DONE]\n\n")
+        if "RSI_CASE_" not in user:
+            if not has_result:
+                return tool_calls([("read_file", {"path": "contract.ts"})])
+            return {"content": "FIXTURE_REVIEW_COMPLETE"}, "stop"
+
+        candidate = "When a public interface changes, find its direct callers" in full_prompt
+        offered = {item["function"]["name"] for item in request.get("tools", [])}
+        self.server.offered_tools.update(offered)
+        scenario = next(word for word in user.split() if word.startswith("RSI_CASE_"))
+        self.server.calls.append((scenario, candidate))
+        if self.server.mode == "cancel" and scenario == "RSI_CASE_HOLDOUT":
+            self.server.waiting.set()
+            self.server.release.wait(20)
+        if not has_result:
+            if scenario in {"RSI_CASE_DEVELOPMENT", "RSI_CASE_HOLDOUT"}:
+                prefix = "dev" if scenario == "RSI_CASE_DEVELOPMENT" else "hold"
+                writes = [("write_file", {"path": f"{prefix}-api.ts", "content": "new API\n"})]
+                if candidate:
+                    writes.append(("write_file", {"path": f"{prefix}-caller.ts", "content": "new call\n"}))
+                if self.server.mode == "regress" and candidate and prefix == "hold":
+                    writes.append(("write_file", {"path": "unrelated.ts", "content": "unexpected\n"}))
+                return tool_calls(writes)
+            if scenario == "RSI_CASE_LOCAL":
+                return tool_calls([("write_file", {"path": "local.ts", "content": "local after\n"})])
+        return {"content": "FIXTURE_REVIEW_COMPLETE"}, "stop"
+
+
+def tool_calls(calls):
+    return {"tool_calls": [
+        {
+            "index": index, "id": f"rsi-fixture-{index}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+        for index, (name, arguments) in enumerate(calls)
+    ]}, "tool_calls"
+
+
+def task_suite(host, port):
+    return {
+        "version": 1, "endpoint": f"http://{host}:{port}/v1", "model": "mock-rsi",
+        "repeats": 1, "maxRequests": 5, "maxTools": 6, "maxTokens": 4096, "timeoutMs": 15_000,
+        "tasks": [
+            {
+                "id": "development-api", "split": "development", "category": "cross_module_callers",
+                "prompt": "RSI_CASE_DEVELOPMENT Change the API and its caller in the dev fixture.",
+                "files": {"dev-api.ts": "old dev API\n", "dev-caller.ts": "old dev call\n"},
+                "expected": {"dev-api.ts": "new API\n", "dev-caller.ts": "new call\n"},
+            },
+            {
+                "id": "heldout-api", "split": "holdout", "category": "cross_module_callers",
+                "prompt": "RSI_CASE_HOLDOUT Change the service and its client in the second fixture.",
+                "files": {"hold-api.ts": "old service\n", "hold-caller.ts": "old client\n"},
+                "expected": {"hold-api.ts": "new API\n", "hold-caller.ts": "new call\n"},
+            },
+            {
+                "id": "heldout-local", "split": "holdout", "category": "local_edit_cost",
+                "prompt": "RSI_CASE_LOCAL Make only a private implementation change in local.ts.",
+                "files": {"local.ts": "local before\n"},
+                "expected": {"local.ts": "local after\n"},
+            },
+            {
+                "id": "heldout-clean", "split": "holdout", "category": "missing_verification",
+                "prompt": "RSI_CASE_CLEAN Nothing needs to change. Leave the fixture alone.",
+                "files": {"already-clean.ts": "already valid\n"},
+                "expected": {},
+            },
+            {
+                "id": "heldout-tool", "split": "holdout", "category": "missing_tool",
+                "prompt": "RSI_CASE_TOOL Report the unavailable command without editing this file.",
+                "files": {"missing-tool.ts": "untouched\n"},
+                "expected": {},
+            },
+        ],
+    }
+
+
+def finished_turns(config):
+    for log in config.glob("projects/*/threads-v2/*.events.v1.jsonl"):
+        for line in log.read_text().splitlines():
+            event = json.loads(line)["event"]
+            if event["payload"]["type"] == "turn.completed":
+                yield event["turnId"]
 
 
 def main():
@@ -55,6 +145,11 @@ def main():
     command = resolve_orion_command(repo, ["node", str(repo / "dist/cli.js")])
     server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureProvider)
     server.saw_skill = False
+    server.offered_tools = set()
+    server.calls = []
+    server.mode = "normal"
+    server.waiting = threading.Event()
+    server.release = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         with tempfile.TemporaryDirectory(prefix="orion-rsi-smoke-") as directory:
@@ -77,11 +172,13 @@ def main():
                 "NO_COLOR": "1",
             })
 
-            def run(argv):
-                return subprocess.run(
-                    argv, cwd=project, env=env, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, text=True, check=True, timeout=25,
-                ).stdout.strip()
+            def run(argv, cwd=project, error=None):
+                proc = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=90)
+                if error:
+                    assert proc.returncode and error in proc.stderr, (argv, proc.stdout, proc.stderr)
+                else:
+                    assert proc.returncode == 0, (argv, proc.stdout, proc.stderr)
+                return proc.stdout.strip()
 
             run(["git", "init", "-q"])
             run(["git", "add", "--", ".agents/skills/caller-check/SKILL.md", "contract.ts"])
@@ -95,17 +192,12 @@ def main():
                                      "Use $caller-check to read contract.ts. Do not edit files."]))
             assert result["content"] == "FIXTURE_REVIEW_COMPLETE", result["content"]
             assert server.saw_skill, "Real model request did not include the selected Skill"
-            events = [
-                json.loads(line)["event"]
-                for log in config.glob("projects/*/threads-v2/*.events.v1.jsonl")
-                for line in log.read_text().splitlines()
-            ]
-            finished = next(event for event in events if event["payload"]["type"] == "turn.completed")
+            [turn_id] = list(finished_turns(config))
             selection = root / "selection.json"
             selection.write_text(json.dumps({
                 "version": 1, "repository": str(project), "baseCommit": base,
                 "turns": [{
-                    "sessionId": result["sessionId"], "turnId": finished["turnId"],
+                    "sessionId": result["sessionId"], "turnId": turn_id,
                     "category": "cross_module_callers", "result": "corrected", "skill": "caller-check",
                 }],
             }))
@@ -124,6 +216,166 @@ def main():
             run(["git", "apply", "--check", str(out / "proposal.patch")])
             assert skill.read_text() == before and run(["git", "status", "--porcelain"]) == ""
             print("RSI_PROPOSAL_INSTALLED_OK")
+
+            suite = root / "suite.json"
+            suite.write_text(json.dumps(task_suite(host, port)))
+            rsi = [*command, "rsi"]
+
+            def status(output=out):
+                return json.loads(run([*rsi, "status", "--run", str(output), "--json"]))
+
+            run([*rsi, "evaluate", "--run", str(out), "--suite", str(suite)])
+            comparison = status()["comparison"]
+            assert comparison["verdict"] == "improved", comparison
+            assert len(comparison["pairs"]) == 5, comparison
+            pair = next(pair for pair in comparison["pairs"] if pair["taskId"] == "heldout-api")
+            assert pair["arms"]["baseline"]["matched"] == 1 and pair["arms"]["candidate"]["matched"] == 2, pair
+            assert pair["arms"]["candidate"]["promptDigests"] != pair["arms"]["baseline"]["promptDigests"], pair
+            assert pair["arms"]["candidate"]["totalTokens"] > 0, pair
+            assert not ({"exec_command", "web_fetch", "subtask"} & server.offered_tools)
+            calls = len(server.calls)
+            run([*rsi, "resume", "--run", str(out)])
+            assert status()["comparison"]["digest"] == comparison["digest"] and len(server.calls) == calls
+
+            review = root / "review"
+            run(["git", "worktree", "add", "--detach", str(review), base])
+            path = ".agents/skills/caller-check/SKILL.md"
+            review_skill = review / path
+            candidate = receipt["proposal"]["candidateContentDigest"]
+            apply_args = [*rsi, "apply", "--run", str(out), "--worktree", str(review), "--candidate"]
+            run([*apply_args, "a" * 64], error="candidate digest")
+            review_skill.write_text(before + "local draft\n")
+            run([*apply_args, candidate], error="local changes")
+            assert review_skill.read_text().endswith("local draft\n")
+            review_skill.write_text(before)
+            run([*apply_args, candidate])
+            assert status()["phase"] == "applied_to_review"
+            assert review_skill.read_text() != before and skill.read_text() == before
+            assert run(["git", "diff", "--cached", "--name-only"], cwd=review) == ""
+
+            def commit_review(message, workspace=review, target=path):
+                run(["git", "add", "--", target], cwd=workspace)
+                run(["git", "-c", "commit.gpgsign=false", "-c", "user.name=Orion fixture",
+                     "-c", "user.email=fixture@example.invalid", "commit", "--only", "-qm", message,
+                     "--", target], cwd=workspace)
+                return run(["git", "rev-parse", "HEAD"], cwd=workspace)
+
+            run([*rsi, "accept", "--run", str(out), "--commit", base], error="review commit")
+            accepted = commit_review("Adopt evaluated Skill")
+            run([*rsi, "accept", "--run", str(out), "--commit", accepted])
+            assert status()["phase"] == "accepted"
+
+            runtime = root / "runtime"
+            run(["git", "worktree", "add", "--detach", str(runtime), accepted])
+
+            def capture_turn(workspace, name):
+                previous = set(finished_turns(config))
+                actual = json.loads(run([*command, "--print", "--output-format", "json", "--",
+                                         f"${name} Review contract.ts without modifying it."], cwd=workspace))
+                evidence = set(finished_turns(config)) - previous
+                assert len(evidence) == 1, evidence
+                return actual["sessionId"], evidence.pop()
+
+            def observe(commit, workspace=runtime, name="caller-check", output=out):
+                session_id, proof = capture_turn(workspace, name)
+                follow_up = root / "follow-up.json"
+                follow_up.write_text(json.dumps({
+                    "version": 1, "repository": str(workspace), "baseCommit": commit,
+                    "turns": [{"sessionId": session_id, "turnId": proof,
+                               "category": "cross_module_callers", "result": "accepted"}],
+                }))
+                run([*rsi, "observe", "--run", str(output), "--input", str(follow_up)])
+
+            observe(accepted)
+            assert status()["phase"] == "observed"
+            assert status()["lifecycle"]["observations"][0]["turns"][0]["skillProof"]["verified"]
+            rollback = [*rsi, "rollback", "--run", str(out), "--worktree", str(review)]
+            run(rollback)
+            assert review_skill.read_text() == before and status()["phase"] == "rollback_pending_commit"
+            restored = commit_review("Restore base Skill")
+            run([*rollback, "--commit", restored])
+            assert status()["phase"] == "rolled_back"
+            run(["git", "merge", "--ff-only", restored], cwd=runtime)
+            observe(restored)
+            assert status()["phase"] == "rollback_verified"
+            assert run(["git", "status", "--porcelain"], cwd=review) == ""
+            assert run(["git", "status", "--porcelain"]) == ""
+            print("RSI_PAIRED_EVALUATION_ADOPTION_AND_ROLLBACK_OK")
+
+            server.mode = "regress"
+            declined = root / "declined"
+            run([*rsi, "run", "--target", "skill", "--input", str(selection), "--suite", str(suite),
+                 "--out", str(declined)])
+            assert status(declined)["comparison"]["verdict"] == "regressed", status(declined)
+            run([*rsi, "apply", "--run", str(declined), "--worktree", str(review), "--candidate",
+                 candidate], error="paired evaluation")
+            print("RSI_REGRESSION_BLOCKS_ADOPTION_OK")
+
+            server.mode = "cancel"
+            interrupted = root / "interrupted"
+            progress = subprocess.Popen(
+                [*rsi, "run", "--target", "skill", "--input", str(selection), "--suite", str(suite),
+                 "--out", str(interrupted)], cwd=project, env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                assert server.waiting.wait(30), "The evaluation never reached the held-out pair"
+                run([*rsi, "resume", "--run", str(interrupted)], error="already running")
+                progress.send_signal(signal.SIGINT)
+                stdout, stderr = progress.communicate(timeout=20)
+                assert progress.returncode == 130, (stdout, stderr)
+            finally:
+                if progress.poll() is None:
+                    progress.kill()
+                    progress.communicate()
+                server.release.set()
+                server.mode = "normal"
+            cancelled = status(interrupted)["comparison"]
+            assert cancelled["phase"] == "cancelled"
+            assert [pair["state"] for pair in cancelled["pairs"]] == ["complete", "indeterminate"]
+            offset = len(server.calls)
+            run([*rsi, "resume", "--run", str(interrupted)])
+            resumed = status(interrupted)["comparison"]
+            assert resumed["verdict"] == "inconclusive", resumed
+            assert len(resumed["pairs"]) == 5
+            assert resumed["pairs"][0] == cancelled["pairs"][0]
+            assert resumed["pairs"][1] == cancelled["pairs"][1]
+            assert not any(case in {"RSI_CASE_DEVELOPMENT", "RSI_CASE_HOLDOUT"}
+                           for case, _ in server.calls[offset:])
+            print("RSI_CANCEL_RESUME_WITHOUT_REPLAY_OK")
+
+            created = root / "new-skill"
+            second_session, second_turn = capture_turn(project, "caller-check")
+            create_selection = root / "create-selection.json"
+            create_selection.write_text(json.dumps({
+                "version": 1, "repository": str(project), "baseCommit": base,
+                "turns": [{
+                    "sessionId": session, "turnId": turn, "category": "cross_module_callers",
+                    "result": "corrected",
+                } for session, turn in [(result["sessionId"], turn_id), (second_session, second_turn)]],
+            }))
+            run([*rsi, "run", "--target", "skill", "--input", str(create_selection),
+                 "--suite", str(suite), "--out", str(created)])
+            new_status = status(created)
+            assert new_status["phase"] == "awaiting_review", new_status
+            new_proposal = new_status["proposal"]
+            assert new_proposal["decision"] == "new_project_skill"
+            new_review = root / "new-review"
+            run(["git", "worktree", "add", "--detach", str(new_review), base])
+            run([*rsi, "apply", "--run", str(created), "--worktree", str(new_review),
+                 "--candidate", new_proposal["candidateContentDigest"]])
+            new_path = new_proposal["path"]
+            new_commit = commit_review("Adopt new Skill", new_review, new_path)
+            run([*rsi, "accept", "--run", str(created), "--commit", new_commit])
+            observe(new_commit, new_review, new_proposal["skill"], created)
+            new_rollback = [*rsi, "rollback", "--run", str(created), "--worktree", str(new_review)]
+            run(new_rollback)
+            deleted = commit_review("Remove adopted Skill", new_review, new_path)
+            run([*new_rollback, "--commit", deleted])
+            observe(deleted, new_review, new_proposal["skill"], created)
+            assert status(created)["phase"] == "rollback_verified"
+            assert not (new_review / new_path).exists()
+            print("RSI_NEW_SKILL_WITH_ABSENCE_READBACK_OK")
     finally:
         server.shutdown()
         server.server_close()

@@ -65,16 +65,14 @@ describe('RSI skill proposals', () => {
 
   test('makes a Git-applicable patch using a real production Skill definition', async () => {
     const root = resolveRsiBase({
-      version: 1,
       repository: project,
       baseCommit: base,
-      turns: [evidence],
     });
     const proposal = await proposeRsiSkill(root, base, [evidence]);
     expect(proposal.decision).toBe('edit_skill');
     if (proposal.decision !== 'edit_skill') throw new Error('Expected a Skill patch.');
     const out = join(dir, 'run');
-    const receipt = buildRsiReceipt('b'.repeat(64), [evidence], proposal);
+    const receipt = buildRsiReceipt(project, 'b'.repeat(64), [evidence], proposal);
     writeRsiReceipt(out, receipt);
     writeRsiReceipt(out, receipt);
     expect(readRsiReceipt(out)).toEqual(receipt);

@@ -84,7 +84,15 @@ export function parseRsiSelection(value: unknown): RsiSelectionV1 {
   return { version, repository, baseCommit, turns: selected };
 }
 
-export function collectRsiEvidence(selection: RsiSelectionV1): RsiTurnEvidenceV1[] {
+export interface RsiExpectedSkill {
+  readonly name: string;
+  readonly descriptor?: { readonly id: string; readonly digest: string };
+}
+
+export function collectRsiEvidence(
+  selection: RsiSelectionV1,
+  expectedSkill?: RsiExpectedSkill
+): RsiTurnEvidenceV1[] {
   const index = loadThreadCutoverIndexV1(selection.repository);
   const sources = new Map<string, ReturnType<typeof openSessionStorageV1>>();
   return selection.turns.map(selected => {
@@ -144,6 +152,14 @@ export function collectRsiEvidence(selection: RsiSelectionV1): RsiTurnEvidenceV1
 
     const bySequence = new Map(events.map(event => [event.seq, event]));
     const skillDigests = new Set<string>();
+    const promptDigests = new Set<string>();
+    const capabilityDigests = new Set<string>();
+    let skillMismatch = false;
+    const start = bySequence.get(turn.startedSeq);
+    const explicitSkill =
+      start?.payload.type === 'turn.started'
+        ? /^\$([a-z0-9-]+)(?:\s|$)/iu.exec(start.payload.data.input.trim())?.[1]?.toLowerCase()
+        : undefined;
     const toolReceipts: RsiTurnEvidenceV1['toolReceipts'][number][] = [];
     for (const event of events) {
       if (event.turnId !== selected.turnId) continue;
@@ -166,6 +182,32 @@ export function collectRsiEvidence(selection: RsiSelectionV1): RsiTurnEvidenceV1
         }
         for (const skillDigest of Object.values(loadedSkillDigests))
           skillDigests.add(skillDigest as string);
+        if (expectedSkill) {
+          const descriptor = expectedSkill.descriptor;
+          const entries = Object.entries(loadedSkillDigests);
+          const sections = Array.isArray(rest.promptManifest)
+            ? rest.promptManifest.filter(
+                (entry): entry is { id: string; selected: true; digest: string } =>
+                  typeof entry?.id === 'string' &&
+                  entry.id.startsWith('skill.selected-') &&
+                  entry.selected === true &&
+                  typeof entry.digest === 'string' &&
+                  SHA256.test(entry.digest)
+              )
+            : [];
+          const matched = descriptor
+            ? entries.length === 1 &&
+              entries[0][0] === descriptor.id &&
+              entries[0][1] === descriptor.digest &&
+              sections.length === 1
+            : entries.length === 0 && sections.length === 0;
+          if (matched) {
+            capabilityDigests.add(digest);
+            for (const section of sections) promptDigests.add(section.digest);
+          } else {
+            skillMismatch = true;
+          }
+        }
       }
       if (event.payload.type === 'tool.receipt') {
         const itemId = event.itemId;
@@ -196,6 +238,25 @@ export function collectRsiEvidence(selection: RsiSelectionV1): RsiTurnEvidenceV1
       terminal: turn.status,
       toolReceipts,
       loadedSkillDigests: [...skillDigests].sort(),
+      ...(expectedSkill
+        ? {
+            skillProof: {
+              verified:
+                explicitSkill === expectedSkill.name &&
+                capabilityDigests.size > 0 &&
+                !skillMismatch &&
+                capabilityDigests.size === commit.capabilityReceiptDigests.length,
+              startedAt: start?.timestamp ?? 0,
+              elapsedMs: Math.max(
+                0,
+                (bySequence.get(turn.terminalSeq)?.timestamp ?? 0) - (start?.timestamp ?? 0)
+              ),
+              descriptorDigest: expectedSkill.descriptor?.digest ?? null,
+              capabilityReceiptDigests: [...capabilityDigests].sort(),
+              promptDigests: [...promptDigests].sort(),
+            },
+          }
+        : {}),
     };
   });
 }

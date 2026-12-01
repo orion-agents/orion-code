@@ -62,8 +62,8 @@ function gitEnvironment(): NodeJS.ProcessEnv {
   };
 }
 
-function git(cwd: string, args: readonly string[]): string {
-  return execFileSync('git', [...args], {
+export function rsiGit(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', ['--no-replace-objects', ...args], {
     cwd,
     encoding: 'utf8',
     maxBuffer: 512 * 1024,
@@ -73,14 +73,16 @@ function git(cwd: string, args: readonly string[]): string {
   });
 }
 
-export function resolveRsiBase(selection: RsiSelectionV1): string {
+export function resolveRsiBase(
+  selection: Pick<RsiSelectionV1, 'repository' | 'baseCommit'>
+): string {
   const repository = realpathSync(selection.repository);
-  const root = realpathSync(git(repository, ['rev-parse', '--show-toplevel']).trim());
+  const root = realpathSync(rsiGit(repository, ['rev-parse', '--show-toplevel']).trim());
   if (root !== repository) throw new Error('Selection repository must be the Git workspace root.');
   if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u.test(selection.baseCommit)) {
     throw new Error('Selection baseCommit must be a full Git commit ID.');
   }
-  const base = git(root, ['rev-parse', '--verify', `${selection.baseCommit}^{commit}`]).trim();
+  const base = rsiGit(root, ['rev-parse', '--verify', `${selection.baseCommit}^{commit}`]).trim();
   if (base !== selection.baseCommit) throw new Error('Selection baseCommit must name a commit.');
   return root;
 }
@@ -89,28 +91,28 @@ function assertBaseDirectories(repository: string, base: string, path: string): 
   const directories = path.split('/').slice(0, -1);
   for (let depth = 1; depth <= directories.length; depth++) {
     const parent = directories.slice(0, depth).join('/');
-    const entry = git(repository, ['ls-tree', '-z', base, '--', parent]);
+    const entry = rsiGit(repository, ['ls-tree', '-z', base, '--', parent]);
     if (!entry) return;
     if (!entry.startsWith('040000 tree '))
       throw new Error(`Expected a Git directory at ${parent}.`);
   }
 }
 
-function readBaseBlob(repository: string, base: string, path: string): string | undefined {
+export function readRsiGitFile(repository: string, base: string, path: string): string | undefined {
   assertBaseDirectories(repository, base, path);
-  const entry = git(repository, ['ls-tree', '-z', base, '--', path]);
+  const entry = rsiGit(repository, ['ls-tree', '-z', base, '--', path]);
   if (!entry) return undefined;
   const match = /^100(?:644|755) blob ([a-f0-9]{40,64})\t([^\0]+)\0$/u.exec(entry);
   if (!match || match[2] !== path) throw new Error(`Expected a regular Git blob at ${path}.`);
   const blob = match[1];
-  if (Number(git(repository, ['cat-file', '-s', blob])) > MAX_BLOB_BYTES) {
+  if (Number(rsiGit(repository, ['cat-file', '-s', blob])) > MAX_BLOB_BYTES) {
     throw new Error(`The Git blob at ${path} exceeds the RSI size limit.`);
   }
-  return git(repository, ['cat-file', 'blob', blob]);
+  return rsiGit(repository, ['cat-file', 'blob', blob]);
 }
 
 function readPolicy(repository: string, base: string): RsiPolicyV1 {
-  const contents = readBaseBlob(repository, base, RSI_POLICY_PATH);
+  const contents = readRsiGitFile(repository, base, RSI_POLICY_PATH);
   if (contents === undefined) return DEFAULT_RSI_POLICY;
   const policy = JSON.parse(contents) as Partial<RsiPolicyV1> | null;
   if (
@@ -201,7 +203,7 @@ async function validateAndDiff(
       }
     }
     try {
-      return git(work, [
+      return rsiGit(work, [
         '--no-pager',
         'diff',
         '--no-index',
@@ -226,6 +228,45 @@ async function validateAndDiff(
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+export type RsiSkillCandidate = Extract<RsiProposalV1, { path: string }>;
+
+function addRule(name: string, rule: string, before: string | undefined): string {
+  return before === undefined
+    ? newSkill(name, rule)
+    : `${before}${before.endsWith('\n') ? '\n' : '\n\n'}## Project verification rule\n\n${rule}\n`;
+}
+
+function getRule(category: RsiSkillCandidate['category'], policy: RsiPolicyV1): string {
+  return category === 'cross_module_callers' && policy.callerScope === 'all-edits'
+    ? 'For each edit, find its callers and relevant tests before making the change. Verify every affected contract.'
+    : CATEGORY_RULES[category];
+}
+
+/** Resolve the approved bytes from the original Git base and fixed generator. */
+export async function resolveRsiCandidate(repository: string, candidate: RsiSkillCandidate) {
+  const root = resolveRsiBase({ repository, baseCommit: candidate.baseCommit });
+  if (
+    !SKILL_NAME.test(candidate.skill) ||
+    !SKILL_ROOTS.some(path => candidate.path === `${path}/${candidate.skill}/SKILL.md`) ||
+    !Object.prototype.hasOwnProperty.call(CATEGORY_RULES, candidate.category)
+  ) {
+    throw new Error('Invalid RSI Skill candidate path or category.');
+  }
+  const policy = readPolicy(root, candidate.baseCommit);
+  const before = readRsiGitFile(root, candidate.baseCommit, candidate.path);
+  const after = addRule(candidate.skill, getRule(candidate.category, policy), before);
+  if (
+    digestRuntimeValue(policy) !== candidate.policyDigest ||
+    (before === undefined ? null : digestRuntimeValue(before)) !== candidate.baseContentDigest ||
+    digestRuntimeValue(after) !== candidate.candidateContentDigest ||
+    (before === undefined ? 'new_project_skill' : 'edit_skill') !== candidate.decision ||
+    (await validateAndDiff(candidate.path, candidate.skill, before, after)) !== candidate.patch
+  ) {
+    throw new Error('RSI Skill candidate differs from the verified base and generator.');
+  }
+  return { before, after };
 }
 
 export async function proposeRsiSkill(
@@ -274,7 +315,7 @@ export async function proposeRsiSkill(
     if (!SKILL_NAME.test(name)) throw new Error('Selection contains an invalid Skill name.');
     const paths = SKILL_ROOTS.map(root => `${root}/${name}/SKILL.md`);
     const present = paths.flatMap(path => {
-      const before = readBaseBlob(repository, baseCommit, path);
+      const before = readRsiGitFile(repository, baseCommit, path);
       return before === undefined ? [] : [{ path, before }];
     });
     if (present.length > 1)
@@ -285,19 +326,13 @@ export async function proposeRsiSkill(
 
     const path = present[0]?.path ?? paths[0];
     const before = present[0]?.before;
-    const rule =
-      category === 'cross_module_callers' && policy.callerScope === 'all-edits'
-        ? 'For each edit, find its callers and relevant tests before making the change. Verify every affected contract.'
-        : CATEGORY_RULES[category];
+    const rule = getRule(category, policy);
     if (before?.includes(rule)) {
       ruleAlreadyPresent = true;
       continue;
     }
 
-    const after =
-      before === undefined
-        ? newSkill(name, rule)
-        : `${before}${before.endsWith('\n') ? '\n' : '\n\n'}## Project verification rule\n\n${rule}\n`;
+    const after = addRule(name, rule, before);
     const patch = await validateAndDiff(path, name, before, after);
     return {
       ...selected,

@@ -12,6 +12,7 @@ const MAX_RSI_DOCUMENT_BYTES = 512 * 1024;
 
 export interface RsiProposalReceiptV1 {
   readonly version: 1;
+  readonly repository: string;
   readonly inputDigest: string;
   readonly phase: 'awaiting_evaluation' | 'skipped' | 'tool_proposal';
   readonly evaluation: 'not_run';
@@ -20,7 +21,7 @@ export interface RsiProposalReceiptV1 {
   readonly digest: string;
 }
 
-function readRsiFile(path: string): string {
+export function readRsiFile(path: string): string {
   const descriptor = openSync(
     path,
     constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW
@@ -49,12 +50,14 @@ export function readRsiJson(path: string): unknown {
 }
 
 export function buildRsiReceipt(
+  repository: string,
   inputDigest: string,
   evidence: readonly RsiTurnEvidenceV1[],
   proposal: RsiProposalV1
 ): RsiProposalReceiptV1 {
   const body = {
     version: 1 as const,
+    repository,
     inputDigest,
     phase:
       proposal.decision === 'skip'
@@ -72,7 +75,13 @@ export function buildRsiReceipt(
 export function readRsiReceipt(output: string): RsiProposalReceiptV1 {
   const directory = resolve(output);
   const parsed = readRsiJson(join(directory, RECEIPT_NAME)) as RsiProposalReceiptV1 | null;
-  if (!parsed || parsed.version !== 1 || !parsed.proposal || !Array.isArray(parsed.evidence)) {
+  if (
+    !parsed ||
+    parsed.version !== 1 ||
+    typeof parsed.repository !== 'string' ||
+    !parsed.proposal ||
+    !Array.isArray(parsed.evidence)
+  ) {
     throw new Error('Invalid RSI proposal receipt.');
   }
   const { digest, ...body } = parsed;
@@ -86,13 +95,38 @@ export function readRsiReceipt(output: string): RsiProposalReceiptV1 {
   return parsed;
 }
 
-function readIfPresent(path: string): string | undefined {
+export function readIfPresent(path: string): string | undefined {
   try {
     return readRsiFile(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return undefined;
   }
+}
+
+export function readRsiState<T extends { version: 1; digest: string }>(
+  path: string
+): T | undefined {
+  const content = readIfPresent(path);
+  if (content === undefined) return undefined;
+  const saved = JSON.parse(content) as T | null;
+  if (saved?.version !== 1) throw new Error('Invalid RSI run state.');
+  const { digest, ...body } = saved;
+  if (digestRuntimeValue(body) !== digest) throw new Error('RSI run state digest mismatch.');
+  return saved;
+}
+
+export function writeRsiState<T extends { version: 1 }>(
+  path: string,
+  body: T
+): T & { digest: string } {
+  const entry = { ...body, digest: digestRuntimeValue(body) };
+  const content = `${canonicalRuntimeJson(entry)}\n`;
+  if (Buffer.byteLength(content) > MAX_RSI_DOCUMENT_BYTES) {
+    throw new Error('RSI run state exceeds the size limit.');
+  }
+  atomicWriteFileSync(path, content, { mode: 0o600, fsync: true });
+  return entry;
 }
 
 export function writeRsiReceipt(output: string, receipt: RsiProposalReceiptV1): void {

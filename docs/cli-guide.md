@@ -64,6 +64,43 @@ orion doctor
 Goal 总预算、连续无进展、持续阻塞、Provider 故障和用户中断仍优先停止续跑。
 检查点说明以持久化会话活动显示，实际证据引用和累计资源保存在对应 TurnCommit 中。
 
+## RSI 优化项目 Skill
+
+RSI 从已结束的任务提取证据，用同一套宿主检查比较原 Skill 和候选 Skill。通过后进入人工评审，运行记录保留在 `--out` 指定的本地目录。
+
+```sh
+orion rsi run --target skill --input selection.json --suite suite.json --out ./rsi-run
+orion rsi status --run ./rsi-run --json
+orion rsi resume --run ./rsi-run
+```
+
+`selection.json` 包含 `version: 1`、仓库根目录的绝对路径 `repository`、完整的 Git `baseCommit`、以及 1–16 条已完成或失败的持久化回合 `turns`。每条回合包含 `sessionId`、`turnId`、`category`、`result`，也可指定 `skill`。类别为 `cross_module_callers`、`local_edit_cost`、`missing_verification`、`missing_tool`，反馈结果为 `corrected`、`failed`、`accepted`。
+
+`suite.json` 使用 `version: 1`、本地 OpenAI 兼容 `endpoint`（`http://127.0.0.1:端口/v1`）、`model`、`repeats`、`maxRequests`、`maxTools`、`maxTokens`、`timeoutMs`。每个 `tasks` 条目包含 `id`、`split`、`category`、`prompt`、初始 `files` 和 `expected`。`expected` 指定允许修改的路径及其验收全文，其余文件保持原样。留出组覆盖四类任务，开发组使用独立样本。为本地兼容服务选择固定模型，两组共用同一模型档案。每轮的请求、工具和时间有单组限制，记录到的 token 超预算时结果为 `inconclusive`。样本提示和 fixture 文件可能进入操作者选中的本地模型服务，输入应使用获准的测试数据。
+
+`propose --input selection.json --out ./rsi-run` 可单独生成提案；之后运行 `evaluate --run ./rsi-run --suite suite.json`。取消或中断后，`resume` 继续还未领取的配对，已发起但未完整记录的配对保留为 `indeterminate`。重复执行复用已有收据。源代码中 `scripts/smoke/rsi-proposal-smoke.py` 的 `task_suite` 函数提供完整样本。
+
+评估结果为 `awaiting_review` 时，从提案基线创建独立的 Git 工作树并运行以下命令。审批 digest 取自 `status` 的 `proposal.candidateContentDigest`。
+
+```sh
+git worktree add --detach ../review-skill <base-sha>
+orion rsi apply --run ./rsi-run --worktree ../review-skill --candidate <candidate-digest>
+# 在评审工作树审查补丁并提交该 SKILL.md 后，记录提交
+orion rsi accept --run ./rsi-run --commit <review-sha>
+orion rsi observe --run ./rsi-run --input follow-up.json
+```
+
+`follow-up.json` 沿用 `selection.json` 的结构，仓库指向实际运行任务的工作树，基线填写该工作树的当前 HEAD。工作树可以是评审工作树，也可以是已包含采纳提交的同仓库工作树。记录采纳后，从该工作树执行以 `$技能名` 开头的新任务，再使用同一个 Orion 配置记录该回合。`observe` 核验持久化的 Skill 版本与提示区段。`followUp` 汇总所标注的同类任务复发次数、工具调用和耗时。
+
+```sh
+orion rsi rollback --run ./rsi-run --worktree ../review-skill
+# 在工作树单独提交恢复后的 SKILL.md，再核验提交
+orion rsi rollback --run ./rsi-run --worktree ../review-skill --commit <rollback-sha>
+orion rsi observe --run ./rsi-run --input rollback-follow-up.json
+```
+
+回退核验后用新回合确认加载的是原 Skill。如果候选新增了 Skill，回退后的验证回合仍以原选择器开头，收据确认该 Skill 已不再加载。
+
 ## 工具输出预算
 
 默认每轮共享 64 KiB 模型可见工具输出压缩额度，复杂任务为 96 KiB，发布任务为 128 KiB；

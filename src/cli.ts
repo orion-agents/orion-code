@@ -30,7 +30,7 @@ function showCliHelp(): void {
   console.log(ACCENT('Usage:'));
   console.log('  orion             Start the default TUI renderer');
   console.log('  orion doctor      Run local diagnostics and exit');
-  console.log('  orion rsi         Prepare a local Skill proposal from selected tasks');
+  console.log('  orion rsi         Propose, evaluate, and review local Skill improvements');
   console.log('  orion diff        Summarize current git workspace changes');
   console.log('  orion commit      Create a read-only commit plan and suggested message');
   console.log('  orion -p "task"   Run an experimental non-interactive task');

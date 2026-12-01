@@ -34,6 +34,14 @@ export interface RsiTurnEvidenceV1 extends RsiSelectedTurnV1 {
     readonly success: boolean;
   }[];
   readonly loadedSkillDigests: readonly string[];
+  readonly skillProof?: {
+    readonly verified: boolean;
+    readonly startedAt: number;
+    readonly elapsedMs: number;
+    readonly descriptorDigest: string | null;
+    readonly capabilityReceiptDigests: readonly string[];
+    readonly promptDigests: readonly string[];
+  };
 }
 
 export const RSI_POLICY_PATH = '.orion-code/rsi-policy.json';
