@@ -442,8 +442,15 @@ export class RawTerminalEditor {
 
   private submit(): void {
     const submitted = this.value;
-    this.render();
-    this.commitRenderedEditor();
+    if (this.questionPrompt) {
+      this.render();
+      this.commitRenderedEditor();
+    } else {
+      // The runtime owns the complete submitted message in scrollback.
+      // Clear the editor viewport, which may only show the end of a long draft.
+      this.cancelScheduledRender();
+      this.clearPromptLine();
+    }
     this.value = '';
     this.cursor = 0;
     this.historyIndex = null;

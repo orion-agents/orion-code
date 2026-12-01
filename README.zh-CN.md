@@ -2,7 +2,7 @@
 
 面向终端、本地优先的目标驱动 Coding Agent（CLI/TUI）。
 
-> v0.4.0 候选版本：尚未完成全部准出。采用全新安装，不承担旧版本数据兼容和迁移。
+> v0.4.1 是面向 CLI/TUI 输出优化的候选版本。
 > Web Workbench 与桌面产品链已退役，全局配置统一为 `orion.yaml`。
 > 源码版本号、本地可运行、候选包验收与 npm 发布分别记录，不互相替代。
 
@@ -27,7 +27,7 @@
 本地候选使用实际被测的同一包安装，请替换为实际路径：
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.0.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.4.1.tgz
 orion --version
 orion doctor
 ```
@@ -35,7 +35,7 @@ orion doctor
 仅在另行确认 npm 已发布后，固定 registry 版本安装：
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.0
+npm install -g @orion-agents/orion-code@0.4.1
 ```
 
 从候选分支源码运行：
@@ -103,7 +103,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.4.0
+npm run release:check -- --expected-version 0.4.1
 ```
 
 准出需绑定同一 tarball 的 SHA-256 与源码身份，在三个 Node floor 验证安装后的 CLI、TUI、

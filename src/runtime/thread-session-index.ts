@@ -6,7 +6,11 @@ import type { Message } from '../services/llm';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import type { RuntimeEventEnvelopeV1 } from './protocol/runtime-protocol-v1';
 import type { ThreadLogIdentityV1 } from './thread-event-store';
-import { isToolTranscriptItem, toolTranscriptEntry } from './tool-transcript-entry';
+import {
+  isToolTranscriptItem,
+  toolCommandFromIntent,
+  toolTranscriptEntry,
+} from './tool-transcript-entry';
 import type { TranscriptEntry } from './ui-events';
 import type {
   ItemProjectionV1,
@@ -95,6 +99,8 @@ export function projectThreadResumeDisplay(
           callId: item.itemId,
           sequence: item.startedSeq,
           success: item.status === 'completed',
+          command: toolCommandFromIntent(item.intent),
+          output: item.summary ?? item.error,
         }),
       };
     }),

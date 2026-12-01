@@ -1,4 +1,4 @@
-# Orion Code v0.4.0 documentation
+# Orion Code v0.4 CLI documentation
 
 The current product is CLI/TUI with a shared Agent Runtime. Web and desktop product surfaces
 are retired. This fresh-install version does not import old configuration or session data.

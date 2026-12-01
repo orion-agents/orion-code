@@ -904,7 +904,7 @@ function toolDetailsFromTranscriptEntry(entry: TranscriptEntry): TuiToolDetailSu
       toolName: activity.name,
       outputBytes: detailRef?.outputBytes ?? activity.outputBytes ?? 0,
       state: activity.state,
-      summary: activity.summary ?? activity.outputView?.summary,
+      summary: activity.summary ?? activity.outputView?.summary ?? (activity.body || undefined),
       artifactId: detailRef?.artifactId,
     },
   ];

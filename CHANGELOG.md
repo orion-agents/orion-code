@@ -22,6 +22,13 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.1] — UNRELEASED
+
+- Improve TUI Markdown spacing, compact table layout, and narrow-terminal code wrapping.
+- Show readable tool commands and bounded results in the transcript and after session restore.
+- Clean up duplicate Terminal input, assistant formatting, and the turn completion display.
+- Keep requests for runnable examples from creating unintended verification requirements.
+
 ## [0.4.0] — CANDIDATE (local deployment)
 
 Status: candidate. Source on `plan/v0.4.0-cli`; not tagged, not published to npm, no GitHub Release.

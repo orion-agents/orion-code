@@ -814,6 +814,78 @@ describe('terminal UI renderer adapter', () => {
     expect(stripAnsi(writes.join(''))).toContain('READY_FOR_LONG_PROVIDER');
   });
 
+  it('renders complete Markdown headings, tables and code once without delaying prose', () => {
+    const { sink, writes } = makeTerminalSink();
+    const id = sink.append({ role: 'assistant', content: '##', live: true });
+    let content = '##';
+    for (const delta of [
+      ' Check\n\nFast',
+      ' result\n\n| Item | Status |\n| --- | --- |\n',
+      '| One | **Passed** |\n\n```sh\nprintf ok\n',
+      '```\n',
+    ]) {
+      content += delta;
+      sink.update(id, { content });
+      if (delta.includes('Fast')) expect(stripAnsi(writes.join(''))).toContain('Fast');
+    }
+    sink.finalize(id);
+
+    const rendered = stripAnsi(writes.join(''));
+    expect(rendered).toContain('Check\n\nFast result');
+    for (const expected of ['Item', 'Status', 'Passed', 'printf ok']) {
+      expect(rendered.match(new RegExp(expected, 'gu'))).toHaveLength(1);
+    }
+    for (const marker of ['## Check', '| --- | --- |', '**Passed**', '```']) {
+      expect(rendered).not.toContain(marker);
+    }
+  });
+
+  it('keeps the complete user message when a durable transcript item is updated', () => {
+    const { sink, writes } = makeTerminalSink();
+    const id = sink.append({ role: 'user', content: '', live: true });
+    sink.update(id, { content: '未完成' });
+    expect(writes).toEqual([]);
+    sink.finalize(id, { content: '提交长输入\n第一行与最后一行均应保留' });
+
+    expect(stripAnsi(writes.join(''))).toBe('› 提交长输入\n第一行与最后一行均应保留\n');
+  });
+
+  it('uses safe tool commands and concise turn outcomes without printing JSON evidence', () => {
+    const { sink, writes } = makeTerminalSink();
+    sink.setProcessing(true);
+    sink.toolStarted({
+      name: 'exec_command',
+      callId: 'call-1',
+      sequence: 1,
+      args: {},
+      command: 'npm test',
+    });
+    sink.toolFinished({
+      name: 'exec_command',
+      callId: 'call-1',
+      sequence: 1,
+      args: {},
+      command: 'npm test',
+      success: true,
+      duration: 21,
+      summary: '3 checks passed',
+    });
+    sink.setProcessing(false);
+    sink.setStatus(
+      '{"finishReason":"completed","stopDecision":{"evidence":[{"detail":"private-debug"}]}}'
+    );
+    sink.setStatus(
+      '{"finishReason":"blocked","stopDecision":{"reason":{"message":"Approval is required"}}}'
+    );
+
+    const output = stripAnsi(writes.join(''));
+    expect(output).toContain('Tool · Running npm test #1');
+    expect(output).toContain('Tool · Completed npm test (21ms) #1\n  3 checks passed');
+    expect(output).toMatch(/\nCompleted · \d+ms\n/);
+    expect(output).toMatch(/\nBlocked · \d+ms — Approval is required\n/);
+    expect(output).not.toMatch(/finishReason|private-debug/);
+  });
+
   it('clears renderer view state without clearing terminal scrollback', () => {
     const { sink, writes } = makeTerminalSink();
 

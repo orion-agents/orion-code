@@ -42,7 +42,7 @@ describe('tui transcript layout', () => {
     expect(rowText(reasoning[0])).toMatch(/^· Thinking.*…$/u);
     expect(rowText(reasoning[0])).not.toContain('\x1b');
     expect(stringWidth(rowText(reasoning[0]))).toBeLessThanOrEqual(32);
-    expect(allText(answer)).toContain('Final answer');
+    expect(allText(answer)).toBe('• Final answer');
     expect(allText(answer)).not.toContain('Thinking');
   });
 
@@ -100,7 +100,7 @@ describe('tui transcript layout', () => {
     );
     const rendered = allText(rows);
 
-    expect(rendered).toBe('被归类为"状态写入工具" & 继续');
+    expect(rendered).toBe('• 被归类为"状态写入工具" & 继续');
     expect(rendered).not.toMatch(/&(?:quot|amp);/u);
   });
 
@@ -114,7 +114,7 @@ describe('tui transcript layout', () => {
     );
     const combined = rows.flat().find(span => span.text === 'both');
 
-    expect(allText(rows)).toBe('both');
+    expect(allText(rows)).toBe('• both');
     expect(combined?.style).toMatchObject({ bold: true, italic: true });
   });
 
@@ -251,6 +251,22 @@ describe('tui transcript layout', () => {
     expect(rendered).toContain('auth mode_auto');
     expect(rendered).toContain('structured body');
     expect(rendered).not.toContain('legacy duplicate header');
+  });
+
+  it('shows a command and its tool preview once on aligned rows', () => {
+    const rows = layoutTranscriptEntry(
+      {
+        role: 'tool',
+        content: 'Completed exec_command',
+        toolActivity: toolActivity('success', {
+          command: 'npm test',
+          summary: 'fixture.ok rows=3',
+          body: 'fixture.ok rows=3',
+        }),
+      },
+      { width: 54 }
+    );
+    expect(rows.map(rowText)).toEqual(['✓ exec_command', '$ npm test', '  fixture.ok rows=3']);
   });
 
   it.each([

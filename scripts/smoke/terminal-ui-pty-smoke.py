@@ -345,6 +345,17 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 ])
             elif "revision target" in last_user:
                 self.write_text_stream(["revision-final-response "], delay=0.05)
+            elif "terminal markdown probe" in last_user:
+                if has_tool_result:
+                    self.write_text_stream([
+                        "##", " Check report\n\n| Item | Result |\n| --- | --- |\n",
+                        "| Test | **Passed** |\n\n```sh\nprintf sample\n",
+                        "```\n\nMarkdown completed.\n"
+                    ], delay=0.08)
+                else:
+                    self.write_tool_calls_stream([
+                        ("exec_command", {"command": "printf terminal-preview"})
+                    ])
             elif "terminal layout probe" in last_user:
                 self.write_chunk({"reasoning_content": "private-terminal-reasoning-probe"})
                 time.sleep(0.2)
@@ -741,7 +752,7 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
         layout_cursor = len(plain_after_batch)
         os.write(master, b"\x15terminal layout probe\r")
         layout_end = wait_for_after(master, output, "last line", layout_cursor)
-        wait_for_after(master, output, '"finishReason":"completed"', layout_end)
+        wait_for_after(master, output, "Completed · ", layout_end)
         layout_plain = strip_ansi(b"".join(output).decode("utf-8", errors="replace"))[layout_cursor:]
         rows = sync_screen().splitlines()
         if not any(row.rstrip() == "Layout line: one two" for row in rows):
@@ -754,7 +765,27 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
             raise AssertionError("Assistant stream changed blank lines or indentation:\n" + "\n".join(rows))
         if "· Thinking" not in layout_plain or "private-terminal-reasoning-probe" in layout_plain:
             raise AssertionError("Reasoning was not separated from assistant output:\n" + "\n".join(rows))
+        if not re.search(r"(?m)^Completed · \d+(?:ms|\.\d+s)", "\n".join(rows)):
+            raise AssertionError("Missing readable completion status:\n" + "\n".join(rows))
+        if '{"finishReason"' in layout_plain:
+            raise AssertionError("Turn outcome JSON leaked into terminal UI")
+        if sum(row.strip() == "› terminal layout probe" for row in rows) != 1:
+            raise AssertionError("Submitted text was duplicated or lost:\n" + "\n".join(rows))
         print("TERMINAL_STREAM_LAYOUT_OK", flush=True)
+
+        markdown_cursor = len(strip_ansi(b"".join(output).decode("utf-8", errors="replace")))
+        os.write(master, b"\x15terminal markdown probe\r")
+        wait_for_after(master, output, "Tool · Running printf terminal-preview #", markdown_cursor)
+        markdown_done = wait_for_after(master, output, "Markdown completed.", markdown_cursor)
+        wait_for_after(master, output, "Completed · ", markdown_done)
+        markdown_view = sync_screen()
+        assert_output_order(markdown_view, [
+            "Tool · Completed printf terminal-preview", "Check report",
+            "Item", "Result", "Test", "Passed", "printf sample", "Markdown completed."
+        ])
+        if any(marker in markdown_view for marker in ("## Check report", "| --- | --- |", "**Passed**", "```")):
+            raise AssertionError("Markdown markup was not rendered:\n" + markdown_view)
+        print("TERMINAL_MARKDOWN_PRESENTATION_OK", flush=True)
 
         os.write(master, b"\x15long output while typing\r")
         wait_for(master, output, "long-output-chunk-1", timeout=8)
@@ -803,7 +834,7 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
         if write_path.read_text(encoding="utf-8") != "default write":
             raise AssertionError("Default write_file did not persist the expected content")
         wait_for_after(
-            master, output, '"finishReason":"completed"', write_completed, timeout=10
+            master, output, "Completed · ", write_completed, timeout=10
         )
 
         boundary_cursor = len(strip_ansi(b"".join(output).decode("utf-8", errors="replace")))
@@ -813,7 +844,7 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
             timeout=10,
         )
         wait_for_after(
-            master, output, '"finishReason":"blocked"', boundary_cursor, timeout=10
+            master, output, "Blocked · ", boundary_cursor, timeout=10
         )
         if blocked_path.exists():
             raise AssertionError("Workspace boundary rejection still created the outside file")
@@ -832,7 +863,7 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
         wait_for_after(
             master,
             output,
-            '"finishReason":"completed"',
+            "Completed · ",
             context_cursor,
             timeout=10,
         )

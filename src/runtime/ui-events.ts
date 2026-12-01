@@ -274,6 +274,8 @@ export interface RuntimeToolStartedEvent {
   callId: string;
   name: string;
   args: Record<string, unknown>;
+  /** Bounded, terminal-safe command label. */
+  command?: string;
   /** Monotonic tool invocation sequence across the session (1-based). */
   sequence: number;
   batchCount?: number;
@@ -284,6 +286,8 @@ export interface RuntimeToolFinishedEvent {
   callId: string;
   name: string;
   args: Record<string, unknown>;
+  /** Bounded, terminal-safe command label. */
+  command?: string;
   success: boolean;
   skipped?: boolean;
   duration: number;
