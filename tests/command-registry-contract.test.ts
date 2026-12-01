@@ -137,11 +137,10 @@ describe('Command registry contract', () => {
     it('destructive commands are explicitly marked', () => {
       const destructive = all.filter(c => c.risk === 'destructive');
       const names = new Set(destructive.map(c => c.name));
-      // context clear, storage (repair/cleanup), rewind restore, migrate
+      // context clear, storage (repair/cleanup), rewind restore
       expect(names.has('context')).toBe(true);
       expect(names.has('storage')).toBe(true);
       expect(names.has('rewind')).toBe(true);
-      expect(names.has('migrate')).toBe(true);
     });
   });
 

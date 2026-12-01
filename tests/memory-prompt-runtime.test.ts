@@ -54,7 +54,7 @@ describe('production memory prompt integration', () => {
     );
     const selector = readFileSync(join(root, 'src', 'memory', 'prompt-context.ts'), 'utf8');
 
-    expect(cli).toContain("import { createProductUiRuntime } from './runtime/product-bootstrap'");
+    expect(cli).toContain("await import('./runtime/product-bootstrap')");
     expect(cli).not.toContain('loadAllMemories(cwd)');
     expect(productBootstrap).toContain("buildMemoryPromptContext('', cwd).content");
     expect(productBootstrap).not.toContain('loadAllMemories(cwd)');

@@ -508,20 +508,12 @@ export async function launchTuiUI(
           source: 'keyboard',
         });
       },
-      initialPermissionMode: runtime.config.toolConfirmation,
       initialAgentMode: {
         baseMode: startupSnapshot.agentMode,
         pendingBaseMode: null,
       },
       onCycleAgentMode: () => {
         controller.handle({ type: 'cycle_agent_mode', source: 'keyboard' });
-      },
-      onPermissionModeChange: value => {
-        controller.handle({
-          type: 'permission_mode_change',
-          value,
-          source: 'command',
-        });
       },
       surface,
       theme: resolveTuiThemePreference(runtime.config.ui?.theme ?? 'orion-pixel'),

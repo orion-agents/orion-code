@@ -130,13 +130,7 @@ export type {
 // Existing product and model configuration.
 export { getConfigErrors, getConfigSummary, isConfigured, loadConfig } from './services/config';
 export type { OrionCodeCLIConfig } from './services/config';
-export {
-  buildRegistry,
-  getLegacyMigrationHint,
-  isLegacyConfig,
-  lookupProfile,
-  resolveModelProfile,
-} from './services/model-registry';
+export { buildRegistry, lookupProfile, resolveModelProfile } from './services/model-registry';
 export type {
   ModelProfile,
   ModelRegistry,

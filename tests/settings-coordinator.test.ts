@@ -54,7 +54,7 @@ describe('SettingsCoordinatorV1', () => {
   test('describes field sources, scopes, defaults and session overrides', () => {
     writeFileSync(
       documentPath,
-      'schemaVersion: 1\ndefaultModel: configured-model\ndefaultEffort: low\ntoolConfirmation: deny\nprojects:\n  /repo/packages/web:\n    defaultEffort: high\n'
+      'schemaVersion: 1\ndefaultModel: configured-model\ndefaultEffort: low\nprojects:\n  /repo/packages/web:\n    defaultEffort: high\n'
     );
     const document = create().describe({
       currentSession: {
@@ -84,7 +84,6 @@ describe('SettingsCoordinatorV1', () => {
             overridden: true,
           },
         },
-        permissions: { toolConfirmation: { effectiveValue: 'deny', source: 'global' } },
       },
     });
     expect(document.revision).toMatch(/^hmac-sha256:[a-f0-9]{64}$/);
@@ -166,11 +165,11 @@ describe('SettingsCoordinatorV1', () => {
     const [first, second] = await Promise.allSettled([
       coordinator.update({
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'ask' }],
+        operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'low' }],
       }),
       coordinator.update({
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
+        operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'high' }],
       }),
     ]);
 
@@ -217,7 +216,7 @@ describe('SettingsCoordinatorV1', () => {
         expectedRevision: defaultChange.revision,
         operations: [
           { op: 'set', key: 'defaults.model', value: 'other' },
-          { op: 'set', key: 'permissions.toolConfirmation', value: 'ask' },
+          { op: 'set', key: 'defaults.globalEffort', value: 'low' },
         ],
       })
     ).rejects.toMatchObject({ status: 409, code: 'runtime_busy' });
@@ -281,7 +280,7 @@ describe('SettingsCoordinatorV1', () => {
       coordinator.update({
         requestId: '00000000-0000-4000-8000-000000000010',
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
+        operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'high' }],
       })
     ).rejects.toMatchObject({
       status: 503,
@@ -295,9 +294,9 @@ describe('SettingsCoordinatorV1', () => {
       coordinator.update({
         requestId: '00000000-0000-4000-8000-000000000011',
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'ask' }],
+        operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'low' }],
       })
-    ).resolves.toMatchObject({ appliedKeys: ['permissions.toolConfirmation'] });
+    ).resolves.toMatchObject({ appliedKeys: ['defaults.globalEffort'] });
     expect(persist).toHaveBeenCalledTimes(2);
     expect(apply).toHaveBeenCalledTimes(1);
   });
@@ -319,7 +318,7 @@ describe('SettingsCoordinatorV1', () => {
 
   test('restores exact old bytes when runtime apply fails', async () => {
     const original =
-      '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "allowedTools": ["read_file"] }\n';
+      '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "ui": { "theme": "classic" } }\n';
     writeFileSync(documentPath, original);
     const invalidations: SettingsInvalidationV1[] = [];
     const coordinator = create({
@@ -342,7 +341,7 @@ describe('SettingsCoordinatorV1', () => {
   });
 
   test('fails closed when runtime compensation cannot restore the committed Settings state', async () => {
-    const original = '{ "schemaVersion": 1, "toolConfirmation": "ask" }\n';
+    const original = '{ "schemaVersion": 1, "defaultEffort": "low" }\n';
     writeFileSync(documentPath, original);
     const invalidations: SettingsInvalidationV1[] = [];
     const coordinator = create({
@@ -360,7 +359,7 @@ describe('SettingsCoordinatorV1', () => {
     await expect(
       coordinator.update({
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }],
+        operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'high' }],
       })
     ).rejects.toMatchObject({ status: 503, code: 'settings_recovery_required' });
 
@@ -374,7 +373,7 @@ describe('SettingsCoordinatorV1', () => {
     await expect(
       coordinator.update({
         expectedRevision: revision,
-        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'allow' }],
+        operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'medium' }],
       })
     ).rejects.toMatchObject({ status: 503, code: 'settings_recovery_required' });
   });
@@ -415,7 +414,7 @@ describe('SettingsCoordinatorV1', () => {
     const request = {
       requestId: '00000000-0000-4000-8000-000000000001',
       expectedRevision: revision,
-      operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'deny' }] as const,
+      operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'high' }] as const,
     };
     const first = await coordinator.update(request);
     const replay = await coordinator.update(request);
@@ -425,7 +424,7 @@ describe('SettingsCoordinatorV1', () => {
     await expect(
       coordinator.update({
         ...request,
-        operations: [{ op: 'set', key: 'permissions.toolConfirmation', value: 'ask' }],
+        operations: [{ op: 'set', key: 'defaults.globalEffort', value: 'low' }],
       })
     ).rejects.toMatchObject({ status: 409, code: 'request_id_conflict' });
   });
@@ -475,14 +474,13 @@ describe('SettingsCoordinatorV1', () => {
     writeFileSync(documentPath, original);
     const apply = jest.fn();
     const coordinator = create({ runtimeApply: apply });
-    const external =
-      '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "toolConfirmation": "deny" }\n';
+    const external = '{ "schemaVersion": 1, "defaultModel": "gpt-4o", "defaultEffort": "high" }\n';
 
     writeFileSync(documentPath, external);
     await waitUntil(() => apply.mock.calls.length === 1);
 
     expect(apply.mock.calls[0][0].operations).toEqual([
-      { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
+      { op: 'set', key: 'defaults.globalEffort', value: 'high' },
     ]);
     expect(readFileSync(documentPath, 'utf8')).toBe(external);
     expect(coordinator.hasPendingExternalChanges()).toBe(false);
@@ -493,7 +491,7 @@ describe('SettingsCoordinatorV1', () => {
     const idleProbe = jest.fn(() => idle);
     const apply = jest.fn();
     const coordinator = create({ runtimeIdle: idleProbe, runtimeApply: apply });
-    writeFileSync(documentPath, JSON.stringify({ schemaVersion: 1, toolConfirmation: 'deny' }));
+    writeFileSync(documentPath, JSON.stringify({ schemaVersion: 1, defaultEffort: 'high' }));
 
     await expect(coordinator.synchronizeExternalChanges()).rejects.toMatchObject({
       status: 409,
@@ -507,23 +505,26 @@ describe('SettingsCoordinatorV1', () => {
     const synchronized = await coordinator.synchronizeExternalChanges();
     expect(apply).toHaveBeenCalledTimes(1);
     expect(apply.mock.calls[0][0].operations).toEqual([
-      { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
+      { op: 'set', key: 'defaults.globalEffort', value: 'high' },
     ]);
-    expect(synchronized.sections.permissions.toolConfirmation.effectiveValue).toBe('deny');
+    expect(synchronized.sections.defaults.effort).toMatchObject({
+      effectiveValue: 'high',
+      source: 'global',
+    });
     expect(coordinator.hasPendingExternalChanges()).toBe(false);
   });
 
   test('folds multiple external edits into the latest revision', async () => {
     const apply = jest.fn();
     const coordinator = create({ runtimeApply: apply });
-    writeFileSync(documentPath, JSON.stringify({ schemaVersion: 1, toolConfirmation: 'ask' }));
-    writeFileSync(documentPath, JSON.stringify({ schemaVersion: 1, toolConfirmation: 'deny' }));
+    writeFileSync(documentPath, JSON.stringify({ schemaVersion: 1, defaultEffort: 'low' }));
+    writeFileSync(documentPath, JSON.stringify({ schemaVersion: 1, defaultEffort: 'high' }));
 
     await coordinator.synchronizeExternalChanges();
     await new Promise(resolve => setTimeout(resolve, 30));
     expect(apply).toHaveBeenCalledTimes(1);
     expect(apply.mock.calls[0][0].operations).toEqual([
-      { op: 'set', key: 'permissions.toolConfirmation', value: 'deny' },
+      { op: 'set', key: 'defaults.globalEffort', value: 'high' },
     ]);
   });
 

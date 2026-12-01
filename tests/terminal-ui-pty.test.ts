@@ -31,7 +31,7 @@ describe('Explicit terminal agent flow PTY smoke', () => {
       : it.skip;
 
   maybeIt(
-    'keeps input stable and verifies context, tool confirmation, and resume',
+    'keeps input stable and verifies context, default tools, workspace boundaries, and resume',
     () => {
       const result = spawnSync(python as string, [smokeScript], {
         cwd: join(__dirname, '..'),

@@ -18,8 +18,6 @@ import type {
 } from './ui-events';
 import type { GoalRuntimeEvent } from './goals/types';
 import type { GoalRuntimeControlV2 } from './goal-runtime-coordinator';
-import type { ToolConfirmationPolicy } from '../services/global-config';
-import type { ToolPermissionScope } from '../services/tool-allowlist';
 import type { AgentModeSnapshot } from '../framework/agent-mode';
 
 export type AgentRuntimeInput =
@@ -54,8 +52,8 @@ export type AgentRuntimeInput =
       type: 'permission_decision';
       requestId: string;
       approved: boolean;
-      /** Defaults to `once` for backward-compatible renderer adapters. */
-      scope?: ToolPermissionScope;
+      /** A decision applies only to this operation. */
+      scope?: 'once';
       source?: 'picker' | 'keyboard' | 'programmatic';
       metadata?: Record<string, unknown>;
     }
@@ -72,11 +70,6 @@ export type AgentRuntimeInput =
       type: 'goal_control';
       source?: 'command' | 'programmatic';
     } & GoalRuntimeControlV2)
-  | {
-      type: 'permission_mode_change';
-      value: ToolConfirmationPolicy;
-      source?: 'command' | 'programmatic';
-    }
   | {
       type: 'cycle_agent_mode';
       source?: 'keyboard' | 'command' | 'programmatic';
@@ -104,8 +97,6 @@ export type AgentRuntimeInputResult =
   | { type: 'permission_decision_recorded' }
   | { type: 'permission_decision_ignored' }
   | { type: 'permission_decision_failed'; reason: string }
-  | { type: 'permission_mode_changed' }
-  | { type: 'permission_mode_invalid' }
   | {
       type: 'agent_mode_changed';
       snapshot: AgentModeSnapshot;

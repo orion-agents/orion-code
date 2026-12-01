@@ -17,6 +17,7 @@ import { formatGoalRuntimeEvent } from '../runtime/goals/presentation';
 import type { ResearchLifecycleEvent } from '../runtime/subagents/research-renderer';
 import {
   appendResearchEventHistory,
+  createPermissionDecisionPickerState,
   createPromptState,
   createSessionRestoredView,
   formatResearchLifecycleEvent,
@@ -28,7 +29,6 @@ import {
   type SubtaskTimelineEntry,
 } from '../runtime/ui-view-model';
 import type { TuiPickerItem } from './pickers';
-import type { ToolConfirmationPolicy } from '../services/global-config';
 import type { AgentModeSnapshot } from '../framework/agent-mode';
 
 /** Maximum subtask timeline entries (bounded for long-session safety). */
@@ -146,7 +146,6 @@ export type TuiOverlayState =
   | { type: 'model'; request: ModelPickerRequest; selectedIndex: number }
   | { type: 'edit'; request: EditPreviewRequest; selectedIndex: number }
   | { type: 'permission'; request: ToolPermissionRequest; selectedIndex: number }
-  | { type: 'toolConfirmation'; selectedIndex: number }
   | { type: 'commands'; query: string; items: TuiPickerItem[]; selectedIndex: number }
   | { type: 'files'; base: string; query: string; items: TuiPickerItem[]; selectedIndex: number }
   | { type: 'shortcuts' }
@@ -184,8 +183,6 @@ export interface TuiUiState {
   statusState: TuiStatusState;
   processing: boolean;
   overlay: TuiOverlayState;
-  /** Current tool confirmation policy, surfaced in the status bar (perm:<level>). */
-  permissionMode: ToolConfirmationPolicy;
   /** Current base mode plus a mode staged for the next logical request. */
   agentMode: AgentModeSnapshot;
   /** v0.2.23: Tool output view mode for adaptive collapse. */
@@ -230,7 +227,6 @@ export type TuiUiAction =
   | { type: 'showModelPicker'; request: ModelPickerRequest }
   | { type: 'showEditPreview'; request: EditPreviewRequest }
   | { type: 'showPermissionRequest'; request: ToolPermissionRequest }
-  | { type: 'showToolConfirmation' }
   | { type: 'toolStarted'; event: RuntimeToolStartedEvent }
   | { type: 'toolFinished'; event: RuntimeToolFinishedEvent }
   | { type: 'subtaskEvent'; event: RuntimeSubtaskEvent }
@@ -243,7 +239,6 @@ export type TuiUiAction =
   | { type: 'showShortcuts' }
   | { type: 'moveOverlaySelection'; delta: number }
   | { type: 'closeOverlay' }
-  | { type: 'setPermissionMode'; value: ToolConfirmationPolicy }
   | { type: 'agentModeChanged'; snapshot: AgentModeSnapshot }
   // --- v0.2.23: Tool Inspector actions ---
   | { type: 'setToolOutputViewMode'; mode: 'adaptive' | 'collapsed' | 'full' }
@@ -281,7 +276,6 @@ export const initialTuiUiState: TuiUiState = {
   },
   processing: false,
   overlay: null,
-  permissionMode: 'allow',
   agentMode: { baseMode: 'interactive', pendingBaseMode: null },
   // v0.2.23
   toolOutputViewMode: 'adaptive',
@@ -344,9 +338,8 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       });
 
     case 'replaceTranscript': {
-      // Restored history is immutable. Mark every entry finalized so no stale
-      // live tail can permanently block commits from subsequent turns.
-      return {
+      // Restore the target session's finalized history and tool activity together.
+      return updateStatusCounts({
         ...state,
         transcript: action.entries.map(entry => ({
           ...entry,
@@ -357,11 +350,12 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
         queuedTranscriptCount: 0,
         committedTranscriptCount: 0,
         transcriptGeneration: state.transcriptGeneration + 1,
+        runtimeToolEvents: [],
         recentToolDetails: mergeRecentToolDetails(
-          state.recentToolDetails,
+          [],
           action.entries.flatMap(toolDetailsFromTranscriptEntry)
         ),
-      };
+      });
     }
 
     case 'clearTranscript':
@@ -473,21 +467,6 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       return {
         ...state,
         overlay: { type: 'permission', request: action.request, selectedIndex: 0 },
-      };
-
-    case 'showToolConfirmation': {
-      const order: ToolConfirmationPolicy[] = ['allow', 'ask', 'deny'];
-      const selectedIndex = Math.max(0, order.indexOf(state.permissionMode));
-      return {
-        ...state,
-        overlay: { type: 'toolConfirmation', selectedIndex },
-      };
-    }
-
-    case 'setPermissionMode':
-      return {
-        ...state,
-        permissionMode: action.value,
       };
 
     case 'agentModeChanged':
@@ -908,19 +887,25 @@ function mergeRecentToolDetails(
 
 function toolDetailsFromTranscriptEntry(entry: TranscriptEntry): TuiToolDetailSummary[] {
   const activity = entry.toolActivity;
-  const detailRef = activity?.outputView?.detailRef;
-  if (!activity || !detailRef) return [];
-  const state =
-    activity.state === 'error' ? 'error' : activity.state === 'skipped' ? 'skipped' : 'success';
+  if (
+    !activity ||
+    (activity.state !== 'success' && activity.state !== 'error' && activity.state !== 'skipped')
+  ) {
+    return [];
+  }
+  const detailRef = activity.outputView?.detailRef;
+  const callId = detailRef?.callId ?? activity.callId;
+  const sequence = detailRef?.sequence ?? activity.seq;
+  if (!callId || sequence === undefined) return [];
   return [
     {
-      callId: detailRef.callId,
-      sequence: detailRef.sequence,
+      callId,
+      sequence,
       toolName: activity.name,
-      outputBytes: detailRef.outputBytes,
-      state,
+      outputBytes: detailRef?.outputBytes ?? activity.outputBytes ?? 0,
+      state: activity.state,
       summary: activity.summary ?? activity.outputView?.summary,
-      artifactId: detailRef.artifactId,
+      artifactId: detailRef?.artifactId,
     },
   ];
 }
@@ -961,7 +946,7 @@ function updateStatusCounts(state: TuiUiState): TuiUiState {
 }
 
 function isLiveTranscriptAppend(entry: TranscriptAppendEntry): boolean {
-  return entry.live === true || entry.role === 'tool';
+  return entry.live ?? entry.role === 'tool';
 }
 
 function commitStaticTranscriptPrefix(state: TuiUiState): TuiUiState {
@@ -1004,9 +989,7 @@ function overlayItemCount(overlay: Exclude<TuiOverlayState, null | { type: 'shor
     case 'edit':
       return overlay.request.candidates.length;
     case 'permission':
-      return 4;
-    case 'toolConfirmation':
-      return 3;
+      return createPermissionDecisionPickerState(overlay.request).visibleItems.length;
     case 'commands':
     case 'files':
       return overlay.items.length;

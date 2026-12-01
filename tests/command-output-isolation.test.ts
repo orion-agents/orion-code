@@ -52,7 +52,6 @@ describe('primary command output isolation', () => {
         ['status', ''],
         ['model', ''],
         ['effort', 'status'],
-        ['permissions', 'show'],
         ['diff', ''],
         ['compact', ''],
         ['context', 'show'],

@@ -6,6 +6,7 @@ import { createStatusSnapshot } from '../runtime/ui-view-model';
 import { materializeLegacyThreadV1 } from '../runtime/legacy-thread-materializer';
 import { openThreadSessionRuntimeActivationV1 } from '../runtime/thread-session-view';
 import type { TranscriptEntry } from '../runtime/ui-events';
+import { RESUME_TRANSCRIPT_WINDOW_MESSAGES } from '../runtime/thread-session-index';
 import { formatBytes } from '../services/format';
 import type { Message } from '../services/llm';
 import {
@@ -42,8 +43,6 @@ const SUCCESS = chalk.green;
 
 const HEADER = chalk.cyan.bold;
 
-const RESUME_TRANSCRIPT_WINDOW_MESSAGES = 50;
-
 const RESUME_TRANSCRIPT_WINDOW_BYTES = 256 * 1024;
 
 const RESUME_TRANSCRIPT_ENTRY_BYTES = 64 * 1024;
@@ -63,7 +62,8 @@ interface ResumeTranscriptWindow {
  */
 function createResumeTranscriptWindow(
   sessionId: string,
-  messages: readonly SessionMessage[]
+  messages: readonly (SessionMessage | TranscriptEntry)[],
+  totalEntries = messages.length
 ): ResumeTranscriptWindow {
   const entries: TranscriptEntry[] = [];
   let bytes = 0;
@@ -83,11 +83,13 @@ function createResumeTranscriptWindow(
       Math.min(remaining, RESUME_TRANSCRIPT_ENTRY_BYTES)
     );
     contentTruncated ||= projected.truncated;
+    const display = 'id' in message ? message : undefined;
     const entry: TranscriptEntry = {
       id: `resume:${sessionId}:${index + 1}`,
       role: message.role,
       content: projected.value,
-      ...(message.role === 'user' ? { title: 'you' } : {}),
+      title: display?.title ?? (message.role === 'user' ? 'you' : undefined),
+      ...(display?.toolActivity ? { toolActivity: display.toolActivity } : {}),
     };
     entries.unshift(entry);
     bytes += Buffer.byteLength(projected.value, 'utf8') + RESUME_TRANSCRIPT_ENTRY_OVERHEAD_BYTES;
@@ -95,7 +97,7 @@ function createResumeTranscriptWindow(
 
   return Object.freeze({
     entries: Object.freeze(entries),
-    truncated: contentTruncated || entries.length < messages.length,
+    truncated: contentTruncated || entries.length < totalEntries,
   });
 }
 
@@ -542,7 +544,13 @@ async function restoreSession(
   const history = historyResult.messages.map(message => structuredClone(message));
   const recoveryWarnings = historyResult.diagnostics.map(diagnostic => diagnostic.message);
   const transcriptMessages = restoredView.transcriptMessages;
-  const transcriptWindow = createResumeTranscriptWindow(session.id, transcriptMessages);
+  const transcriptDisplayCount =
+    restoredView.resumeDisplay?.totalEntries ?? transcriptMessages.length;
+  const transcriptWindow = createResumeTranscriptWindow(
+    session.id,
+    restoredView.resumeDisplay?.entries ?? transcriptMessages,
+    restoredView.resumeDisplay?.totalEntries
+  );
   const visibleTranscriptMessages =
     ctx.uiRenderer === 'web'
       ? Math.min(RESUME_TRANSCRIPT_WINDOW_MESSAGES, transcriptMessages.length)
@@ -603,7 +611,7 @@ async function restoreSession(
       summarySource,
       summaryCoveredMessages,
       checkpointId: checkpoint?.checkpointId,
-      transcriptMessages: transcriptMessages.length,
+      transcriptMessages: transcriptDisplayCount,
       visibleTranscriptMessages,
       transcriptTruncated,
       ...(recoveryWarnings.length > 0 ? { warnings: recoveryWarnings } : {}),
@@ -621,7 +629,7 @@ async function restoreSession(
       summarySource,
       summaryCoveredMessages,
       checkpointId: checkpoint?.checkpointId,
-      transcriptMessages: transcriptMessages.length,
+      transcriptMessages: transcriptDisplayCount,
       visibleTranscriptMessages,
       transcriptTruncated,
       ...(recoveryWarnings.length > 0 ? { warnings: recoveryWarnings } : {}),
@@ -647,7 +655,7 @@ async function restoreSession(
     );
     bannerLines.push(`  Covers: ${summaryCoveredMessages} source messages`);
     bannerLines.push(
-      `✔ Restored ${history.length} model-context messages / ${transcriptMessages.length} transcript messages`
+      `✔ Restored ${history.length} model-context messages / ${transcriptDisplayCount} transcript messages`
     );
     if (transcriptTruncated) {
       bannerLines.push(

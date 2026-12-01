@@ -66,7 +66,7 @@ describe('session commands', () => {
   function makeContext(renderer: 'terminal' | 'tui' = 'terminal') {
     const config = loadConfig({
       apiKey: 'test-key',
-      ui: { renderer, confirmations: 'config' },
+      ui: { renderer },
     });
     const store = new Store({
       config,

@@ -174,35 +174,11 @@ describe('doctor report', () => {
     expect(provider?.detail).not.toContain('sk-doctor-secret123456');
   });
 
-  it('does not warn for ask tool confirmation in the stable terminal renderer', () => {
+  it('reports default tool availability in the terminal renderer', () => {
     const config = loadConfig({
       apiKey: 'sk-test',
       model: 'mock-doctor',
-      toolConfirmation: 'ask',
-      ui: { renderer: 'terminal', confirmations: 'config' },
-    });
-    const store = new Store({
-      config,
-      tools: TOOLS,
-      currentModel: config.model,
-    });
-
-    const report = collectDoctorReport({
-      cwd: projectDir,
-      config,
-      store,
-      llm: makeLlm('mock-doctor') as any,
-    });
-
-    expect(report.checks.find(check => check.id === 'permissions')?.status).toBe('ok');
-  });
-
-  it('does not warn for ask tool confirmation because permissions are runtime-owned', () => {
-    const config = loadConfig({
-      apiKey: 'sk-test',
-      model: 'mock-doctor',
-      toolConfirmation: 'ask',
-      ui: { renderer: 'terminal', confirmations: 'config' },
+      ui: { renderer: 'terminal' },
     });
     const store = new Store({
       config,
@@ -218,8 +194,10 @@ describe('doctor report', () => {
     });
 
     const permissions = report.checks.find(check => check.id === 'permissions');
-    expect(permissions?.status).toBe('ok');
-    expect(permissions?.detail).toContain('shared runtime permission protocol');
+    expect(permissions).toMatchObject({
+      status: 'ok',
+      summary: 'All registered tools are enabled by default',
+    });
   });
 
   it('warns about legacy storage layout without failing doctor', () => {

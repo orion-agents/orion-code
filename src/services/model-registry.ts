@@ -58,10 +58,6 @@ export interface ModelProfile {
   reasoning?: boolean;
   /** Explicit effort levels and wire adapter. Legacy `reasoning: true` is not sufficient. */
   reasoningCapability?: ReasoningCapability;
-  /** Temperature compatibility: "supported" | "unsupported". */
-  temperatureMode?: 'supported' | 'unsupported';
-  /** Optional cost per 1M tokens. */
-  cost?: { input: number; output: number };
 }
 
 export interface ResolvedModelProfile extends ModelProfile {
@@ -115,41 +111,6 @@ export interface RegistryValidationResult {
   registry: ModelRegistry | null;
 }
 
-export const LEGACY_FIELDS = ['apiKey', 'apiBaseUrl', 'defaultModel', 'fallbackModel'] as const;
-
-export function isLegacyConfig(config: Record<string, unknown>): boolean {
-  return LEGACY_FIELDS.some(f => typeof config[f] === 'string' && (config[f] as string).length > 0);
-}
-
-export function getLegacyMigrationHint(): string {
-  return [
-    'Legacy configuration detected; migrate to the providers+models format.',
-    'Your orion.json uses the legacy 4-field format (apiKey/apiBaseUrl/defaultModel/fallbackModel).',
-    '',
-    'Migration example:',
-    '{',
-    '  "providers": [',
-    '    {',
-    '      "id": "my-provider",',
-    '      "baseUrl": "<your-base-url>",',
-    '      "apiKey": "<your-api-key>",',
-    '      "protocol": "openai-completions"',
-    '    }',
-    '  ],',
-    '  "models": [',
-    '    {',
-    '      "id": "my-model",',
-    '      "provider": "my-provider",',
-    '      "model": "<actual-model-id>"',
-    '    }',
-    '  ],',
-    '  "defaultModel": "my-model"',
-    '}',
-    '',
-    'See README.md#configuration for current details.',
-  ].join('\n');
-}
-
 // ============================================================================
 // Built-in catalog (metadata only — does NOT define availability)
 // ============================================================================
@@ -157,83 +118,60 @@ export function getLegacyMigrationHint(): string {
 interface CatalogEntry {
   contextWindow: number;
   maxOutputTokens: number;
-  reasoning?: boolean;
-  temperatureMode?: 'supported' | 'unsupported';
-  cost?: { input: number; output: number };
-  provider?: string;
 }
 
 const BUILTIN_CATALOG: Record<string, CatalogEntry> = {
   'gpt-4o': {
     contextWindow: 128000,
     maxOutputTokens: 16384,
-    temperatureMode: 'supported',
-    cost: { input: 2.5, output: 10 },
   },
   'gpt-4o-mini': {
     contextWindow: 128000,
     maxOutputTokens: 16384,
-    temperatureMode: 'supported',
-    cost: { input: 0.15, output: 0.6 },
   },
   'claude-opus-4-8': {
     contextWindow: 200000,
     maxOutputTokens: 32768,
-    reasoning: true,
-    temperatureMode: 'supported',
-    cost: { input: 15, output: 75 },
   },
   'claude-sonnet-4-6': {
     contextWindow: 200000,
     maxOutputTokens: 16384,
-    temperatureMode: 'supported',
-    cost: { input: 3, output: 15 },
   },
   'deepseek-chat': {
     contextWindow: 65536,
     maxOutputTokens: 8192,
-    temperatureMode: 'supported',
-    cost: { input: 0.14, output: 0.28 },
   },
   'deepseek-coder': {
     contextWindow: 65536,
     maxOutputTokens: 8192,
-    temperatureMode: 'supported',
-    cost: { input: 0.14, output: 0.28 },
   },
 
   // 火山方舟 Ark (huoshan / volcengine)
   'ark-code-latest': {
     contextWindow: 1024000,
     maxOutputTokens: 128000,
-    provider: 'huoshan',
   },
   'glm-5.2': {
     contextWindow: 1024000,
     maxOutputTokens: 128000,
-    provider: 'huoshan',
   },
   'kimi-k2.7-code': {
     contextWindow: 256000,
     maxOutputTokens: 32768,
-    provider: 'huoshan',
   },
   'deepseek-v4-pro': {
     contextWindow: 1000000,
     maxOutputTokens: 384000,
-    provider: 'huoshan',
   },
 
   // 讯飞 MAAS (xf-yun)
   xopdeepseekv4pro: {
     contextWindow: 1000000,
     maxOutputTokens: 16384,
-    provider: 'astroncodingplan',
   },
   xopglm51: {
     contextWindow: 204800,
     maxOutputTokens: 16384,
-    provider: 'astroncodingplan',
   },
 };
 
@@ -550,7 +488,6 @@ function computeFingerprint(
     provider.baseUrl,
     provider.protocol,
     profile.reasoning ? '1' : '0',
-    profile.temperatureMode ?? '',
     profile.reasoningCapability ? JSON.stringify(profile.reasoningCapability) : '',
   ];
   return createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 12);

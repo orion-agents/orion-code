@@ -66,7 +66,6 @@ models:
     provider: example
     model: example-model
 defaultModel: example-model
-toolConfirmation: ask
 ```
 
 Replace the endpoint and model with your provider's actual values. Credentials support `$ENV_VAR`
@@ -90,10 +89,11 @@ orion -p --output-format json "inspect the failing test"
 Experimental non-interactive print mode is available through `orion -p`. Tasks needing interactive
 approval or live steering should use TUI. This version has no Web server or browser workbench.
 
-Inside TUI, `/help` is the authoritative inventory. Common commands: `/model`, `/permissions`,
+Inside TUI, `/help` is the authoritative inventory. Common commands: `/model`,
 `/context`, `/compact`, `/resume`, `/diff`, `/review`, `/skills` and `/mcp`.
 Use `/plan <task>` for a durable plan and `/goal <objective>` for explicitly requested persistent work.
-Mode and authority remain separate: AUTO / ALLOW never override hard denies, containment or sandbox.
+Built-in tools are enabled by default. Commands still run within tool checks, workspace boundaries,
+and any configured sandbox.
 
 Esc interrupts active work; Ctrl+C follows the exit-confirmation path. Test terminal-specific IME
 and shortcuts in your actual terminal. `/resume` opens sessions created by this version after
@@ -118,9 +118,9 @@ See [the CLI guide](docs/cli-guide.md) for verification boundaries.
 
 ## Security
 
-Do not commit `.env`, Orion profiles, databases or credentials. Review operation and target before
-granting access. Tool policy and sandbox support depend on configuration and platform; application
-approval is not a claim of OS isolation. Report sensitive vulnerabilities privately.
+Keep `.env`, Orion profiles, databases and credentials out of Git. Review high-impact operations
+and their targets. Shell sandbox support depends on the selected backend and platform. Report
+sensitive vulnerabilities privately.
 
 ## License
 

@@ -9,27 +9,16 @@ import {
   SUPPORTED_UI_RENDERERS,
   type UIRenderer,
 } from './services/config';
-import { launchTuiUI } from './tui-ui/launch';
-import { launchTerminalUI } from './terminal-ui/launch';
-import {
-  launchPrintMode,
-  readPromptFromStdinIfAvailable,
-  type PrintOutputFormat,
-} from './print-ui/launch';
-import { collectDoctorReport, formatDoctorReport, hasDoctorFailures } from './services/doctor';
+import type { PrintOutputFormat } from './print-ui/launch';
 import { collectWorkspaceDiff, formatWorkspaceDiff } from './services/workspace-diff';
 import { createCommitPlan, formatCommitPlan } from './services/commit-plan';
 import type { OrionCodeUiRuntime } from './runtime/ui-events';
-import { createProductUiRuntime } from './runtime/product-bootstrap';
-import { handleMigrateCommand } from './migration/command';
-import type { CommandContext } from './commands/types';
 import { PACKAGE_VERSION } from './product/version';
 
 const BRAND = chalk.hex('#FF6B35');
 const ACCENT = chalk.hex('#00D4AA');
 const DIM = chalk.dim;
 const ERROR = chalk.red;
-const WARN = chalk.yellow;
 
 const VERSION = PACKAGE_VERSION;
 
@@ -43,7 +32,6 @@ function showCliHelp(): void {
   console.log('  orion doctor      Run local diagnostics and exit');
   console.log('  orion diff        Summarize current git workspace changes');
   console.log('  orion commit      Create a read-only commit plan and suggested message');
-  console.log('  orion migrate openhorse  Preview OpenHorse migration; add --yes to execute');
   console.log('  orion -p "task"   Run an experimental non-interactive task');
   console.log('  orion --help      Show this help message');
   console.log('  orion --version   Show version');
@@ -103,16 +91,6 @@ function parseCliOptions(args: string[]): CliOptions {
         continue;
       }
 
-      if (uiValue === 'legacy' || uiValue === 'v2') {
-        console.log(
-          WARN(
-            `Renderer "${uiValue}" is no longer supported; starting the TUI product renderer instead.`
-          )
-        );
-        uiRenderer = 'tui';
-        continue;
-      }
-
       console.error(ERROR(`Invalid --ui value: ${uiValue}`));
       console.error(DIM(`Expected: ${SUPPORTED_UI_RENDERERS.join(', ')}`));
       process.exit(1);
@@ -144,6 +122,7 @@ function parseCliOptions(args: string[]): CliOptions {
 }
 
 async function bootstrapRuntime(uiRenderer: UIRenderer): Promise<OrionCodeUiRuntime> {
+  const { createProductUiRuntime } = await import('./runtime/product-bootstrap');
   return createProductUiRuntime({
     cwd: process.cwd(),
     uiRenderer,
@@ -151,15 +130,18 @@ async function bootstrapRuntime(uiRenderer: UIRenderer): Promise<OrionCodeUiRunt
   });
 }
 
+function readMaxFiles(args: readonly string[], fallback: number): number {
+  const flag = '--max-files';
+  const prefix = `${flag}=`;
+  const index = args.indexOf(flag);
+  const raw =
+    index >= 0 ? args[index + 1] : args.find(arg => arg.startsWith(prefix))?.slice(prefix.length);
+  const value = Number(raw ?? fallback);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  if (args[0] === 'migrate') {
-    const result = handleMigrateCommand(
-      { cwd: process.cwd() } as CommandContext,
-      args.slice(1).join(' ')
-    );
-    process.exit(result.success ? 0 : 1);
-  }
   if (args.includes('--help') || args.includes('-h')) {
     showCliHelp();
     process.exit(0);
@@ -170,8 +152,36 @@ async function main(): Promise<void> {
   }
 
   const options = parseCliOptions(args);
-  const runtime = await bootstrapRuntime(options.uiRenderer);
-  if (!options.printMode && options.promptArgs[0] === 'doctor') {
+  const command = options.printMode ? undefined : options.promptArgs[0];
+
+  if (command === 'diff') {
+    const maxFiles = readMaxFiles(options.promptArgs, 40);
+    const report = collectWorkspaceDiff({ cwd: process.cwd(), maxFiles });
+    const output =
+      options.outputFormat === 'json'
+        ? JSON.stringify(report, null, 2)
+        : formatWorkspaceDiff(report, { maxFiles });
+    process.stdout.write(`${output}\n`);
+    process.exitCode = report.isGitRepo ? 0 : 1;
+    return;
+  }
+
+  if (command === 'commit') {
+    const plan = createCommitPlan({
+      cwd: process.cwd(),
+      maxFiles: readMaxFiles(options.promptArgs, 20),
+    });
+    const output =
+      options.outputFormat === 'json' ? JSON.stringify(plan, null, 2) : formatCommitPlan(plan);
+    process.stdout.write(`${output}\n`);
+    process.exitCode = plan.diff.isGitRepo ? 0 : 1;
+    return;
+  }
+
+  if (command === 'doctor') {
+    const { collectDoctorReport, formatDoctorReport, hasDoctorFailures } =
+      await import('./services/doctor');
+    const runtime = await bootstrapRuntime(options.uiRenderer);
     const report = collectDoctorReport({
       cwd: runtime.cwd,
       config: runtime.config,
@@ -180,86 +190,41 @@ async function main(): Promise<void> {
       compactCoordinator: runtime.compactCoordinator,
       getSession: runtime.getSession,
     });
-    if (options.outputFormat === 'json') {
-      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-    } else {
-      process.stdout.write(`${formatDoctorReport(report)}\n`);
-    }
+    const output =
+      options.outputFormat === 'json'
+        ? JSON.stringify(report, null, 2)
+        : formatDoctorReport(report);
+    process.stdout.write(`${output}\n`);
     await runtime.shutdown();
     process.exit(hasDoctorFailures(report) ? 1 : 0);
   }
 
-  if (!options.printMode && options.promptArgs[0] === 'diff') {
-    const maxFilesIndex = options.promptArgs.findIndex(arg => arg === '--max-files');
-    const maxFiles =
-      maxFilesIndex >= 0
-        ? Number(options.promptArgs[maxFilesIndex + 1] ?? 40)
-        : Number(
-            options.promptArgs
-              .find(arg => arg.startsWith('--max-files='))
-              ?.slice('--max-files='.length) ?? 40
-          );
-    const report = collectWorkspaceDiff({
-      cwd: runtime.cwd,
-      maxFiles: Number.isFinite(maxFiles) && maxFiles > 0 ? maxFiles : 40,
-    });
-    if (options.outputFormat === 'json') {
-      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-    } else {
-      process.stdout.write(
-        `${formatWorkspaceDiff(report, { maxFiles: Number.isFinite(maxFiles) && maxFiles > 0 ? maxFiles : 40 })}\n`
-      );
-    }
-    await runtime.shutdown();
-    process.exit(report.isGitRepo ? 0 : 1);
-  }
-
-  if (!options.printMode && options.promptArgs[0] === 'commit') {
-    const maxFilesIndex = options.promptArgs.findIndex(arg => arg === '--max-files');
-    const maxFiles =
-      maxFilesIndex >= 0
-        ? Number(options.promptArgs[maxFilesIndex + 1] ?? 20)
-        : Number(
-            options.promptArgs
-              .find(arg => arg.startsWith('--max-files='))
-              ?.slice('--max-files='.length) ?? 20
-          );
-    const plan = createCommitPlan({
-      cwd: runtime.cwd,
-      maxFiles: Number.isFinite(maxFiles) && maxFiles > 0 ? maxFiles : 20,
-    });
-    if (options.outputFormat === 'json') {
-      process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
-    } else {
-      process.stdout.write(`${formatCommitPlan(plan)}\n`);
-    }
-    await runtime.shutdown();
-    process.exit(plan.diff.isGitRepo ? 0 : 1);
-  }
-
   if (options.printMode) {
+    const { launchPrintMode, readPromptFromStdinIfAvailable } = await import('./print-ui/launch');
     const prompt = options.promptArgs.join(' ').trim() || (await readPromptFromStdinIfAvailable());
     if (!prompt) {
       console.error(ERROR('Print mode requires a prompt argument or piped stdin.'));
-      await runtime.shutdown();
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
-
+    const runtime = await bootstrapRuntime(options.uiRenderer);
     const exitCode = await launchPrintMode(runtime, prompt, { outputFormat: options.outputFormat });
     process.exit(exitCode);
   }
 
-  if (options.promptArgs.length > 0) {
-    console.error(ERROR(`Unexpected argument: ${options.promptArgs[0]}`));
+  if (command !== undefined) {
+    console.error(ERROR(`Unexpected argument: ${command}`));
     console.error(DIM('Use -p/--print to run a non-interactive prompt.'));
-    await runtime.shutdown();
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
-  const uiRenderer = options.uiRenderer;
-  if (uiRenderer === 'tui') {
+  const runtime = await bootstrapRuntime(options.uiRenderer);
+  if (options.uiRenderer === 'tui') {
+    const { launchTuiUI } = await import('./tui-ui/launch');
     await launchTuiUI(runtime);
   } else {
+    const { launchTerminalUI } = await import('./terminal-ui/launch');
     await launchTerminalUI(runtime);
   }
 }

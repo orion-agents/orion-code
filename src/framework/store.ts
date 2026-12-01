@@ -8,7 +8,7 @@
 import type { Message } from '../services/llm';
 import type { OrionCodeTool } from './tool';
 import type { OrionCodeCLIConfig } from '../services/config';
-import type { AgentMode, PermissionMode } from '../commands/types';
+import type { AgentMode } from '../commands/types';
 import { CostTracker } from '../core/cost-tracker';
 import type { TodoItem } from './tool-state';
 import type { HarnessState } from '../harness';
@@ -29,8 +29,7 @@ export interface AppState {
   tokenUsage: { promptTokens: number; completionTokens: number } | null;
   /** Current request context pressure. This is not cumulative session usage. */
   contextUsage: ContextUsageSnapshot | null;
-  permissionMode: PermissionMode;
-  /** Agent working mode, independent from tool confirmation/edit policy. */
+  /** Agent working mode. */
   agentMode: AgentMode;
   effortPreference: EffortPreference;
   resolvedEffort: ResolvedEffort | null;
@@ -72,7 +71,6 @@ export class Store {
       | 'isProcessing'
       | 'tokenUsage'
       | 'contextUsage'
-      | 'permissionMode'
       | 'agentMode'
       | 'effortPreference'
       | 'resolvedEffort'
@@ -92,7 +90,6 @@ export class Store {
       isProcessing: false,
       tokenUsage: null,
       contextUsage: null,
-      permissionMode: 'default',
       agentMode: 'interactive',
       effortPreference: initial.config.defaultEffort ?? 'auto',
       resolvedEffort: null,
@@ -166,33 +163,11 @@ export class Store {
     this.setState({ lastLoopStats: stats });
   }
 
-  /** Convenience: set permission mode */
-  setPermissionMode(mode: PermissionMode): void {
-    this.setState({ permissionMode: mode });
-  }
-
-  /** Convenience: cycle to next permission mode */
-  cyclePermissionMode(): PermissionMode {
-    const { getNextPermissionMode } = require('../commands/types');
-    const nextMode = getNextPermissionMode(this.state.permissionMode);
-    this.setState({ permissionMode: nextMode });
-    return nextMode;
-  }
-
   setAgentMode(mode: AgentMode): void {
     this.setState({ agentMode: mode });
   }
 
   setEffort(preference: EffortPreference, resolved: ResolvedEffort): void {
     this.setState({ effortPreference: preference, resolvedEffort: resolved });
-  }
-
-  /** Compatibility bridge used by the scheduler while legacy edit policy remains readable. */
-  getEffectivePermissionMode(): PermissionMode {
-    if (this.state.agentMode === 'auto') return 'auto';
-    // PLAN is a workflow mode, not a permission boundary. Preserve the
-    // independently selected BUILD edit/confirmation policy while planning.
-    // A persisted legacy `plan` permission value now has default semantics.
-    return this.state.permissionMode === 'plan' ? 'default' : this.state.permissionMode;
   }
 }

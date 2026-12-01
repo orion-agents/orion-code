@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from pty_runner_identity import resolve_orion_command
-from pty_test_config import set_mock_tool_confirmation, write_mock_orion_config
+from pty_test_config import write_mock_orion_config
 
 
 class MockOpenAIHandler(BaseHTTPRequestHandler):
@@ -41,7 +41,14 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-        if "permission probe" in last_user and not has_tool_result:
+        tool_probe = last_user in {"workspace write probe", "workspace boundary probe"}
+        if tool_probe and not has_tool_result:
+            if last_user == "workspace write probe":
+                tool_name = "write_file"
+                tool_args = {"path": "allowed.txt", "content": "print fixture\n"}
+            else:
+                tool_name = "exec_command"
+                tool_args = {"cwd": "../outside", "command": "printf escaped > escaped.txt"}
             payload = {
                 "id": "chatcmpl-orion-code-print",
                 "object": "chat.completion.chunk",
@@ -54,11 +61,11 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                             "tool_calls": [
                                 {
                                     "index": 0,
-                                    "id": "call-print-permission",
+                                    "id": "call-print-tool",
                                     "type": "function",
                                     "function": {
-                                        "name": "write_file",
-                                        "arguments": '{"path":"/tmp/orion-code-print-denied.txt","content":"nope"}',
+                                        "name": tool_name,
+                                        "arguments": json.dumps(tool_args),
                                     },
                                 }
                             ]
@@ -81,8 +88,8 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             return
 
-        if "permission probe" in last_user and has_tool_result:
-            text_chunks = ["permission ", "denied"]
+        if tool_probe and has_tool_result:
+            text_chunks = ["print tool probe complete"]
         else:
             text_chunks = ["print-mode ", "ok: ", last_user]
 
@@ -119,7 +126,7 @@ def start_mock_server() -> tuple[ThreadingHTTPServer, str]:
 
 
 def run_cli(
-    repo: Path,
+    cwd: Path,
     base_command: list[str],
     env: dict[str, str],
     args: list[str],
@@ -131,7 +138,7 @@ def run_cli(
         child_env.update(extra_env)
     return subprocess.run(
         [*base_command, *args],
-        cwd=repo,
+        cwd=cwd,
         env=child_env,
         input=stdin,
         text=True,
@@ -152,20 +159,25 @@ def main() -> int:
     repo = Path(__file__).resolve().parents[2]
     base_command = resolve_orion_command(
         repo,
-        ["node", "-r", "ts-node/register", "src/cli.ts"],
+        ["node", "-r", str(repo / "node_modules/ts-node/register"), str(repo / "src/cli.ts")],
     )
     server, base_url = start_mock_server()
-    config_dir = tempfile.mkdtemp(prefix="orion-code-print-")
+    scratch = Path(tempfile.mkdtemp(prefix="orion-code-print-")).resolve()
+    workspace = scratch / "workspace"
+    workspace.mkdir()
+    outside = scratch / "outside"
+    outside.mkdir()
+    config_dir = scratch / "config"
     write_mock_orion_config(
         config_dir,
         base_url=base_url,
         model="mock-print",
-        tool_confirmation="allow",
     )
     env = os.environ.copy()
     env.update(
         {
-            "ORION_CODE_CONFIG_DIR": config_dir,
+            "ORION_CODE_CONFIG_DIR": str(config_dir),
+            "TS_NODE_PROJECT": str(repo / "tsconfig.json"),
             "NO_COLOR": "1",
             "FORCE_COLOR": "0",
             "ORION_CODE_API_KEY": "sk-orion-code-print",
@@ -173,7 +185,7 @@ def main() -> int:
     )
 
     try:
-        text = run_cli(repo, base_command, env, ["-p", "hello print"])
+        text = run_cli(workspace, base_command, env, ["-p", "hello print"])
         assert_success(text, "text print")
         if "print-mode ok: hello print" not in text.stdout:
             raise AssertionError(f"text print stdout missing answer:\n{text.stdout}\nSTDERR:\n{text.stderr}")
@@ -181,7 +193,7 @@ def main() -> int:
             raise AssertionError(f"text print leaked interactive banner:\n{text.stdout}")
 
         json_result = run_cli(
-            repo, base_command, env, ["--print", "--output-format", "json", "json task"]
+            workspace, base_command, env, ["--print", "--output-format", "json", "json task"]
         )
         assert_success(json_result, "json print")
         parsed = json.loads(json_result.stdout)
@@ -190,42 +202,62 @@ def main() -> int:
         if not parsed.get("sessionId"):
             raise AssertionError(f"json print did not report session id:\n{json_result.stdout}")
 
-        piped = run_cli(repo, base_command, env, ["--print"], stdin="pipe task\n")
+        piped = run_cli(workspace, base_command, env, ["--print"], stdin="pipe task\n")
         assert_success(piped, "stdin print")
         if "print-mode ok: pipe task" not in piped.stdout:
             raise AssertionError(f"stdin print stdout missing answer:\n{piped.stdout}\nSTDERR:\n{piped.stderr}")
 
-        set_mock_tool_confirmation(config_dir, "ask")
-        permission = run_cli(
-            repo,
+        write = run_cli(
+            workspace, base_command, env,
+            ["--print", "--output-format", "json", "workspace write probe"],
+        )
+        assert_success(write, "workspace write without permission settings")
+        write_payload = json.loads(write.stdout)
+        write_events = write_payload.get("toolEvents") or []
+        if not any(
+            event.get("type") == "finished"
+            and event.get("name") == "write_file"
+            and event.get("success") is True
+            for event in write_events
+        ):
+            raise AssertionError(f"workspace write did not report a successful tool receipt:\n{write.stdout}")
+        write_rows = [entry for entry in write_payload.get("entries", []) if entry.get("role") == "tool"]
+        if len(write_rows) != 1 or write_rows[0].get("content") != "Completed write_file":
+            raise AssertionError(f"expected exactly one tool transcript row:\n{write.stdout}")
+        if "write_file" in write_payload.get("content", ""):
+            raise AssertionError("tool status leaked into the assistant answer")
+        if (workspace / "allowed.txt").read_text(encoding="utf-8") != "print fixture\n":
+            raise AssertionError("default write did not persist the expected file")
+
+        boundary = run_cli(
+            workspace,
             base_command,
             env,
-            ["--print", "--output-format", "json", "permission probe"],
+            ["--print", "--output-format", "json", "workspace boundary probe"],
         )
-        if permission.returncode == 0:
-            raise AssertionError(
-                f"permission print unexpectedly succeeded\nSTDOUT:\n{permission.stdout}\nSTDERR:\n{permission.stderr}"
-            )
-        permission_payload = json.loads(permission.stdout)
-        permission_errors = "\n".join(permission_payload.get("errors") or [])
-        if "Tool write_file requires confirmation" not in permission_errors:
-            raise AssertionError(f"permission print did not report non-interactive denial:\n{permission.stdout}")
-        permission_tools = permission_payload.get("toolEvents") or []
+        boundary_payload = json.loads(boundary.stdout)
+        boundary_tools = boundary_payload.get("toolEvents") or []
         denied = next(
             (
                 event
-                for event in permission_tools
+                for event in boundary_tools
                 if event.get("type") == "finished"
-                and event.get("name") == "write_file"
+                and event.get("name") == "exec_command"
                 and event.get("success") is False
             ),
             None,
         )
-        if denied is None or "denied" not in str(denied.get("error", "")).lower():
-            raise AssertionError(f"permission print did not persist a denied terminal tool receipt:\n{permission.stdout}")
-        permission_statuses = permission_payload.get("statuses") or []
-        if not any('"status":"blocked"' in status for status in permission_statuses):
-            raise AssertionError(f"permission print did not expose a blocked StopDecision:\n{permission.stdout}")
+        if (
+            denied is None
+            or "outside project authority" not in str(denied.get("error", ""))
+            or (denied.get("authorization") or {}).get("approved") is not False
+        ):
+            raise AssertionError(f"print did not report the workspace boundary denial:\n{boundary.stdout}")
+        if (outside / "escaped.txt").exists():
+            raise AssertionError("blocked command wrote outside the workspace")
+        boundary_statuses = boundary_payload.get("statuses") or []
+        if not any('"status":"blocked"' in status for status in boundary_statuses):
+            raise AssertionError(f"print did not expose a blocked StopDecision:\n{boundary.stdout}")
 
         print("PRINT_MODE_SMOKE_OK")
         return 0
@@ -235,7 +267,7 @@ def main() -> int:
     finally:
         server.shutdown()
         server.server_close()
-        shutil.rmtree(config_dir)
+        shutil.rmtree(scratch)
 
 
 if __name__ == "__main__":

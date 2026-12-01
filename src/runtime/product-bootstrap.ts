@@ -4,12 +4,10 @@ import { buildMemoryPromptContext } from '../memory/prompt-context';
 import { Store } from '../framework/store';
 import { CompactCoordinator } from '../services/compact';
 import { isConfigured, loadConfig, type UIRenderer } from '../services/config';
-import { ensureConfigDir } from '../services/config-dir';
 import {
   getProjectConfig,
   incrementSessionCount,
   loadGlobalConfig,
-  recordFirstStartTime,
 } from '../services/global-config';
 import { LLMService } from '../services/llm';
 import { resolveProfileEffort, type ResolvedEffort } from '../services/effort';
@@ -62,8 +60,6 @@ export function createWorkspaceRuntimeKernelV1(
   options: CreateWorkspaceRuntimeKernelOptionsV1
 ): WorkspaceRuntimeKernelV1 {
   const canonicalCwd = resolve(options.cwd);
-  ensureConfigDir();
-  recordFirstStartTime();
   const kernelConfig = loadConfig(
     options.uiRenderer ? { ui: { renderer: options.uiRenderer } } : {}
   );
@@ -152,12 +148,17 @@ export async function createProductUiRuntime(
     const initialProfile =
       profileFor(config.model) ?? config.modelRegistry?.defaultProfile ?? undefined;
     let defaultModelSelector = config.modelRegistry?.defaultProfile?.id ?? config.model;
-    const resolveRuntimeEffort = (session?: SessionMeta | null) =>
-      resolveProfileEffort(profileFor(session?.model ?? defaultModelSelector) ?? initialProfile, {
-        session: session?.effortPreference,
-        project: getProjectConfig(cwd).defaultEffort,
-        global: loadGlobalConfig().defaultEffort ?? config.defaultEffort,
-      });
+    const resolveRuntimeEffort = (session?: SessionMeta | null) => {
+      const settings = loadGlobalConfig();
+      return resolveProfileEffort(
+        profileFor(session?.model ?? defaultModelSelector) ?? initialProfile,
+        {
+          session: session?.effortPreference,
+          project: settings.projects?.[cwd]?.defaultEffort,
+          global: settings.defaultEffort ?? config.defaultEffort,
+        }
+      );
+    };
     const initialEffort = resolveRuntimeEffort();
 
     const store = new Store({
@@ -220,7 +221,6 @@ export async function createProductUiRuntime(
     let sessionRunner: OrionSessionRunnerV1 | undefined;
     let settingsRuntimeIdleProbe = (): boolean => true;
     let shutdownResult: Promise<void> | undefined;
-    let projectToolConfirmation = config.toolConfirmation;
 
     const applySessionState = (
       session: SessionMeta | null,
@@ -230,7 +230,6 @@ export async function createProductUiRuntime(
       const profile = profileFor(selector);
       const provider = profile ? config.modelRegistry?.providers.get(profile.provider) : undefined;
       const effort = resolvedEffortOverride ?? resolveRuntimeEffort(session);
-      config.toolConfirmation = session?.toolConfirmationOverride ?? projectToolConfirmation;
 
       if (profile) {
         modelCoordinator?.initModel(profile.id);
@@ -326,8 +325,6 @@ export async function createProductUiRuntime(
         const previousDefaultModel = defaultModelSelector;
         const previousConfigModel = config.model;
         const previousGlobalEffort = config.defaultEffort;
-        const previousToolConfirmation = config.toolConfirmation;
-        const previousProjectToolConfirmation = projectToolConfirmation;
         const previousEffortField = context.before.sections.defaults.effort;
         const previousResolvedEffort = resolveProfileEffort(
           profileFor(currentSession?.model ?? previousDefaultModel) ?? initialProfile,
@@ -347,9 +344,6 @@ export async function createProductUiRuntime(
           operation =>
             operation.key === 'defaults.effort' || operation.key === 'defaults.globalEffort'
         );
-        const changesToolConfirmation = context.operations.some(
-          operation => operation.key === 'permissions.toolConfirmation'
-        );
         let restored = false;
         const restore = async (): Promise<void> => {
           if (restored) return;
@@ -357,14 +351,9 @@ export async function createProductUiRuntime(
           defaultModelSelector = previousDefaultModel;
           config.model = previousConfigModel;
           config.defaultEffort = previousGlobalEffort;
-          projectToolConfirmation = previousProjectToolConfirmation;
-          config.toolConfirmation = previousToolConfirmation;
           // Restore the live effort from the pre-write view instead of rereading
           // the still-new project/global bytes during the coordinator rollback.
           applySessionState(currentSession, previousResolvedEffort);
-          if (changesToolConfirmation && sessionRunner && currentSession) {
-            await sessionRunner.restoreSession().catch(() => undefined);
-          }
         };
 
         try {
@@ -379,15 +368,8 @@ export async function createProductUiRuntime(
             config.defaultEffort =
               globalEffortOperation.op === 'set' ? globalEffortOperation.value : undefined;
           }
-          if (changesToolConfirmation) {
-            projectToolConfirmation =
-              context.document.sections.permissions.toolConfirmation.effectiveValue;
-          }
-          if (changesDefaultModel || changesEffort || changesToolConfirmation) {
+          if (changesDefaultModel || changesEffort) {
             applySessionState(currentSession);
-          }
-          if (changesToolConfirmation && sessionRunner && currentSession) {
-            await sessionRunner.restoreSession();
           }
           return restore;
         } catch (error) {
@@ -412,9 +394,6 @@ export async function createProductUiRuntime(
     });
     const initialSettingsDocument = settingsCoordinator.describe();
     defaultModelSelector = initialSettingsDocument.sections.defaults.model.effectiveValue;
-    projectToolConfirmation =
-      initialSettingsDocument.sections.permissions.toolConfirmation.effectiveValue;
-    config.toolConfirmation = projectToolConfirmation;
 
     const describeSettings: NonNullable<OrionCodeUiRuntime['describeSettings']> = () =>
       settingsCoordinator.describe({
@@ -525,7 +504,6 @@ export async function createProductUiRuntime(
       modelCoordinator,
       getSession,
       ensureSession,
-      projectToolConfirmation: () => projectToolConfirmation,
       applySessionState,
       rebindSessionRuntime,
       runtimeIdle: () => settingsRuntimeIdleProbe(),

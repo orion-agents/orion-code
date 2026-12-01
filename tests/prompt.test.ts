@@ -27,7 +27,7 @@ describe('buildSystemPrompt', () => {
   test('static part contains intro and capabilities', () => {
     const result = buildSystemPrompt(baseContext);
     expect(result.static).toContain('You are Orion Code');
-    expect(result.static).toContain('action-oriented');
+    expect(result.static).toContain("a coding agent that works in the user's repository");
   });
 
   test('static part contains tool names', () => {
@@ -50,7 +50,9 @@ describe('buildSystemPrompt', () => {
     expect(result.static).toContain('multiple independent read-only tools');
     expect(result.static).toContain('use batch_read');
     expect(result.static).toContain('only git_status, list_files, glob, grep, and read_file');
-    expect(result.static).toContain('Do not put web_search, web_fetch, exec_command, LSP tools, or write/edit tools inside batch_read');
+    expect(result.static).toContain(
+      'Do not put web_search, web_fetch, exec_command, LSP tools, or write/edit tools inside batch_read'
+    );
     expect(result.static).toContain('Do not batch file edits');
   });
 
@@ -73,7 +75,8 @@ describe('buildSystemPrompt', () => {
   test('dynamic part includes project instructions when provided', () => {
     const ctx: PromptContext = {
       ...baseContext,
-      projectInstructionsContent: 'Project instructions loaded from repository guidance files.\n## AGENTS.md\nUse repo conventions.',
+      projectInstructionsContent:
+        'Project instructions loaded from repository guidance files.\n## AGENTS.md\nUse repo conventions.',
     };
     const result = buildSystemPrompt(ctx);
 
@@ -94,7 +97,8 @@ describe('buildSystemPrompt', () => {
   test('dynamic part includes referenced file context when provided', () => {
     const ctx: PromptContext = {
       ...baseContext,
-      referencedFilesContent: 'User-referenced files from the current input:\n### @src/app.ts\n~~~\ncode\n~~~',
+      referencedFilesContent:
+        'User-referenced files from the current input:\n### @src/app.ts\n~~~\ncode\n~~~',
     };
     const result = buildSystemPrompt(ctx);
 
@@ -161,9 +165,8 @@ describe('Stable prefix cache invariance', () => {
         ...baseContext,
         cwd: `/test/dir/turn${turn}`, // Varies per turn
         memoryContent: turn > 1 ? `Previous turn ${turn - 1} result` : undefined,
-        referencedFilesContent: turn === 3
-          ? 'User-referenced files:\n### @src/index.ts\n~~~\n...\n~~~'
-          : undefined,
+        referencedFilesContent:
+          turn === 3 ? 'User-referenced files:\n### @src/index.ts\n~~~\n...\n~~~' : undefined,
       };
       const result = buildSystemPrompt(ctx);
       staticPrefixes.push(result.static);

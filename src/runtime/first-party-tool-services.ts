@@ -1,7 +1,6 @@
 import { isAbsolute, relative, resolve } from 'path';
 
 import type { PermissionResult, ToolContext } from '../framework/tool';
-import { resolveToolAllowlist } from '../services/tool-allowlist';
 import { planSandboxedCommand, resolveSandboxSettings } from '../tools/sandbox';
 import type { BuiltinToolCatalogV1 } from './builtin-tool-provider';
 import { digestRuntimeValue } from './protocol/canonical';
@@ -69,31 +68,8 @@ export class FirstPartyToolPolicyServiceV1 implements ToolPolicyServiceV1 {
     }
     const authorityFailure = checkAuthority(input);
     if (authorityFailure) return decision('deny', 'authority', authorityFailure);
-    const configured = resolveToolAllowlist(input.snapshot.authority.projectRoot).evaluator?.(
-      input.descriptor.name,
-      { ...input.args }
-    );
-    if (configured?.effect === 'deny' || configured?.effect === 'ask') {
-      return decision(
-        configured.effect,
-        `allowlist:${configured.scope ?? 'resolved'}`,
-        `Matched ${configured.rule}.`
-      );
-    }
-
     if (!entry) {
-      if (configured?.effect === 'allow') {
-        return decision(
-          'allow',
-          `allowlist:${configured.scope ?? 'resolved'}`,
-          `Matched durable grant ${configured.rule}.`
-        );
-      }
-      return decision(
-        'ask',
-        'mcp-default',
-        'Selected MCP tools require explicit approval unless durably granted.'
-      );
+      return decision('ask', 'mcp-default', 'Selected MCP tool uses the runtime approval policy.');
     }
 
     let legacy: PermissionResult;
@@ -110,13 +86,6 @@ export class FirstPartyToolPolicyServiceV1 implements ToolPolicyServiceV1 {
     }
     if (!['allow', 'ask', 'deny'].includes(legacy.behavior)) {
       return decision('deny', 'tool-policy', 'Tool returned an invalid permission decision.');
-    }
-    if (legacy.behavior !== 'deny' && configured?.effect === 'allow') {
-      return decision(
-        'allow',
-        `allowlist:${configured.scope ?? 'resolved'}`,
-        `Matched durable grant ${configured.rule}.`
-      );
     }
     return decision(legacy.behavior, 'tool-policy', legacy.reason);
   }

@@ -9,7 +9,7 @@
  */
 
 import OpenAI from 'openai';
-import type { ProviderConfig, ResolvedModelProfile } from './model-registry';
+import type { ProviderConfig } from './model-registry';
 
 // ============================================================================
 // Pool
@@ -77,35 +77,4 @@ function resolveApiKey(apiKey: string): string {
     return value;
   }
   return apiKey;
-}
-
-// ============================================================================
-// Temperature strategy (Slice 3)
-// ============================================================================
-
-export function buildTemperatureParam(profile: ResolvedModelProfile): Record<string, unknown> {
-  // Reasoning models that don't support temperature: omit the field entirely.
-  if (profile.temperatureMode === 'unsupported') return {};
-  // Default coding-agent behavior: temperature 0 for determinism.
-  return { temperature: 0 };
-}
-
-// ============================================================================
-// Request context builder (Slice 2 integration)
-// ============================================================================
-
-export interface RequestContext {
-  model: string;
-  contextWindow: number;
-  maxOutputTokens: number;
-  temperatureParams: Record<string, unknown>;
-}
-
-export function buildRequestContext(profile: ResolvedModelProfile): RequestContext {
-  return {
-    model: profile.model,
-    contextWindow: profile.resolvedContextWindow,
-    maxOutputTokens: profile.resolvedMaxOutputTokens,
-    temperatureParams: buildTemperatureParam(profile),
-  };
 }

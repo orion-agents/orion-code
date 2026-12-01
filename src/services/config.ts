@@ -22,7 +22,6 @@ import {
   type ToolConfirmationPolicy,
   type UIConfig,
   type UIRenderer,
-  type UIConfirmationMode,
   type WebSearchMcpConfig,
   type SkillsConfig,
   type AgentLoopConfig,
@@ -43,7 +42,6 @@ export type {
   ToolConfirmationPolicy,
   UIConfig,
   UIRenderer,
-  UIConfirmationMode,
   WebSearchMcpConfig,
   SkillsConfig,
   AgentLoopConfig,
@@ -97,20 +95,10 @@ const INTERNAL_DEFAULTS = {
   toolConfirmation: 'allow' as ToolConfirmationPolicy,
   ui: {
     renderer: DEFAULT_UI_RENDERER,
-    confirmations: 'config' as UIConfirmationMode,
     theme: 'orion-pixel' as const,
     motion: 'reduced' as const,
     mascot: true,
-    statusLine: [
-      'mode',
-      'goal',
-      'model',
-      'effort',
-      'context',
-      'permission',
-      'queue',
-      'activity',
-    ] as const,
+    statusLine: ['mode', 'goal', 'model', 'effort', 'context', 'queue', 'activity'] as const,
     keymap: {},
   },
 } as const;
@@ -138,10 +126,6 @@ export function isProductUIRenderer(value: unknown): boolean {
 
 export function isTechnicalUIRenderer(value: unknown): boolean {
   return typeof value === 'string' && (TECHNICAL_UI_RENDERERS as readonly string[]).includes(value);
-}
-
-function normalizeUIConfirmationMode(value: unknown): UIConfirmationMode | undefined {
-  return value === 'config' || value === 'interactive' ? value : undefined;
 }
 
 function toNonEmptyString(value: unknown): string | undefined {
@@ -194,10 +178,6 @@ function loadUIConfig(
 ): Required<UIConfig> {
   return {
     renderer: resolveUIRenderer(overrides.ui?.renderer) ?? INTERNAL_DEFAULTS.ui.renderer,
-    confirmations:
-      normalizeUIConfirmationMode(overrides.ui?.confirmations) ??
-      normalizeUIConfirmationMode(globalConfig.ui?.confirmations) ??
-      INTERNAL_DEFAULTS.ui.confirmations,
     theme: overrides.ui?.theme ?? globalConfig.ui?.theme ?? INTERNAL_DEFAULTS.ui.theme,
     motion: overrides.ui?.motion ?? globalConfig.ui?.motion ?? INTERNAL_DEFAULTS.ui.motion,
     mascot: overrides.ui?.mascot ?? globalConfig.ui?.mascot ?? INTERNAL_DEFAULTS.ui.mascot,
@@ -299,7 +279,6 @@ function loadSubagentConfig(
     mode: merged.mode ?? DEFAULT_SUBAGENT_CONFIG.mode,
     maxParallel: merged.maxParallel ?? DEFAULT_SUBAGENT_CONFIG.maxParallel,
     maxTasksPerTurn: merged.maxTasksPerTurn ?? DEFAULT_SUBAGENT_CONFIG.maxTasksPerTurn,
-    maxTurnsPerTask: merged.maxTurnsPerTask ?? DEFAULT_SUBAGENT_CONFIG.maxTurnsPerTask,
     maxModelRequestsPerTask:
       merged.maxModelRequestsPerTask ?? DEFAULT_SUBAGENT_CONFIG.maxModelRequestsPerTask,
     maxModelRequestsPerTurn:
@@ -363,7 +342,6 @@ export function loadConfig(overrides: Partial<OrionCodeCLIConfig> = {}): OrionCo
     modelClientPool,
     toolConfirmation:
       normalizeToolConfirmationPolicy(overrides.toolConfirmation) ??
-      normalizeToolConfirmationPolicy(globalConfig.toolConfirmation) ??
       INTERNAL_DEFAULTS.toolConfirmation,
     defaultEffort: globalConfig.defaultEffort,
     webSearch: loadWebSearchConfig(globalConfig, overrides),
@@ -411,7 +389,7 @@ export function getConfigSummary(config: OrionCodeCLIConfig): Record<string, str
     mode: config.mode,
     logLevel: config.logLevel,
     toolConfirmation: config.toolConfirmation,
-    ui: `${config.ui?.renderer ?? INTERNAL_DEFAULTS.ui.renderer}/${config.ui?.confirmations ?? INTERNAL_DEFAULTS.ui.confirmations}`,
+    ui: config.ui?.renderer ?? INTERNAL_DEFAULTS.ui.renderer,
     webSearch:
       config.webSearch?.endpoint || config.webSearch?.apiKey || config.webSearch?.toolName
         ? 'configured'

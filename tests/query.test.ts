@@ -212,7 +212,6 @@ describe('query generator', () => {
     const toolExecutor = jest.fn(async () =>
       JSON.stringify({ success: true, output: 'gateway result' })
     );
-    const confirmToolUse = jest.fn(async () => false);
 
     for await (const _event of query({
       messages: [
@@ -223,13 +222,10 @@ describe('query generator', () => {
       toolExecutor,
       llm,
       toolContext,
-      confirmToolUse,
-      executionBoundary: 'tool_gateway',
     })) {
       // drain
     }
 
-    expect(confirmToolUse).not.toHaveBeenCalled();
     expect(toolExecutor).toHaveBeenCalledWith('web_search', { query: 'orion' }, undefined, {
       callId: 'gateway-call',
       index: 0,

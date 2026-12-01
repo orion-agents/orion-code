@@ -142,14 +142,14 @@ async function handleMemory(ctx: CommandContext, args: string): Promise<CommandR
   return showMemory(ctx);
 }
 
-function showSafety(ctx: CommandContext): CommandResult {
+function showSafety(): CommandResult {
   console.log();
   console.log(HEADER('Safety Checker'));
   console.log(DIM('─'.repeat(40)));
 
   console.log();
   console.log(`  Boundary   ${SUCCESS('ToolGateway')}`);
-  console.log(`  Policy     ${ctx.config.toolConfirmation}`);
+  console.log('  Tools      enabled by default');
   console.log(`  Approval   independent from sandbox enforcement`);
   console.log(`  Mode       BUILD / PLAN / AUTO never changes containment`);
   console.log();

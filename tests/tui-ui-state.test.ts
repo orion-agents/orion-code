@@ -72,6 +72,21 @@ describe('tui-ui state', () => {
     ]);
   });
 
+  it('commits an already completed tool row and the subsequent answer to scrollback', () => {
+    const state = reduce([
+      {
+        type: 'appendTranscript',
+        entry: { id: 't1', role: 'tool', content: 'Completed list_files', live: false },
+      },
+      {
+        type: 'appendTranscript',
+        entry: { id: 'a1', role: 'assistant', content: 'follow-up answer' },
+      },
+    ]);
+    expect(pendingCommitRecords(state).map(entry => entry.id)).toEqual(['t1', 'a1']);
+    expect(liveTuiTranscriptEntries(state)).toEqual([]);
+  });
+
   it('increments revision when finalization applies a content patch', () => {
     let state = tuiUiReducer(initialTuiUiState, {
       type: 'appendTranscript',
@@ -154,7 +169,7 @@ describe('tui-ui state', () => {
       { type: 'moveOverlaySelection', delta: 10 },
     ]);
 
-    expect(state.overlay).toMatchObject({ type: 'permission', selectedIndex: 3 });
+    expect(state.overlay).toMatchObject({ type: 'permission', selectedIndex: 1 });
     expect(state.transcript.map(entry => entry.content)).toEqual(['before permission']);
   });
 

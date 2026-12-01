@@ -1,5 +1,7 @@
 # Orion Code v0.4 global configuration
 # Location: ~/.orion-code/orion.yaml (or $ORION_CODE_CONFIG_DIR/orion.yaml)
+# This is a minimal connection example; replace the endpoint/model and export the key.
+# Full field reference: docs/cli-guide.md, section "YAML 配置参数参考".
 schemaVersion: 1
 
 # Provider credentials. Prefer $ENV_VAR references over inline secrets.
@@ -13,22 +15,23 @@ models:
   - id: example-model
     provider: example
     model: example-model
-    contextWindow: 1000000
-    maxOutputTokens: 65536
 
+# Use the local models[].id, not necessarily the provider's API model name.
 defaultModel: example-model
-toolConfirmation: ask
 
-# Only explicitly created Goals may continue autonomously. Budget boundaries
-# require an unfinished TaskContext plan and fresh successful verification.
-agentLoop:
-  continuation: agent # manual pauses after each Goal turn; /goal resume runs the next one
-  goalBudget:
-    maxTokens: 1000000
-    maxElapsedMs: 7200000 # 2 hours of active turn time, accumulated across resume/restart
+# Optional: fill contextWindow/maxOutputTokens on a model only from its actual limits.
+# Unknown-model registry metadata defaults: 128000 context / 16384 output tokens.
+
+# Optional: only explicitly created Goals may continue autonomously.
+# agentLoop:
+#   continuation: agent # manual pauses after each Goal turn
+#   goalBudget:
+#     maxTokens: 1000000
+#     maxElapsedMs: 7200000 # accumulated active turn time, not paused time
 
 # Optional TUI settings
-ui:
-  theme: orion-pixel
-  motion: reduced
-  statusLine: [mode, goal, model, context, permission, queue, activity]
+# ui:
+#   theme: orion-pixel
+#   motion: reduced
+#   mascot: true
+#   statusLine: [mode, goal, model, effort, context, queue, activity]

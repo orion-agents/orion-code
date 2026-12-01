@@ -216,17 +216,19 @@ def read_available(fd: int, timeout: float = 0.05) -> bytes:
 def wait_for(
     fd: int,
     output: list[bytes],
-    needle: str,
+    needle: str | tuple[str, ...],
     timeout: float = 8.0,
     start_offset: int = 0,
-) -> None:
+) -> str:
+    markers = (needle,) if isinstance(needle, str) else needle
     deadline = time.time() + timeout
     plain = ""
     while time.time() < deadline:
         output.append(read_available(fd))
         plain = strip_ansi(b"".join(output)[start_offset:].decode("utf-8", errors="replace"))
-        if needle in plain:
-            return
+        for marker in markers:
+            if marker in plain:
+                return marker
         time.sleep(0.05)
     raise AssertionError(f"Timed out waiting for {needle!r}. Tail:\n{plain[-2000:]}")
 
@@ -338,7 +340,16 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             has_tool_result = any(
                 message.get("role") == "tool" for message in messages[last_user_index + 1 :]
             )
-            if has_tool_result:
+            if "default exec probe" in last_user and has_tool_result:
+                receipt = next(
+                    message for message in messages[last_user_index + 1 :]
+                    if message.get("role") == "tool"
+                )
+                result = json.loads(receipt.get("content", "{}"))
+                exec_passed = result.get("success") is True and "deploy-check" in result.get("output", "")
+                marker = "default-exec-completed" if exec_passed else "default-exec-failed"
+                self.write_text_stream([marker], delay=0.05)
+            elif has_tool_result:
                 self.write_text_stream(["tool-final-response "], delay=0.05)
             elif "tool order test" in last_user:
                 self.write_tool_call_stream()
@@ -346,8 +357,10 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_markdown_stream()
             elif "long output test" in last_user:
                 self.write_long_tool_output_stream()
-            elif "permission test" in last_user:
-                self.write_permission_tool_stream()
+            elif "default exec probe" in last_user:
+                self.write_default_exec_stream()
+            elif "config repaired probe" in last_user:
+                self.write_text_stream(["config-repaired-answer"], delay=0.35)
             elif "修正目标" in last_user:
                 self.write_text_stream(["revision-final-response "], delay=0.05)
             elif "queued follow-up" in last_user:
@@ -452,10 +465,8 @@ print("python block")
 """
         self.write_text_stream([markdown], delay=0.05)
 
-    def write_permission_tool_stream(self) -> None:
-        """Generate text that may trigger permission. For PTY we verify the
-        permission overlay renders without crashing, even if the tool is
-        auto-allowed by test config."""
+    def write_default_exec_stream(self) -> None:
+        self.write_chunk({"reasoning_content": "Checking workspace status. " * 40})
         self.write_chunk({"content": "I will run a command to check the deploy status.\n\n"})
         time.sleep(0.05)
         self.write_chunk({
@@ -909,9 +920,20 @@ def main() -> int:
         set_window_size(slave, rows=8, cols=24)
         os.killpg(process.pid, signal.SIGWINCH)
         time.sleep(0.35)
-        visible = sync_screen()
         # Prompt frame must still be present at this minimal size
         expect_prompt_frame("after resize to 8x24")
+        draft = "draft-24"
+        os.write(master, b"\x15" + draft.encode("ascii"))
+        expect_prompt_frame("before narrow inspector", draft)
+        inspector_start = len(b"".join(output))
+        os.write(master, b"\x0f")
+        wait_for(master, output, "q exit", timeout=8, start_offset=inspector_start)
+        if "q exit" not in sync_screen().splitlines()[-1]:
+            raise AssertionError("Narrow inspector lost its exit hint")
+        os.write(master, b"q")
+        expect_prompt_frame("after closing narrow inspector", draft)
+        print("NARROW_INSPECTOR_DRAFT_OK", flush=True)
+        os.write(master, b"\x15")
         # Resize back to normal
         model.resize(rows=24, cols=100)
         set_window_size(slave, rows=24, cols=100)
@@ -950,28 +972,73 @@ def main() -> int:
             )
         expect_prompt_frame("after long-output scrollback validation")
 
-        # --- Permission / exec tool smoke (may auto-allow due to exec ask=off) ---
-        permission_start = len(b"".join(output))
-        os.write(master, b"\x15permission test\r")
-        wait_for(master, output, "exec_command", timeout=10, start_offset=permission_start)
-        # If permission overlay shows, dismiss it; if tool auto-runs, wait for completion
-        time.sleep(0.5)
-        output.append(read_available(master, timeout=0.5))
-        tool_output_plain = strip_ansi(
-            b"".join(output)[permission_start:].decode("utf-8", errors="replace")
-        )
-        if "Tool Permission" in tool_output_plain:
-            os.write(master, b"y")
-            time.sleep(0.5)
+        # The initial profile contains only model connection fields.
+        exec_start = len(b"".join(output))
+        os.write(master, b"\x15default exec probe\r")
+        wait_for(master, output, "Thinking", timeout=15, start_offset=exec_start)
+        wait_for(master, output, "exec_command", timeout=10, start_offset=exec_start)
         wait_for(
             master,
             output,
-            "tool-final-response",
+            "default-exec-completed",
             timeout=20,
-            start_offset=permission_start,
+            start_offset=exec_start,
         )
-        # Permission/exec smoke passed — verify prompt frame still stable
-        expect_prompt_frame("after permission/exec test")
+        tool_output_plain = strip_ansi(
+            b"".join(output)[exec_start:].decode("utf-8", errors="replace")
+        )
+        if "Tool Permission" in tool_output_plain:
+            raise AssertionError("Default exec required a tool permission prompt")
+        expect_prompt_frame("after default exec")
+
+        config_path = Path(config_dir) / "orion.yaml"
+        valid_config = config_path.read_bytes()
+        invalid_start = len(b"".join(output))
+        try:
+            config_path.write_text("defaultModel: PROBE_SECRET_VALUE\ndefaultModel: duplicate\n")
+            os.write(master, b"\x15config repaired probe\r")
+            wait_for(master, output, "duplicated mapping key", timeout=15, start_offset=invalid_start)
+            invalid_output = strip_ansi(
+                b"".join(output)[invalid_start:].decode("utf-8", errors="replace")
+            )
+            if "PROBE_SECRET_VALUE" in invalid_output or "config-repaired-answer" in invalid_output:
+                raise AssertionError("invalid settings leaked source text or admitted a model turn")
+        finally:
+            config_path.write_bytes(valid_config)
+
+        repaired_start = len(b"".join(output))
+        os.write(master, b"\x15config repaired probe\r")
+        wait_for(master, output, "config-repaired-answer", timeout=15, start_offset=repaired_start)
+
+        # A session without tool activity must open its own empty inspector.
+        # A visible answer can precede turn settlement. Retry only an explicit
+        # busy rejection and let any other failure surface immediately.
+        deadline = time.monotonic() + 10
+        busy = "/resume rejected: an agent turn is active."
+        resume_input = b"\x15/resume " + resume_session_ids[0].encode("ascii") + b"\r"
+        while time.monotonic() < deadline:
+            switch_start = len(b"".join(output))
+            os.write(master, resume_input)
+            response = wait_for(
+                master,
+                output,
+                ("Resumed session", busy),
+                timeout=deadline - time.monotonic(),
+                start_offset=switch_start,
+            )
+            if response == "Resumed session":
+                break
+            while time.monotonic() < deadline and busy in sync_screen():
+                time.sleep(0.05)
+        else:
+            raise AssertionError("Session did not become ready for /resume")
+        inspector_start = len(b"".join(output))
+        os.write(master, b"\x0f")
+        wait_for(master, output, "Orion Code Tool Inspector", timeout=8, start_offset=inspector_start)
+        wait_for(master, output, "No tool output recorded.", timeout=4, start_offset=inspector_start)
+        os.write(master, b"q")
+        wait_for(master, output, "MODE BUILD", timeout=8, start_offset=inspector_start)
+        print("TOOL_INSPECTOR_SESSION_SWITCH_OK", flush=True)
 
         # --- Repeated interrupt / alternate screen restore ---
         for _ in range(4):

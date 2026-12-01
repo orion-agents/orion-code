@@ -6,13 +6,7 @@ import type { ToolDetailRepository } from '../runtime/tool-detail-repository';
 import { findCommand, getCommands } from '../commands';
 import { measureTuiLiveFrameHeight, renderTuiLiveFrame, renderTuiUiFrame } from './layout';
 import { getFileQuery, visibleCommandItems, visibleFileItems, type TuiPickerItem } from './pickers';
-import type {
-  ToolConfirmationPolicy,
-  TuiMotionPreference,
-  TuiStatusItem,
-  UIConfig,
-} from '../services/global-config';
-import type { ToolPermissionScope } from '../services/tool-allowlist';
+import type { TuiMotionPreference, TuiStatusItem, UIConfig } from '../services/global-config';
 import { createPermissionDecisionPickerState } from '../runtime/ui-view-model';
 import {
   InlineTerminalSurface,
@@ -82,14 +76,10 @@ export interface TuiRunnerOptions {
   onPermissionDecision?: (
     requestId: string,
     approved: boolean,
-    scope: ToolPermissionScope
+    scope: 'once'
   ) => void | Promise<void>;
-  /** Called when the user changes the tool confirmation policy via /permissions. */
-  onPermissionModeChange?: (value: ToolConfirmationPolicy) => void | Promise<void>;
   /** Fixed Shift+Tab shortcut. Deliberately not remappable. */
   onCycleAgentMode?: () => void | Promise<void>;
-  /** Initial tool confirmation policy, surfaced in the status bar until changed. */
-  initialPermissionMode?: ToolConfirmationPolicy;
   initialAgentMode?: AgentModeSnapshot;
   /** Inject scheduler deps for testing (fake timers). */
   schedulerDeps?: Partial<TuiRenderSchedulerDeps>;
@@ -157,7 +147,6 @@ export class TuiRunner {
   constructor(private readonly options: TuiRunnerOptions) {
     this.state = {
       ...initialTuiUiState,
-      permissionMode: options.initialPermissionMode ?? initialTuiUiState.permissionMode,
       agentMode: options.initialAgentMode ?? initialTuiUiState.agentMode,
     };
     this.width = options.width;
@@ -258,6 +247,7 @@ export class TuiRunner {
   dispatch(action: TuiUiAction): void {
     const prevState = this.state;
     this.state = tuiUiReducer(this.state, action);
+    if (action.type === 'replaceTranscript') this.inspectorController?.reset();
     if (action.type === 'setProcessing') {
       if (action.processing) this.startAnimation();
       else this.stopAnimation();
@@ -545,15 +535,7 @@ export class TuiRunner {
       if (event.type === 'text') {
         const answer = event.value.trim().toLowerCase();
         if (answer === 'y' || answer === 'yes') {
-          this.answerPermission(true, 'once');
-          return;
-        }
-        if (answer === 'p' || answer === 'project') {
-          this.answerPermission(true, 'project');
-          return;
-        }
-        if (answer === 'g' || answer === 'global') {
-          this.answerPermission(true, 'global');
+          this.answerPermission(true);
           return;
         }
         if (answer === 'n' || answer === 'no') {
@@ -756,34 +738,12 @@ export class TuiRunner {
           const item = createPermissionDecisionPickerState(overlay.request).visibleItems[
             overlay.selectedIndex
           ];
-          this.answerPermission(item?.approved ?? false, item?.scope ?? 'once');
+          this.answerPermission(item?.approved ?? false);
           return;
         }
         case 'escape':
         case 'ctrl+c':
           this.answerPermission(false);
-          return;
-      }
-      return;
-    }
-
-    if (overlay?.type === 'toolConfirmation') {
-      switch (key) {
-        case 'up':
-          this.dispatch({ type: 'moveOverlaySelection', delta: -1 });
-          return;
-        case 'down':
-        case 'tab':
-          this.dispatch({ type: 'moveOverlaySelection', delta: 1 });
-          return;
-        case 'enter': {
-          const order: ToolConfirmationPolicy[] = ['allow', 'ask', 'deny'];
-          this.applyPermissionMode(order[overlay.selectedIndex]);
-          return;
-        }
-        case 'escape':
-        case 'ctrl+c':
-          this.dispatch({ type: 'closeOverlay' });
           return;
       }
       return;
@@ -1187,17 +1147,11 @@ export class TuiRunner {
     this.dispatch({ type: 'setPrompt', value, cursor: value.length });
   }
 
-  private answerPermission(approved: boolean, scope: ToolPermissionScope = 'once'): void {
+  private answerPermission(approved: boolean): void {
     const overlay = this.state.overlay;
     if (overlay?.type !== 'permission') return;
     this.dispatch({ type: 'closeOverlay' });
-    void this.options.onPermissionDecision?.(overlay.request.id, approved, scope);
-  }
-
-  private applyPermissionMode(value: ToolConfirmationPolicy): void {
-    this.dispatch({ type: 'closeOverlay' });
-    this.dispatch({ type: 'setPermissionMode', value });
-    void this.options.onPermissionModeChange?.(value);
+    void this.options.onPermissionDecision?.(overlay.request.id, approved, 'once');
   }
 
   /** Restore any temporary Inspector terminal ownership before shutdown. */

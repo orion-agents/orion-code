@@ -2,7 +2,7 @@
 """End-to-end PTY acceptance test for Orion BUILD, PLAN, and AUTO tools.
 
 The smoke test starts the real source CLI in an isolated workspace, drives the
-TUI with the real Shift+Tab escape sequence and permission picker, and uses a
+TUI with the real Shift+Tab escape sequence and uses a
 loopback OpenAI server to request representative tools. No provider credentials
 or external network are used.
 """
@@ -42,23 +42,23 @@ SCENARIOS: dict[str, tuple[str, str, dict[str, object]]] = {
         "read_file",
         {"path": "seed.txt"},
     ),
-    "build write grant fixture": (
-        "call-build-write-grant",
+    "build write fixture": (
+        "call-build-write",
         "write_file",
-        {"path": "build-created.txt", "content": "BUILD_PROJECT_GRANTED\n"},
+        {"path": "build-created.txt", "content": "BUILD_WRITTEN\n"},
     ),
-    "build write reuse fixture": (
-        "call-build-write-reuse",
+    "build overwrite fixture": (
+        "call-build-overwrite",
         "write_file",
-        {"path": "build-created.txt", "content": "BUILD_PROJECT_REUSED\n"},
+        {"path": "build-created.txt", "content": "BUILD_OVERWRITTEN\n"},
     ),
-    "build exec grant fixture": (
-        "call-build-exec-grant",
+    "build exec fixture": (
+        "call-build-exec",
         "exec_command",
-        {"command": "printf BUILD_EXEC_GRANTED > build-exec.txt"},
+        {"command": "printf BUILD_COMMAND_RAN > build-exec.txt"},
     ),
-    "build exec reuse delete fixture": (
-        "call-build-exec-reuse",
+    "build delete fixture": (
+        "call-build-delete",
         "exec_command",
         {"command": "rm -rf build-delete"},
     ),
@@ -114,17 +114,17 @@ PLAN_WORKFLOW_STEPS: tuple[tuple[str, str, dict[str, object]], ...] = (
     (
         "call-plan-write",
         "write_file",
-        {"path": "plan-created.txt", "content": "PLAN_WRITE_REUSED\n"},
+        {"path": "plan-created.txt", "content": "PLAN_WRITE_DONE\n"},
     ),
     ("call-plan-exec", "exec_command", {"command": "rm -rf plan-delete"}),
 )
 
 FINAL_MARKERS = {
     "build read fixture": "BUILD_READ_DONE",
-    "build write grant fixture": "BUILD_WRITE_GRANT_DONE",
-    "build write reuse fixture": "BUILD_WRITE_REUSE_DONE",
-    "build exec grant fixture": "BUILD_EXEC_GRANT_DONE",
-    "build exec reuse delete fixture": "BUILD_EXEC_REUSE_DONE",
+    "build write fixture": "BUILD_WRITE_DONE",
+    "build overwrite fixture": "BUILD_OVERWRITE_DONE",
+    "build exec fixture": "BUILD_EXEC_DONE",
+    "build delete fixture": "BUILD_DELETE_DONE",
     "auto read fixture": "AUTO_READ_DONE",
     "auto write fixture": "AUTO_WRITE_DONE",
     "auto edit fixture": "AUTO_EDIT_DONE",
@@ -507,15 +507,10 @@ def find_tool_receipt(config_dir: Path, call_id: str) -> dict[str, Any] | None:
 
 def normalize_permission_source(receipt: dict[str, Any]) -> str:
     approval = receipt.get("approval") or {}
-    policy = receipt.get("policy") or {}
     if approval.get("source") == "user":
         return "user"
     if approval.get("source") == "authority":
-        return "config_allow" if approval.get("approved") else "config_deny"
-    source = str(policy.get("source") or "")
-    behavior = policy.get("behavior")
-    if source.startswith("allowlist:"):
-        return f"allowlist_{behavior}"
+        return "runtime_authority"
     return "tool_policy"
 
 
@@ -663,7 +658,6 @@ def assert_no_permission_prompt(value: str, label: str) -> None:
     forbidden = (
         "Tool Permission",
         "requires user confirmation",
-        "denied by toolConfirmation=deny",
     )
     matched = next((needle for needle in forbidden if needle in value), None)
     if matched:
@@ -726,25 +720,6 @@ def require_decision(
     return decision
 
 
-def project_grants(config_dir: Path, workspace: Path) -> list[str]:
-    # v0.4: config is orion.yaml (YAML). pyyaml is not a test dependency; use
-    # the Node-side js-yaml through the app's own parser via a tiny subprocess.
-    import subprocess
-    script = (
-        "const yaml=require('js-yaml');const fs=require('fs');"
-        f"const d=yaml.load(fs.readFileSync({str(config_dir / 'orion.yaml')!r},'utf8'))||{{}};"
-        "const p=d.projects||{};const key=process.argv[1];"
-        "const g=(p[key]||{}).allowedTools||[];"
-        "process.stdout.write(JSON.stringify(Array.isArray(g)?g:[]))"
-    )
-    result = subprocess.run(
-        ["node", "-e", script, str(workspace.resolve())],
-        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=True,
-    )
-    grants = json.loads(result.stdout)
-    return [str(value) for value in grants]
-
-
 def main() -> int:
     repo = Path(__file__).resolve().parents[2]
     mock_server, base_url = start_mock_server()
@@ -783,121 +758,28 @@ def main() -> int:
                 config_dir,
                 base_url=base_url,
                 model=MOCK_MODEL,
-                tool_confirmation="ask",
             )
             process, master, slave = spawn_orion(repo, workspace, config_dir)
 
             wait_for(master, output, "ORION CODE | 猎户座", timeout=25)
             wait_for(master, output, "MODE BUILD", timeout=25)
 
-            # BUILD: safe reads run directly.
-            build_read_start = submit_scenario(master, output, "build read fixture")
-            build_read_segment = wait_for_successful_scenario(
-                master,
-                output,
-                config_dir,
-                "build read fixture",
-                start=build_read_start,
-            )
-            assert_no_permission_prompt(build_read_segment, "BUILD read")
+            # A fresh profile exposes ordinary read, write, and command tools.
+            for scenario, source in (
+                ("build read fixture", "tool_policy"),
+                ("build write fixture", "runtime_authority"),
+                ("build overwrite fixture", "runtime_authority"),
+                ("build exec fixture", "runtime_authority"),
+                ("build delete fixture", "runtime_authority"),
+            ):
+                start = submit_scenario(master, output, scenario)
+                segment = wait_for_successful_scenario(
+                    master, output, config_dir, scenario, start=start
+                )
+                assert_no_permission_prompt(segment, scenario)
+                require_decision(config_dir, SCENARIOS[scenario][0], approved=True, source=source)
 
-            # BUILD: first write is explicitly granted for the project.
-            build_write_grant_start = submit_scenario(
-                master, output, "build write grant fixture"
-            )
-            permission_view = wait_for(
-                master,
-                output,
-                "Tool Permission: write_file",
-                timeout=12,
-                start_offset=build_write_grant_start,
-            )
-            if "Always allow in this project" not in permission_view:
-                raise AssertionError("BUILD write prompt did not expose project-scoped consent")
-            os.write(master, b"p")
-            build_write_grant_segment = wait_for_successful_scenario(
-                master,
-                output,
-                config_dir,
-                "build write grant fixture",
-                start=build_write_grant_start,
-            )
-            if "Tool Permission: write_file" not in build_write_grant_segment:
-                raise AssertionError("BUILD write did not request its first explicit permission")
-            require_decision(
-                config_dir, "call-build-write-grant", approved=True, source="user"
-            )
-            if "allow:write_file" not in project_grants(config_dir, workspace):
-                raise AssertionError("BUILD project write grant was not persisted")
-
-            # The persisted write grant must suppress the next prompt.
-            build_write_reuse_start = submit_scenario(
-                master, output, "build write reuse fixture"
-            )
-            build_write_reuse_segment = wait_for_successful_scenario(
-                master,
-                output,
-                config_dir,
-                "build write reuse fixture",
-                start=build_write_reuse_start,
-            )
-            assert_no_permission_prompt(build_write_reuse_segment, "BUILD reused write grant")
-            require_decision(
-                config_dir,
-                "call-build-write-reuse",
-                approved=True,
-                source="allowlist_allow",
-            )
-
-            # Repeat the same grant/reuse contract for shell execution, including
-            # a destructive command inside the isolated workspace.
-            build_exec_grant_start = submit_scenario(
-                master, output, "build exec grant fixture"
-            )
-            permission_view = wait_for(
-                master,
-                output,
-                "Tool Permission: exec_command",
-                timeout=12,
-                start_offset=build_exec_grant_start,
-            )
-            if "Always allow in this project" not in permission_view:
-                raise AssertionError("BUILD exec prompt did not expose project-scoped consent")
-            os.write(master, b"p")
-            build_exec_grant_segment = wait_for_successful_scenario(
-                master,
-                output,
-                config_dir,
-                "build exec grant fixture",
-                start=build_exec_grant_start,
-            )
-            if "Tool Permission: exec_command" not in build_exec_grant_segment:
-                raise AssertionError("BUILD exec did not request its first explicit permission")
-            require_decision(
-                config_dir, "call-build-exec-grant", approved=True, source="user"
-            )
-            if "allow:exec_command" not in project_grants(config_dir, workspace):
-                raise AssertionError("BUILD project exec grant was not persisted")
-
-            build_exec_reuse_start = submit_scenario(
-                master, output, "build exec reuse delete fixture"
-            )
-            build_exec_reuse_segment = wait_for_successful_scenario(
-                master,
-                output,
-                config_dir,
-                "build exec reuse delete fixture",
-                start=build_exec_reuse_start,
-            )
-            assert_no_permission_prompt(build_exec_reuse_segment, "BUILD reused exec grant")
-            require_decision(
-                config_dir,
-                "call-build-exec-reuse",
-                approved=True,
-                source="allowlist_allow",
-            )
-
-            # A project grant never overrides the workspace containment policy.
+            # Default tool access leaves the workspace containment policy in effect.
             build_guard_start = submit_scenario(master, output, "build isolation fixture")
             build_guard_decision = wait_for_trace_event(
                 config_dir,
@@ -933,21 +815,20 @@ def main() -> int:
             if build_guard_result.get("success") is not False:
                 raise AssertionError(f"BUILD cwd guard reported success: {build_guard_result}")
             if (outside / "escaped-build.txt").exists():
-                raise AssertionError("BUILD project grant bypassed the workspace cwd guard")
+                raise AssertionError("BUILD bypassed the workspace cwd guard")
 
             if (workspace / "build-created.txt").read_text(
                 encoding="utf-8"
-            ) != "BUILD_PROJECT_REUSED\n":
-                raise AssertionError("BUILD project write grant did not execute both writes")
+            ) != "BUILD_OVERWRITTEN\n":
+                raise AssertionError("BUILD did not persist the expected overwrite")
             if (workspace / "build-exec.txt").read_text(
                 encoding="utf-8"
-            ) != "BUILD_EXEC_GRANTED":
-                raise AssertionError("BUILD project exec grant did not execute the command")
+            ) != "BUILD_COMMAND_RAN":
+                raise AssertionError("BUILD did not execute the command")
             if (workspace / "build-delete").exists():
-                raise AssertionError("BUILD reused exec grant did not remove its fixture")
+                raise AssertionError("BUILD did not remove its fixture")
 
-            # PLAN exposes the complete tool set, reuses independent project
-            # grants and commits one PlanReceipt. The durable review gate must
+            # PLAN uses the default tool set and commits a PlanReceipt. The durable review gate must
             # prevent the separate BUILD request until the user explicitly
             # approves the exact saved plan.
             os.write(master, b"\x1b[Z")
@@ -1017,17 +898,17 @@ def main() -> int:
                     output=output,
                 )
             require_decision(
-                config_dir, "call-plan-write", approved=True, source="allowlist_allow"
+                config_dir, "call-plan-write", approved=True, source="runtime_authority"
             )
             require_decision(
-                config_dir, "call-plan-exec", approved=True, source="allowlist_allow"
+                config_dir, "call-plan-exec", approved=True, source="runtime_authority"
             )
             if (workspace / "plan-created.txt").read_text(
                 encoding="utf-8"
-            ) != "PLAN_WRITE_REUSED\n":
-                raise AssertionError("PLAN did not execute the project-granted write")
+            ) != "PLAN_WRITE_DONE\n":
+                raise AssertionError("PLAN did not execute the write")
             if (workspace / "plan-delete").exists():
-                raise AssertionError("PLAN did not execute the project-granted command")
+                raise AssertionError("PLAN did not execute the command")
 
             mode_requests = [
                 request
@@ -1117,19 +998,19 @@ def main() -> int:
 
             for call_id, source in (
                 ("call-auto-read", "tool_policy"),
-                ("call-auto-write", "allowlist_allow"),
-                ("call-auto-edit", "config_allow"),
-                ("call-auto-delete", "allowlist_allow"),
+                ("call-auto-write", "runtime_authority"),
+                ("call-auto-edit", "runtime_authority"),
+                ("call-auto-delete", "runtime_authority"),
             ):
                 require_decision(config_dir, call_id, approved=True, source=source)
 
             results = parsed_tool_results(mock_server)
             for scenario in (
                 "build read fixture",
-                "build write grant fixture",
-                "build write reuse fixture",
-                "build exec grant fixture",
-                "build exec reuse delete fixture",
+                "build write fixture",
+                "build overwrite fixture",
+                "build exec fixture",
+                "build delete fixture",
                 "auto read fixture",
                 "auto write fixture",
                 "auto edit fixture",

@@ -1054,7 +1054,6 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         mode: 'auto',
         maxParallel: 1,
         maxTasksPerTurn: 1,
-        maxTurnsPerTask: 4,
         maxModelRequestsPerTask: 4,
         maxModelRequestsPerTurn: 4,
         maxToolCallsPerTask: 4,

@@ -2,8 +2,6 @@
  * Model Registry unit tests.
  */
 import {
-  isLegacyConfig,
-  getLegacyMigrationHint,
   buildRegistry,
   lookupProfile,
   resolveModelProfile,
@@ -35,31 +33,6 @@ function validConfig(overrides: Partial<ModelRegistryConfig> = {}): ModelRegistr
 }
 
 describe('Model Registry (Slice 1)', () => {
-  describe('legacy detection', () => {
-    it('detects legacy 4-field config', () => {
-      expect(
-        isLegacyConfig({
-          apiKey: 'sk-xxx',
-          apiBaseUrl: 'https://x.com',
-          defaultModel: 'm',
-          fallbackModel: 'f',
-        })
-      ).toBe(true);
-    });
-
-    it('does not flag new config as legacy', () => {
-      expect(isLegacyConfig({ providers: [], models: [] })).toBe(false);
-    });
-
-    it('produces migration hint', () => {
-      const hint = getLegacyMigrationHint();
-      expect(hint).toContain('providers');
-      expect(hint).toContain('models');
-      expect(hint).toContain('README.md#configuration');
-      expect(hint).not.toContain('v0.2.26');
-    });
-  });
-
   describe('validation', () => {
     it('rejects empty providers', () => {
       const r = buildRegistry({ providers: [], models: [VALID_PROFILE] });

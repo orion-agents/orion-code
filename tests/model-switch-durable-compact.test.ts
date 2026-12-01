@@ -133,7 +133,6 @@ describe('model switch durable compaction (#282)', () => {
         modelCoordinator,
         getSession: () => session,
         ensureSession: () => session,
-        projectToolConfirmation: () => 'allow',
         applySessionState: value => {
           if (value) {
             store.setState({ currentModel: value.model });

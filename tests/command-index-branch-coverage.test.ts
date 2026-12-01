@@ -175,17 +175,6 @@ describe('command index branch coverage', () => {
     });
   });
 
-  it('covers permission help and invalid input without a mode-command compatibility path', async () => {
-    const ctx = makeContext(root);
-
-    for (const arg of ['', '?', 'help', 'show', 'audit']) {
-      expect((await execute(ctx, 'permissions', arg)).success).toBe(true);
-    }
-    const invalid = await execute(ctx, 'permissions', 'danger');
-    expect(invalid).toMatchObject({ success: false });
-    expect(invalid.error).toContain('Unknown tool policy');
-  });
-
   it('prints memory, safety, and configuration from explicit runtime state', async () => {
     const llm = {
       getModel: jest.fn(() => 'gpt-4o'),

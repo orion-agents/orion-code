@@ -3,16 +3,13 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import {
   GlobalConfigDocumentValidationError,
-  getOrCreateUserId,
   loadGlobalConfig,
   parseGlobalConfigDocumentStrict,
-  recordFirstStartTime,
   saveGlobalConfig,
   updateGlobalConfig,
 } from '../src/services/global-config';
 import { loadConfig } from '../src/services/config';
 import { SettingsDocumentRepository } from '../src/services/settings-document-repository';
-import { resolveProjectToolAllowlist } from '../src/services/tool-allowlist';
 import { resolveSandboxSettings } from '../src/tools/sandbox';
 
 describe('v0.4 canonical YAML configuration', () => {
@@ -34,10 +31,10 @@ describe('v0.4 canonical YAML configuration', () => {
   });
 
   test.each([
-    'toolConfirmation: deny\ntoolConfirmation: allow\n',
-    '"toolConfirmation": deny\n"toolConfirmation": allow\n',
+    'defaultModel: first\ndefaultModel: second\n',
+    '"defaultModel": first\n"defaultModel": second\n',
     'sandbox:\n  profile: read-only\n  profile: none\n',
-    '{toolConfirmation: deny, toolConfirmation: allow}',
+    '{defaultModel: first, defaultModel: second}',
     'ui: {theme: classic, theme: auto}',
   ])('rejects duplicate mappings in parser, startup and Settings: %s', content => {
     writeFileSync(path, content);
@@ -55,7 +52,16 @@ describe('v0.4 canonical YAML configuration', () => {
   });
 
   test.each([
-    'toolConfirmaton: deny',
+    'toolConfirmation: allow',
+    'firstStartTime: 2026-11-30',
+    'userId: legacy-id',
+    'projects: {/repo: {lastModel: legacy}}',
+    'subagents: {maxTurnsPerTask: 6}',
+    'allowedTools: ["allow:*"]',
+    'projects: {/repo: {allowedTools: [read_file]}}',
+    'projects: {/repo: {hasTrustDialogAccepted: true}}',
+    'ui: {confirmations: interactive}',
+    'ui: {statusLine: [mode, permission]}',
     'apiKey: secret',
     'apiBaseUrl: https://invalid.example',
     'web: {appearance: {theme: dark}}',
@@ -81,6 +87,23 @@ describe('v0.4 canonical YAML configuration', () => {
     );
   });
 
+  test.each([
+    ['anthropic-messages', {}, 'providers.*.protocol'],
+    ['openai-completions', { temperatureMode: 'unsupported' }, 'models.*.temperatureMode'],
+    ['openai-completions', { cost: { input: 1, output: 2 } }, 'models.*.cost'],
+  ])('rejects unsupported provider or model options at %s %j', (protocol, options, field) => {
+    const content = JSON.stringify({
+      providers: [
+        { id: 'fixture', baseUrl: 'https://example.invalid/v1', apiKey: '$KEY', protocol },
+      ],
+      models: [{ id: 'fixture', provider: 'fixture', model: 'wire-model', ...options }],
+    });
+
+    expect(() => parseGlobalConfigDocumentStrict(content)).toThrow(
+      `Invalid Orion configuration field: ${field}`
+    );
+  });
+
   test('loads Goal continuation policy and merges total budget overrides without dropping fields', () => {
     writeFileSync(
       path,
@@ -99,7 +122,7 @@ describe('v0.4 canonical YAML configuration', () => {
     'null',
     '',
     'defaultModel: !custom secret',
-    'firstStartTime: !!timestamp 2026-11-30',
+    'defaultModel: !!timestamp 2026-11-30',
     'ui: &cycle {keymap: *cycle}',
   ])('rejects non-mappings, unsupported tags and cycles: %s', content => {
     expect(() => parseGlobalConfigDocumentStrict(content)).toThrow(
@@ -108,9 +131,26 @@ describe('v0.4 canonical YAML configuration', () => {
   });
 
   test('keeps a plain date scalar as a string rather than a Date object', () => {
-    expect(parseGlobalConfigDocumentStrict('firstStartTime: 2026-11-30')).toEqual({
-      firstStartTime: '2026-11-30',
+    expect(parseGlobalConfigDocumentStrict('defaultModel: 2026-11-30')).toEqual({
+      defaultModel: '2026-11-30',
     });
+  });
+
+  test('includes an actionable YAML reason without exposing source text or unknown tags', () => {
+    writeFileSync(path, 'defaultModel: NEVER_SHOW_ME\ndefaultModel: another\n');
+    expect(() => loadGlobalConfig()).toThrow(
+      `Invalid Orion configuration field: yaml:2:1 in ${path} (duplicated mapping key)`
+    );
+    const repository = SettingsDocumentRepository.create();
+    try {
+      expect(repository.read().diagnostic?.message).toContain('duplicated mapping key');
+      writeFileSync(path, 'defaultModel: !NEVER_SHOW_THIS_TAG a\n');
+      const message = repository.read().diagnostic?.message ?? '';
+      expect(message).toContain('invalid YAML syntax');
+      expect(message).not.toContain('NEVER_SHOW_THIS_TAG');
+    } finally {
+      repository.close();
+    }
   });
 
   test('never falls back or overwrites invalid startup configuration', () => {
@@ -118,10 +158,8 @@ describe('v0.4 canonical YAML configuration', () => {
     writeFileSync(path, bytes);
     for (const operation of [
       () => loadConfig(),
-      () => updateGlobalConfig({ toolConfirmation: 'allow' }),
+      () => updateGlobalConfig({ defaultModel: 'replacement' }),
       () => saveGlobalConfig({ defaultModel: 'replacement' }),
-      () => getOrCreateUserId(),
-      () => resolveProjectToolAllowlist('/repo'),
       () => resolveSandboxSettings('/repo'),
     ]) {
       expect(operation).toThrow(GlobalConfigDocumentValidationError);
@@ -133,11 +171,10 @@ describe('v0.4 canonical YAML configuration', () => {
       }
       expect(readFileSync(path, 'utf8')).toBe(bytes);
     }
-    recordFirstStartTime();
     expect(readFileSync(path, 'utf8')).toBe(bytes);
   });
 
-  test('Settings writes canonical YAML and preserves CAS, credentials and permissions', () => {
+  test('Settings writes canonical YAML and preserves CAS and provider credentials', () => {
     const source = [
       '# A successful write intentionally replaces comments with canonical YAML.',
       'schemaVersion: 1',
@@ -151,7 +188,6 @@ describe('v0.4 canonical YAML configuration', () => {
       '    provider: fixture',
       '    model: fixture-wire',
       'defaultModel: fixture',
-      'toolConfirmation: deny',
       '',
     ].join('\n');
     writeFileSync(path, source);
@@ -159,19 +195,19 @@ describe('v0.4 canonical YAML configuration', () => {
     try {
       const revision = repository.read().revision;
       repository.persist('/repo', revision, [
-        { op: 'set', key: 'permissions.toolConfirmation', value: 'ask' },
+        { op: 'set', key: 'defaults.globalEffort', value: 'low' },
       ]);
       const output = readFileSync(path, 'utf8');
-      expect(output).toContain('toolConfirmation: ask');
+      expect(output).toContain('defaultEffort: low');
       expect(output.trimStart()).not.toMatch(/^[{[]/u);
       expect(output).not.toContain('#');
       expect(parseGlobalConfigDocumentStrict(output).providers).toEqual(
         parseGlobalConfigDocumentStrict(source).providers
       );
-      expect(loadConfig().toolConfirmation).toBe('ask');
+      expect(loadConfig().toolConfirmation).toBe('allow');
       expect(() =>
         repository.persist('/repo', revision, [
-          { op: 'set', key: 'permissions.toolConfirmation', value: 'allow' },
+          { op: 'set', key: 'defaults.globalEffort', value: 'high' },
         ])
       ).toThrow('changed before this update');
       expect(readFileSync(path, 'utf8')).toBe(output);

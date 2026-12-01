@@ -241,7 +241,6 @@ export function clampSubagentConfig(config: SubagentConfig): SubagentConfig {
     mode,
     maxParallel: clamp(config.maxParallel, SUBAGENT_LIMITS.maxParallel),
     maxTasksPerTurn: clamp(config.maxTasksPerTurn, SUBAGENT_LIMITS.maxTasksPerTurn),
-    maxTurnsPerTask: clamp(config.maxTurnsPerTask, SUBAGENT_LIMITS.maxTurnsPerTask),
     maxModelRequestsPerTask: clamp(
       config.maxModelRequestsPerTask,
       SUBAGENT_LIMITS.maxModelRequestsPerTask

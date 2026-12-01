@@ -10,6 +10,7 @@
 export interface TerminalOutputBatch {
   id: string;
   chunks: readonly string[];
+  stream?: boolean;
   /** Entry IDs whose heavy state can be released after this batch is written. */
   releaseEntryIds: readonly string[];
 }
@@ -21,7 +22,7 @@ interface PendingBatch {
 }
 
 export interface TerminalOutputWriter {
-  write(text: string): boolean;
+  write(text: string, stream?: boolean): boolean;
   on(event: 'drain', listener: () => void): void;
   off(event: 'drain', listener: () => void): void;
   on(event: 'error', listener: (error: Error) => void): void;
@@ -131,7 +132,7 @@ export class TerminalOutputQueue {
           while (chunkIndex < batch.chunks.length) {
             const chunk = batch.chunks[chunkIndex];
             chunkIndex += 1;
-            const ok = this.writer.write(chunk);
+            const ok = this.writer.write(chunk, batch.stream);
             if (!ok) {
               // Backpressure: wait for drain before writing more.
               drainListener = (): void => {

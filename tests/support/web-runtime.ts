@@ -27,10 +27,8 @@ export function createFakeWebRuntime(cwd: string): OrionCodeUiRuntime {
     ],
     credentials: [{ providerId: 'test', state: 'ready', source: 'legacy', writable: false }],
     internalDefaultModel: config.model,
-    internalToolConfirmation: config.toolConfirmation,
     runtimeIdle: () => true,
     runtimeApply: ({ document }) => {
-      config.toolConfirmation = document.sections.permissions.toolConfirmation.effectiveValue;
       if (!session?.effortPreference) {
         const preference = document.sections.defaults.effort.effectiveValue;
         store.setEffort(preference, resolveProfileEffort(undefined, { project: preference }));
@@ -58,7 +56,6 @@ export function createFakeWebRuntime(cwd: string): OrionCodeUiRuntime {
       value.effortPreference ?? 'auto',
       resolveProfileEffort(undefined, { session: value.effortPreference })
     );
-    config.toolConfirmation = value.toolConfirmationOverride ?? 'ask';
   };
   const sessionComposerControls = new SessionComposerControlServiceV1({
     cwd,
@@ -71,7 +68,6 @@ export function createFakeWebRuntime(cwd: string): OrionCodeUiRuntime {
       if (!session) throw new Error('No active test Session.');
       return session;
     },
-    projectToolConfirmation: () => 'ask',
     applySessionState,
     rebindSessionRuntime: async () => undefined,
     runtimeIdle: () => true,

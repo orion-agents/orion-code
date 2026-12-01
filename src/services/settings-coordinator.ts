@@ -3,7 +3,6 @@
 import { createHash } from 'crypto';
 import { spawn } from 'child_process';
 import type { EffortPreference } from './effort';
-import type { ToolConfirmationPolicy } from './global-config';
 import {
   SettingsDocumentRepository,
   SettingsDocumentRepositoryError,
@@ -74,9 +73,6 @@ export interface SettingsDocumentViewV1 {
       readonly model: SettingsFieldViewV1<string>;
       readonly effort: SettingsFieldViewV1<EffortPreference>;
     };
-    readonly permissions: {
-      readonly toolConfirmation: SettingsFieldViewV1<ToolConfirmationPolicy>;
-    };
   };
   readonly models: readonly SettingsModelSummaryV1[];
   readonly credentials: readonly SettingsCredentialSlotViewV1[];
@@ -132,7 +128,6 @@ export interface SettingsCoordinatorCreateOptionsV1 {
   readonly credentials?: readonly SettingsCredentialSlotViewV1[];
   readonly internalDefaultModel?: string;
   readonly modelDefaultEffort?: EffortPreference;
-  readonly internalToolConfirmation?: ToolConfirmationPolicy;
   readonly readOnly?: boolean;
   /** Bound product Runtime hooks shared by Web, TUI, and commands. */
   readonly runtimeIdle?: () => boolean | Promise<boolean>;
@@ -157,7 +152,6 @@ interface ControlledSettingsState {
   readonly defaultModel?: string;
   readonly projectEffort?: EffortPreference;
   readonly globalEffort?: EffortPreference;
-  readonly toolConfirmation?: ToolConfirmationPolicy;
 }
 
 const MAX_IDEMPOTENCY_ENTRIES = 256;
@@ -238,11 +232,6 @@ function controlledState(
     ...(getString(document, 'defaultEffort')
       ? { globalEffort: getString(document, 'defaultEffort') as EffortPreference }
       : {}),
-    ...(getString(document, 'toolConfirmation')
-      ? {
-          toolConfirmation: getString(document, 'toolConfirmation') as ToolConfirmationPolicy,
-        }
-      : {}),
   });
 }
 
@@ -293,26 +282,12 @@ function controlledDiff(
         : { op: 'unset', key: 'defaults.globalEffort' }
     );
   }
-  if (before.toolConfirmation !== after.toolConfirmation) {
-    operations.push(
-      after.toolConfirmation
-        ? {
-            op: 'set',
-            key: 'permissions.toolConfirmation',
-            value: after.toolConfirmation,
-          }
-        : { op: 'unset', key: 'permissions.toolConfirmation' }
-    );
-  }
   return Object.freeze(operations.map(operation => Object.freeze(operation)));
 }
 
 function isRuntimeSensitive(operations: readonly SettingsOperationV1[]): boolean {
   return operations.some(
-    operation =>
-      operation.key === 'defaults.effort' ||
-      operation.key === 'defaults.globalEffort' ||
-      operation.key === 'permissions.toolConfirmation'
+    operation => operation.key === 'defaults.effort' || operation.key === 'defaults.globalEffort'
   );
 }
 
@@ -358,7 +333,6 @@ export class SettingsCoordinatorV1 {
   private readonly configuredCredentials?: readonly SettingsCredentialSlotViewV1[];
   private readonly internalDefaultModel: string;
   private readonly modelDefaultEffort: EffortPreference;
-  private readonly internalToolConfirmation: ToolConfirmationPolicy;
   private readonly readOnly: boolean;
   private readonly documentOpener: (documentPath: string) => void | Promise<void>;
   private readonly runtimeIdle?: () => boolean | Promise<boolean>;
@@ -383,7 +357,6 @@ export class SettingsCoordinatorV1 {
     this.configuredCredentials = options.credentials ? cloneFrozen(options.credentials) : undefined;
     this.internalDefaultModel = options.internalDefaultModel ?? 'gpt-4o';
     this.modelDefaultEffort = options.modelDefaultEffort ?? 'auto';
-    this.internalToolConfirmation = options.internalToolConfirmation ?? 'allow';
     this.readOnly = options.readOnly ?? false;
     this.documentOpener = options.documentOpener ?? defaultDocumentOpener;
     this.runtimeIdle = options.runtimeIdle;
@@ -516,9 +489,6 @@ export class SettingsCoordinatorV1 {
     const explicitModel = getString(document, 'defaultModel');
     const projectEffort = getString(project, 'defaultEffort') as EffortPreference | undefined;
     const globalEffort = getString(document, 'defaultEffort') as EffortPreference | undefined;
-    const explicitToolConfirmation = getString(document, 'toolConfirmation') as
-      | ToolConfirmationPolicy
-      | undefined;
     const runtimeBusy = input.runtime?.busy === true;
     const recoveryRequired = this.recoveryRequired || this.externalRecoveryRequired;
     const storageWritable =
@@ -622,20 +592,6 @@ export class SettingsCoordinatorV1 {
             scope: 'project' as const,
             applies: 'next-logical-request' as const,
             overridden: currentSession?.overridesProjectEffort ?? false,
-            writable: storageWritable && !runtimeBusy,
-            ...(runtimeBlocked ? { blockedReason: runtimeBlocked } : {}),
-          },
-        },
-        permissions: {
-          toolConfirmation: {
-            effectiveValue: explicitToolConfirmation ?? this.internalToolConfirmation,
-            ...(explicitToolConfirmation
-              ? { explicitValue: explicitToolConfirmation }
-              : { inheritedValue: this.internalToolConfirmation }),
-            source: explicitToolConfirmation ? ('global' as const) : ('internal' as const),
-            scope: 'global' as const,
-            applies: 'next-logical-request' as const,
-            overridden: false,
             writable: storageWritable && !runtimeBusy,
             ...(runtimeBlocked ? { blockedReason: runtimeBlocked } : {}),
           },

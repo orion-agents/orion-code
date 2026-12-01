@@ -411,8 +411,6 @@ describe('runtime UI view model', () => {
       },
       options: {
         once: '1=once',
-        project: '2=project',
-        global: '3=global',
         deny: 'n=no',
       },
     });
@@ -488,7 +486,7 @@ describe('runtime UI view model', () => {
     expect(state).toMatchObject({
       kind: 'permission',
       title: 'Tool Permission',
-      totalItems: 4,
+      totalItems: 2,
       page: 1,
       pageCount: 1,
       hasPreviousPage: false,
@@ -501,20 +499,6 @@ describe('runtime UI view model', () => {
         description: 'cmd=$ npm publish --dry-run  requires confirmation',
         approved: true,
         scope: 'once',
-      },
-      {
-        value: 'allow-project',
-        label: 'Always allow in this project',
-        description: 'Persist allow:exec_command for this project',
-        approved: true,
-        scope: 'project',
-      },
-      {
-        value: 'allow-global',
-        label: 'Always allow on this machine',
-        description: 'Persist allow:exec_command for all projects',
-        approved: true,
-        scope: 'global',
       },
       {
         value: 'deny',

@@ -106,7 +106,6 @@ export function createSystemCommands(
             'model',
             'effort',
             'context',
-            'permission',
             'queue',
             'activity',
           ]

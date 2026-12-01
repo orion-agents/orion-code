@@ -33,6 +33,7 @@ describe('v0.1.5 command migration roots', () => {
       'checkpoint',
       'cost',
       'agents',
+      'permissions',
     ]) {
       expect(findCommand(name)).toBeUndefined();
     }
@@ -41,10 +42,11 @@ describe('v0.1.5 command migration roots', () => {
     expect(visible.has('session-rename')).toBe(false);
     expect(visible.has('context-clear')).toBe(false);
     expect(visible.has('agents')).toBe(false);
+    expect(visible.has('permissions')).toBe(false);
     expect(visible.has('checkpoint')).toBe(false);
   });
 
-  it('adds the v0.1.7 TUI discovery roots to the stable primary slash surface', () => {
+  it('lists the stable primary TUI commands', () => {
     const primary = getVisibleCommands('tui').filter(command => command.audience === 'primary');
     expect(primary.map(command => command.name)).toEqual([
       'goal',
@@ -56,7 +58,6 @@ describe('v0.1.5 command migration roots', () => {
       'context',
       'model',
       'effort',
-      'permissions',
       'help',
       'status',
       'theme',

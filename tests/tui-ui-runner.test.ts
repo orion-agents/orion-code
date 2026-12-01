@@ -270,27 +270,6 @@ describe('tui-ui runner', () => {
     expect(queued).toEqual(['follow up']);
   });
 
-  it('routes permissions through the shared runtime instead of a TUI-local branch', () => {
-    const { output } = createOutput();
-    const submitted: string[] = [];
-    const onPermissionModeChange = jest.fn();
-    const runner = new TuiRunner({
-      output,
-      width: 80,
-      height: 10,
-      onSubmit: input => {
-        submitted.push(input);
-      },
-      onPermissionModeChange,
-    });
-
-    runner.feedInput(Buffer.from('/permissions deny'));
-    runner.feedInput(Buffer.from('\r'));
-
-    expect(submitted).toEqual(['/permissions deny']);
-    expect(onPermissionModeChange).not.toHaveBeenCalled();
-  });
-
   it('submits a recognized slash command with arguments from the command palette', () => {
     const { output } = createOutput();
     const submitted: string[] = [];
@@ -604,21 +583,10 @@ describe('tui-ui runner', () => {
     expect(submitted).toEqual(['']);
   });
 
-  it('routes project and machine-wide permission decisions through the callback', () => {
+  it('ignores permanent approval shortcuts while awaiting a tool decision', () => {
     const { output } = createOutput();
-    const decisions: Array<{
-      requestId: string;
-      approved: boolean;
-      scope: 'once' | 'project' | 'global';
-    }> = [];
-    const runner = new TuiRunner({
-      output,
-      width: 64,
-      height: 12,
-      onPermissionDecision: (requestId, approved, scope) => {
-        decisions.push({ requestId, approved, scope });
-      },
-    });
+    const onPermissionDecision = jest.fn();
+    const runner = new TuiRunner({ output, width: 64, height: 12, onPermissionDecision });
 
     runner.events.showPermissionRequest!({
       id: 'permission-1',
@@ -626,22 +594,14 @@ describe('tui-ui runner', () => {
       args: { command: 'npm publish --dry-run' },
       reason: 'requires confirmation',
     });
-    runner.feedInput(Buffer.from('\x1b[B\r'));
-
-    expect(decisions).toEqual([{ requestId: 'permission-1', approved: true, scope: 'project' }]);
-    expect(runner.getState().overlay).toBeNull();
-
-    runner.events.showPermissionRequest!({
-      id: 'permission-2',
-      name: 'git_push',
-      args: { remote: 'origin' },
-    });
+    runner.feedInput(Buffer.from('p'));
     runner.feedInput(Buffer.from('g'));
 
-    expect(decisions).toEqual([
-      { requestId: 'permission-1', approved: true, scope: 'project' },
-      { requestId: 'permission-2', approved: true, scope: 'global' },
-    ]);
+    expect(onPermissionDecision).not.toHaveBeenCalled();
+    expect(runner.getState().overlay?.type).toBe('permission');
+
+    runner.feedInput(Buffer.from('y'));
+    expect(onPermissionDecision).toHaveBeenCalledWith('permission-1', true, 'once');
     expect(runner.getState().overlay).toBeNull();
   });
 
@@ -885,27 +845,15 @@ describe('tui-ui runner', () => {
     expect(runner.getState().overlay).toBeNull();
   });
 
-  it('can select global approval and deny through the four-item permission picker', () => {
+  it('selects deny using the tool decision picker', () => {
     const { output } = createOutput();
-    const decisions: Array<{ approved: boolean; scope: string }> = [];
-    const runner = new TuiRunner({
-      output,
-      width: 72,
-      height: 14,
-      onPermissionDecision: (_requestId, approved, scope) => {
-        decisions.push({ approved, scope });
-      },
-    });
+    const onPermissionDecision = jest.fn();
+    const runner = new TuiRunner({ output, width: 72, height: 14, onPermissionDecision });
 
-    runner.events.showPermissionRequest?.({ id: 'global', name: 'web_fetch', args: {} });
-    runner.feedInput(Buffer.from('\x1b[B\x1b[B\r'));
     runner.events.showPermissionRequest?.({ id: 'deny', name: 'exec_command', args: {} });
-    runner.feedInput(Buffer.from('\x1b[B\x1b[B\x1b[B\r'));
+    runner.feedInput(Buffer.from('\x1b[B\r'));
 
-    expect(decisions).toEqual([
-      { approved: true, scope: 'global' },
-      { approved: false, scope: 'once' },
-    ]);
+    expect(onPermissionDecision).toHaveBeenCalledWith('deny', false, 'once');
   });
 
   it('does not insert text into prompt while permission overlay is active (except y/n)', () => {

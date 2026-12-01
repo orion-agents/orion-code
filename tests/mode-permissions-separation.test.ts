@@ -7,7 +7,7 @@ import { AgentModeLifecycleController } from '../src/framework/agent-mode';
 import { loadConfig } from '../src/services/config';
 import type { CommandContext } from '../src/commands/types';
 
-describe('Agent mode and /permissions state axes', () => {
+describe('Agent mode and edit policy', () => {
   let root: string;
 
   beforeEach(() => {
@@ -27,20 +27,16 @@ describe('Agent mode and /permissions state axes', () => {
     };
   }
 
-  it('starts plan mode through /plan while keeping edit confirmation independent', async () => {
+  it('starts and exits planning through the Agent mode lifecycle', async () => {
     const ctx = context();
-    await findCommand('permissions')!.execute(ctx, 'allow-edits');
     await findCommand('plan')!.execute(ctx, '');
 
     expect(ctx.store.getSnapshot()).toMatchObject({
       agentMode: 'plan',
-      permissionMode: 'acceptEdits',
     });
-    expect(ctx.store.getEffectivePermissionMode()).toBe('acceptEdits');
 
     new AgentModeLifecycleController(ctx.store).setMode('interactive');
-    expect(ctx.store.getSnapshot().permissionMode).toBe('acceptEdits');
-    expect(ctx.store.getEffectivePermissionMode()).toBe('acceptEdits');
+    expect(ctx.store.getSnapshot().agentMode).toBe('interactive');
   });
 
   it('does not retain /mode or its /perm compatibility alias', () => {

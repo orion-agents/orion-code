@@ -10,7 +10,6 @@ import {
   handleArtifacts,
   handleCheckpoint,
 } from './diagnostic-command-handlers';
-import { handleMigrateCommand } from '../migration/command';
 import { readSessionTraceEvents } from '../services/session-storage';
 
 export const DIAGNOSTIC_COMMANDS: SlashCommand[] = [
@@ -123,16 +122,5 @@ export const DIAGNOSTIC_COMMANDS: SlashCommand[] = [
       if (trimmed.startsWith('restore ')) return handleCheckpoint(ctx, trimmed);
       return { success: false, error: 'Usage: /rewind [list|restore <turn-id> --yes]' };
     },
-  },
-  {
-    name: 'migrate',
-    description: 'Migrate data from OpenHorse to Orion Code',
-    argumentHint: 'openhorse [--dry-run | --yes] [--include-env] [--include-project-files]',
-    category: 'diagnostics',
-    priority: 32,
-    type: 'builtin',
-    execution: 'builtin',
-    risk: 'destructive',
-    execute: (ctx, args) => handleMigrateCommand(ctx, args),
   },
 ];

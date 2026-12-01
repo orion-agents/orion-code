@@ -15,7 +15,7 @@ describe('print pipeline with a canonical YAML profile', () => {
   const maybeIt = python ? it : it.skip;
 
   maybeIt(
-    'prints text/JSON/stdin and denies writes after startup has rewritten YAML',
+    'prints text/JSON/stdin and enforces workspace boundaries with default tool access',
     () => {
       const root = join(__dirname, '..');
       const result = spawnSync(python!, [join(root, 'scripts/smoke/print-mode-smoke.py')], {

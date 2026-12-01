@@ -1100,17 +1100,14 @@ describe('terminal UI renderer adapter', () => {
     expect(rendered).toContain('Authorization: [REDACTED_SECRET]');
     expect(rendered).toContain('cwd=/tmp/openhorse-terminal-renderer');
     expect(rendered).toContain('risk=low: Command execution needs approval');
-    expect(rendered).toContain('[1=once 2=project 3=global n=no]');
+    expect(rendered).toContain('[1=once n=no]');
     expect(rendered).not.toContain('secret-token-123456');
   });
 
-  it('parses all interactive permission scopes and keeps invalid feedback pending', () => {
+  it('parses one-time approval and denial and keeps other responses pending', () => {
     expect(parseTerminalPermissionAnswer('1')).toEqual({ approved: true, scope: 'once' });
-    expect(parseTerminalPermissionAnswer('project')).toEqual({
-      approved: true,
-      scope: 'project',
-    });
-    expect(parseTerminalPermissionAnswer('g')).toEqual({ approved: true, scope: 'global' });
+    expect(parseTerminalPermissionAnswer('project')).toBeUndefined();
+    expect(parseTerminalPermissionAnswer('g')).toBeUndefined();
     expect(parseTerminalPermissionAnswer('no')).toEqual({ approved: false, scope: 'once' });
     expect(parseTerminalPermissionAnswer('maybe')).toBeUndefined();
   });
@@ -1133,7 +1130,7 @@ describe('terminal UI renderer adapter', () => {
     expect(prompt).toContain('path=src/terminal-ui/launch.ts');
     expect(prompt).toContain('cwd=/repo');
     expect(prompt).toContain('risk=HIGH: approval required');
-    expect(prompt).toContain('[1=once 2=project 3=global n=no]');
+    expect(prompt).toContain('[1=once n=no]');
   });
 
   it('bounds terminal permission prompts to the active terminal width', () => {
@@ -1155,9 +1152,7 @@ describe('terminal UI renderer adapter', () => {
       );
 
       expect(prompt.split('\n').every(line => visibleLength(line) <= columns)).toBe(true);
-      if (columns >= 40) {
-        expect(prompt).toContain('[1=once 2=project 3=global n=no]');
-      }
+      expect(prompt).toContain('[1=once n=no]');
     }
   });
 

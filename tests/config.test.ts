@@ -64,9 +64,7 @@ describe('loadConfig', () => {
     expect(config.logLevel).toBe('info');
     expect(config.apiKey).toBe('');
     expect(config.toolConfirmation).toBe('allow');
-    expect(config.ui).toEqual(
-      expect.objectContaining({ renderer: 'tui', confirmations: 'config', theme: 'orion-pixel' })
-    );
+    expect(config.ui).toEqual(expect.objectContaining({ renderer: 'tui', theme: 'orion-pixel' }));
   });
 
   test('overrides take priority', () => {
@@ -78,7 +76,7 @@ describe('loadConfig', () => {
       mode: 'production',
       logLevel: 'debug',
       toolConfirmation: 'deny',
-      ui: { renderer: 'terminal', confirmations: 'interactive' },
+      ui: { renderer: 'terminal' },
     });
     expect(config.apiKey).toBe('test-key');
     expect(config.model).toBe('custom-model');
@@ -90,7 +88,6 @@ describe('loadConfig', () => {
     expect(config.ui).toEqual(
       expect.objectContaining({
         renderer: 'terminal',
-        confirmations: 'interactive',
         theme: 'orion-pixel',
       })
     );
@@ -170,7 +167,6 @@ describe('loadConfig', () => {
     jest.spyOn(require('../src/services/global-config'), 'loadGlobalConfig').mockReturnValue({
       defaultModel: 'glm-5',
       fallbackModel: 'qwen-plus',
-      toolConfirmation: 'deny',
       webSearch: {
         endpoint: 'https://dashscope.example/mcp',
         apiKey: 'sk-websearch-global',
@@ -178,7 +174,6 @@ describe('loadConfig', () => {
       },
       ui: {
         renderer: 'terminal',
-        confirmations: 'interactive',
       },
       skills: {
         paths: ['/opt/openhorse/skills'],
@@ -195,12 +190,11 @@ describe('loadConfig', () => {
     expect(config.apiBaseUrl).toBeUndefined();
     expect(config.model).toBe('glm-5');
     expect(config.fallbackModel).toBe('qwen-plus');
-    expect(config.toolConfirmation).toBe('deny');
+    expect(config.toolConfirmation).toBe('allow');
     // orion.yaml no longer controls renderer; TUI is the product default.
     expect(config.ui).toEqual(
       expect.objectContaining({
         renderer: 'tui',
-        confirmations: 'interactive',
         theme: 'orion-pixel',
       })
     );
@@ -239,7 +233,6 @@ describe('loadConfig', () => {
       defaultModel: 'gpt-4o',
       ui: {
         renderer: 'terminal',
-        confirmations: 'config',
       },
     });
 
@@ -247,7 +240,6 @@ describe('loadConfig', () => {
     expect(config.ui).toEqual(
       expect.objectContaining({
         renderer: 'terminal',
-        confirmations: 'config',
         theme: 'orion-pixel',
       })
     );
@@ -259,9 +251,7 @@ describe('loadConfig', () => {
     });
 
     const config = loadConfig({ ui: { renderer: 'tui' } });
-    expect(config.ui).toEqual(
-      expect.objectContaining({ renderer: 'tui', confirmations: 'config', theme: 'orion-pixel' })
-    );
+    expect(config.ui).toEqual(expect.objectContaining({ renderer: 'tui', theme: 'orion-pixel' }));
   });
 
   test('ignores env renderer so npm run start stays on the default TUI', () => {
@@ -273,26 +263,13 @@ describe('loadConfig', () => {
     process.env.ORION_CODE_UI_RENDERER = 'ink';
 
     const config = loadConfig();
-    expect(config.ui).toEqual(
-      expect.objectContaining({ renderer: 'tui', confirmations: 'config', theme: 'orion-pixel' })
-    );
+    expect(config.ui).toEqual(expect.objectContaining({ renderer: 'tui', theme: 'orion-pixel' }));
   });
 
   test('ignores invalid tool confirmation values', () => {
-    jest.spyOn(require('../src/services/global-config'), 'loadGlobalConfig').mockReturnValue({
-      defaultModel: 'gpt-4o',
-      toolConfirmation: 'invalid',
-    });
-
-    process.env.ORION_CODE_TOOL_CONFIRMATION = 'also-invalid';
-    process.env.ORION_CODE_UI = 'invalid';
-    process.env.ORION_CODE_UI_CONFIRMATIONS = 'also-invalid';
-
-    const config = loadConfig();
+    const config = loadConfig({ toolConfirmation: 'invalid' as never });
     expect(config.toolConfirmation).toBe('allow');
-    expect(config.ui).toEqual(
-      expect.objectContaining({ renderer: 'tui', confirmations: 'config', theme: 'orion-pixel' })
-    );
+    expect(config.ui).toEqual(expect.objectContaining({ renderer: 'tui', theme: 'orion-pixel' }));
   });
 });
 
@@ -368,7 +345,7 @@ describe('getConfigSummary', () => {
     expect(summary.model).toBe('gpt-4o');
     expect(summary.fallback).toBe('claude-sonnet-4-6');
     expect(summary.toolConfirmation).toBe('allow');
-    expect(summary.ui).toBe('tui/config');
+    expect(summary.ui).toBe('tui');
     expect(summary.webSearch).toBe('(default)');
   });
 });

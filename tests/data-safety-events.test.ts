@@ -102,10 +102,8 @@ describe('Destructive command safety', () => {
     expect(cmd!.risk).toBe('destructive');
   });
 
-  it('/migrate is classified as destructive', () => {
-    const cmd = findCommand('migrate');
-    expect(cmd).toBeDefined();
-    expect(cmd!.risk).toBe('destructive');
+  it('does not register an old-profile migration command', () => {
+    expect(findCommand('migrate')).toBeUndefined();
   });
 
   it('/compact is classified as a recoverable state write', () => {
@@ -117,7 +115,9 @@ describe('Destructive command safety', () => {
   it('all destructive commands are explicit about their risks', () => {
     const commands = getCommands();
     const destructive = commands.filter(c => c.risk === 'destructive' && !c.isHidden);
-    expect(destructive.length).toBeGreaterThanOrEqual(4);
+    expect(destructive.map(command => command.name)).toEqual(
+      expect.arrayContaining(['context', 'storage', 'rewind'])
+    );
     // Every destructive command must have a clear argument hint or description.
     for (const cmd of destructive) {
       const hasConfirmHint =
@@ -273,11 +273,6 @@ describe('Storage maintenance protocol', () => {
   it('/storage command supports doctor sub-action (read-only)', () => {
     const cmd = findCommand('storage');
     expect(cmd?.argumentHint).toContain('doctor');
-  });
-
-  it('/migrate command exposes --dry-run for preview', () => {
-    const cmd = findCommand('migrate');
-    expect(cmd?.argumentHint).toContain('--dry-run');
   });
 
   it('/rewind restore requires --yes confirmation', () => {

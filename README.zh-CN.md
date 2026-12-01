@@ -64,7 +64,6 @@ models:
     provider: example
     model: example-model
 defaultModel: example-model
-toolConfirmation: ask
 ```
 
 替换实际可用的 endpoint 和模型名。密钥支持 `$ENV_VAR` 引用，不要提交真实凭据。
@@ -88,10 +87,10 @@ orion -p --output-format json "检查失败测试"
 `orion -p` 是早期实验性的非交互入口。需要实时确认或 steering 的任务使用 TUI；
 非交互审批不能无限等待不可达的弹窗。本版不提供 Web 服务器或浏览器工作台。
 
-安装版本中的 `/help` 是命令清单权威来源。常用入口：`/model`、`/permissions`、`/context`、
+安装版本中的 `/help` 是命令清单权威来源。常用入口：`/model`、`/context`、
 `/compact`、`/resume`、`/diff`、`/review`、`/skills`、`/mcp`。
 `/plan <任务>` 进入持久计划流程；用户明确要求持续目标时使用 `/goal <目标>`。
-模式与权限分开：AUTO / ALLOW 不覆盖明确 Deny、路径边界或沙箱限制。
+内置工具默认可用。工具自身校验、工作区路径边界以及已配置的沙箱仍在执行时生效。
 
 Esc 中断当前工作；Ctrl+C 走退出确认。真实中文输入法、快捷键和缩放在实际终端验证。
 `/resume` 恢复本版创建的会话，这不构成旧版本数据兼容承诺。
@@ -115,7 +114,7 @@ terminal、print、Goal、子任务、SQLite、Skill、MCP、compact/resume。
 ## 安全
 
 不要提交 `.env`、Orion profile、本地数据库或凭据。授权前核对动作和目标路径。
-实际工具策略与沙箱能力取决于配置和平台；应用层审批不等于 OS 隔离。
+Shell 沙箱能力取决于所选后端和系统平台。
 
 ## License
 

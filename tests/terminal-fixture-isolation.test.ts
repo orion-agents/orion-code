@@ -46,10 +46,10 @@ assert '输入中事地方' in ''.join(split.lines()).replace(' ', '')
 `);
   });
 
-  test('uses fresh workspaces without changing checkout AGENTS or approval fixtures', () => {
+  test('uses fresh workspaces without changing checkout AGENTS or tool fixtures', () => {
     runPython(`${loadSmoke}
 agents_before = (repo / 'AGENTS.md').read_bytes()
-fixture_names = [smoke.CONFIRM_APPROVE_TARGET, smoke.CONFIRM_DENY_TARGET, smoke.CONTEXT_FIXTURE]
+fixture_names = [smoke.DEFAULT_WRITE_TARGET, smoke.BLOCKED_WRITE_TARGET, smoke.CONTEXT_FIXTURE]
 fixtures_before = {name: (repo / name).read_bytes() if (repo / name).exists() else None for name in fixture_names}
 workspaces = []
 
@@ -60,7 +60,8 @@ def inspect_run(runner_repo, workspace, config_dir):
     assert (workspace / smoke.CONTEXT_FIXTURE).read_text().strip() == smoke.CONTEXT_FILE_MARKER
     assert all((workspace / 'src' / f'{name}.ts').is_file() for name in ('a', 'b', 'c'))
     assert Path(config_dir).parent == workspace.parent
-    (workspace / smoke.CONFIRM_APPROVE_TARGET).write_text('approved')
+    (workspace / smoke.DEFAULT_WRITE_TARGET).write_text('default write')
+    assert not (workspace.parent / smoke.BLOCKED_WRITE_TARGET).exists()
     workspaces.append(workspace)
     return 0
 

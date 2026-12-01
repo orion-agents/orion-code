@@ -19,10 +19,7 @@ import type {
 import { ProviderRequestPreflightError } from '../services/llm';
 import type { ProviderErrorType } from '../services/provider-diagnostics';
 import type { OrionCodeTool, ToolContext } from './tool';
-import type { PermissionMode } from '../commands/types';
 import type { CostTracker } from '../core/cost-tracker';
-import type { ToolConfirmationPolicy } from '../services/config';
-import type { ToolAllowlistEvaluator } from '../services/tool-allowlist';
 import { toOpenAITools } from './tool';
 import { createStrategyTracker, type StrategyTracker } from '../core/strategy-tracker';
 import {
@@ -915,8 +912,6 @@ export interface QueryParams {
    * Existing callers may omit this and retain the turn-scoped registry.
    */
   resolveStep?: (input: QueryStepResolveInput) => QueryStepRuntime | Promise<QueryStepRuntime>;
-  /** @deprecated Query always delegates authority to the injected executor. */
-  executionBoundary?: 'legacy' | 'tool_gateway';
   /** LLM service instance */
   llm: LLMService;
   /** @deprecated Use loopBudget.maxLlmRequestsPerUserTurn. This alias is resource-only. */
@@ -925,19 +920,6 @@ export interface QueryParams {
   abortSignal?: AbortSignal;
   /** Streaming callbacks (onChunk writes to stdout, etc.) */
   streamCallbacks?: StreamCallbacks;
-  /** Permission mode for tool execution */
-  permissionMode?: PermissionMode;
-  /** Fallback for permission checks that would need an interactive prompt. */
-  toolConfirmation?: ToolConfirmationPolicy;
-  /** Project-scoped allowlist rule engine applied on top of tool policy + mode. */
-  toolAllowlist?: ToolAllowlistEvaluator;
-  /** Optional UI confirmation hook for tools whose permission check returns ask. */
-  confirmToolUse?: (request: {
-    name: string;
-    args: Record<string, unknown>;
-    reason?: string;
-    abortSignal?: AbortSignal;
-  }) => Promise<boolean>;
   /** Tool execution context */
   toolContext?: ToolContext;
   /** Cost tracker for recording usage */
@@ -1250,8 +1232,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     harness?.updateCapabilityProfile?.({
       modelId: llm.getModel(),
       contextWindow: getModelContextWindow(llm.getModel()),
-      permissionMode: params.permissionMode ?? 'default',
-      toolConfirmation: params.toolConfirmation ?? 'allow',
+      permissionMode: 'default',
+      toolConfirmation: 'allow',
       tools: tools.map(tool => tool.name),
     });
 

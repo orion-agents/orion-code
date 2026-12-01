@@ -328,6 +328,62 @@ describe('AgentRuntimeController v0.2 boundary', () => {
     );
   });
 
+  test('reports an invalid YAML revision once and resumes admission after repair', async () => {
+    const events: AgentRuntimeEvent[] = [];
+    let repaired = false;
+    const runner: AgentRuntimeRunner = {
+      runInput: jest.fn(async () => undefined),
+      controlGoal: jest.fn(async control => ({
+        accepted: true,
+        action: control.action,
+        message: 'Goal status available.',
+        scheduleContinuation: false,
+      })),
+    };
+    const runtime = createRuntime({
+      synchronizeSettings: jest.fn(async () =>
+        repaired
+          ? ({} as never)
+          : ({
+              state: 'invalid',
+              revision: 'broken-yaml',
+              diagnostic: {
+                code: 'settings_document_invalid',
+                message: 'Invalid Orion configuration field: yaml:2:1 (duplicated mapping key)',
+              },
+            } as never)
+      ),
+    });
+    const controller = new AgentRuntimeController({
+      runtime,
+      eventSink: { emit: event => void events.push(event) },
+      runner,
+    });
+
+    controller.submit('first blocked request');
+    await controller.waitForIdle();
+    controller.submit('second blocked request');
+    await controller.waitForIdle();
+    expect(runner.runInput).not.toHaveBeenCalled();
+    const configurationErrors = events.flatMap(event =>
+      event.type === 'transcript_append' && event.entry.title === 'configuration'
+        ? [event.entry.content]
+        : []
+    );
+    expect(configurationErrors).toEqual([
+      expect.stringContaining('duplicated mapping key). Fix orion.yaml and retry.'),
+    ]);
+    controller.handle({ type: 'goal_control', action: 'status' });
+    await controller.waitForIdle();
+    expect(runner.controlGoal).toHaveBeenCalledWith({ action: 'status' });
+
+    repaired = true;
+    controller.submit('now run');
+    await controller.waitForIdle();
+    expect(runner.runInput).toHaveBeenCalledTimes(1);
+    expect(runner.runInput).toHaveBeenCalledWith('now run', expect.anything());
+  });
+
   test('keeps active Goal work busy but allows pause before pending Settings synchronization', async () => {
     const order: string[] = [];
     let idleProbe: (() => boolean) | undefined;
@@ -340,8 +396,6 @@ describe('AgentRuntimeController v0.2 boundary', () => {
         order.push(`sync:${idleProbe?.()}`);
         return {} as never;
       }),
-      describeSettings: jest.fn(() => ({ revision: 'unused' }) as never),
-      updateSettings: jest.fn(async () => ({}) as never),
     });
     const runner: AgentRuntimeRunner = {
       runInput: jest.fn(async () => undefined),
@@ -364,10 +418,6 @@ describe('AgentRuntimeController v0.2 boundary', () => {
     controller.handle({ type: 'goal_control', action: 'create', objective: 'ship safely' });
     await controller.waitForIdle();
     expect(idleProbe?.()).toBe(false);
-    expect(controller.handle({ type: 'permission_mode_change', value: 'deny' })).toEqual({
-      type: 'command_ignored',
-    });
-    expect(runtime.updateSettings).not.toHaveBeenCalled();
 
     order.length = 0;
     controller.handle({ type: 'goal_control', action: 'pause' });

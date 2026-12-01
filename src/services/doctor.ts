@@ -10,7 +10,7 @@ import {
   getProjectSessionsDir,
   getMcpConfigPath,
 } from './config-dir';
-import { isProductUIRenderer, isConfigured, type OrionCodeCLIConfig } from './config';
+import { isConfigured, type OrionCodeCLIConfig } from './config';
 import { createFirstPartyMcpAdapterV1, loadFirstPartyMcpConfigurationV1 } from '../runtime/mcp';
 import { loadProjectInstructionFiles } from './project-instructions';
 import { refreshProjectInstructions } from './prompt-context';
@@ -599,11 +599,8 @@ export function collectDoctorReport(ctx: DoctorContext): DoctorReport {
       id: 'permissions',
       status: 'ok',
       label: 'Permissions',
-      summary: `toolConfirmation=${ctx.config.toolConfirmation}, ui=${ctx.config.ui?.renderer}/${ctx.config.ui?.confirmations}`,
-      detail:
-        ctx.config.toolConfirmation === 'ask'
-          ? `Interactive tool confirmation is routed through the shared runtime permission protocol.${isProductUIRenderer(ctx.config.ui?.renderer) ? ' TUI is the product default.' : ''}`
-          : undefined,
+      summary: 'All registered tools are enabled by default',
+      detail: 'Built-in tool checks and workspace containment apply during execution.',
     },
     {
       id: 'tools',

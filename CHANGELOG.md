@@ -33,6 +33,20 @@ Status: candidate. Source on `plan/v0.4.0-cli`; not tagged, not published to npm
   (duplicate keys at every depth, non-map roots and scalars rejected; redacted field-level diagnostics;
   locked/CAS/atomic `0600` writes). `docs/orion.example.yaml` added; legacy JSON config
   and old-format local data are not migrated (fresh-install contract).
+- Tool access is enabled by default in TUI and non-interactive runs. YAML permission presets,
+  project tool lists, and session permission overrides are retired. Tool validation, workspace
+  containment, and configured sandbox checks continue to apply.
+- Git diff and commit planning run independently of model configuration. CLI startup no longer
+  writes first-start metadata into YAML. The retired migration and renderer entries were removed.
+- TUI shows a compact thinking line. Tool results contribute one status row per invocation to
+  the transcript, including restored sessions and JSON output (#331, #332).
+- TUI restores the current session's tool inspector and preserves the draft when exiting it
+  in narrow terminals.
+- The technical terminal keeps streamed text on the same line until a real line break or
+  wrap. It separates thinking from answers and shows numbered tool lifecycle records,
+  including results in restored history.
+- Invalid YAML reports the config path, location, and a safe parser reason. A bad edit pauses
+  new model turns until the file is repaired (#333).
 - Session model switching commits compacted history through the Runtime maintenance
   transaction; restore, restart and the next request consume the same durable candidate (#282).
 - Tool results retain bounded recovery previews after the shared compression allowance is
@@ -50,8 +64,8 @@ Status: candidate. Source on `plan/v0.4.0-cli`; not tagged, not published to npm
   HTTP(S)_PROXY) and registry-aware provider diagnostics for custom models.
 - Startup to first editable prompt measured at ~0.4s (M0's ~3s reading was a harness bug).
 - Real PTY E2E: TUI main flow, Goal lifecycle, agent modes, research, print mode smokes
-  and compact/restart/completion audit pass. Latest local full Jest: 300 suites,
-  3,805 passed / 5 skipped; branch coverage 70.36%. Candidate package and remote CI
+  and compact/restart/completion audit pass. Latest local Jest run passed all 298 suites
+  with 3,778 tests passed, 6 skipped, and 70.54% branch coverage. Candidate package and remote CI
   verification are recorded separately from these source results.
 
 ## [0.3.67] — UNRELEASED

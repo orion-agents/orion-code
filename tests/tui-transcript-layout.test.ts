@@ -29,6 +29,23 @@ function toolActivity(
 }
 
 describe('tui transcript layout', () => {
+  it('keeps reasoning visually distinct and bounds it to one safe row at narrow widths', () => {
+    const reasoning = layoutTranscriptEntry(
+      { role: 'assistant', title: 'reasoning', content: '\x1b[31m检查配置\n'.repeat(100) },
+      { width: 32 }
+    ).filter(row => rowText(row).trim());
+    const answer = layoutTranscriptEntry(
+      { role: 'assistant', content: '**Final answer**' },
+      { width: 32 }
+    );
+    expect(reasoning).toHaveLength(1);
+    expect(rowText(reasoning[0])).toMatch(/^· Thinking.*…$/u);
+    expect(rowText(reasoning[0])).not.toContain('\x1b');
+    expect(stringWidth(rowText(reasoning[0]))).toBeLessThanOrEqual(32);
+    expect(allText(answer)).toContain('Final answer');
+    expect(allText(answer)).not.toContain('Thinking');
+  });
+
   it('renders assistant Markdown semantically without source markers or ANSI', () => {
     const content = [
       '# Heading',

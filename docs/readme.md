@@ -6,7 +6,8 @@ are retired. This fresh-install version does not import old configuration or ses
 - [English quick start](../README.md)
 - [中文快速开始](../README.zh-CN.md)
 - [CLI usage, configuration and qualification](cli-guide.md)
-- [Current YAML example](orion.example.yaml)
+- [Minimal YAML example](orion.example.yaml)
+- [YAML fields, defaults and effective configuration](cli-guide.md#yaml-配置参数参考)
 - [Release history](../CHANGELOG.md)
 
 These documents ship with the npm package. Source-only plans, architecture investigations and

@@ -789,7 +789,6 @@ async function buildProductMessages(
     tools: options.toolCatalog.entries
       .filter(entry => entry.candidate.tier === 'core')
       .map(entry => entry.tool),
-    planMode: mode === 'plan',
     agentMode:
       mode === 'goal'
         ? snapshot.agentMode
