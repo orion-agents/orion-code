@@ -95,11 +95,17 @@ function listFiles(root) {
   return out.sort();
 }
 
+const evalEnvironment = Object.fromEntries(
+  ['PATH', 'SystemRoot', 'WINDIR', 'DEVELOPER_DIR', 'TMPDIR', 'TMP', 'TEMP'].flatMap(key =>
+    process.env[key] === undefined ? [] : [[key, process.env[key]]]
+  )
+);
+
 async function runTask(task) {
   const work = mkdtempSync(join(tmpdir(), 'orion-eval-ws-'));
   const configHome = mkdtempSync(join(tmpdir(), 'orion-eval-cfg-'));
   const mock = spawn(process.execPath, [join(HERE, 'mock-openai-server.mjs')], {
-    env: { ...process.env, ORION_EVAL_SCRIPT: writeScript(task) },
+    env: { ...evalEnvironment, ORION_EVAL_SCRIPT: writeScript(task, configHome) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const record = { id: task.id, title: task.title, checks: [] };
@@ -111,8 +117,6 @@ async function runTask(task) {
         {
           schemaVersion: 1,
           defaultModel: 'orion-eval-model',
-          fallbackModel: 'orion-eval-model',
-          toolConfirmation: 'allow',
           providers: [
             {
               id: 'orion-eval',
@@ -162,7 +166,10 @@ async function runTask(task) {
         {
           cwd: work,
           env: {
-            ...process.env,
+            ...evalEnvironment,
+            HOME: configHome,
+            USERPROFILE: configHome,
+            ORION_CODE_DISABLE_ENV_FILES: '1',
             ORION_CODE_CONFIG_DIR: configHome,
             ORION_CODE_API_KEY: 'mock-key',
             NO_COLOR: '1',
@@ -222,8 +229,8 @@ async function runTask(task) {
   return record;
 }
 
-function writeScript(task) {
-  const path = join(tmpdir(), `orion-eval-script-${task.id}.json`);
+function writeScript(task, configHome) {
+  const path = join(configHome, 'mock-script.json');
   writeFileSync(path, JSON.stringify(task.script || [{ content: 'ok' }]), 'utf-8');
   return path;
 }
