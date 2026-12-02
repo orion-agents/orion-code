@@ -37,7 +37,10 @@ export async function runAcpStdio(): Promise<void> {
       .onNotification('session/cancel', ({ params }) => sessions.cancel(params.sessionId));
 
     const connection = app.connect(
-      ndJsonStream(Writable.toWeb(output), Readable.toWeb(process.stdin))
+      ndJsonStream(
+        Writable.toWeb(output),
+        Readable.toWeb(process.stdin) as unknown as Parameters<typeof ndJsonStream>[1]
+      )
     );
     const close = () => connection.close();
     stdout.on('error', close);
