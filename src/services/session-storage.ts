@@ -28,6 +28,7 @@ import {
   getProjectSessionCompactPath,
   getProjectSessionMetaPath,
   getProjectSessionTracePath,
+  getProjectDir,
   getProjectSessionsDir,
   getConfigDir,
   getProjectsDir,
@@ -687,6 +688,39 @@ let sessionCatalogCache: SessionCatalogCache | null = null;
 
 function getSessionCatalogPath(): string {
   return join(getConfigDir(), 'session-catalog.json');
+}
+
+function getLastActiveSessionPath(projectPath: string): string {
+  return join(getProjectDir(projectPath), 'last-active-session.json');
+}
+
+function readLastActiveSessionId(path: string): string | undefined {
+  try {
+    const data = JSON.parse(readFileSync(path, 'utf8')) as {
+      version?: unknown;
+      sessionId?: unknown;
+    } | null;
+    if (data?.version === 1 && typeof data.sessionId === 'string') return data.sessionId;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      debugError('session-storage.readLastActiveSession', error, path);
+    }
+  }
+  return undefined;
+}
+
+function rememberLastActiveSession(session: SessionMeta): void {
+  const path = getLastActiveSessionPath(session.projectPath);
+  if (readLastActiveSessionId(path) === session.id) return;
+  try {
+    atomicWriteFileSync(path, JSON.stringify({ version: 1, sessionId: session.id }), {
+      mode: 0o600,
+    });
+  } catch (error) {
+    // This is a resume hint. A storage failure still leaves the durable catalog
+    // and every session accessible via their ordinary picker entries.
+    debugError('session-storage.rememberLastActiveSession', error, path);
+  }
 }
 
 function emptySessionCatalog(): SessionCatalog {
@@ -1623,6 +1657,7 @@ export function createSession(
   };
 
   saveSessionMeta(session);
+  rememberLastActiveSession(session);
   return session;
 }
 
@@ -2033,12 +2068,14 @@ export function resumeSession(sessionId: string): SessionMeta | null {
     // already open, do not rewrite its metadata/catalog merely because the UI
     // selected it again. This keeps /resume off the fsync path while preserving
     // the one durable ended -> active transition.
-    if (current.endTime === undefined) return current;
-    current.endTime = undefined;
-    current.gitBranch ??= getGitBranch(current.projectPath);
-    current.updatedAt = Date.now();
-    current.updatedAtIso = new Date(current.updatedAt).toISOString();
-    writeSessionMetaUnlocked(current);
+    if (current.endTime !== undefined) {
+      current.endTime = undefined;
+      current.gitBranch ??= getGitBranch(current.projectPath);
+      current.updatedAt = Date.now();
+      current.updatedAtIso = new Date(current.updatedAt).toISOString();
+      writeSessionMetaUnlocked(current);
+    }
+    if (!current.archivedAt) rememberLastActiveSession(current);
     return current;
   });
 }
@@ -2691,11 +2728,16 @@ export function updateSessionSummary(sessionId: string, _messages: SessionMessag
 }
 
 /**
- * 获取项目最近的会话
+ * Prefer the project's last activation when it still has restorable history.
  */
-export function getLastSession(projectPath: string): SessionMeta | null {
-  const sessions = filterSessionsWithRestorableHistory(listProjectSessions(projectPath));
-  return sessions[0] ?? null;
+export function getLastSession(
+  projectPath: string,
+  sessions: readonly SessionMeta[] = filterSessionsWithRestorableHistory(
+    listProjectSessions(projectPath)
+  )
+): SessionMeta | null {
+  const activeId = readLastActiveSessionId(getLastActiveSessionPath(projectPath));
+  return sessions.find(session => session.id === activeId) ?? sessions[0] ?? null;
 }
 
 /**

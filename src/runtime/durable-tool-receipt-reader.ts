@@ -148,7 +148,8 @@ function readItemReceipt(
 function isTerminalToolItem(item: ItemProjectionV1): boolean {
   return (
     (item.kind === 'command' || item.kind === 'file_change' || item.kind === 'mcp') &&
-    item.status !== 'started'
+    item.status !== 'started' &&
+    (item.status !== 'indeterminate' || item.receipt !== undefined)
   );
 }
 

@@ -1,3 +1,4 @@
+import { createStopDecision } from '../src/framework/stop-decision';
 import {
   GoalLifecycleServiceV2,
   type GoalTurnObservationV2,
@@ -84,6 +85,30 @@ describe('GoalLifecycleServiceV2', () => {
       blocked.finalizeTurn({ ...baseObservation, madeProgress: false, blocked: 'missing auth' })
         .state.lastStopDecision
     ).toMatchObject({ status: 'blocked', reason: { code: 'blocked' } });
+  });
+
+  test.each(['task_step_blocked', 'task_deferred'])('pauses on the first %s decision', code => {
+    const goal = createGoal();
+    const reason = { code, message: 'The next checklist step needs an explicit resume.' };
+    const result = goal.finalizeTurn({
+      ...baseObservation,
+      continuationMode: 'agent',
+      requestDecision: createStopDecision({
+        scope: 'request',
+        status: 'stopped',
+        disposition: 'resume_allowed',
+        reason,
+        evidence: [],
+        nextActions: [],
+        resources: {},
+      }),
+    });
+    expect(result.scheduleContinuation).toBe(false);
+    expect(result.state).toMatchObject({
+      status: 'paused',
+      tokensUsed: baseObservation.tokenDelta,
+      lastStopDecision: { scope: 'goal', disposition: 'pause_scope', reason },
+    });
   });
 
   test('gives persistence, abort and explicit Goal budgets precedence over completion', () => {

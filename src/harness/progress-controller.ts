@@ -56,6 +56,7 @@ interface ProgressInput {
   ledger: ContextLedgerEntry[];
   diagnostics?: string[];
   workspaceRevision?: number;
+  unconfirmedWorkspaceRevisions?: number;
   taskTodos?: readonly TaskTodoItem[];
   now?: number;
 }
@@ -127,11 +128,13 @@ function difference(current: string[], previous: string[]): string[] {
 function classifyProgress(
   snapshot: ProgressSnapshot,
   previous: ProgressSnapshot | undefined,
-  changes: Pick<ProgressDelta, 'newChangedFiles' | 'criterionChanges' | 'newDecisions'>
+  changes: Pick<ProgressDelta, 'newChangedFiles' | 'criterionChanges' | 'newDecisions'>,
+  unconfirmedWorkspaceRevisions = 0
 ): ProgressReason {
   if (
     changes.newChangedFiles.length ||
-    (snapshot.workspaceRevision ?? 0) > (previous?.workspaceRevision ?? 0)
+    (snapshot.workspaceRevision ?? 0) - (previous?.workspaceRevision ?? 0) >
+      unconfirmedWorkspaceRevisions
   ) {
     return 'workspace_change';
   }
@@ -171,11 +174,12 @@ export class ProgressController {
       .map(item => ({ id: item.id, from: previousStates?.get(item.id), to: item.status }));
     const newChangedFiles = difference(snapshot.changedFiles, previous?.changedFiles ?? []);
     const newDecisions = difference(snapshot.decisions, previous?.decisions ?? []);
-    const reason = classifyProgress(snapshot, previous, {
-      newChangedFiles,
-      criterionChanges,
-      newDecisions,
-    });
+    const reason = classifyProgress(
+      snapshot,
+      previous,
+      { newChangedFiles, criterionChanges, newDecisions },
+      params.unconfirmedWorkspaceRevisions
+    );
     const changed = reason !== 'no_effect';
     const repeatedSignatureCount =
       previous && !changed ? (baseline.lastDelta?.repeatedSignatureCount ?? 0) + 1 : 0;

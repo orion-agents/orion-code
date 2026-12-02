@@ -10,6 +10,7 @@ import {
   chmodSync,
   closeSync,
   fsyncSync,
+  linkSync,
   openSync,
   readdirSync,
   renameSync,
@@ -22,6 +23,8 @@ import { dirname, basename, join } from 'path';
 
 export interface AtomicWriteOptions {
   mode?: number;
+  /** Publish a new file atomically. An existing destination causes EEXIST. */
+  createOnly?: boolean;
   /**
    * fsync the temp file before renaming. Protects against power loss, not just
    * a torn write. Defaults to false because it costs a disk round-trip; enable
@@ -88,7 +91,16 @@ export function atomicWriteFileSync(
         closeSync(fd);
       }
     }
-    renameSync(tmp, path);
+    if (opts.createOnly) {
+      linkSync(tmp, path);
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // The destination is already complete; startup can clean the sidecar.
+      }
+    } else {
+      renameSync(tmp, path);
+    }
   } catch (err) {
     try {
       unlinkSync(tmp);

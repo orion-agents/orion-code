@@ -1,0 +1,218 @@
+import type { StopDecision } from '../framework/stop-decision';
+import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
+import type { ThreadRuntimeV1 } from '../runtime/thread-runtime';
+import { isToolTranscriptItem } from '../runtime/tool-transcript-entry';
+import { parseTurnCommitV1 } from '../runtime/turn-commit';
+import type { ToolPermissionRequest } from '../runtime/ui-events';
+
+const EXIT_CODES = {
+  completed: 0,
+  failed: 1,
+  incomplete: 2,
+  approval_required: 3,
+  cancelled: 130,
+} as const;
+
+export interface PrintOutcome {
+  status: keyof typeof EXIT_CODES;
+  reasonCode: string;
+  resumable: boolean;
+}
+
+interface PrintItem {
+  role?: 'assistant';
+  tool?: string;
+  receiptDigest?: string;
+}
+
+type PrintEvent =
+  | { type: 'thread.ready'; resumed: boolean }
+  | { type: 'turn.started'; mode: string }
+  | { type: 'item.started'; itemId: string; role: 'assistant' }
+  | { type: 'item.delta'; itemId: string; delta: string }
+  | { type: 'item.completed'; itemId: string; content?: string }
+  | { type: 'tool.started'; itemId: string; name: string }
+  | {
+      type: 'tool.finished';
+      itemId: string;
+      name: string;
+      status: 'completed' | 'failed' | 'interrupted' | 'indeterminate';
+      receiptDigest?: string;
+    }
+  | { type: 'approval.requested'; requestId: string; name: string }
+  | { type: 'output'; content: string }
+  | ({ type: 'result'; exitCode: number } & PrintOutcome);
+
+function decisionOutcome(decision: StopDecision): PrintOutcome {
+  const { status, reason, resumable } = decision;
+  return {
+    status:
+      status === 'stopped' ||
+      status === 'blocked' ||
+      reason.code === 'budget_exhausted_without_progress'
+        ? 'incomplete'
+        : status,
+    reasonCode: reason.code,
+    resumable: resumable ?? status === 'stopped',
+  };
+}
+
+/** Versioned shell protocol. Internal receipts, tool arguments and reasoning stay in Runtime. */
+export class PrintEventStreamV1 {
+  private sessionId: string | null = null;
+  private threadId: string | null = null;
+  private turnId: string | null = null;
+  private sequence = 0;
+  private readonly items = new Map<string, PrintItem>();
+  private committedOutcome?: PrintOutcome;
+  private terminalOutcome?: PrintOutcome;
+  private approvalRequired = false;
+  private projectionFailed = false;
+  private exitCode?: number;
+
+  constructor(private readonly writeLine?: (line: string) => void) {}
+
+  attach(thread: ThreadRuntimeV1, sessionId: string, resumed: boolean): () => void {
+    if (this.threadId !== thread.threadId) {
+      this.sessionId = sessionId;
+      this.threadId = thread.threadId;
+      this.turnId = null;
+      this.items.clear();
+      this.committedOutcome = undefined;
+      this.terminalOutcome = undefined;
+      this.emit({ type: 'thread.ready', resumed });
+    }
+    return thread.observeLiveEvents(events => {
+      try {
+        for (const event of events) this.project(event);
+      } catch {
+        this.projectionFailed = true;
+      }
+    });
+  }
+
+  output(content: string): void {
+    if (content.trim()) this.emit({ type: 'output', content });
+  }
+
+  approval(request: ToolPermissionRequest): void {
+    this.approvalRequired = true;
+    this.emit({ type: 'approval.requested', requestId: request.id, name: request.name });
+  }
+
+  /** Terminate an invocation once, after all live events have drained. */
+  finish(fallback: PrintOutcome, forced = false): number {
+    if (this.exitCode !== undefined) return this.exitCode;
+    const outcome = forced
+      ? fallback
+      : this.approvalRequired
+        ? { status: 'approval_required' as const, reasonCode: 'approval_required', resumable: true }
+        : this.projectionFailed
+          ? { status: 'failed' as const, reasonCode: 'event_projection_failed', resumable: false }
+          : (this.terminalOutcome ?? fallback);
+    const exitCode = EXIT_CODES[outcome.status];
+    this.emit({ type: 'result', ...outcome, exitCode });
+    this.exitCode = exitCode;
+    return exitCode;
+  }
+
+  private emit(event: PrintEvent): void {
+    if (!this.writeLine || this.exitCode !== undefined) return;
+    this.writeLine(
+      JSON.stringify({
+        schemaVersion: 1,
+        sequence: ++this.sequence,
+        sessionId: this.sessionId,
+        threadId: this.threadId,
+        turnId: this.turnId,
+        ...event,
+      }) + '\n'
+    );
+  }
+
+  private project(event: RuntimeEventEnvelopeV1): void {
+    const { payload, turnId, itemId } = event;
+    if (payload.type === 'turn.started' && turnId) {
+      this.turnId = turnId;
+      this.committedOutcome = undefined;
+      this.terminalOutcome = undefined;
+      this.items.clear();
+      this.emit({ type: 'turn.started', mode: payload.data.mode });
+      return;
+    }
+    if (this.turnId === null || turnId !== this.turnId) return;
+    switch (payload.type) {
+      case 'turn.committed': {
+        const commit = parseTurnCommitV1(payload.data.receipt);
+        if (commit.stopDecision) {
+          this.committedOutcome = decisionOutcome(JSON.parse(commit.stopDecision) as StopDecision);
+        }
+        return;
+      }
+      case 'turn.completed':
+        this.terminalOutcome = this.committedOutcome ?? {
+          status: 'completed',
+          reasonCode: 'completed',
+          resumable: false,
+        };
+        return;
+      case 'turn.failed':
+        this.terminalOutcome = this.committedOutcome ?? {
+          status: 'failed',
+          reasonCode: 'runtime_failure',
+          resumable: false,
+        };
+        return;
+      case 'turn.interrupted':
+        this.terminalOutcome = {
+          status: 'cancelled',
+          reasonCode: this.committedOutcome?.reasonCode ?? 'cancelled',
+          resumable: true,
+        };
+        return;
+    }
+    if (!this.writeLine || !itemId) return;
+    if (payload.type === 'item.started') {
+      if (payload.data.kind === 'message' && payload.data.role === 'assistant') {
+        this.items.set(itemId, { role: 'assistant' });
+        this.emit({ type: 'item.started', itemId, role: 'assistant' });
+      } else if (isToolTranscriptItem(payload.data.kind)) {
+        const name = payload.data.name ?? payload.data.kind;
+        this.items.set(itemId, { tool: name });
+        this.emit({ type: 'tool.started', itemId, name });
+      }
+      return;
+    }
+    const item = this.items.get(itemId);
+    if (!item) return;
+    if (payload.type === 'item.delta' && item.role && payload.data.channel !== 'reasoning') {
+      this.emit({ type: 'item.delta', itemId, delta: payload.data.delta });
+    } else if (payload.type === 'tool.receipt' && item.tool) {
+      item.receiptDigest = payload.data.receiptDigest;
+    } else if (
+      payload.type === 'item.completed' ||
+      payload.type === 'item.failed' ||
+      payload.type === 'item.interrupted' ||
+      payload.type === 'item.indeterminate'
+    ) {
+      if (item.tool) {
+        const status = {
+          'item.completed': 'completed',
+          'item.failed': 'failed',
+          'item.interrupted': 'interrupted',
+          'item.indeterminate': 'indeterminate',
+        } as const;
+        this.emit({
+          type: 'tool.finished',
+          itemId,
+          name: item.tool,
+          status: status[payload.type],
+          ...(item.receiptDigest ? { receiptDigest: item.receiptDigest } : {}),
+        });
+      } else if (payload.type === 'item.completed') {
+        this.emit({ type: 'item.completed', itemId, content: payload.data.content });
+      }
+      this.items.delete(itemId);
+    }
+  }
+}

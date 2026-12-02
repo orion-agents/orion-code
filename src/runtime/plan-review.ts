@@ -197,7 +197,7 @@ function admitResolvedPlanReviewV1(
   };
 }
 
-function planReviewTurnInput(review: PlanReviewProjectionV1): string {
+export function planReviewTurnInput(review: PlanReviewProjectionV1): string {
   const authority = [
     '[Orion Plan Review V1]',
     `reviewId=${review.reviewId}`,

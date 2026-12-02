@@ -75,8 +75,11 @@ import type { PlanReviewProjectionV1, ThreadProjectionV1 } from './thread-projec
 import {
   ensurePlanReviewRequestedV1,
   findPlanReceiptForReviewV1,
+  planReviewTurnInput,
   recoverResolvedPlanReviewV1,
 } from './plan-review';
+import { MAX_TODOS, MAX_TODO_TEXT } from '../tools/todo';
+import type { TodoItem } from '../framework/tool-state';
 import { normalizeSessionModelHistoryV1 } from './session-history-recovery';
 import {
   createAuthoritySnapshotV1,
@@ -192,6 +195,8 @@ export function createProductOrionRuntimeV1(
       store: openedStorage.store,
     },
     projectPath: options.cwd,
+    loadImportedHistory: () =>
+      legacyHistory(sessionId).filter(message => message.role !== 'system'),
     taskContext: {
       cwd: options.cwd,
       modelId: initialModel.modelId,
@@ -232,6 +237,15 @@ export function createProductOrionRuntimeV1(
     },
     loadBaseMessages: async (store, context, prompts, composition) => {
       const model = resolveProductModel(options);
+      if (context.mode === 'build' && !composition.taskContext.hasTaskTodos()) {
+        const projection = store.loadProjection();
+        const review = projection.planReview;
+        if (review?.status === 'approved' && context.input === planReviewTurnInput(review)) {
+          const plan = findPlanReceiptForReviewV1(projection, review).plan;
+          const steps = planExecutionChecklist(plan);
+          if (steps.length) composition.taskContext.updateTaskTodos(steps);
+        }
+      }
       const assembled = await buildProductMessages(
         options,
         sessionId,
@@ -1093,6 +1107,30 @@ function extractDecisionCompletePlan(commit: AgentLoopTurnCommitV1): string {
     throw new Error('PLAN output is not present in the authoritative model history.');
   }
   return plan;
+}
+
+/** Convert the explicitly reviewed checklist into the same steps used by todo_write. */
+function planExecutionChecklist(plan: string): TodoItem[] {
+  const sections = plan.split(/^#{1,6}[ \t]+/mu);
+  const checklist = sections.find(section =>
+    /^(?:Execution checklist|执行清单)[ \t]*\r?\n/iu.test(section)
+  );
+  if (!checklist) return [];
+  const contents = Array.from(
+    checklist.matchAll(/^[ \t]*[-*][ \t]+\[ \][ \t]+(.+?)[ \t]*$/gmu),
+    match => match[1].replace(/\s+/gu, ' ').trim()
+  );
+  if (
+    contents.length > MAX_TODOS ||
+    new Set(contents).size !== contents.length ||
+    contents.some(step => !step || step.length > MAX_TODO_TEXT)
+  )
+    return [];
+  return contents.map((content, index) => ({
+    content,
+    activeForm: content,
+    status: index === 0 ? 'in_progress' : 'pending',
+  }));
 }
 
 function createPlanStopDecision(

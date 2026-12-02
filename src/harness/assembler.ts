@@ -180,7 +180,19 @@ export function buildHarnessContext(
         const checks = todo.verification?.length
           ? ` (required checks: ${todo.verification.join(', ')})`
           : '';
-        coreLines.push(`- [${todo.status}] ${compact(todo.content, 120)}${checks}`);
+        coreLines.push(
+          `- [${todo.deferredReason ? 'deferred' : todo.status}] ${compact(todo.content, 120)}${checks}`
+        );
+        if (todo.status === 'in_progress' && todo.recovery?.consecutiveFailures) {
+          coreLines.push(
+            `  ${todo.recovery.consecutiveFailures} consecutive failed attempts, ${todo.recovery.strategies.length} distinct strategies. Last result: ${todo.recovery.lastFailure}. Inspect the output and try a materially different bounded action.`
+          );
+        }
+      }
+      if (todos.some(todo => todo.deferredReason)) {
+        coreLines.push(
+          'The user deferred the listed steps. Keep them pending in todo_write and work only on the remaining active step.'
+        );
       }
     }
   }

@@ -1,6 +1,4 @@
 import { createHash } from 'crypto';
-import { resolve } from 'path';
-
 import {
   query,
   withLoopFinishReason,
@@ -12,21 +10,20 @@ import {
   type QueryTaskContext,
 } from '../framework/query';
 import { hasVisibleAssistantText } from '../utils/terminal-text';
-import { workspaceArtifactPath } from '../harness/verification';
 import { supportsExecutionChecklist } from '../harness/task-checklist';
 import { createLoopBudgetStopView } from './ui-view-model';
 import type { OrionCodeTool, ToolContext } from '../framework/tool';
 import { serializeToolResult } from '../framework/tool-serializer';
-import {
-  classifyDirectVerificationCommand,
-  isLocalVerificationKind,
-  type LocalVerificationReceipt,
-} from '../framework/verification-command';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
 import { isReadOnlyCommand } from '../tools/bash_security';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import { createThreadCompactCandidateDraftV1 } from './thread-compact-persistence';
+import {
+  createTaskRecoveryBinder,
+  projectTaskToolEvidence,
+  recordTaskTodoToolReceipt,
+} from './task-context-recovery';
 import type { TaskContextCompletionDecisionV1, TaskContextService } from './task-context-service';
 import type { StepSnapshotV1, ToolBindingDescriptorV1, ToolBindingV1 } from './step-snapshot';
 import { ToolRouterSnapshotV1 } from './step-snapshot';
@@ -124,6 +121,7 @@ export interface AgentLoopOptionsV1 {
   /** Publish the latest model-context pressure without giving UI code loop ownership. */
   readonly onContextUsage?: QueryParams['onContextUsage'];
   readonly onStepCaptured?: (snapshot: StepSnapshotV1) => void | Promise<void>;
+  readonly previousCommitDigest?: () => string | undefined;
   readonly commitTurn?: (commit: AgentLoopTurnCommitV1) => void | Promise<void>;
   readonly compactCoordinator?: QueryParams['compactCoordinator'];
 }
@@ -142,6 +140,13 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
 
   async run(context: ThreadTurnExecutionContextV1): Promise<ThreadTurnOutcomeV1> {
     const progressAtAdmission = this.options.taskContext.progressState();
+    const bindRecovery = this.options.previousCommitDigest
+      ? createTaskRecoveryBinder(
+          this.options.taskContext,
+          this.options.previousCommitDigest,
+          progressAtAdmission
+        )
+      : undefined;
     const goal = context.mode === 'goal' ? this.options.resolveGoalTask?.() : undefined;
     this.options.taskContext.observeUserInput(goal?.objective ?? context.input, goal?.goalId);
     const messages = (await this.options.loadBaseMessages(context)).map(message => ({
@@ -259,7 +264,15 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
               return {
                 receiptDigest: activeStep.digest,
                 toolExecutor: (name, args, abortSignal, metadata) =>
-                  this.invokeTool(context, activeStep!, name, args, abortSignal, metadata),
+                  this.invokeTool(
+                    context,
+                    activeStep!,
+                    name,
+                    args,
+                    bindRecovery,
+                    abortSignal,
+                    metadata
+                  ),
               };
             },
           };
@@ -274,6 +287,9 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
             (executionChecklist &&
               (this.options.taskContext.hasTaskTodos() ||
                 !!this.options.taskContext.missingExecutionChecklist()))),
+        ...(executionChecklist
+          ? { checkTaskPlanStop: this.options.taskContext.prepareTaskPlanStopCheck() }
+          : {}),
         harness,
         input: context.input,
         toolContext: {
@@ -437,17 +453,27 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     snapshot: StepSnapshotV1,
     name: string,
     args: Record<string, unknown>,
+    bindRecovery: ReturnType<typeof createTaskRecoveryBinder> | undefined,
     abortSignal?: AbortSignal,
     metadata?: ToolExecutionMetadata
   ): Promise<ToolExecutorOutcome> {
     if (!metadata) throw new Error('ToolGateway execution requires provider call identity');
     const executionChecklist =
       this.options.enableTaskTodos === true && supportsExecutionChecklist(context.mode);
-    const unmetChecklist =
-      executionChecklist && this.options.taskContext.missingExecutionChecklist();
+    const descriptor = snapshot.toolRouter.resolveDescriptor(name);
     const prerequisiteFailure =
-      unmetChecklist && mayChangeWorkspace(snapshot.toolRouter.resolveDescriptor(name), args)
-        ? unmetChecklist
+      executionChecklist && mayChangeWorkspace(descriptor, args)
+        ? this.options.taskContext.missingExecutionChecklist({
+            path:
+              (name === 'write_file' || name === 'edit_file') && typeof args.path === 'string'
+                ? args.path
+                : undefined,
+            command:
+              name === 'exec_command' && typeof args.command === 'string'
+                ? args.command
+                : undefined,
+            cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+          })
         : undefined;
     const invocationId = deterministicRuntimeId([
       context.threadId,
@@ -461,7 +487,9 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       config: { name: 'orion-code', mode: context.mode },
     };
     const activeTodo =
-      executionChecklist && name !== 'todo_write' && this.options.taskContext.activeTaskTodo();
+      executionChecklist && name !== 'todo_write'
+        ? this.options.taskContext.activeTaskTodo()
+        : undefined;
     const invoked = await this.options.gateway.invoke({
       invocationId,
       snapshot,
@@ -470,27 +498,18 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       context: toolContext,
       abortSignal,
       prerequisiteFailure,
+      taskRecovery: bindRecovery?.({
+        descriptor,
+        name,
+        args,
+        cwd: toolContext.cwd,
+        activeTodoId: activeTodo,
+      }),
     });
     const receipt = invoked.receipt;
-    const verification = projectLocalVerificationReceipt(receipt, args, toolContext.cwd);
-    const reportedWritePath = receipt.result.metadata?.workspaceWritePath;
-    const changedFile =
-      receipt.success &&
-      receipt.terminalPhase === 'execute' &&
-      (receipt.toolName === 'write_file' || receipt.toolName === 'edit_file') &&
-      typeof reportedWritePath === 'string'
-        ? workspaceArtifactPath(toolContext.cwd, reportedWritePath)
-        : undefined;
-    if (activeTodo && receipt.terminalPhase === 'execute' && (receipt.success || verification)) {
-      this.options.taskContext.recordTaskTodoReceipt(activeTodo, {
-        digest: receipt.digest,
-        passed: receipt.success,
-        kind: isLocalVerificationKind(verification?.kind) ? verification.kind : undefined,
-        changedFile,
-        command: verification?.command,
-        cwd: verification?.cwd,
-      });
-    }
+    const evidence = projectTaskToolEvidence(receipt, args, toolContext.cwd);
+    recordTaskTodoToolReceipt(this.options.taskContext, activeTodo, receipt, evidence);
+    const { changedFile, verification } = evidence;
     const permissionDecision = projectPermissionDecision(invoked.receipt);
     return {
       result: serializeToolResult(invoked.result),
@@ -512,28 +531,6 @@ function mayChangeWorkspace(
     return !isReadOnlyCommand(args.command);
   }
   return true;
-}
-
-function projectLocalVerificationReceipt(
-  receipt: Awaited<ReturnType<ToolGateway['invoke']>>['receipt'],
-  args: Record<string, unknown>,
-  cwd: string
-): LocalVerificationReceipt | undefined {
-  if (
-    receipt.terminalPhase !== 'execute' ||
-    receipt.toolName !== 'exec_command' ||
-    typeof args.command !== 'string'
-  )
-    return undefined;
-  const kind = classifyDirectVerificationCommand(args.command);
-  if (!kind) return undefined;
-  return {
-    kind,
-    toolReceiptDigest: receipt.digest,
-    command: args.command,
-    cwd: resolve(cwd, typeof args.cwd === 'string' ? args.cwd : '.'),
-    passed: receipt.success,
-  };
 }
 
 function projectPermissionDecision(

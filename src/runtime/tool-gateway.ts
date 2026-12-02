@@ -2,6 +2,7 @@ import type { ToolContext, ToolResult } from '../framework/tool';
 import { digestRuntimeValue } from './protocol/canonical';
 import { isRuntimeId } from './protocol/runtime-protocol-v1';
 import { toolCommandForDisplay } from './tool-transcript-entry';
+import type { TaskToolRecoveryBindingV1 } from './task-context-recovery';
 import {
   ExecutionService,
   type BoundToolExecutionResultV1,
@@ -22,6 +23,7 @@ export interface ToolInvocationV1 {
   readonly abortSignal?: AbortSignal;
   /** Workflow prerequisites are recoverable tool failures, independent of approval. */
   readonly prerequisiteFailure?: string;
+  readonly taskRecovery?: TaskToolRecoveryBindingV1;
 }
 
 export interface ToolPolicyDecisionV1 {
@@ -85,6 +87,7 @@ export interface ToolInvocationIntentV1 {
   readonly argsDigest: string;
   readonly requestDigest: string;
   readonly displayCommand?: string;
+  readonly taskRecovery?: TaskToolRecoveryBindingV1;
   readonly startedAt: number;
   readonly digest: string;
 }
@@ -505,6 +508,9 @@ function computeRequestDigest(invocation: ToolInvocationV1): string {
     toolName: invocation.toolName,
     snapshotDigest: invocation.snapshot.digest,
     argsDigest: digestRuntimeValue(invocation.args),
+    ...(invocation.taskRecovery
+      ? { taskRecoveryDigest: digestRuntimeValue(invocation.taskRecovery) }
+      : {}),
     ...(invocation.prerequisiteFailure
       ? { prerequisiteFailure: invocation.prerequisiteFailure }
       : {}),
@@ -529,6 +535,7 @@ function createIntent(invocation: ToolInvocationV1, startedAt: number): ToolInvo
     argsDigest: digestRuntimeValue(invocation.args),
     requestDigest,
     ...(displayCommand ? { displayCommand } : {}),
+    ...(invocation.taskRecovery ? { taskRecovery: invocation.taskRecovery } : {}),
     startedAt,
   };
   return deepFreeze({ ...content, digest: digestRuntimeValue(content) });

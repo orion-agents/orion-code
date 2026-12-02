@@ -1,3 +1,4 @@
+import { mkdirSync } from 'fs';
 import { resolve } from 'path';
 
 import type { ToolContext } from '../framework/tool';
@@ -5,6 +6,7 @@ import type { StopDecision } from '../framework/stop-decision';
 import type { HarnessState } from '../harness/types';
 import { supportsExecutionChecklist } from '../harness/task-checklist';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
+import { acquireFileLockSync, FileLockBusyError } from '../services/file-lock';
 import {
   AgentLoopV1,
   isFailedLoopStats,
@@ -35,6 +37,7 @@ import {
 } from './first-party-tool-services';
 import {
   GoalRuntimeCoordinatorV2,
+  recoverInterruptedGoalState,
   type GoalRuntimeControlResultV2,
   type GoalRuntimeControlV2,
   type GoalRuntimeDefinitionV2,
@@ -47,6 +50,7 @@ import {
 } from './mcp';
 import { PromptRegistryV1 } from './prompts';
 import { digestRuntimeValue } from './protocol/canonical';
+import { recoverInterruptedTaskContext } from './task-context-recovery';
 import type { RuntimeEventEnvelopeV1 } from './protocol/runtime-protocol-v1';
 import { CURRENT_TOOL_SCHEMA_BASELINE_V1 } from './harness-metrics';
 import { ResourceScope, type ResourceScopeCloseReport } from './resource-scope';
@@ -244,6 +248,8 @@ export interface OrionRuntimeV1Options {
   >;
   readonly compact?: ThreadCompactMaintenanceRunnerOptionsV1;
   readonly loop?: OrionRuntimeLoopOptionsV1;
+  /** Provider-safe history imported before the first Thread TurnCommit. */
+  readonly loadImportedHistory?: () => readonly Message[];
   readonly loadBaseMessages?: (
     store: ThreadEventStore,
     context: ThreadTurnExecutionContextV1,
@@ -448,8 +454,6 @@ const SERVICE_IDS = Object.freeze({
 } as const);
 
 /** Process-local guard; it is an ownership check, never a service lookup path. */
-const ACTIVE_RUNTIME_OWNERS = new Map<string, OrionRuntimeV1>();
-
 /**
  * Explicit first-party production composition root for exactly one ThreadRuntime.
  * Construction is side-effect free; start() owns resources and close() releases them.
@@ -457,7 +461,8 @@ const ACTIVE_RUNTIME_OWNERS = new Map<string, OrionRuntimeV1>();
 export class OrionRuntimeV1 {
   readonly scope: ResourceScope;
 
-  private readonly ownerKey: string;
+  private releaseWriter?: () => void;
+  private writerThread?: ThreadRuntimeV1;
   private readonly options: OrionRuntimeV1Options;
   private stateValue: OrionRuntimeStateV1 = 'created';
   private graphValue?: OrionRuntimeGraphV1;
@@ -467,7 +472,6 @@ export class OrionRuntimeV1 {
 
   constructor(options: OrionRuntimeV1Options) {
     this.options = validateOptions(options);
-    this.ownerKey = ownerKey(this.options.eventStore);
     this.scope = new ResourceScope({ deadlineMs: options.closeDeadlineMs });
   }
 
@@ -762,7 +766,6 @@ export class OrionRuntimeV1 {
 
   private async performStart(): Promise<this> {
     try {
-      this.acquireOwnership();
       const eventStore =
         this.options.eventStore.store ??
         new ThreadEventStore(
@@ -770,12 +773,32 @@ export class OrionRuntimeV1 {
           this.options.eventStore.threadId,
           this.options.eventStore.options
         );
+      this.acquireOwnership(eventStore);
       const compactPersistence = new ThreadCompactTransactionPersistenceV1(eventStore);
       const compactRunner = new ThreadCompactMaintenanceRunnerV1(eventStore, this.options.compact);
       const compactRecovery = await compactRunner.recoverOrphans();
-      const restored = restoreLatestTurnCommit(eventStore);
+      const startupProjection = eventStore.loadProjection();
+      const orphan = startupProjection.activeTurnId
+        ? startupProjection.turns[startupProjection.activeTurnId]
+        : undefined;
+      const previousCommit = restoreLatestTurnCommit(eventStore);
+      const taskOptions = mergeTaskContextOptions(this.options.taskContext, previousCommit);
+      const recovered = recoverInterruptedTaskContext({
+        store: eventStore,
+        previousCommit,
+        taskOptions,
+        loadImportedHistory: this.options.loadImportedHistory,
+        restoreGoalState: () => recoverInterruptedGoalState(previousCommit),
+      });
+      const restored = recovered ?? previousCommit;
       const taskContext = createTaskContextService({
-        ...mergeTaskContextOptions(this.options.taskContext, restored),
+        ...taskOptions,
+        ...(recovered
+          ? {
+              state: parseTaskContextState(recovered),
+              revision: recovered.taskContextRevision,
+            }
+          : {}),
         requireLocalVerificationReceipt: true,
       });
       const goal = new GoalRuntimeCoordinatorV2({
@@ -991,6 +1014,7 @@ export class OrionRuntimeV1 {
         taskContext,
         steps: stepFactory,
         gateway,
+        previousCommitDigest: () => latestTurnCommitProjection(eventStore)?.digest,
         enableTaskTodos: this.options.enableTaskTodos,
         resolveGoalTask: () => goal.state,
         loadBaseMessages: context =>
@@ -1117,6 +1141,7 @@ export class OrionRuntimeV1 {
               }
             },
           });
+          this.writerThread = runtime;
           return {
             value: runtime,
             dispose: async context => {
@@ -1182,6 +1207,7 @@ export class OrionRuntimeV1 {
         : undefined;
       if (
         !this.closeRequested &&
+        !(orphan && orphan.mode !== 'maintenance' && !orphan.commit) &&
         restoredTurn?.status === 'completed' &&
         eventStore.loadProjection().queue.length === 0
       ) {
@@ -1224,21 +1250,28 @@ export class OrionRuntimeV1 {
     return report;
   }
 
-  private acquireOwnership(): void {
-    const existing = ACTIVE_RUNTIME_OWNERS.get(this.ownerKey);
-    if (existing && existing !== this) {
+  private acquireOwnership(store: ThreadEventStore): void {
+    mkdirSync(store.rootDir, { recursive: true, mode: 0o700 });
+    try {
+      this.releaseWriter = acquireFileLockSync(`${store.logPath}.runtime-owner`, { waitMs: 0 });
+    } catch (error) {
+      if (!(error instanceof FileLockBusyError)) throw error;
       throw new OrionRuntimeV1Error(
         'ORION_RUNTIME_OWNER_CONFLICT',
-        `Thread ${this.options.eventStore.threadId} already has an active OrionRuntime owner.`
+        `Thread ${store.threadId} already has an active OrionRuntime owner.`
       );
     }
-    ACTIVE_RUNTIME_OWNERS.set(this.ownerKey, this);
   }
 
   private releaseOwnership(): void {
-    if (ACTIVE_RUNTIME_OWNERS.get(this.ownerKey) === this) {
-      ACTIVE_RUNTIME_OWNERS.delete(this.ownerKey);
-    }
+    const release = this.releaseWriter;
+    if (!release) return;
+    this.releaseWriter = undefined;
+    // The scope's teardown deadline may expire before an aborted tool drains.
+    // Keep its write lease until there is no active turn left to publish.
+    if (this.writerThread) void this.writerThread.waitForIdle().then(release);
+    else release();
+    this.writerThread = undefined;
   }
 
   private requireGraph(): OrionRuntimeGraphV1 {
@@ -1444,10 +1477,6 @@ function validateOptions(options: OrionRuntimeV1Options): OrionRuntimeV1Options 
   });
 }
 
-function ownerKey(roots: OrionRuntimeEventStoreRootsV1): string {
-  return `${resolve(roots.rootDir)}\u0000${roots.threadId}`;
-}
-
 function goalControlInput(control: GoalRuntimeControlV2): string {
   return `goal-control:${control.action}:${digestRuntimeValue(control)}`;
 }
@@ -1488,11 +1517,16 @@ function mergeTaskContextOptions(
 }
 
 function restoreLatestTurnCommit(store: ThreadEventStore): TurnCommitV1 | undefined {
-  const commits = Object.values(store.loadProjection().turns)
-    .map(turn => turn.commit)
-    .filter((commit): commit is NonNullable<typeof commit> => Boolean(commit))
-    .sort((left, right) => left.seq - right.seq);
-  return commits.length > 0 ? parseTurnCommitV1(commits[commits.length - 1].receipt) : undefined;
+  const commit = latestTurnCommitProjection(store);
+  return commit ? parseTurnCommitV1(commit.receipt) : undefined;
+}
+
+function latestTurnCommitProjection(store: ThreadEventStore) {
+  let latest;
+  for (const { commit } of Object.values(store.loadProjection().turns)) {
+    if (commit && (!latest || commit.seq > latest.seq)) latest = commit;
+  }
+  return latest;
 }
 
 function parseTaskContextState(commit: TurnCommitV1): HarnessState {

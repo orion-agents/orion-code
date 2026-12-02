@@ -150,6 +150,7 @@ export class ThreadRuntimeV1 {
   private readonly onTurnDurablyTerminal?: ThreadRuntimeOptionsV1['onTurnDurablyTerminal'];
   private readonly onTurnSettled?: ThreadRuntimeOptionsV1['onTurnSettled'];
   private readonly consumers = new Map<string, RuntimeEventBufferV1>();
+  private readonly liveObservers = new Set<(events: readonly RuntimeEventEnvelopeV1[]) => void>();
   private readonly compactMaintenance = new Map<string, ThreadCompactMaintenanceRequestV1>();
   private readonly goalControlTurns = new Map<string, ThreadGoalControlRequestV1>();
   private readonly queuedGoalControls = new Map<string, ThreadGoalControlRequestV1>();
@@ -438,6 +439,13 @@ export class ThreadRuntimeV1 {
     return this.store.subscribeCommitted(listener);
   }
 
+  /** Observe newly published durable events and ephemeral deltas, without replay. */
+  observeLiveEvents(listener: (events: readonly RuntimeEventEnvelopeV1[]) => void): () => void {
+    if (this.closed) throw new Error('Closed Thread runtime cannot be observed');
+    this.liveObservers.add(listener);
+    return () => this.liveObservers.delete(listener);
+  }
+
   replay(cursor = 0, limit?: number, reason?: ThreadEventReplayReasonV1) {
     return this.store.replay(cursor, limit, reason);
   }
@@ -488,6 +496,7 @@ export class ThreadRuntimeV1 {
     this.admission.close();
     this.activeAbort?.abort(reason);
     this.consumers.clear();
+    this.liveObservers.clear();
     this.unsubscribeStore();
   }
 
@@ -844,6 +853,13 @@ export class ThreadRuntimeV1 {
   private publish(events: readonly RuntimeEventEnvelopeV1[]): void {
     for (const event of events) {
       for (const buffer of this.consumers.values()) buffer.offer(event);
+    }
+    for (const observer of this.liveObservers) {
+      try {
+        observer(events);
+      } catch {
+        // Observers cannot interrupt Thread execution or change committed facts.
+      }
     }
   }
 

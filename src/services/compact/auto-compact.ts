@@ -517,10 +517,11 @@ export class AutoCompact {
 
     // 达到阈值才触发
     if (!shouldCompact) {
-      const transport =
-        this.preCompactArmed && mode === 'predictive'
-          ? this.config.backgroundSummaryTransport?.()
-          : undefined;
+      // An answer can cross the early threshold on its own. Prepare from
+      // that complete history before the next user turn reaches the hard limit.
+      const transport = this.preCompactArmed
+        ? this.config.backgroundSummaryTransport?.()
+        : undefined;
       if (transport) {
         this.background.offer(
           messages,

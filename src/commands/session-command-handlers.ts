@@ -12,9 +12,11 @@ import type { Message } from '../services/llm';
 import {
   listSessions,
   listProjectSessions,
+  getLastSession,
   filterSessionsWithRestorableHistory,
   lookupSessionRef,
   lookupSessionRefInSessions,
+  loadSessionMeta,
   loadSessionRestoreBundle,
   resumeSession,
   renameSession,
@@ -465,7 +467,10 @@ async function handleResume(ctx: CommandContext, args: string): Promise<CommandR
   const scopedSessions = filterSessionsWithRestorableHistory(allScopedSessions);
 
   if (!sessionRef) {
-    const lastSession = scopedSessions[0];
+    const lastSession =
+      scope.last && !scope.allProjects
+        ? getLastSession(scope.projectPath, scopedSessions)
+        : scopedSessions[0];
     if (!lastSession) {
       return {
         success: false,
@@ -577,12 +582,12 @@ async function restoreSession(
       throw new Error(`Session ${session.id} did not produce a verified Thread activation.`);
     }
   }
-  const resumed = resumeSession(session.id) ?? session;
+  const selected = loadSessionMeta(session.id) ?? { ...session };
 
   // Swap in the resumed session's transcript BEFORE emitting any command output,
   // so the output is appended after the history rather than wiped by the
   // transcript replacement below.
-  ctx.setSession?.(resumed);
+  ctx.setSession?.(selected);
 
   // Notify runtime/TUI consumers only after the target view is validated.
   const resumeGeneratedAt = Date.now();
@@ -596,10 +601,17 @@ async function restoreSession(
     ctx.store.setState({ harnessState: restoredHarnessState });
   }
   if (history.length > 0) {
-    const eventSummary = checkpoint?.summary.text ?? generateRestoredSessionEventSummary(history);
     ctx.store.setState({ conversationHistory: history });
-    await ctx.restoreSessionRuntime?.(runtimeActivation);
-    ctx.replaceTranscript?.(transcriptWindow.entries);
+  }
+  await ctx.restoreSessionRuntime?.(runtimeActivation);
+
+  // The runner needs the selected ID before it can acquire Thread ownership.
+  // A rejected activation leaves the saved session's lifecycle and recent hint intact.
+  const resumed = resumeSession(selected.id) ?? selected;
+  Object.assign(selected, resumed);
+  ctx.replaceTranscript?.(transcriptWindow.entries);
+  if (history.length > 0) {
+    const eventSummary = checkpoint?.summary.text ?? generateRestoredSessionEventSummary(history);
     ctx.sessionRestored?.({
       sessionId: resumed.id,
       projectPath: resumed.projectPath,
@@ -617,8 +629,6 @@ async function restoreSession(
       ...(recoveryWarnings.length > 0 ? { warnings: recoveryWarnings } : {}),
     });
   } else {
-    await ctx.restoreSessionRuntime?.(runtimeActivation);
-    ctx.replaceTranscript?.(transcriptWindow.entries);
     ctx.sessionRestored?.({
       sessionId: resumed.id,
       projectPath: resumed.projectPath,

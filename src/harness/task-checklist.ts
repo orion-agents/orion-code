@@ -1,4 +1,5 @@
 import type { TodoItem } from '../framework/tool-state';
+import type { TaskTodoItem } from './types';
 import { workspaceArtifactPath } from './verification';
 
 const writeInstruction =
@@ -18,6 +19,42 @@ export const TASK_CHECKLIST_REQUIRED =
 
 export function supportsExecutionChecklist(mode: string): boolean {
   return mode === 'build' || mode === 'auto' || mode === 'goal';
+}
+
+export const MAX_TASK_STEP_FAILURES = 4;
+
+/** Deferral is applied from explicit user input. Tool arguments cannot defer work. */
+export function requestedTaskDeferral(input: string): 'first' | 'current' | 'all' | undefined {
+  const text = input.trim();
+  if (
+    /^(?:please\s+)?(?:defer|postpone|pause)\s+(?:the\s+)?remaining\s+(?:tasks|steps)[.!]?$/iu.test(
+      text
+    ) ||
+    /^(?:请\s*)?(?:暂缓|推迟|暂停)(?:其余|其他|剩余|后续)(?:任务|步骤)[。！]?$/u.test(text)
+  ) {
+    return 'all';
+  }
+  const limited =
+    /^(?:please\s+)?(?:finish|complete|do)\s+(?:only\s+)?(?:the\s+)?(first|current)\s+step(?:\s+only)?\s*[,;.，；]\s*(?:defer|postpone|leave)\s+(?:the\s+)?rest(?:\s+for later)?[.!]?$/iu.exec(
+      text
+    );
+  if (limited) return limited[1].toLowerCase() === 'first' ? 'first' : 'current';
+  const chinese =
+    /^(?:请\s*)?先\s*(?:把|完成|做完)?\s*(第[一1]步|当前(?:这)?一步)(?:做完|完成)?[，,；;]\s*(?:其他|其余|剩余|后续)(?:的)?(?:任务|步骤)?\s*(?:先)?(?:之后再说|以后再做|稍后再做|暂缓|延期)[。！]?$/u.exec(
+      text
+    );
+  if (chinese) return chinese[1].startsWith('第') ? 'first' : 'current';
+  return undefined;
+}
+
+export function taskTodoDisplayStatus(todo: Omit<TaskTodoItem, 'id'>): string {
+  if (todo.deferredReason) return 'deferred';
+  if (
+    todo.status === 'in_progress' &&
+    (todo.recovery?.consecutiveFailures ?? 0) >= MAX_TASK_STEP_FAILURES
+  )
+    return 'blocked';
+  return todo.status;
 }
 
 function modificationClauses(instruction: string): string[] {

@@ -3,7 +3,7 @@
 ## 产品与数据边界
 
 v0.4.0 为全新安装的 CLI/TUI 版本，不导入旧全局 JSON、旧会话或旧 Goal。
-默认 TUI 是产品入口，`--ui terminal` 用于技术诊断，`-p` 用于实验性非交互任务。
+默认 TUI 是产品入口，`--ui terminal` 用于技术诊断，`-p` 用于非交互任务。
 Web Host、浏览器工作台与桌面应用不在本版发行范围内。
 
 本版新建的 Session、Thread、Goal 和证据必须能保存、重启并恢复。恢复本版数据不是旧数据兼容；
@@ -11,14 +11,18 @@ Web Host、浏览器工作台与桌面应用不在本版发行范围内。
 
 ## 创建独立 profile
 
-设置 `ORION_CODE_CONFIG_DIR` 选择独立的数据根，在其中创建 `orion.yaml`，从
-[配置示例](orion.example.yaml)填写 provider、model 与 `$ENV_VAR` 凭据引用。
-不要为测试删除现有默认 profile，更不要将清理目标指向工作仓库。
+设置 `ORION_CODE_CONFIG_DIR` 选择独立的数据根。从 v0.4.3 起，`orion init` 在终端引导填写
+OpenAI 兼容 API 地址、模型 ID 和已设置的环境变量名称。API 密钥以 `$ENV_VAR` 的引用保存在
+`orion.yaml`。选择测试连接时，Orion 会用该模型发起一次简短请求，成功后保存。
 
 ```bash
 export ORION_CODE_CONFIG_DIR=/absolute/path/to/new-orion-profile
+orion init
 orion doctor
 ```
+
+取消引导、找不到凭据或连接测试失败时不创建 `orion.yaml`。已有配置需要直接编辑，
+也可以根据[配置示例](orion.example.yaml)手动创建。
 
 配置错误需要修正实际文件，不能通过静默默认、忽略未知键或自动重写坏文件掩盖。
 重复键包括带引号、flow mapping 和嵌套 mapping；错误位置可诊断，但不回显配置原文或秘密。
@@ -38,6 +42,42 @@ orion doctor
 
 `orion commit` 是只读提交计划，不是执行本地提交。阶段完成不隐含授权 push、发布或删除。
 模型切换、权限、工具和会话帮助以安装版本内 `/help` 为准。
+
+多步骤修改会在首次写入前建立清单。`/harness explain` 可查看当前步骤、已验证的回执、失败次数和剩余工作。
+审批 PLAN 时，`## Execution checklist` 下的未勾选项可直接进入同一执行清单。实际改动和检查的回执决定
+步骤能否完成。输入“先把第一步做完，其他之后再说”可以限制当前任务的范围，输入“继续”恢复已延期的步骤。
+
+## 非交互任务与 JSONL 事件
+
+```bash
+orion --print --output-format jsonl "检查本项目的构建配置"
+orion --print --output-format jsonl --resume SESSION_UUID "继续前一个任务"
+```
+
+JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersion: 1`、从 1 开始的
+`sequence`、`type` 和当前的 `sessionId`、`threadId`、`turnId`。相应身份尚未分配时为
+`null`。流包含 `thread.ready`、`turn.started`、助手内容的 `item.started`、
+`item.delta`、`item.completed`，工具生命周期的 `tool.started`、`tool.finished`，
+交互受阻时的 `approval.requested`，以及运行命令产生的 `output`。工具事件有 `itemId`
+和工具名称，已提交的工具终态携带 `receiptDigest`。诊断信息使用 stderr。
+
+最后一行始终为 `result`，包含 `status`、`reasonCode`、`exitCode` 与 `resumable`。
+进程退出码与该行一致。
+
+| `status` | 退出码 | 含义 |
+| --- | ---: | --- |
+| `completed` | 0 | 当前请求已完成 |
+| `failed` | 1 | 请求、配置、模型请求或 Runtime 失败 |
+| `incomplete` | 2 | 请求停在预算、验证或其他可诊断的执行边界 |
+| `approval_required` | 3 | 需要交互式授权，待审批操作未执行 |
+| `cancelled` | 130 | 请求被中断 |
+
+`reasonCode` 细化原因，例如 `llm_request_budget`、`provider_auth_failed` 和
+`resume_failed`。选择默认文本或 `--output-format json` 时，输出和默认退出行为继续适用。
+为这两类输出加 `--strict-exit` 可启用上表退出码。
+
+在原工作目录和 profile 下传入 `--resume`，通过新提示继续已保存的会话。新进程使用之前的
+历史与工具回执，JSONL 流只发出本次请求的事件。也可通过 stdin 管道传入新提示。
 
 ## ACP 接入
 
@@ -150,6 +190,8 @@ Agent 应按预估字节安排批量读取，优先读取行范围或搜索命�
 ## 后台上下文压缩
 
 当预计上下文达到安全输入额度的 68% 时，Orion 可以在会话内提前准备压缩摘要。主任务继续执行，TUI 和技术终端会短暂显示准备或就绪状态。摘要最多使用一次限时模型请求，过长的历史使用本地结构化摘要。
+
+回答刚结束时达到提前准备阈值，也会启动候选。终端显示摘要请求已收到的响应数和发起数，独立于当前编码任务的工具进度。
 
 达到正式压缩阈值后，Runtime 核对历史前缀、模型、服务凭据和当前任务，保留后续的完整消息与工具调用组，再验证压缩后的上下文额度。摘要尚未就绪、来源变化或剩余额度不足时，Runtime 立即尝试本地压缩。主动执行 `/compact` 仍可传入摘要重点，必要时使用一次限时模型请求。`/doctor` 可查看当前会话最近的准备结果、耗时和已报告的用量。
 
@@ -315,9 +357,8 @@ projects
 | `enabled` | 否 | 默认启用；`false` 从可用模型列表隐藏 |
 | `aliases` | 否 | `/model` 的别名数组，不能与现有映射冲突 |
 | `contextWindow` | 否 | 正安全整数，tokens；显式配置优先，常规注册其后为内置目录、未知模型默认 `128000` |
-| `maxOutputTokens` | 否 | 正安全整数，tokens；相同解析顺序，未知模型默认 `16384`；并非所有请求链都已使用该值 |
-| `reasoning` | 否 | 模型推理属性布尔标记，不能代替 reasoning capability 声明 |
-| `reasoningCapability` | 否 | 推理档位与协议适配器的显式声明，见下一节 |
+| `maxOutputTokens` | 否 | 正安全整数，tokens；相同解析顺序，未知模型默认 `16384` |
+| `reasoningEffort` | 否 | 模型实际接受的 Chat Completions 推理档位 |
 
 显式设置上下文／输出上限时，应使用真实服务限制，不要照抄别的模型参数；两者都填写时，
 输出上限必须小于上下文窗口。注册配置描述模型能力，不证明对应服务或能力已通过实测。
@@ -329,20 +370,20 @@ resolver API 另接受 discovery 值，优先级为配置之后、内置目录�
 ### 推理力度
 
 `defaultEffort` 接受 `auto / none / minimal / low / medium / high / xhigh / max`。
-实际优先级为请求覆盖、会话偏好、项目偏好、全局偏好、模型默认；`auto` 向下继承。
-用户不能仅通过填写 `high` 就让没有对应适配器的模型获得推理能力。
+`auto` 沿请求、会话、项目、全局、模型默认的优先级向下继承。模型有有效档位时，请求发送
+`reasoning_effort`。在各层都继承且模型没有设置默认档位时，请求使用服务端默认值。
 
-`models[].reasoningCapability` 的字段为：
+只为确认支持 Chat Completions `reasoning_effort` 的模型添加下面的配置。
 
-| 字段 | 可填值 |
-| --- | --- |
-| `kind` | `effort-level / thinking-level / thinking-budget` |
-| `supportedLevels` | 支持的 effort 数组，不能包含 `auto` |
-| `defaultLevel` | 可选；必须属于 `supportedLevels` |
-| `adapter` | `openai-chat-reasoning-effort / anthropic-output-config-effort`；需与协议匹配 |
-| `source` | `config / discovery / builtin`；人工填写能力声明通常使用 `config` |
+```yaml
+reasoningEffort:
+  supportedLevels: [low, medium, high]
+  defaultLevel: medium
+```
 
-当前 YAML 连接使用 OpenAI Chat Completions。推理力度在匹配的 OpenAI 适配器下发送。
+`supportedLevels` 至少有一个有效且唯一的档位，`defaultLevel` 可选且须在数组内。
+切换或回退模型时，按实际使用的模型判定档位。已有配置可将旧 `reasoningCapability` 中的
+档位搬到 `reasoningEffort`，并删除旧能力声明和 `reasoning` 布尔字段。
 
 ### 工具与项目规则
 
@@ -359,8 +400,9 @@ projects:
 ```
 
 项目键使用实际 cwd 路径，运行时按路径查表；不要把 `~` 或相似名称当成自动匹配。
-项目字段允许 `compactInstructions`、`sandbox`、`defaultEffort`，以及
-`lastSessionId` 状态字段由运行时写入。
+项目字段允许 `compactInstructions`、`sandbox` 和 `defaultEffort`。
+会话存储维护最近激活的会话。`/resume --last` 优先加载当前项目最近激活且可恢复的会话，
+否则按项目历史选择。`/resume` 仍可从列表选择。
 
 ### 单轮预算与 Goal
 
@@ -512,15 +554,8 @@ MCP 服务是独立的 `$ORION_CODE_CONFIG_DIR/mcp.json`，默认 `~/.orion-code
 4. 手改 YAML 后建议重启并运行 `orion doctor`；模型和 effort 有运行时同步边界，
    不能把所有字段都当作即时热更新。临时会话偏好和持久全局默认也需要区分。
 
-下面的接入限制按当前分支源码单独列出，避免把“能通过 YAML 校验”当成“已在产品执行链完整生效”。
-
-| 配置或能力 | 当前代码的实际状态 | 配置时如何处理 |
-| --- | --- | --- |
-| `models[].maxOutputTokens` | 注册表和切模型安全输入预算读取它；当前 LLM 请求仍固定 `max_tokens: 8192` | 不把此字段视为已贯通的服务端输出控制 |
-| `models[].reasoning` | 只是布尔能力标记 | effort 需要显式、匹配协议的 reasoningCapability；OpenAI 适配器且非 auto 偏好才发 reasoning_effort |
-
-模型注册表未知模型的 `16384` 输出元数据、实际请求的 `8192` 上限，是两个当前不同的值。
-不应通过在 YAML 顶层增加 `maxTokens` 规避这个差异，因为该键会被严格校验拒绝。
+对话请求使用实际路由对应的配置。`models[].maxOutputTokens` 对应 `max_tokens`，
+`models[].reasoningEffort` 控制可发送的 `reasoning_effort` 值。
 
 本节依据：`src/services/global-config.ts`、`config.ts`、`model-registry.ts`、
 `model-client-pool.ts`、`effort.ts`、`llm.ts` 及当前 Runtime 读取链。

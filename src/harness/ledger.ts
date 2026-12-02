@@ -91,6 +91,10 @@ export class ContextLedger {
     return this.workspaceRevisionValue;
   }
 
+  advanceWorkspaceRevision(): void {
+    this.workspaceRevisionValue++;
+  }
+
   add(input: AddLedgerEntryInput): ContextLedgerEntry {
     const entry: ContextLedgerEntry = {
       id: randomUUID(),
@@ -168,7 +172,7 @@ export class ContextLedger {
       ? parsed.success === true && params.success === true && (receipt?.passed ?? true)
       : undefined;
     const changedFile = evidenceSuccess ? params.changedFile : undefined;
-    if (changedFile) this.workspaceRevisionValue++;
+    if (changedFile) this.advanceWorkspaceRevision();
     const type: LedgerEntryType = isVerification ? 'verification' : 'tool_result';
     const content = [
       parsed.structured

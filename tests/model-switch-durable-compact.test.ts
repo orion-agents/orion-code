@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -21,9 +21,10 @@ import {
   loadSessionRestoreBundle,
 } from '../src/services/session-storage';
 import { estimateMessagesTokens } from '../src/utils/token-estimate';
+import { coreTool as readFileTool } from '../src/tools/core/read-file';
 
 describe('model switch durable compaction (#282)', () => {
-  test('restores the committed candidate on restart and uses it for the next model request', async () => {
+  test('restores compacted history and the same pending checklist after switching models', async () => {
     const root = mkdtempSync(join(tmpdir(), 'orion-model-switch-durable-'));
     const previousConfig = process.env.ORION_CODE_CONFIG_DIR;
     process.env.ORION_CODE_CONFIG_DIR = join(root, 'config');
@@ -31,6 +32,7 @@ describe('model switch durable compaction (#282)', () => {
     try {
       const cwd = join(root, 'project');
       mkdirSync(cwd);
+      writeFileSync(join(cwd, 'notes.txt'), 'INSPECTION_EVIDENCE_BEFORE_COMPACT\n');
       const registry = buildRegistry({
         providers: [
           {
@@ -72,6 +74,15 @@ describe('model switch durable compaction (#282)', () => {
       );
       let model = 'source-api';
       const requests: { model: string; history: Message[] }[] = [];
+      const steps = [
+        { content: 'Inspect notes.txt', activeForm: 'Inspecting notes', status: 'in_progress' },
+        { content: 'Check the report', activeForm: 'Checking the report', status: 'pending' },
+      ];
+      const work = [
+        ['todo_write', { todos: steps }],
+        ['read_file', { path: 'notes.txt' }],
+        ['todo_write', { todos: [{ ...steps[0], status: 'completed' }, steps[1]] }],
+      ] as const;
       const llm = {
         chat: jest.fn(async () => ({
           content: 'Earlier discussion covered the context fixture.',
@@ -79,6 +90,20 @@ describe('model switch durable compaction (#282)', () => {
         })),
         chatStream: jest.fn(async (messages: Message[]) => {
           requests.push({ model, history: structuredClone(messages) });
+          const action = work[requests.length - 1];
+          if (action) {
+            return {
+              content: '',
+              model,
+              toolCalls: [
+                {
+                  id: `compact-plan-${requests.length}`,
+                  type: 'function',
+                  function: { name: action[0], arguments: JSON.stringify(action[1]) },
+                },
+              ],
+            };
+          }
           return { content: 'Completed locally.', model };
         }),
         getModel: () => model,
@@ -104,7 +129,7 @@ describe('model switch durable compaction (#282)', () => {
                 store,
                 llm,
                 compactCoordinator,
-                toolCatalog: createBuiltinToolCatalogV1([], {
+                toolCatalog: createBuiltinToolCatalogV1([readFileTool], {
                   context: { cwd, config: { name: config.name, mode: config.mode } },
                 }),
               },
@@ -116,6 +141,10 @@ describe('model switch durable compaction (#282)', () => {
       };
       const runner = createRunner();
       await runner.runInput('Continue with the existing context');
+      const checklist = store.getSnapshot().harnessState?.taskTodos;
+      const evidence = store.getSnapshot().harnessState?.taskTodoReceipts;
+      expect(checklist).toMatchObject([{ status: 'completed' }, { status: 'pending' }]);
+      expect(evidence).toHaveLength(1);
       const originalTokens = estimateMessagesTokens([
         ...loadSessionRestoreBundle(session.id).history.messages,
       ]);
@@ -158,6 +187,8 @@ describe('model switch durable compaction (#282)', () => {
       store = new Store({ config, tools: [], currentModel: 'target' });
       const restarted = createRunner();
       await restarted.restoreSession();
+      expect(store.getSnapshot().harnessState?.taskTodos).toEqual(checklist);
+      expect(store.getSnapshot().harnessState?.taskTodoReceipts).toEqual(evidence);
       expect(loadSessionRestoreBundle(session.id).history.messages).toEqual(
         restored.history.messages
       );
@@ -167,6 +198,9 @@ describe('model switch durable compaction (#282)', () => {
       expect(estimateMessagesTokens(next.history)).toBeLessThan(safeInputBudget);
       expect(next.history.map(message => message.content).join('\n')).toContain(
         '[Context Summary]'
+      );
+      expect(next.history.map(message => message.content).join('\n')).toContain(
+        '[pending] Check the report'
       );
       expect(
         next.history.some(

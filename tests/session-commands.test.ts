@@ -3,7 +3,15 @@
  */
 
 import { randomUUID } from 'crypto';
-import { existsSync, mkdtempSync, realpathSync, rmSync, statSync } from 'fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { findCommand } from '../src/commands';
@@ -15,6 +23,8 @@ import {
   appendSessionMessages,
   commitSessionCompactCheckpoint,
   createSession,
+  deleteSession,
+  endSession,
   listProjectSessions,
   loadSessionHistoryWithDiagnostics,
   loadSessionMeta,
@@ -27,7 +37,11 @@ import type { RuntimeSessionRestoredEvent, TranscriptEntry } from '../src/runtim
 import { createContextUsageSnapshot } from '../src/services/model-context';
 import { materializeLegacyThreadV1 } from '../src/runtime/legacy-thread-materializer';
 import type { ThreadSessionRuntimeActivationV1 } from '../src/runtime/thread-session-view';
-import { getProjectSessionMetaPath, getProjectThreadsV2Dir } from '../src/product/paths';
+import {
+  getProjectDir,
+  getProjectSessionMetaPath,
+  getProjectThreadsV2Dir,
+} from '../src/product/paths';
 import { ThreadEventStore } from '../src/runtime/thread-event-store';
 import { ThreadTurnCommitJournalV1 } from '../src/runtime/turn-commit';
 
@@ -90,8 +104,12 @@ describe('session commands', () => {
     return { ctx, restored, sessionRestored, transcriptReplacements, store };
   }
 
-  function createRestorableSession(content: string, withTool = false): SessionMeta {
-    const session = createSession(projectDir, 'gpt-4o');
+  function createRestorableSession(
+    content: string,
+    withTool = false,
+    workspace = projectDir
+  ): SessionMeta {
+    const session = createSession(workspace, 'gpt-4o');
     appendSessionMessage(session.id, {
       role: 'user',
       content,
@@ -113,6 +131,82 @@ describe('session commands', () => {
     }
     return session;
   }
+
+  test('/resume --last uses durable project activity and falls back when the pointer is invalid', async () => {
+    const workspace = mkdtempSync(join(projectDir, 'workspace-'));
+    const otherWorkspace = mkdtempSync(join(projectDir, 'other-workspace-'));
+    const configPath = join(testConfigDir, 'orion.yaml');
+    const original = 'schemaVersion: 1\ndefaultModel: gpt-4o\n';
+    writeFileSync(configPath, original);
+    try {
+      createRestorableSession('first workspace transcript', false, workspace);
+      createRestorableSession('another workspace transcript', false, workspace);
+      const foreign = createRestorableSession('separate project', false, otherWorkspace);
+      const [newest, selected] = listProjectSessions(workspace);
+      const resume = findCommand('resume')!;
+      const opened = makeContext();
+      opened.ctx.cwd = workspace;
+      expect((await resume.execute(opened.ctx, selected.id)).success).toBe(true);
+
+      const pointerPath = join(getProjectDir(workspace), 'last-active-session.json');
+      expect(JSON.parse(readFileSync(pointerPath, 'utf8'))).toEqual({
+        version: 1,
+        sessionId: selected.id,
+      });
+
+      const resumeIn = async (cwd: string) => {
+        const fresh = makeContext();
+        fresh.ctx.cwd = cwd;
+        expect((await resume.execute(fresh.ctx, '--last')).success).toBe(true);
+        return fresh.restored.at(-1)?.id;
+      };
+
+      expect(await resumeIn(workspace)).toBe(selected.id);
+      expect(await resumeIn(otherWorkspace)).toBe(foreign.id);
+
+      rmSync(pointerPath);
+      expect(await resumeIn(workspace)).toBe(newest.id);
+      writeFileSync(pointerPath, JSON.stringify({ version: 1, sessionId: foreign.id }));
+      expect(await resumeIn(workspace)).toBe(newest.id);
+
+      expect((await resume.execute(opened.ctx, selected.id)).success).toBe(true);
+      expect(deleteSession(selected.id)).toBe(true);
+      expect(await resumeIn(workspace)).toBe(newest.id);
+      expect(readFileSync(configPath, 'utf8')).toBe(original);
+    } finally {
+      rmSync(configPath, { force: true });
+    }
+  });
+
+  test('/resume records a recent session only after its runtime activates', async () => {
+    const workspace = mkdtempSync(join(projectDir, 'resume-ownership-'));
+    const target = createRestorableSession('target transcript', false, workspace);
+    endSession(target.id);
+    const ended = loadSessionMeta(target.id);
+    expect(ended?.endTime).toEqual(expect.any(Number));
+    const previous = createRestorableSession('previous transcript', false, workspace);
+    const pointerPath = join(getProjectDir(workspace), 'last-active-session.json');
+    const { ctx } = makeContext();
+    ctx.cwd = workspace;
+    const resume = findCommand('resume')!;
+
+    ctx.restoreSessionRuntime = async () => {
+      expect(JSON.parse(readFileSync(pointerPath, 'utf8')).sessionId).toBe(previous.id);
+      throw new Error('Thread already has an active OrionRuntime owner.');
+    };
+
+    await expect(resume.execute(ctx, target.id)).rejects.toThrow('active OrionRuntime owner');
+    expect(JSON.parse(readFileSync(pointerPath, 'utf8')).sessionId).toBe(previous.id);
+    expect(loadSessionMeta(target.id)?.endTime).toBe(ended?.endTime);
+
+    ctx.restoreSessionRuntime = async () => {
+      expect(JSON.parse(readFileSync(pointerPath, 'utf8')).sessionId).toBe(previous.id);
+    };
+    expect((await resume.execute(ctx, target.id)).success).toBe(true);
+    expect(JSON.parse(readFileSync(pointerPath, 'utf8')).sessionId).toBe(target.id);
+    expect(loadSessionMeta(target.id)?.endTime).toBeUndefined();
+    expect(ctx.getSession?.()?.endTime).toBeUndefined();
+  });
 
   function createV2OnlySession(userContent: string, assistantContent: string): SessionMeta {
     const session = createSession(projectDir, 'gpt-4o');

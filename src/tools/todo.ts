@@ -57,8 +57,8 @@ For verification steps, also include verification with the required check kinds 
 - Only mark a step completed after running its work and checks while it is in progress.
 - Run each verification command directly with exec_command and use its cwd argument for the project directory. If a check fails, retry that check successfully before completing the step.`;
 
-const MAX_TODOS = 8;
-const MAX_TODO_TEXT = 120;
+export const MAX_TODOS = 8;
+export const MAX_TODO_TEXT = 120;
 
 export function createTodoWriteTool(save: (todos: TodoItem[]) => string | void): OrionCodeTool {
   const todoWriteTool: OrionCodeTool = buildTool({
@@ -161,6 +161,7 @@ ${TODO_PROMPT}`,
         success: true,
         output: formatTodosForDisplay(normalized),
         summary: `${completed}/${normalized.length} complete${current ? ` · ${current.activeForm}` : ''}`,
+        metadata: { taskTodos: normalized },
       };
     },
     isReadOnly: () => false,

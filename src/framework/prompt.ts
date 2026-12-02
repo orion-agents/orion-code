@@ -172,6 +172,7 @@ Batched tool strategy:
         return `[Plan Mode]
 - Inspect and validate assumptions with the shared tools.
 - Return a decision-complete plan with scope, ordered changes, and verification.
+- Include an "## Execution checklist" section with up to eight Markdown unchecked items. Name the target paths and the checks to run.
 - The runtime commits a typed PlanReceipt and starts implementation as a separate logical request. Do not call a mode-transition tool.`;
       }
       return `[Build Mode]

@@ -22,6 +22,8 @@ import { StopController } from './stop-controller';
 import {
   executionChecklistIssue,
   isImplementationTodo,
+  MAX_TASK_STEP_FAILURES,
+  requestedTaskDeferral,
   requestedWorkspaceChanges,
   workspaceChangeTargets,
 } from './task-checklist';
@@ -48,9 +50,11 @@ import type {
   IntentUpdate,
   ProgressDelta,
   PromptAssemblyStats,
+  TaskPlanStop,
   TaskTodoObservation,
   TaskTodoItem,
   TaskTodoReceipt,
+  TaskWorkspaceAction,
   ToolResultObservation,
   TurnSummary,
 } from './types';
@@ -137,7 +141,7 @@ export class HarnessKernel {
     this.taskChecklistTargets =
       state.taskChecklistTargets ?? workspaceChangeTargets(this.cwd, restoredChanges.paths);
     const todos = (state.taskTodos ?? []).map(saved =>
-      withTodoVerification(saved, saved.id ?? this.taskTodoId(saved.content))
+      withTodoVerification(saved, saved.id ?? this.taskTodoId(saved.content), saved)
     );
     const byDescription = new Map(todos.map(todo => [todo.content, todo.id]));
     this.taskTodoReceipts = (state.taskTodoReceipts ?? []).map(([savedId, ...receipt]) => [
@@ -172,6 +176,15 @@ export class HarnessKernel {
   updateContractFromUserInput(input: string, goalTaskId?: string): IntentUpdate | undefined {
     if (this.config.enabled === false) return;
     if (goalTaskId && this.goalTaskId === goalTaskId && this.contract) return;
+    const deferral = requestedTaskDeferral(input);
+    if (
+      deferral &&
+      this.goalTaskId === goalTaskId &&
+      this.taskTodos.some(todo => todo.status !== 'completed')
+    ) {
+      this.deferTaskTodos(deferral);
+      return;
+    }
     const classified = classifyIntent(input, this.toJSON());
     const ownerChanged = this.goalTaskId !== goalTaskId;
     const intent: IntentUpdate = ownerChanged
@@ -197,6 +210,11 @@ export class HarnessKernel {
       this.activeConstraints = [];
       this.nonGoals = [];
       this.openQuestions = [];
+    } else if (
+      intent.kind === 'continue_current_task' &&
+      this.taskTodos.some(todo => todo.deferredReason)
+    ) {
+      this.taskTodos = this.taskTodos.map(todo => ({ ...todo, deferredReason: undefined }));
     }
     this.taskEpoch = intent.taskEpoch;
     const changes = requestedWorkspaceChanges(input);
@@ -226,16 +244,103 @@ export class HarnessKernel {
   }
 
   activeTaskTodo(): string | undefined {
-    return this.taskTodos.find(todo => todo.status === 'in_progress')?.id;
+    return this.taskTodos.find(todo => todo.status === 'in_progress' && !todo.deferredReason)?.id;
   }
 
   hasTaskTodos(): boolean {
     return this.taskTodos.length > 0;
   }
 
-  missingExecutionChecklist(): string | undefined {
+  missingExecutionChecklist(action?: TaskWorkspaceAction): string | undefined {
+    if (this.hasOnlyDeferredWork()) {
+      return 'The user deferred the remaining steps. Wait for explicit continuation.';
+    }
+    if (action && this.taskTodos.some(todo => todo.deferredReason)) {
+      const scoped = this.checkDeferredWorkspaceAction(action);
+      if (scoped) return scoped;
+    }
     if (!this.taskChecklistRequired) return undefined;
     return executionChecklistIssue(this.taskTodos, this.taskChecklistTargets, this.cwd);
+  }
+
+  private checkDeferredWorkspaceAction(action: TaskWorkspaceAction): string | undefined {
+    const target = action.path ? workspaceArtifactPath(this.cwd, action.path) : undefined;
+    if (target) {
+      const covering = this.taskTodos.filter(todo =>
+        workspaceChangeTargets(this.cwd, requestedWorkspaceChanges(todo.content).paths).includes(
+          target
+        )
+      );
+      return covering.length > 0 && covering.every(todo => todo.deferredReason)
+        ? `The user deferred the checklist step that changes ${target}.`
+        : undefined;
+    }
+    const active = this.taskTodos.find(todo => todo.status === 'in_progress');
+    const kind = action.command ? classifyDirectVerificationCommand(action.command) : undefined;
+    if (active && isLocalVerificationKind(kind) && active.verification?.includes(kind)) {
+      const expected = todoChecks(active.content).filter(check => check.kind === kind);
+      if (
+        !expected.length ||
+        expected.some(check => matchesTodoCheck({ ...action, kind }, check, this.cwd))
+      )
+        return;
+    }
+    return 'The user deferred part of the checklist. Use a file tool for the active step or run its required check before making other workspace changes.';
+  }
+
+  prepareTaskPlanStopCheck(): () => TaskPlanStop | undefined {
+    const initialFailures = new Map(
+      this.taskTodos.map(todo => [todo.id, todo.recovery?.failures ?? 0])
+    );
+    return () => {
+      if (this.hasOnlyDeferredWork()) {
+        return {
+          code: 'task_deferred',
+          message:
+            'The remaining checklist steps are deferred at your request. Say “continue” to resume them.',
+        };
+      }
+      const step = this.taskTodos.find(todo => todo.status === 'in_progress');
+      const recovery = step?.recovery;
+      if (
+        !step ||
+        !recovery ||
+        Math.min(
+          recovery.consecutiveFailures,
+          recovery.failures - (initialFailures.get(step.id) ?? 0)
+        ) < MAX_TASK_STEP_FAILURES
+      )
+        return;
+      return {
+        code: 'task_step_blocked',
+        message: `Blocked at “${step.content}” after ${recovery.consecutiveFailures} failed attempts (${recovery.strategies.length} distinct strategies). Last failure: ${recovery.lastFailure}. Inspect the results before resuming.`,
+      };
+    };
+  }
+
+  private hasOnlyDeferredWork(): boolean {
+    return (
+      this.taskTodos.some(todo => todo.deferredReason) &&
+      this.taskTodos.every(todo => todo.deferredReason || todo.status === 'completed')
+    );
+  }
+
+  private deferTaskTodos(scope: NonNullable<ReturnType<typeof requestedTaskDeferral>>): void {
+    const selected =
+      scope === 'first'
+        ? this.taskTodos[0]
+        : scope === 'current'
+          ? (this.taskTodos.find(todo => todo.status === 'in_progress') ??
+            this.taskTodos.find(todo => todo.status !== 'completed'))
+          : undefined;
+    this.taskTodos = this.taskTodos.map(todo => {
+      if (todo.status === 'completed') return todo;
+      return todo === selected
+        ? { ...todo, status: 'in_progress', deferredReason: undefined }
+        : { ...todo, status: 'pending', deferredReason: 'Deferred by user request' };
+    });
+    this.refreshCapsule();
+    this.touch();
   }
 
   requiresVerification(): boolean {
@@ -308,9 +413,15 @@ export class HarnessKernel {
       })
     );
     if (next.size !== todos.length) return 'Todo descriptions must be unique.';
+    if (this.taskTodos.some(todo => todo.deferredReason) && next.size > previousTodos.size) {
+      return 'The user deferred part of the checklist. Wait for their continuation before adding steps.';
+    }
     for (const previous of this.taskTodos) {
       const replacement = next.get(previous.content);
       if (!replacement) return `Keep the existing todo "${previous.content}" in the checklist.`;
+      if (previous.deferredReason && replacement.status !== 'pending') {
+        return `The user deferred "${previous.content}". Keep it pending until they explicitly continue.`;
+      }
       if (previous.status === 'completed' && replacement.status !== 'completed') {
         return `Add a new todo for further work on "${previous.content}".`;
       }
@@ -478,8 +589,68 @@ export class HarnessKernel {
       this.contract?.id
     );
     if (entry.metadata?.changedFile) this.invalidateVerificationAfterWrite();
+    this.recordTaskStepAttempt(params);
     this.autoLinkVerificationEvidence(entry);
     this.autoLinkArtifactReadback(entry, params);
+    this.refreshCapsule();
+    this.touch();
+  }
+
+  private recordTaskStepAttempt(params: ToolResultObservation): void {
+    if (!params.toolReceiptDigest) return;
+    const index = this.taskTodos.findIndex(
+      todo => todo.status === 'in_progress' && !todo.deferredReason
+    );
+    if (index < 0) return;
+    const step = this.taskTodos[index];
+    const previous = step.recovery;
+    if (params.success) {
+      if (
+        previous?.consecutiveFailures &&
+        this.taskTodoReceipts.some(
+          ([id, receipt]) => id === step.id && receipt === params.toolReceiptDigest
+        )
+      ) {
+        this.taskTodos[index] = {
+          ...step,
+          recovery: { ...previous, consecutiveFailures: 0, strategies: [] },
+        };
+      }
+      return;
+    }
+    // Track actual attempted work. Read-only probes have their own loop progress policy.
+    if (
+      !params.verification &&
+      params.name !== 'edit_file' &&
+      params.name !== 'write_file' &&
+      (params.name !== 'exec_command' || params.readOnly !== false)
+    )
+      return;
+    const args = Object.entries(params.args).sort(([left], [right]) => left.localeCompare(right));
+    const strategy = createHash('sha256')
+      .update(JSON.stringify([params.name, args]))
+      .digest('hex')
+      .slice(0, 16);
+    this.taskTodos[index] = {
+      ...step,
+      recovery: {
+        failures: (previous?.failures ?? 0) + 1,
+        consecutiveFailures: (previous?.consecutiveFailures ?? 0) + 1,
+        strategies: [...new Set([...(previous?.strategies ?? []), strategy])].slice(
+          -MAX_TASK_STEP_FAILURES
+        ),
+        lastFailure: params.verification
+          ? `${params.verification.kind} verification failed`
+          : `${params.name} failed`,
+      },
+    };
+  }
+
+  /** A crash left a write intent without enough evidence to prove its effect. */
+  noteIndeterminateWorkspaceChange(): void {
+    if (this.config.enabled === false) return;
+    this.ledger.advanceWorkspaceRevision();
+    this.invalidateVerificationAfterWrite();
     this.refreshCapsule();
     this.touch();
   }
@@ -514,13 +685,17 @@ export class HarnessKernel {
     return this.progressController.toJSON();
   }
 
-  recordProgress(baseline?: HarnessProgressState): ProgressDelta {
+  recordProgress(
+    baseline?: HarnessProgressState,
+    unconfirmedWorkspaceRevisions = 0
+  ): ProgressDelta {
     const delta = this.progressController.observe(
       {
         contract: this.contract,
         ledger: this.ledger.getEntries(),
         diagnostics: this.diagnostics,
         workspaceRevision: this.ledger.workspaceRevision,
+        unconfirmedWorkspaceRevisions,
         taskTodos: this.taskTodos,
       },
       baseline
@@ -870,7 +1045,11 @@ export class HarnessKernel {
   }
 }
 
-function withTodoVerification(todo: TodoItem, id: string, previous?: TaskTodoItem): TaskTodoItem {
+function withTodoVerification(
+  todo: TodoItem,
+  id: string,
+  previous?: Omit<TaskTodoItem, 'id'>
+): TaskTodoItem {
   const required = new Set([...(previous?.verification ?? []), ...(todo.verification ?? [])]);
   for (const check of todoChecks(todo.content)) {
     if (isLocalVerificationKind(check.kind)) required.add(check.kind);
@@ -891,7 +1070,15 @@ function withTodoVerification(todo: TodoItem, id: string, previous?: TaskTodoIte
     }
   }
   const verification = LOCAL_VERIFICATION_KINDS.filter(kind => required.has(kind));
-  return { ...todo, id, ...(verification.length ? { verification } : {}) };
+  return {
+    content: todo.content,
+    activeForm: todo.activeForm,
+    status: todo.status,
+    id,
+    ...(verification.length ? { verification } : {}),
+    ...(previous?.deferredReason ? { deferredReason: previous.deferredReason } : {}),
+    ...(previous?.recovery ? { recovery: previous.recovery } : {}),
+  };
 }
 
 function todoChecks(content: string) {

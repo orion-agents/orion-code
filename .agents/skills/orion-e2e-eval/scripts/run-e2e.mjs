@@ -227,6 +227,12 @@ function fixtures() {
       'RUNNING_SPINNER_ANIMATION_OK',
       'LONG_SESSION_VISIBLE_RECOVERY_OK'
     );
+    smoke(
+      'tui-background-compact',
+      'tui',
+      'background-compact-pty-smoke.py',
+      'BACKGROUND_COMPACT_RESTART_OK'
+    );
   }
   if (selected.has('terminal')) {
     smoke(

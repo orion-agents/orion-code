@@ -1,9 +1,10 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -12,12 +13,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { promisify } from 'node:util';
 
 jest.setTimeout(45_000);
 
 const root = resolve(__dirname, '..');
 const entry = process.env.ORION_ACP_TEST_ENTRY ?? join(root, 'bin', 'orion');
 const literalMcpValue = '$' + '{ACP_MUST_STAY_LITERAL}';
+const execFileAsync = promisify(execFile);
 
 interface Message {
   jsonrpc: string;
@@ -155,8 +158,92 @@ interface ProviderMessage {
   tool_call_id?: string;
 }
 
+interface FactRecord {
+  readonly line: string;
+  readonly event: {
+    readonly turnId?: string;
+    readonly itemId?: string;
+    readonly payload: { readonly type: string; readonly data: Record<string, unknown> };
+  };
+}
+
+function readFactRecords(path: string): FactRecord[] {
+  return readFileSync(path, 'utf8')
+    .trimEnd()
+    .split('\n')
+    .map(line => ({
+      line,
+      event: JSON.parse(line).event as FactRecord['event'],
+    }));
+}
+
+function writeFactPrefix(path: string, records: readonly FactRecord[]): void {
+  writeFileSync(path, records.map(record => record.line).join('\n') + '\n{"version":');
+}
+
 let disconnects = 0;
 let mcpCallObserved = false;
+let crashFixtureRequests = 0;
+let crashFixtureWaiting = false;
+let resumedVerificationSeen = false;
+
+function crashFixtureTool(returned: ReadonlySet<string | undefined>, writeAfterCheck: boolean) {
+  const implement = { content: 'Create crash-proof.txt', activeForm: 'Creating crash-proof.txt' };
+  const check = { content: 'Run npm test', activeForm: 'Running npm test', verification: ['test'] };
+  if (!returned.has('crash-plan')) {
+    return {
+      id: 'crash-plan',
+      name: 'todo_write',
+      args: {
+        todos: [
+          { ...implement, status: 'in_progress' },
+          { ...check, status: 'pending' },
+        ],
+      },
+    };
+  }
+  if (!returned.has('crash-write')) {
+    return {
+      id: 'crash-write',
+      name: 'write_file',
+      args: { path: 'crash-proof.txt', content: 'ACP crash proof\n' },
+    };
+  }
+  if (!returned.has('crash-plan-check')) {
+    return {
+      id: 'crash-plan-check',
+      name: 'todo_write',
+      args: {
+        todos: [
+          { ...implement, status: 'completed' },
+          { ...check, status: 'in_progress' },
+        ],
+      },
+    };
+  }
+  if (!returned.has('crash-test')) {
+    return { id: 'crash-test', name: 'exec_command', args: { command: 'npm test' } };
+  }
+  if (writeAfterCheck && !returned.has('crash-new-write')) {
+    return {
+      id: 'crash-new-write',
+      name: 'write_file',
+      args: { path: 'crash-proof.txt', content: 'After the verification\n' },
+    };
+  }
+  if (!writeAfterCheck && !returned.has('crash-plan-completed')) {
+    return {
+      id: 'crash-plan-completed',
+      name: 'todo_write',
+      args: {
+        todos: [
+          { ...implement, status: 'completed' },
+          { ...check, status: 'completed' },
+        ],
+      },
+    };
+  }
+}
 
 async function reply(request: IncomingMessage, response: ServerResponse): Promise<void> {
   if (request.method === 'GET') {
@@ -191,6 +278,23 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
     messages.filter(msg => msg.role === 'tool').map(msg => msg.tool_call_id)
   );
   let call: { id: string; name: string; args: object } | undefined;
+  if (input === 'Continue the same task.') {
+    resumedVerificationSeen = messages.some(
+      message =>
+        message.role === 'system' &&
+        message.content?.includes('Verification state:') &&
+        message.content?.includes('Passed:') &&
+        message.content?.includes('npm test')
+    );
+  }
+  if (input.includes('ACP_CRASH_FIXTURE')) {
+    crashFixtureRequests++;
+    call = crashFixtureTool(returned, input.includes('STALE_CHECK'));
+    if (!call) {
+      crashFixtureWaiting = true;
+      return;
+    }
+  }
   if (input.includes('ACP_WRITE_FIXTURE')) {
     if (!returned.has('write-call')) {
       call = {
@@ -277,6 +381,9 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     clients = [];
     disconnects = 0;
     mcpCallObserved = false;
+    crashFixtureRequests = 0;
+    crashFixtureWaiting = false;
+    resumedVerificationSeen = false;
     server = createServer((request, response) => {
       void reply(request, response).catch(() => response.destroy());
     });
@@ -474,6 +581,221 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       stopReason: 'end_turn',
     });
     expect(await competing.exit()).toBe(0);
+  });
+
+  test.each([
+    'complete receipts',
+    'unfinished receipt',
+    'stale check',
+    'unfinished later write',
+    'imported history',
+  ])('recovers an interrupted task from %s without rerunning tools', async scenario => {
+    writeFileSync(
+      join(project, 'package.json'),
+      JSON.stringify({ scripts: { test: 'node test.cjs' } })
+    );
+    writeFileSync(
+      join(project, 'test.cjs'),
+      "require('node:fs').appendFileSync('test-executions.txt', 'test ran once\\n');\n"
+    );
+    const active = client();
+    await initialize(active);
+    const id = await newSession(active);
+    if (scenario === 'imported history') {
+      // Seed the original transcript before the first v2 prompt cuts over the Session.
+      const metadata = readdirSync(configDir, { recursive: true, encoding: 'utf8' }).find(path =>
+        path.endsWith(join('sessions', `${id}.json`))
+      );
+      expect(metadata).toBeDefined();
+      const timestamp = Date.now();
+      writeFileSync(
+        join(configDir, metadata!.replace(/\.json$/u, '.jsonl')),
+        [
+          { role: 'user', content: 'prior marker 你好', timestamp: timestamp - 1 },
+          { role: 'assistant', content: 'prior imported answer', timestamp },
+        ]
+          .map(message => JSON.stringify(message))
+          .join('\n') + '\n',
+        { mode: 0o600 }
+      );
+    } else {
+      await expect(prompt(active, id, 'Prior committed response')).resolves.toEqual({
+        stopReason: 'end_turn',
+      });
+    }
+    const laterWrite = scenario === 'stale check' || scenario === 'unfinished later write';
+    const running = prompt(
+      active,
+      id,
+      'ACP_CRASH_FIXTURE Create crash-proof.txt and run npm test to verify.' +
+        (laterWrite ? ' STALE_CHECK' : '')
+    );
+    void running.catch(() => undefined);
+    await waitFor(
+      () => crashFixtureWaiting,
+      () => 'Tools did not finish before the fixture paused: ' + active.stderr.slice(-2500)
+    );
+    const beforeLoad = crashFixtureRequests;
+    expect(readFileSync(join(project, 'test-executions.txt'), 'utf8')).toBe('test ran once\n');
+    const filename = readdirSync(configDir, { recursive: true, encoding: 'utf8' })
+      .filter(path => path.includes('threads-v2') && path.endsWith('.events.v1.jsonl'))
+      .find(path => readFileSync(join(configDir, path), 'utf8').includes('ACP_CRASH_FIXTURE'));
+    expect(filename).toBeDefined();
+    const threadLog = join(configDir, filename!);
+    if (scenario === 'complete receipts') {
+      const activeLog = readFileSync(threadLog, 'utf8');
+      // The contender enters through the CLI, so it cannot rely on ACP's
+      // separate session-specific lock to reject taking over this Thread.
+      const competing = await execFileAsync(
+        process.execPath,
+        [entry, '--print', '--output-format', 'json', `/resume ${id}`],
+        {
+          cwd: project,
+          env: {
+            ...process.env,
+            ORION_CODE_CONFIG_DIR: configDir,
+            ORION_CODE_DISABLE_ENV_FILES: '1',
+          },
+          timeout: 10_000,
+        }
+      ).catch(error => ({ stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
+      expect(competing.stdout + competing.stderr).toContain(
+        'already has an active OrionRuntime owner'
+      );
+      expect(readFileSync(threadLog, 'utf8')).toBe(activeLog);
+    }
+    await active.exit('SIGKILL');
+    const saved = readFactRecords(threadLog);
+    if (scenario === 'imported history') {
+      expect(saved.some(record => record.event.payload.type === 'turn.committed')).toBe(false);
+    }
+    const interruptedTurn = saved.find(
+      record =>
+        record.event.payload.type === 'turn.started' &&
+        JSON.stringify(record.event.payload.data).includes('ACP_CRASH_FIXTURE')
+    )?.event.turnId;
+    expect(interruptedTurn).toBeDefined();
+    const testItem = saved.find(record => {
+      const { type, data } = record.event.payload;
+      if (
+        record.event.turnId !== interruptedTurn ||
+        type !== 'item.started' ||
+        data.name !== 'exec_command' ||
+        typeof data.intent !== 'string'
+      )
+        return false;
+      return JSON.parse(data.intent).taskRecovery?.args?.command === 'npm test';
+    });
+    expect(testItem).toBeDefined();
+    const testId = testItem?.event.itemId;
+    const lastWriteId = saved
+      .filter(
+        record =>
+          record.event.payload.type === 'item.started' &&
+          record.event.payload.data.name === 'write_file'
+      )
+      .at(-1)?.event.itemId;
+    const incompleteId =
+      scenario === 'unfinished receipt'
+        ? testId
+        : scenario === 'unfinished later write'
+          ? lastWriteId
+          : undefined;
+    if (incompleteId) {
+      // Emulate a partial two-record write: the fact was flushed, but its
+      // terminal Item record and later facts never reached the filesystem.
+      const testFact = saved.findIndex(
+        record =>
+          record.event.itemId === incompleteId && record.event.payload.type === 'tool.receipt'
+      );
+      expect(testFact).toBeGreaterThan(-1);
+      writeFactPrefix(threadLog, saved.slice(0, testFact + 1));
+    }
+
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const resumed = client();
+      await initialize(resumed);
+      await expect(
+        resumed.request('session/load', { cwd: project, sessionId: id, mcpServers: [] })
+      ).resolves.toEqual({});
+
+      expect(crashFixtureRequests).toBe(beforeLoad);
+      const facts = readFactRecords(threadLog);
+      const relevant = facts.filter(record => record.event.turnId === interruptedTurn);
+      const commits = relevant.filter(record => record.event.payload.type === 'turn.committed');
+      expect(commits).toHaveLength(1);
+      const commit = JSON.parse(String(commits[0].event.payload.data.receipt));
+      expect(commit.terminal).toBe('interrupted');
+      expect(commit.history).toContain(
+        scenario === 'imported history' ? 'prior marker 你好' : 'Prior committed response'
+      );
+      if (scenario === 'imported history') {
+        expect(commit.history).toContain('prior imported answer');
+        expect(commit.history).not.toContain('ACP_CRASH_FIXTURE');
+      }
+      const context = JSON.parse(commit.taskContext);
+      const ledger = context.ledger as { metadata?: Record<string, unknown> }[];
+      const writes = ledger.filter(entry => entry.metadata?.changedFile === 'crash-proof.txt');
+      expect(writes).toHaveLength(scenario === 'stale check' ? 2 : 1);
+      const checks = ledger.filter(entry => entry.metadata?.command === 'npm test');
+      if (incompleteId) {
+        expect(
+          relevant.some(
+            record =>
+              record.event.itemId === incompleteId &&
+              record.event.payload.type === 'item.indeterminate'
+          )
+        ).toBe(true);
+      }
+      if (scenario === 'unfinished receipt') {
+        expect(checks).toHaveLength(0);
+        expect(context.taskTodos.at(-1).status).toBe('in_progress');
+      } else {
+        expect(checks).toHaveLength(1);
+        expect(checks[0].metadata).toMatchObject({
+          success: true,
+          workspaceRevision: 1,
+          toolReceiptDigest: expect.any(String),
+        });
+        expect(context.workspaceRevision).toBe(laterWrite ? 2 : 1);
+        expect(context.taskTodos.at(-1).status).toBe(laterWrite ? 'in_progress' : 'completed');
+        expect(
+          resumed
+            .updates(id)
+            .some(update => update.toolCallId === testId && update.status === 'completed')
+        ).toBe(true);
+      }
+      expect(
+        relevant.filter(record => record.event.payload.type === 'turn.interrupted')
+      ).toHaveLength(1);
+      expect(readFileSync(join(project, 'test-executions.txt'), 'utf8')).toBe('test ran once\n');
+      expect(readFileSync(join(project, 'crash-proof.txt'), 'utf8')).toBe(
+        laterWrite ? 'After the verification\n' : 'ACP crash proof\n'
+      );
+      if (reopen === 1 && scenario === 'complete receipts') {
+        await expect(prompt(resumed, id, 'Continue the same task.')).resolves.toEqual({
+          stopReason: 'end_turn',
+        });
+        expect(resumedVerificationSeen).toBe(true);
+        expect(readFileSync(join(project, 'test-executions.txt'), 'utf8')).toBe('test ran once\n');
+      }
+      if (reopen === 1 && scenario === 'imported history') {
+        await expect(prompt(resumed, id, 'CHECK_HISTORY')).resolves.toEqual({
+          stopReason: 'end_turn',
+        });
+        expect(
+          resumed.updates(id).some(update => update.content?.text?.includes('history-present'))
+        ).toBe(true);
+      }
+      expect(await resumed.exit()).toBe(0);
+
+      if (reopen === 0 && scenario === 'complete receipts') {
+        // A second crash can leave the recovered commit durable before its
+        // terminal. Reload publishes just the missing terminal.
+        expect(facts.at(-1)?.event.payload.type).toBe('turn.interrupted');
+        writeFactPrefix(threadLog, facts.slice(0, -1));
+      }
+    }
   });
 
   test('starts the client MCP server in the session cwd with literal arguments and environment', async () => {

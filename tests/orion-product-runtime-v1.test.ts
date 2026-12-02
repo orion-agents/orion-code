@@ -1397,6 +1397,9 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       '1. Keep the prepared workspace artifacts.',
       '2. Implement the requested feature in AUTO.',
       '3. Run focused verification before completing.',
+      '',
+      '## Execution checklist',
+      '- [ ] Inspect plan-prepared.txt',
     ].join('\n');
     const llm = createFakeLlm([
       {
@@ -1422,6 +1425,42 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         ],
       },
       { content: plan, model: 'model-test' },
+      {
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id: 'approved-read',
+            type: 'function',
+            function: {
+              name: 'read_file',
+              arguments: JSON.stringify({ path: 'plan-prepared.txt' }),
+            },
+          },
+        ],
+      },
+      {
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id: 'approved-progress',
+            type: 'function',
+            function: {
+              name: 'todo_write',
+              arguments: JSON.stringify({
+                todos: [
+                  {
+                    content: 'Inspect plan-prepared.txt',
+                    activeForm: 'Inspecting the prepared file',
+                    status: 'completed',
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      },
       { content: 'Execution completed and verified.', model: 'model-test' },
     ]);
     const runtime = createProductOrionRuntimeV1(
@@ -1516,6 +1555,14 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     expect(
       executionRequest.some(message => message.role === 'system' && message.content.includes(plan))
     ).toBe(true);
+    expect(
+      executionRequest.some(message =>
+        message.content.includes('[in_progress] Inspect plan-prepared.txt')
+      )
+    ).toBe(true);
+    expect(runtime.graph.taskContext.exportState().taskTodos).toMatchObject([
+      { content: 'Inspect plan-prepared.txt', status: 'completed' },
+    ]);
 
     await runtime.close('plan execution lifecycle complete');
   });

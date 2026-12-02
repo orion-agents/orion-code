@@ -12,6 +12,7 @@ import type {
   IntentUpdate,
   TaskContract,
   TaskTodoObservation,
+  TaskWorkspaceAction,
   ToolResultObservation,
   TurnSummary,
 } from '../harness/types';
@@ -99,15 +100,17 @@ export interface TaskContextService {
   observeAppliedSkills(skills: TaskContextAppliedSkill[]): void;
   checkToolUse(input: TaskContextToolInput): DeepReadonly<DriftCheckResult>;
   observeToolResult(input: TaskContextToolResultInput): void;
+  noteIndeterminateWorkspaceChange(): void;
   observeTurn(input: TaskContextTurnInput): DeepReadonly<TurnSummary> | undefined;
   activeTaskTodo(): string | undefined;
   hasTaskTodos(): boolean;
-  missingExecutionChecklist(): string | undefined;
+  missingExecutionChecklist(action?: TaskWorkspaceAction): string | undefined;
+  prepareTaskPlanStopCheck(): ReturnType<HarnessKernel['prepareTaskPlanStopCheck']>;
   requiresVerification(): boolean;
   recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void;
   updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined;
   progressState(): HarnessProgressState;
-  recordProgress(baseline: HarnessProgressState): void;
+  recordProgress(baseline: HarnessProgressState, unconfirmedWorkspaceRevisions?: number): void;
   auditCompletion(
     enforceTaskTodos?: boolean,
     requireEveryCriterion?: boolean
@@ -198,6 +201,10 @@ class HarnessKernelTaskContextService implements TaskContextService {
     this.mutate(() => this.kernel.recordToolResult(input));
   }
 
+  noteIndeterminateWorkspaceChange(): void {
+    this.mutate(() => this.kernel.noteIndeterminateWorkspaceChange());
+  }
+
   observeTurn(input: TaskContextTurnInput): DeepReadonly<TurnSummary> | undefined {
     const result = this.mutate(() => this.kernel.ingestTurn(input));
     return result ? immutableClone(result) : undefined;
@@ -211,8 +218,12 @@ class HarnessKernelTaskContextService implements TaskContextService {
     return this.kernel.hasTaskTodos();
   }
 
-  missingExecutionChecklist(): string | undefined {
-    return this.kernel.missingExecutionChecklist();
+  missingExecutionChecklist(action?: TaskWorkspaceAction): string | undefined {
+    return this.kernel.missingExecutionChecklist(action);
+  }
+
+  prepareTaskPlanStopCheck(): ReturnType<HarnessKernel['prepareTaskPlanStopCheck']> {
+    return this.kernel.prepareTaskPlanStopCheck();
   }
 
   requiresVerification(): boolean {
@@ -231,8 +242,8 @@ class HarnessKernelTaskContextService implements TaskContextService {
     return this.kernel.progressState();
   }
 
-  recordProgress(baseline: HarnessProgressState): void {
-    this.mutate(() => this.kernel.recordProgress(baseline));
+  recordProgress(baseline: HarnessProgressState, unconfirmedWorkspaceRevisions?: number): void {
+    this.mutate(() => this.kernel.recordProgress(baseline, unconfirmedWorkspaceRevisions));
   }
 
   auditCompletion(

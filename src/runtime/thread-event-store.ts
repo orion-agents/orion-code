@@ -64,6 +64,7 @@ export type ThreadEventReplayReasonV1 =
   | 'projection_schema_upgrade'
   | 'runtime_diagnostics_legacy'
   | 'subagent_receipt_journal'
+  | 'task_context_recovery'
   | 'thread_session_view'
   | 'turn_commit_journal'
   | 'ui_gap_recovery'
@@ -318,13 +319,22 @@ export class ThreadEventStore {
     return this.appendDurableBatch([input]).events[0] as RuntimeEventEnvelopeV1<T>;
   }
 
-  appendDurableBatch(inputs: readonly AppendRuntimeEventV1[]): ThreadEventCommitV1 {
+  appendDurableBatch(
+    inputs: readonly AppendRuntimeEventV1[],
+    expectedCursor?: number
+  ): ThreadEventCommitV1 {
     if (inputs.length === 0) {
       return { events: [], projection: this.loadProjection() };
     }
     const commit = this.withLogLock(() => {
       ensurePrivateDirectory(this.rootDir);
       let head = this.loadVerifiedHead();
+      if (expectedCursor !== undefined && head.projection.cursor !== expectedCursor) {
+        throw new ThreadEventStoreError(
+          'ORION_THREAD_EVENT_CURSOR',
+          `Thread changed before append (expected cursor ${expectedCursor}, found ${head.projection.cursor})`
+        );
+      }
       if (!hasCurrentThreadProjectionShapeV1(head.projection)) {
         // An older projection cannot be incrementally advanced because it did
         // not retain all diagnostic/compact history. Rebuild from facts once.
@@ -864,7 +874,9 @@ export class ThreadEventStore {
         });
       }
     }
-    return inputs.length > 0 ? this.appendDurableBatch(inputs).projection : projection;
+    return inputs.length > 0
+      ? this.appendDurableBatch(inputs, projection.cursor).projection
+      : projection;
   }
 
   /**

@@ -35,7 +35,7 @@ import { pendingToolCalls } from '../services/compact/tool-call-groups';
 import type { CompactCoordinator } from '../services/compact/coordinator';
 import type { CompactPrepareSourceReceipt } from '../services/session-storage';
 import type { ContextHarness, HarnessState } from '../harness';
-import type { PromptAssemblyStats } from '../harness/types';
+import type { PromptAssemblyStats, TaskPlanStop } from '../harness/types';
 import {
   prepareToolCalls,
   executeToolCalls,
@@ -1019,6 +1019,8 @@ export interface QueryParams {
   streamCallbacks?: StreamCallbacks;
   /** Stage answer text for checklist-driven work until the completion gate passes. */
   holdAssistantUntilCompletionCheck?: () => boolean;
+  /** Check a persisted checklist's step recovery or explicit deferral before sampling. */
+  checkTaskPlanStop?: () => TaskPlanStop | undefined;
   /** Tool execution context */
   toolContext?: ToolContext;
   /** Cost tracker for recording usage */
@@ -1341,6 +1343,28 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
 
+    const planStop = params.checkTaskPlanStop?.();
+    if (planStop) {
+      const finish = cloneLoopStats(stats, 'completion_gate');
+      const decision = finish.stopDecision!;
+      finish.stopDecision = {
+        ...decision,
+        status: planStop.code === 'task_step_blocked' ? 'blocked' : 'stopped',
+        reason: { code: planStop.code, message: planStop.message },
+        nextActions: [
+          { kind: 'inspect', label: 'Inspect the current checklist', command: '/harness explain' },
+          { kind: 'continue', label: 'Continue the current task', command: '继续' },
+        ],
+      };
+      yield attachCompactCommit(
+        { type: 'complete', content: planStop.message, model: llm.getModel(), stats: finish },
+        pendingCompact,
+        messages,
+        aggregateUsage
+      );
+      return;
+    }
+
     if (
       progress?.recentlyAdvanced(stats.llmRequests) &&
       shouldPromoteDefaultBudget(stats, loopBudget)
@@ -1351,6 +1375,10 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
     if (progress) {
       const checkpoint = progress.checkpoint(stats.llmRequests);
+      const activeStep =
+        checkpoint !== 'working' && params.checkTaskPlanStop
+          ? harness?.toJSON().taskTodos?.find(todo => todo.status === 'in_progress')?.content
+          : undefined;
       const safetyLimitReached = stats.llmRequests >= ADAPTIVE_REQUEST_SAFETY_LIMIT;
       if (safetyLimitReached || checkpoint === 'stop') {
         const adaptiveStop = safetyLimitReached
@@ -1358,7 +1386,9 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           : 'no_progress_after_recovery';
         const reason = safetyLimitReached
           ? `Adaptive loop reached its emergency ceiling of ${ADAPTIVE_REQUEST_SAFETY_LIMIT} model requests`
-          : 'No new tool evidence was observed after attempting a narrower recovery step.';
+          : activeStep
+            ? `The checklist step “${activeStep}” did not produce new evidence after a recovery attempt.`
+            : 'No new tool evidence was observed after attempting a narrower recovery step.';
         yield attachCompactCommit(
           budgetExceededEvent(llm, { ...stats, adaptiveStop }, reason, !safetyLimitReached),
           pendingCompact,
@@ -1370,8 +1400,9 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       if (checkpoint === 'recover') {
         appendMessage({
           role: 'system',
-          content:
-            '[Orion Code loop] No new tool evidence was observed recently. Try one materially different, bounded check that advances the user objective, or report the verified blocker without repeating earlier calls.',
+          content: activeStep
+            ? `[Orion Code loop] The current checklist step is “${activeStep}”. Try a materially different, bounded action that addresses this step and report the observed blocker if it remains.`
+            : '[Orion Code loop] No new tool evidence was observed recently. Try one materially different, bounded check that advances the user objective, or report the verified blocker without repeating earlier calls.',
         });
         yield {
           type: 'budget_recovery',

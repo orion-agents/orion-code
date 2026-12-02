@@ -199,7 +199,6 @@ describe('SettingsDocumentRepository', () => {
     expect(after.models).toEqual(original.models);
     expect(after.skills).toEqual(original.skills);
     expect(after.projects[nestedCwd]).toEqual({
-      lastSessionId: 'kept',
       compactInstructions: 'preserve evidence',
       defaultEffort: 'high',
     });
@@ -214,7 +213,7 @@ describe('SettingsDocumentRepository', () => {
         defaultModel: 'gpt-4o',
         defaultEffort: 'high',
         ui: { theme: 'classic', motion: 'off' },
-        projects: { '/workspace': { defaultEffort: 'medium', lastSessionId: 'kept' } },
+        projects: { '/workspace': { defaultEffort: 'medium', compactInstructions: 'retain' } },
       })
     );
     const repository = create();
@@ -225,7 +224,7 @@ describe('SettingsDocumentRepository', () => {
     ]);
     const after = loadYaml(readFileSync(documentPath, 'utf8')) as any;
     expect(after.ui).toEqual({ theme: 'classic', motion: 'off' });
-    expect(after.projects['/workspace']).toEqual({ lastSessionId: 'kept' });
+    expect(after.projects['/workspace']).toEqual({ compactInstructions: 'retain' });
     expect(after).not.toHaveProperty('defaultEffort');
   });
 

@@ -6,7 +6,7 @@ import type { HarnessState } from '../harness/types';
 import type { StopDecision } from '../framework/stop-decision';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import { isRuntimeId } from './protocol/runtime-protocol-v1';
-import { ThreadEventStore } from './thread-event-store';
+import { ThreadEventStore, type AppendRuntimeEventV1 } from './thread-event-store';
 
 export type TurnCommitTerminalV1 =
   | { readonly status: 'completed'; readonly outcome?: string }
@@ -177,25 +177,32 @@ export class ThreadTurnCommitJournalV1 {
       );
     }
 
-    this.store.appendDurable({
-      turnId: input.turnId,
-      payload: {
-        type: 'turn.committed',
-        data: {
-          commitId: commit.commitId,
-          terminal: commit.terminal,
-          digest: commit.digest,
-          receipt: canonicalRuntimeJson(commit),
-          ...(commit.outcome === undefined ? {} : { outcome: commit.outcome }),
-          ...(commit.error === undefined ? {} : { error: commit.error }),
-          ...(commit.reason === undefined ? {} : { reason: commit.reason }),
-        },
-      },
-    });
+    this.store.appendDurable(turnCommitEventV1(commit));
     return commit;
   }
 }
 
+export function turnCommitEventV1(
+  commit: TurnCommitV1
+): AppendRuntimeEventV1<
+  Extract<import('./protocol/runtime-protocol-v1').RuntimeEventV1, { type: 'turn.committed' }>
+> {
+  return {
+    turnId: commit.turnId,
+    payload: {
+      type: 'turn.committed',
+      data: {
+        commitId: commit.commitId,
+        terminal: commit.terminal,
+        digest: commit.digest,
+        receipt: canonicalRuntimeJson(commit),
+        ...(commit.outcome === undefined ? {} : { outcome: commit.outcome }),
+        ...(commit.error === undefined ? {} : { error: commit.error }),
+        ...(commit.reason === undefined ? {} : { reason: commit.reason }),
+      },
+    },
+  };
+}
 export function createTurnCommitV1(
   input: Omit<
     TurnCommitV1,

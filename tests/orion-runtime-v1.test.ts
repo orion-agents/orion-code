@@ -7,6 +7,7 @@ import type { OrionCodeTool, ToolContext } from '../src/framework/tool';
 import type { TodoItem } from '../src/framework/tool-state';
 import { LLMService } from '../src/services/llm';
 import { createBuiltinToolCatalogV1 } from '../src/runtime/builtin-tool-provider';
+import { GoalLifecycleServiceV2 } from '../src/runtime/goal-lifecycle-v2';
 import {
   createOrionRuntimeV1,
   type OrionCapabilityStepConfigurationV1,
@@ -102,6 +103,107 @@ describe('OrionRuntimeV1 production composition root', () => {
   afterEach(async () => {
     await Promise.allSettled(runtimes.splice(0).map(runtime => runtime.close('test_cleanup')));
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  test('keeps a Goal interrupted before its first tool paused across two reopens', async () => {
+    const llm = createLoopLlm([
+      {
+        content: 'Resumed by the user.',
+        model: 'model-test',
+        usage: { promptTokens: 100, completionTokens: 1 },
+      },
+    ]);
+    const fixture = createFixture(roots, runtimes, undefined, { modelExecutor: llm });
+    await fixture.runtime.start();
+    const { eventStore, taskContext } = fixture.runtime.graph;
+    taskContext.observeUserInput('Keep the prior task context markers.');
+    const lifecycle = new GoalLifecycleServiceV2({
+      objective: 'Finish the existing Goal after verification',
+      budget: { maxTokens: 100, maxElapsedMs: 100_000 },
+    });
+    const priorGoal = lifecycle.finalizeTurn({
+      madeProgress: true,
+      tokenDelta: 42,
+      elapsedMs: 10,
+    }).state;
+    const priorTurnId = randomUUID();
+    eventStore.appendDurable({
+      turnId: priorTurnId,
+      payload: { type: 'turn.started', data: { input: 'Prior Goal turn', mode: 'goal' } },
+    });
+    const priorCommit = fixture.runtime.services.events.turnCommits.commit({
+      turnId: priorTurnId,
+      history: [
+        { role: 'user', content: 'Prior Goal turn' },
+        { role: 'assistant', content: 'Prior durable model response.' },
+      ],
+      taskContextState: taskContext.exportState(),
+      taskContextRevision: taskContext.revision,
+      terminal: { status: 'completed' },
+      goalState: priorGoal,
+    });
+    eventStore.appendDurable({
+      turnId: priorTurnId,
+      payload: { type: 'turn.completed', data: {} },
+    });
+    await fixture.runtime.close('saved_goal_fixture');
+
+    const interruptedTurnId = randomUUID();
+    const openReasoningId = randomUUID();
+    eventStore.appendDurableBatch([
+      {
+        turnId: interruptedTurnId,
+        payload: { type: 'turn.started', data: { input: 'New Goal request', mode: 'goal' } },
+      },
+      {
+        turnId: interruptedTurnId,
+        stepId: randomUUID(),
+        itemId: openReasoningId,
+        payload: { type: 'item.started', data: { kind: 'reasoning' } },
+      },
+    ]);
+    const reuse = {
+      root: dirname(fixture.eventRoot),
+      eventRoot: fixture.eventRoot,
+      threadId: fixture.threadId,
+    };
+    let recoveryCommitId: string | undefined;
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const opened = createFixture(roots, runtimes, reuse, { modelExecutor: llm });
+      await opened.runtime.start();
+      await opened.runtime.thread.waitForIdle();
+      const projection = opened.runtime.thread.getProjection();
+      const interrupted = projection.turns[interruptedTurnId];
+      expect(interrupted.status).toBe('interrupted');
+      expect(projection.items[openReasoningId].status).toBe('indeterminate');
+      const recovered = parseTurnCommitV1(interrupted.commit!.receipt);
+      recoveryCommitId ??= recovered.commitId;
+      expect(recovered).toMatchObject({
+        commitId: recoveryCommitId,
+        terminal: 'interrupted',
+        taskContext: priorCommit.taskContext,
+        taskContextRevision: priorCommit.taskContextRevision,
+        history: priorCommit.history,
+        toolReceiptDigests: [],
+      });
+      expect(opened.runtime.graph.goal.state).toMatchObject({
+        goalId: priorGoal.goalId,
+        status: 'paused',
+        tokensUsed: priorGoal.tokensUsed,
+        elapsedMs: priorGoal.elapsedMs,
+        lastStopDecision: { reason: { code: 'runtime_restarted_before_terminal_commit' } },
+      });
+      expect(llm.chatStream).not.toHaveBeenCalled();
+      if (reopen === 1) {
+        await expect(opened.runtime.controlGoal({ action: 'resume' })).resolves.toMatchObject({
+          accepted: true,
+          scheduleContinuation: true,
+        });
+        await opened.runtime.thread.waitForIdle();
+        expect(llm.chatStream).toHaveBeenCalledTimes(1);
+      }
+      await opened.runtime.close('goal_reopen_fixture');
+    }
   });
 
   test('starts one explicit frozen service graph without eager Skill or MCP IO', async () => {
@@ -356,6 +458,167 @@ describe('OrionRuntimeV1 production composition root', () => {
     );
   });
 
+  test('reports a verified step blocker after bounded, distinguishable test attempts', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'orion-step-retry-'));
+    roots.push(root);
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({ scripts: { test: 'node -e "process.exit(1)"' } })
+    );
+    const check: TodoItem = {
+      content: 'Run npm test',
+      activeForm: 'Running tests',
+      status: 'in_progress',
+    };
+    const llm = createLoopLlm([
+      todoUpdate('plan', [check]),
+      execFixture('first-check', 'npm test'),
+      execFixture('repeat-check', 'npm test'),
+      execFixture('focused-check', 'npm test -- focused'),
+      execFixture('second-focus', 'npm test -- second'),
+      { content: 'This response must not reach the user.', model: 'model-test' },
+    ]);
+    const fixture = createFixture(
+      roots,
+      runtimes,
+      {
+        root,
+        eventRoot: join(root, 'events'),
+        threadId: randomUUID(),
+      },
+      {
+        modelExecutor: llm,
+        enableTaskTodos: true,
+        toolCatalog: createBuiltinToolCatalogV1([execCommandTool]),
+        resolveCapabilityConfiguration: () => capabilityConfiguration(root, true),
+      }
+    );
+    await fixture.runtime.start();
+    const turn = fixture.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Run npm test and investigate any failure.', mode: 'auto' },
+    });
+    if (turn.status !== 'started') throw new Error('Expected a started turn.');
+    await fixture.runtime.thread.waitForIdle();
+    expect(llm.chatStream).toHaveBeenCalledTimes(5);
+    expect(JSON.stringify(jest.mocked(llm.chatStream).mock.calls[3][0])).toContain(
+      '2 consecutive failed attempts, 1 distinct strategies'
+    );
+    const projected = fixture.runtime.graph.eventStore.loadProjection();
+    const commit = parseTurnCommitV1(projected.turns[turn.turnId].commit!.receipt);
+    expect(JSON.parse(commit.outcome!)).toMatchObject({
+      finishReason: 'completion_gate',
+      stopDecision: { reason: { code: 'task_step_blocked' }, disposition: 'resume_allowed' },
+    });
+    expect(JSON.stringify(projected.items)).toContain('4 failed attempts (3 distinct strategies)');
+    expect(JSON.parse(commit.taskContext!).taskTodos[0]).toMatchObject({
+      content: 'Run npm test',
+      status: 'in_progress',
+      recovery: { failures: 4, consecutiveFailures: 4, lastFailure: 'test verification failed' },
+    });
+  }, 20_000);
+
+  test('finishes only the first requested step, retains deferral on restart and resumes by user request', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'orion-step-deferral-'));
+    roots.push(root);
+    const storage = { root, eventRoot: join(root, 'events'), threadId: randomUUID() };
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({
+        scripts: {
+          test: "node -e \"for (const p of ['a.ts', 'b.ts']) require('node:fs').accessSync(p)\"",
+        },
+      })
+    );
+    const steps: TodoItem[] = [
+      { content: 'Write a.ts', status: 'in_progress', activeForm: 'Writing a.ts' },
+      { content: 'Write b.ts', status: 'pending', activeForm: 'Writing b.ts' },
+      { content: 'Run npm test', status: 'pending', activeForm: 'Running tests' },
+    ];
+    const done = steps.map(step => ({ ...step, status: 'completed' as const }));
+    const options = {
+      enableTaskTodos: true,
+      toolCatalog: createBuiltinToolCatalogV1([writeFileTool, execCommandTool]),
+      resolveCapabilityConfiguration: () => capabilityConfiguration(root, true),
+    };
+    const llm = createLoopLlm([
+      todoUpdate('plan', steps),
+      { content: 'Premature answer.', model: 'model-test' },
+      { content: 'Still premature.', model: 'model-test' },
+      toolFixture('deny-deferred-write', 'write_file', { path: 'b.ts', content: 'premature' }),
+      execFixture('deny-unbound-shell-write', 'printf premature > b.ts'),
+      todoUpdate('deny-deferral-replacement', [
+        ...steps,
+        { content: 'Rewrite b.ts', activeForm: 'Rewriting b.ts', status: 'pending' },
+      ]),
+      toolFixture('write-first', 'write_file', { path: 'a.ts', content: 'export const a = 1;\n' }),
+      todoUpdate('first-done', [done[0], ...steps.slice(1)]),
+    ]);
+    const first = createFixture(roots, runtimes, storage, { ...options, modelExecutor: llm });
+    await first.runtime.start();
+    first.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Implement a.ts and b.ts. Run npm test.', mode: 'auto' },
+    });
+    await first.runtime.thread.waitForIdle();
+    const limited = first.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: '先把第一步做完，其他之后再说', mode: 'auto' },
+    });
+    if (limited.status !== 'started') throw new Error('Expected the limited turn.');
+    await first.runtime.thread.waitForIdle();
+    expect(llm.chatStream).toHaveBeenCalledTimes(8);
+    expect(JSON.stringify(jest.mocked(llm.chatStream).mock.calls[4][0])).toContain(
+      'deferred the checklist step that changes b.ts'
+    );
+    expect(JSON.stringify(jest.mocked(llm.chatStream).mock.calls[5][0])).toContain(
+      'Use a file tool for the active step'
+    );
+    expect(JSON.stringify(jest.mocked(llm.chatStream).mock.calls[6][0])).toContain(
+      'Wait for their continuation before adding steps'
+    );
+    expect(existsSync(join(root, 'a.ts'))).toBe(true);
+    expect(existsSync(join(root, 'b.ts'))).toBe(false);
+    const limitedTurn = first.runtime.graph.eventStore.loadProjection().turns[limited.turnId];
+    const stopped = parseTurnCommitV1(limitedTurn.commit!.receipt);
+    expect(JSON.parse(stopped.outcome!)).toMatchObject({
+      stopDecision: { reason: { code: 'task_deferred' }, status: 'stopped' },
+    });
+    const paused = first.runtime.graph.taskContext.exportState();
+    expect(paused.taskTodos).toMatchObject([
+      done[0],
+      { ...steps[1], deferredReason: 'Deferred by user request' },
+      { ...steps[2], deferredReason: 'Deferred by user request' },
+    ]);
+    await first.runtime.close('test_restart');
+
+    const resumedLlm = createLoopLlm([
+      todoUpdate('resume-write', [done[0], { ...steps[1], status: 'in_progress' }, steps[2]]),
+      toolFixture('write-second', 'write_file', { path: 'b.ts', content: 'export const b = 2;\n' }),
+      todoUpdate('resume-test', [done[0], done[1], { ...steps[2], status: 'in_progress' }]),
+      execFixture('verify-both', 'npm test'),
+      todoUpdate('all-done', done),
+      { content: 'Verified both files.', model: 'model-test' },
+    ]);
+    const resumed = createFixture(roots, runtimes, storage, {
+      ...options,
+      modelExecutor: resumedLlm,
+    });
+    await resumed.runtime.start();
+    expect(resumed.runtime.graph.taskContext.exportState().taskTodos).toEqual(paused.taskTodos);
+    resumed.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Continue', mode: 'auto' },
+    });
+    await resumed.runtime.thread.waitForIdle();
+    const finished = resumed.runtime.graph.taskContext.exportState();
+    expect(finished.taskTodos).toMatchObject(done);
+    expect(finished.taskTodos?.map(step => step.id)).toEqual(
+      paused.taskTodos?.map(step => step.id)
+    );
+    expect(resumed.runtime.graph.taskContext.auditCompletion(true).canComplete).toBe(true);
+  }, 20_000);
+
   test('keeps execution checklist writes out of PLAN mode', async () => {
     const llm = createLoopLlm([
       { content: 'Read the relevant files, then plan the change.', model: 'model-test' },
@@ -469,8 +732,13 @@ describe('OrionRuntimeV1 production composition root', () => {
     expect(JSON.stringify(resumedCalls[2][0].at(-1))).toContain('required checks pass: test');
     expect(JSON.stringify(resumedCalls[4][0].at(-1))).toContain('required checks pass: test');
     const resumedState = resumed.runtime.graph.taskContext.exportState();
-    expect(resumedState.taskTodos).toEqual([
-      { ...completion[0], id: stepId, verification: ['test', 'build'] },
+    expect(resumedState.taskTodos).toMatchObject([
+      {
+        ...completion[0],
+        id: stepId,
+        verification: ['test', 'build'],
+        recovery: { failures: 1, consecutiveFailures: 0 },
+      },
     ]);
     expect(resumedState.taskTodoReceipts).toEqual([
       failedState.taskTodoReceipts![0],

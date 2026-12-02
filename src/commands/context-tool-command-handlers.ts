@@ -9,6 +9,7 @@ import { createFirstPartyMcpAdapterV1, loadFirstPartyMcpConfigurationV1 } from '
 import { createProductionFilesystemSkillProviderV1 } from '../runtime/skills';
 import { resolveContextBudget, resolveModelContext } from '../services/model-context';
 import { validateAllMemories } from '../memory/validation';
+import { taskTodoDisplayStatus } from '../harness/task-checklist';
 import type { OrionRuntimeDiagnosticsV1 } from '../runtime/orion-runtime-v1';
 
 const ACCENT = chalk.hex('#00D4AA');
@@ -339,6 +340,31 @@ async function showHarness(ctx: CommandContext, args: string = ''): Promise<Comm
       console.log(DIM('    (no contract established)'));
     }
     console.log();
+
+    if (state.taskTodos?.length) {
+      const verified = state.taskTodos.filter(todo => todo.status === 'completed').length;
+      console.log(HEADER(`  Checklist (${verified}/${state.taskTodos.length} complete)`));
+      for (const todo of state.taskTodos) {
+        console.log(`    [${taskTodoDisplayStatus(todo)}] ${todo.content}`);
+        if (todo.recovery?.consecutiveFailures) {
+          console.log(
+            DIM(
+              `      ${todo.recovery.consecutiveFailures} failed attempts, ${todo.recovery.strategies.length} distinct strategies. ${todo.recovery.lastFailure}.`
+            )
+          );
+        }
+        const evidence = state.taskTodoReceipts?.filter(([step]) => step === todo.id) ?? [];
+        for (const [, digest, receipt] of evidence) {
+          const description = receipt
+            ? 'kind' in receipt
+              ? `${receipt.kind} ${receipt.passed ? 'passed' : 'failed'}`
+              : receipt.changedFile
+            : 'tool receipt';
+          console.log(DIM(`      ${description} [${digest.slice(0, 12)}]`));
+        }
+      }
+      console.log();
+    }
 
     // Context source
     console.log(HEADER('  Context Source'));

@@ -16,7 +16,7 @@
 // Provider types
 // ============================================================================
 
-import { EFFORT_LEVELS, type ReasoningCapability } from './effort';
+import { EFFORT_LEVELS, type ReasoningCapability, type ReasoningEffortPolicy } from './effort';
 
 export type ProviderProtocol = 'openai-completions' | 'anthropic-messages';
 
@@ -54,13 +54,12 @@ export interface ModelProfile {
   aliases?: string[];
   /** Whether this profile is enabled. Disabled profiles are hidden from /model list. */
   enabled?: boolean;
-  /** Whether this model supports reasoning/thinking. */
-  reasoning?: boolean;
-  /** Explicit effort levels and wire adapter. Legacy `reasoning: true` is not sufficient. */
-  reasoningCapability?: ReasoningCapability;
+  /** Explicit levels accepted by the model's Chat Completions reasoning_effort parameter. */
+  reasoningEffort?: ReasoningEffortPolicy;
 }
 
 export interface ResolvedModelProfile extends ModelProfile {
+  reasoningCapability?: ReasoningCapability;
   /** Resolved context window (after config>discovery>builtin>default). */
   resolvedContextWindow: number;
   /** Resolved max output tokens. */
@@ -236,9 +235,18 @@ export function resolveModelProfile(
     resolvedContextWindow,
     resolvedMaxOutputTokens
   );
+  const reasoningEffort = profile.reasoningEffort;
 
   return {
     ...profile,
+    reasoningCapability:
+      reasoningEffort && provider.protocol === 'openai-completions'
+        ? {
+            supportedLevels: [...reasoningEffort.supportedLevels],
+            defaultLevel: reasoningEffort.defaultLevel,
+            source: 'config',
+          }
+        : undefined,
     resolvedContextWindow,
     resolvedMaxOutputTokens,
     contextSource,
@@ -319,70 +327,36 @@ export function buildRegistry(config: ModelRegistryConfig): RegistryValidationRe
     ) {
       errors.push({ path: `models.${m.id}.contextWindow`, message: 'Must be a positive integer.' });
     }
-    if (m.reasoningCapability) {
-      const capability = m.reasoningCapability;
+    if (m.reasoningEffort !== undefined) {
+      const policy = m.reasoningEffort;
+      const levels = policy?.supportedLevels;
       const supportedLevelsValid =
-        Array.isArray(capability.supportedLevels) &&
-        capability.supportedLevels.length > 0 &&
-        capability.supportedLevels.every(
-          level => typeof level === 'string' && EFFORT_LEVELS.includes(level)
-        ) &&
-        new Set(capability.supportedLevels).size === capability.supportedLevels.length;
+        Array.isArray(levels) &&
+        levels.length > 0 &&
+        levels.every(level => EFFORT_LEVELS.includes(level)) &&
+        new Set(levels).size === levels.length;
       if (!supportedLevelsValid) {
         errors.push({
-          path: `models.${m.id}.reasoningCapability.supportedLevels`,
+          path: `models.${m.id}.reasoningEffort.supportedLevels`,
           message: 'Must contain unique supported effort levels and cannot be empty.',
         });
       }
-      if (!['effort-level', 'thinking-level', 'thinking-budget'].includes(capability.kind)) {
-        errors.push({
-          path: `models.${m.id}.reasoningCapability.kind`,
-          message: 'Unknown reasoning capability kind.',
-        });
-      }
       if (
-        !['openai-chat-reasoning-effort', 'anthropic-output-config-effort'].includes(
-          capability.adapter
-        )
+        policy?.defaultLevel !== undefined &&
+        (!supportedLevelsValid || !levels.includes(policy.defaultLevel))
       ) {
         errors.push({
-          path: `models.${m.id}.reasoningCapability.adapter`,
-          message: 'Unknown reasoning capability adapter.',
-        });
-      }
-      if (!['config', 'discovery', 'builtin'].includes(capability.source)) {
-        errors.push({
-          path: `models.${m.id}.reasoningCapability.source`,
-          message: 'Unknown reasoning capability source.',
-        });
-      }
-      if (
-        capability.defaultLevel !== undefined &&
-        (!supportedLevelsValid || !capability.supportedLevels.includes(capability.defaultLevel))
-      ) {
-        errors.push({
-          path: `models.${m.id}.reasoningCapability.defaultLevel`,
+          path: `models.${m.id}.reasoningEffort.defaultLevel`,
           message: 'defaultLevel must be included in supportedLevels.',
         });
       }
-      if (
-        capability.adapter === 'openai-chat-reasoning-effort' &&
-        provider.protocol !== 'openai-completions'
-      ) {
+      if (provider.protocol !== 'openai-completions') {
         errors.push({
-          path: `models.${m.id}.reasoningCapability.adapter`,
-          message: 'openai-chat-reasoning-effort requires openai-completions protocol.',
+          path: `models.${m.id}.reasoningEffort`,
+          message: 'reasoningEffort requires the openai-completions protocol.',
         });
       }
-      if (
-        capability.adapter === 'anthropic-output-config-effort' &&
-        provider.protocol !== 'anthropic-messages'
-      ) {
-        errors.push({
-          path: `models.${m.id}.reasoningCapability.adapter`,
-          message: 'anthropic-output-config-effort requires anthropic-messages protocol.',
-        });
-      }
+      if (!supportedLevelsValid) continue;
     }
     if (
       m.maxOutputTokens !== undefined &&
@@ -489,8 +463,8 @@ function computeFingerprint(
     String(output),
     provider.baseUrl,
     provider.protocol,
-    profile.reasoning ? '1' : '0',
-    profile.reasoningCapability ? JSON.stringify(profile.reasoningCapability) : '',
+    profile.reasoningEffort?.supportedLevels.join(',') ?? '',
+    profile.reasoningEffort?.defaultLevel ?? '',
   ];
   return createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 12);
 }

@@ -14,6 +14,8 @@ export interface BackgroundCompactStatus {
   readonly elapsedMs: number;
   readonly sourceMessages?: number;
   readonly summaryAttempts?: number;
+  readonly summaryResponses?: number;
+  readonly summaryRoute?: CompactResult['summarySource'];
   readonly promptTokens?: number;
   readonly completionTokens?: number;
 }
@@ -27,6 +29,7 @@ interface Attempt {
   readonly clean: () => void;
   result?: CompactResult;
   summaryAttempts: number;
+  summaryResponses: number;
   promptTokens?: number;
   completionTokens?: number;
 }
@@ -73,6 +76,7 @@ export class BackgroundCompactCandidate {
       startedAt: Date.now(),
       controller,
       summaryAttempts: 0,
+      summaryResponses: 0,
       clean: () => {
         clearTimeout(timer);
         abortSignal?.removeEventListener('abort', onAbort);
@@ -102,10 +106,15 @@ export class BackgroundCompactCandidate {
                     incrementDiagnosticMetric('compact.candidate.summary_attempt');
                     this.record(attempt, 'preparing');
                     const response = await llm.chat(input, tools, request);
+                    if (this.attempt !== attempt || controller.signal.aborted) return response;
+                    attempt.summaryResponses++;
                     if (response.usage) {
-                      attempt.promptTokens = response.usage.promptTokens;
-                      attempt.completionTokens = response.usage.completionTokens;
+                      attempt.promptTokens =
+                        (attempt.promptTokens ?? 0) + response.usage.promptTokens;
+                      attempt.completionTokens =
+                        (attempt.completionTokens ?? 0) + response.usage.completionTokens;
                     }
+                    this.record(attempt, 'preparing');
                     return response;
                   },
                 },
@@ -201,6 +210,8 @@ export class BackgroundCompactCandidate {
       elapsedMs: Date.now() - attempt.startedAt,
       sourceMessages: attempt.messageCount,
       summaryAttempts: attempt.summaryAttempts,
+      summaryResponses: attempt.summaryResponses,
+      ...(attempt.result ? { summaryRoute: attempt.result.summarySource } : {}),
       ...(attempt.promptTokens === undefined ? {} : { promptTokens: attempt.promptTokens }),
       ...(attempt.completionTokens === undefined
         ? {}

@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 
 import { createStopDecision, type StopDecision } from '../framework/stop-decision';
+import type { TaskPlanStop } from '../harness/types';
 import type { TaskContextCompletionDecisionV1 } from './task-context-service';
 import { digestRuntimeValue } from './protocol/canonical';
 import { isRuntimeId } from './protocol/runtime-protocol-v1';
@@ -63,6 +64,16 @@ export interface GoalLifecycleOptionsV2 {
 
 const MAX_NO_PROGRESS_TURNS = 3;
 const MAX_BLOCKED_CONTINUATIONS = 2;
+
+export function isTaskPlanStopDecision(
+  decision: StopDecision | undefined
+): decision is StopDecision & { reason: TaskPlanStop } {
+  return (
+    decision?.scope === 'request' &&
+    (decision.status === 'stopped' || decision.status === 'blocked') &&
+    (decision.reason.code === 'task_deferred' || decision.reason.code === 'task_step_blocked')
+  );
+}
 
 /**
  * Long-lived Goal owner for lifecycle, budget and continuation only.
@@ -171,6 +182,16 @@ export class GoalLifecycleServiceV2 {
         'pause_scope',
         'goal_budget',
         'Goal budget reached. The saved budget cannot be reset by resume; inspect the receipts, then clear and explicitly create a new Goal with an appropriate budget.',
+        resourceSnapshot
+      );
+    } else if (isTaskPlanStopDecision(observation.requestDecision)) {
+      const { code, message } = observation.requestDecision.reason;
+      status = 'paused';
+      decision = goalDecision(
+        code === 'task_step_blocked' ? 'blocked' : 'stopped',
+        'pause_scope',
+        code,
+        message,
         resourceSnapshot
       );
     } else if (hasVerifiedGoalCompletion(observation.taskContextCompletion)) {
@@ -282,9 +303,9 @@ export class GoalLifecycleServiceV2 {
     };
   }
 
-  pause(message = 'Goal paused by user.'): GoalLifecycleStateV2 {
+  pause(message = 'Goal paused by user.', reason = 'user_pause'): GoalLifecycleStateV2 {
     if (this.stateValue.status !== 'active') return this.state;
-    return this.transition('paused', 'user_pause', message);
+    return this.transition('paused', reason, message);
   }
 
   resume(): GoalLifecycleStateV2 {

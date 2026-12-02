@@ -4,6 +4,7 @@ import type { AgentLoopTurnCommitV1 } from './agent-loop';
 import {
   GoalLifecycleServiceV2,
   assertGoalLifecycleStateV2,
+  isTaskPlanStopDecision,
   type GoalLifecycleBudgetV2,
   type GoalLifecycleStateV2,
   type GoalTurnObservationV2,
@@ -417,11 +418,13 @@ export class GoalRuntimeCoordinatorV2 {
     const failed = turn.queryComplete.stats?.finishReason === 'failed';
     const aborted = turn.queryComplete.stats?.finishReason === 'cancelled';
     const providerFailure = isProviderFailureDecision(requestDecision);
-    // A cancellation or a typed provider failure can stop before usage arrives.
-    // Those terminal outcomes pause and require an explicit resume. A regular
-    // response without usage still blocks autonomous continuation.
+    // A checklist deferral can stop before the first provider request.
+    const taskPlanStoppedBeforeRequests =
+      isTaskPlanStopDecision(requestDecision) &&
+      turn.queryComplete.stats?.llmRequests === 0 &&
+      subagentTokens === 0;
     const accountingFailure =
-      usage || aborted || (failed && providerFailure)
+      usage || aborted || (failed && providerFailure) || taskPlanStoppedBeforeRequests
         ? undefined
         : 'Goal usage accounting is unavailable; autonomous continuation is stopped fail-closed.';
     const runtimeFailure =
@@ -502,6 +505,17 @@ function parseGoalPersistence(commit: TurnCommitV1 | undefined): {
   const state = persisted as GoalLifecycleStateV2;
   assertGoalLifecycleStateV2(state);
   return { state };
+}
+
+/** Keep a crashed Goal's saved budget and require a deliberate resume. */
+export function recoverInterruptedGoalState(commit: TurnCommitV1 | undefined) {
+  const { state, tombstone } = parseGoalPersistence(commit);
+  return state?.status === 'active'
+    ? createLifecycleFromState(state, Date.now).pause(
+        'Goal turn was interrupted by a process restart.',
+        'runtime_restarted_before_terminal_commit'
+      )
+    : (state ?? tombstone);
 }
 
 function requestDecisionForGoal(turn: AgentLoopTurnCommitV1): StopDecision | undefined {

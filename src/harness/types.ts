@@ -262,6 +262,24 @@ export interface TaskTodoObservation {
 
 export interface TaskTodoItem extends TodoItem {
   readonly id: string;
+  readonly deferredReason?: string;
+  readonly recovery?: {
+    readonly failures: number;
+    readonly consecutiveFailures: number;
+    readonly strategies: readonly string[];
+    readonly lastFailure: string;
+  };
+}
+
+export interface TaskPlanStop {
+  readonly code: 'task_deferred' | 'task_step_blocked';
+  readonly message: string;
+}
+
+export interface TaskWorkspaceAction {
+  readonly path?: string;
+  readonly command?: string;
+  readonly cwd?: string;
 }
 
 export type TaskTodoReceipt = [
@@ -290,7 +308,7 @@ export interface HarnessState {
   taskChecklistRequired?: boolean;
   taskChecklistTargets?: string[];
   goalTaskId?: string;
-  taskTodos?: (TodoItem & { id?: string })[];
+  taskTodos?: (Omit<TaskTodoItem, 'id'> & { id?: string })[];
   taskTodoReceipts?: TaskTodoReceipt[];
   rootObjective?: string;
   activeInstruction?: string;
