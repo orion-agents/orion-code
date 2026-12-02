@@ -225,6 +225,11 @@ describe('Context Harness', () => {
     const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
     harness.updateContractFromUserInput('Update prior.ts and run `npm test -- prior`.');
     const previous = harness.toJSON();
+    expect(
+      previous.contract?.criteria?.some(criterion =>
+        criterion.statement.includes('npm test -- prior')
+      )
+    ).toBe(true);
     expect(harness.updateContractFromUserInput('Create current.ts for the fixture.')).toMatchObject(
       {
         kind: 'new_task',
@@ -233,8 +238,9 @@ describe('Context Harness', () => {
     );
     const current = harness.toJSON();
     expect(current.taskChecklistTargets).toEqual(['current.ts']);
+    expect(current.contract?.objective).toBe('Create current.ts for the fixture.');
     expect(
-      current.contract?.criteria.map(criterion => criterion.statement).join('\n')
+      current.contract?.criteria?.map(criterion => criterion.statement).join('\n') ?? ''
     ).not.toContain('npm test -- prior');
   });
 
