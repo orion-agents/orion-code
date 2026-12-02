@@ -121,6 +121,47 @@ describe('request-scoped loop evidence', () => {
     expect(progress.checkpoint(25)).toBe('stop');
   });
 
+  it('keeps reading distinct sed line ranges and stops when the output repeats', () => {
+    const progress = new LoopProgress('/repo');
+    for (let request = 1; request <= 20; request++) {
+      progress.observe(
+        {
+          name: 'exec_command',
+          args: { command: `sed -n '1,2p' "fixture ${request}.txt"` },
+          output: `distinct fixture ${request}`,
+        },
+        request
+      );
+      expect(progress.checkpoint(request)).toBe('working');
+    }
+    for (let request = 21; request <= 36; request++) {
+      progress.observe(
+        {
+          name: 'exec_command',
+          args: { command: `sed -n '1,2p' "fixture ${request}.txt"` },
+          output: 'distinct fixture 20',
+        },
+        request
+      );
+      if (request === 28) expect(progress.checkpoint(request)).toBe('recover');
+    }
+    expect(progress.checkpoint(36)).toBe('stop');
+  });
+
+  it('does not credit sed programs or invocations outside bounded line printing', () => {
+    const progress = new LoopProgress('/repo');
+    const commands = [
+      "sed -n '1p'",
+      "sed -n '1p' sample.txt > other.txt",
+      "sed -i '1p' sample.txt",
+    ];
+    for (const [index, command] of commands.entries()) {
+      progress.observe({ name: 'exec_command', args: { command }, output: command }, index + 1);
+    }
+    expect(progress.checkpoint(8)).toBe('recover');
+    expect(progress.checkpoint(16)).toBe('stop');
+  });
+
   it('ignores read formatting changes and counts new file evidence or intentional edits', () => {
     const progress = new LoopProgress('/repo');
     progress.observe(
