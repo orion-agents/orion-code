@@ -10,6 +10,8 @@ import type {
   HarnessState,
   IntentUpdate,
   TaskContract,
+  TaskTodoObservation,
+  ToolResultObservation,
   TurnSummary,
 } from '../harness/types';
 import type { LLMResponse, Message } from '../services/llm';
@@ -28,6 +30,7 @@ export interface TaskContextServiceOptions {
   readonly state?: HarnessState;
   readonly config?: HarnessConfig;
   readonly revision?: number;
+  readonly requireLocalVerificationReceipt?: boolean;
 }
 
 export interface TaskContextToolInput {
@@ -35,13 +38,7 @@ export interface TaskContextToolInput {
   readonly args: Record<string, unknown>;
 }
 
-export interface TaskContextToolResultInput extends TaskContextToolInput {
-  readonly result: string;
-  readonly duration: number;
-  readonly success: boolean;
-  readonly error?: string;
-  readonly summary?: string;
-}
+export type TaskContextToolResultInput = ToolResultObservation;
 
 export interface TaskContextAppliedSkill {
   readonly name: string;
@@ -102,7 +99,13 @@ export interface TaskContextService {
   checkToolUse(input: TaskContextToolInput): DeepReadonly<DriftCheckResult>;
   observeToolResult(input: TaskContextToolResultInput): void;
   observeTurn(input: TaskContextTurnInput): DeepReadonly<TurnSummary> | undefined;
-  auditCompletion(): TaskContextCompletionDecisionV1;
+  activeTaskTodo(): string | undefined;
+  hasTaskTodos(): boolean;
+  missingExecutionChecklist(): string | undefined;
+  requiresVerification(): boolean;
+  recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void;
+  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined;
+  auditCompletion(enforceTaskTodos?: boolean): TaskContextCompletionDecisionV1;
   completionBlockedMessage(result: CompletionGateResult): Message;
   toolBlockedResult(result: DriftCheckResult): string;
   linkEvidence(criterionId: string, evidenceRef: string): boolean;
@@ -146,6 +149,7 @@ class HarnessKernelTaskContextService implements TaskContextService {
       modelId: options.modelId,
       state: options.state ? structuredClone(options.state) : undefined,
       config: { completionGate: 'block', ...options.config },
+      requireLocalVerificationReceipt: options.requireLocalVerificationReceipt,
     });
   }
 
@@ -193,8 +197,32 @@ class HarnessKernelTaskContextService implements TaskContextService {
     return result ? immutableClone(result) : undefined;
   }
 
-  auditCompletion(): TaskContextCompletionDecisionV1 {
-    const result = this.mutate(() => this.kernel.beforeComplete());
+  activeTaskTodo(): string | undefined {
+    return this.kernel.activeTaskTodo();
+  }
+
+  hasTaskTodos(): boolean {
+    return this.kernel.hasTaskTodos();
+  }
+
+  missingExecutionChecklist(): string | undefined {
+    return this.kernel.missingExecutionChecklist();
+  }
+
+  requiresVerification(): boolean {
+    return this.kernel.requiresVerification();
+  }
+
+  recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void {
+    this.mutate(() => this.kernel.recordTaskTodoReceipt(step, observation));
+  }
+
+  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined {
+    return this.mutate(() => this.kernel.updateTaskTodos(todos));
+  }
+
+  auditCompletion(enforceTaskTodos = false): TaskContextCompletionDecisionV1 {
+    const result = this.mutate(() => this.kernel.beforeComplete(enforceTaskTodos));
     return immutableClone({
       ...result,
       version: 1 as const,

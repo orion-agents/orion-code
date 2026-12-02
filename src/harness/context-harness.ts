@@ -1,19 +1,32 @@
+import { createHash } from 'crypto';
 import type { LLMResponse, Message } from '../services/llm';
+import type { TodoItem } from '../framework/tool-state';
+import {
+  classifyDirectVerificationCommand,
+  isLocalVerificationKind,
+  LOCAL_VERIFICATION_KINDS,
+} from '../framework/verification-command';
 import { buildHarnessContext, type PromptAssemblyOptions } from './assembler';
 import { createCapabilityProfile } from './capability-profile';
 import { createContextCapsule } from './capsule';
 import { createTaskContract, updateTaskContract } from './contract';
-import { checkToolDrift, evaluateCompletionGate } from './drift-guard';
+import { checkToolDrift, evaluateCompletionGate, hasExplicitVerificationNeed } from './drift-guard';
 import { buildEvidenceIndex, bumpIncludedEvidence } from './evidence';
 import { classifyIntent, shouldReplaceActiveInstruction } from './intent';
 import { ContextLedger } from './ledger';
 import { ProgressController } from './progress-controller';
 import { upgradeHarnessState } from './state';
 import { StopController } from './stop-controller';
+import {
+  isExecutionChecklist,
+  requiresExecutionChecklist,
+  TASK_CHECKLIST_REQUIRED,
+} from './task-checklist';
 import { createTurnSummary, type CreateTurnSummaryInput } from './turn-summary';
 import {
-  classifyVerificationCommand,
   isTrustedEvidence,
+  matchesRequestedCheck,
+  requestedLocalChecks,
   requiredVerificationKinds,
   verificationKindForEntry,
 } from './verification';
@@ -27,6 +40,10 @@ import type {
   HarnessState,
   IntentUpdate,
   PromptAssemblyStats,
+  TaskTodoObservation,
+  TaskTodoItem,
+  TaskTodoReceipt,
+  ToolResultObservation,
   TurnSummary,
 } from './types';
 
@@ -57,6 +74,7 @@ export interface ContextHarnessOptions {
   modelId: string;
   state?: HarnessState;
   config?: HarnessConfig;
+  requireLocalVerificationReceipt?: boolean;
 }
 
 /** Canonical v0.1.9 task-state owner; ContextHarness remains a compatibility alias. */
@@ -64,11 +82,15 @@ export class HarnessKernel {
   private readonly cwd: string;
   private readonly modelId: string;
   private readonly config: HarnessConfig;
+  private readonly requireLocalVerificationReceipt: boolean;
   private contract: HarnessState['contract'];
   private ledger: ContextLedger;
   private capsule?: ContextCapsule;
   private completionBlockCount: number;
   private taskEpoch: number;
+  private taskChecklistRequired: boolean;
+  private taskTodos: TaskTodoItem[];
+  private readonly taskTodoReceipts: TaskTodoReceipt[];
   private rootObjective?: string;
   private activeInstruction?: string;
   private intentHistory: IntentUpdate[];
@@ -90,12 +112,29 @@ export class HarnessKernel {
     this.cwd = options.cwd;
     this.modelId = options.modelId;
     this.config = { ...DEFAULT_CONFIG, ...options.config };
+    this.requireLocalVerificationReceipt = options.requireLocalVerificationReceipt === true;
     const state = upgradeHarnessState(options.state, { cwd: options.cwd });
     this.contract = state.contract;
     this.ledger = new ContextLedger(state.ledger);
     this.capsule = state.capsule;
     this.completionBlockCount = state.completionBlockCount ?? 0;
     this.taskEpoch = state.taskEpoch ?? 1;
+    this.taskChecklistRequired =
+      state.taskChecklistRequired ??
+      requiresExecutionChecklist(state.activeInstruction ?? this.contract?.userIntent ?? '');
+    const todos = (state.taskTodos ?? []).map(saved =>
+      withTodoVerification(saved, saved.id ?? this.taskTodoId(saved.content))
+    );
+    const byDescription = new Map(todos.map(todo => [todo.content, todo.id]));
+    this.taskTodoReceipts = (state.taskTodoReceipts ?? []).map(([savedId, ...receipt]) => [
+      byDescription.get(savedId) ?? savedId,
+      ...receipt,
+    ]);
+    this.taskTodos = todos.map(todo => {
+      return todo.status === 'completed' && this.missingTodoEvidence(todo)
+        ? { ...todo, status: 'pending' }
+        : todo;
+    });
     this.rootObjective = state.rootObjective;
     this.activeInstruction = state.activeInstruction;
     this.intentHistory = state.intentHistory ?? [];
@@ -122,7 +161,13 @@ export class HarnessKernel {
     this.contract = this.contract
       ? updateTaskContract(this.contract, input, this.cwd, intent)
       : createTaskContract(input, this.cwd);
+    if (intent.taskEpoch !== this.taskEpoch) {
+      this.taskChecklistRequired = false;
+      this.taskTodos = [];
+      this.taskTodoReceipts.length = 0;
+    }
     this.taskEpoch = intent.taskEpoch;
+    this.taskChecklistRequired ||= requiresExecutionChecklist(input);
     if (intent.rootObjectiveChanged || !this.rootObjective) {
       this.rootObjective = this.contract.objective;
     }
@@ -141,6 +186,102 @@ export class HarnessKernel {
 
   classifyIntent(input: string): IntentUpdate {
     return classifyIntent(input, this.toJSON());
+  }
+
+  activeTaskTodo(): string | undefined {
+    return this.taskTodos.find(todo => todo.status === 'in_progress')?.id;
+  }
+
+  hasTaskTodos(): boolean {
+    return this.taskTodos.length > 0;
+  }
+
+  missingExecutionChecklist(): string | undefined {
+    return this.taskChecklistRequired && !isExecutionChecklist(this.taskTodos)
+      ? TASK_CHECKLIST_REQUIRED
+      : undefined;
+  }
+
+  requiresVerification(): boolean {
+    if (
+      this.config.enabled === false ||
+      (this.config.completionGate !== 'block' && this.config.completionGate !== true)
+    )
+      return false;
+    return (
+      this.contract?.criteria?.some(item => requiredVerificationKinds(item.statement).length > 0) ||
+      hasExplicitVerificationNeed(this.contract)
+    );
+  }
+
+  recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void {
+    const todo = this.taskTodos.find(item => item.status === 'in_progress');
+    if (todo?.id !== step) return;
+    const { digest, kind, passed } = observation;
+    const required = todo.verification ?? [];
+    if (required.length ? !kind || !required.includes(kind) : !passed) return;
+    if (this.taskTodoReceipts.some(([, recordedDigest]) => recordedDigest === digest)) return;
+    const verification = required.length && kind ? { kind, passed } : undefined;
+    const index = this.taskTodoReceipts.findIndex(
+      ([name, , previous]) => name === step && previous?.kind === verification?.kind
+    );
+    if (index < 0) {
+      this.taskTodoReceipts.push(verification ? [step, digest, verification] : [step, digest]);
+    } else if (verification) {
+      this.taskTodoReceipts[index] = [step, digest, verification];
+    } else {
+      return;
+    }
+    this.touch();
+  }
+
+  updateTaskTodos(todos: TodoItem[]): string | undefined {
+    const previousTodos = new Map(this.taskTodos.map(todo => [todo.content, todo]));
+    const next = new Map(
+      todos.map(todo => {
+        const previous = previousTodos.get(todo.content);
+        return [
+          todo.content,
+          withTodoVerification(todo, previous?.id ?? this.taskTodoId(todo.content), previous),
+        ];
+      })
+    );
+    if (next.size !== todos.length) return 'Todo descriptions must be unique.';
+    for (const previous of this.taskTodos) {
+      const replacement = next.get(previous.content);
+      if (!replacement) return `Keep the existing todo "${previous.content}" in the checklist.`;
+      if (previous.status === 'completed' && replacement.status !== 'completed') {
+        return `Add a new todo for further work on "${previous.content}".`;
+      }
+    }
+    for (const todo of next.values()) {
+      if (todo.status !== 'completed') continue;
+      const missing = this.missingTodoEvidence(todo);
+      if (missing) return missing;
+    }
+    this.taskTodos = [...next.values()];
+    this.touch();
+    return undefined;
+  }
+
+  private taskTodoId(content: string): string {
+    return createHash('sha256')
+      .update(JSON.stringify([this.contract?.id, this.taskEpoch, content]))
+      .digest('hex')
+      .slice(0, 24);
+  }
+
+  private missingTodoEvidence(todo: TaskTodoItem): string | undefined {
+    const receipts = this.taskTodoReceipts.filter(([step]) => step === todo.id);
+    if (todo.verification?.length) {
+      const missing = todo.verification.filter(
+        kind => !receipts.some(([, , result]) => result?.kind === kind && result.passed)
+      );
+      if (missing.length === 0) return undefined;
+      return `Keep "${todo.content}" open until its required checks pass: ${missing.join(', ')}. Run each check directly with exec_command while this todo is in progress.`;
+    }
+    if (receipts.some(([, , result]) => !result)) return undefined;
+    return `Keep "${todo.content}" open until a successful tool receipt is recorded for that step.`;
   }
 
   updateCapabilityProfile(input: CapabilityProfileInput): HarnessState['capabilityProfile'] {
@@ -237,17 +378,9 @@ export class HarnessKernel {
     return result;
   }
 
-  recordToolResult(params: {
-    name: string;
-    args: Record<string, unknown>;
-    result: string;
-    duration: number;
-    success: boolean;
-    error?: string;
-    summary?: string;
-  }): void {
+  recordToolResult(params: ToolResultObservation): void {
     if (this.config.enabled === false) return;
-    const entry = this.ledger.recordToolResult(params);
+    const entry = this.ledger.recordToolResult(params, this.requireLocalVerificationReceipt);
     this.autoLinkVerificationEvidence(entry);
     this.refreshCapsule();
     this.touch();
@@ -279,11 +412,20 @@ export class HarnessKernel {
     return summary;
   }
 
-  beforeComplete(): CompletionGateResult {
+  beforeComplete(enforceTaskTodos = false): CompletionGateResult {
     const result = evaluateCompletionGate({
       contract: this.contract,
       ledger: this.ledger.getEntries(),
+      requireLocalReceipt: this.requireLocalVerificationReceipt,
     });
+    if (enforceTaskTodos) {
+      const checklist = this.missingExecutionChecklist();
+      if (checklist) result.missing.push(checklist);
+      for (const todo of this.taskTodos) {
+        if (todo.status !== 'completed') result.missing.push(`Unfinished todo: ${todo.content}`);
+      }
+      if (result.missing.length > 0) result.canComplete = false;
+    }
     const progressDelta = this.progressController.observe({
       contract: this.contract,
       ledger: this.ledger.getEntries(),
@@ -443,6 +585,9 @@ export class HarnessKernel {
       capsule: this.capsule,
       completionBlockCount: this.completionBlockCount,
       taskEpoch: this.taskEpoch,
+      ...(this.taskChecklistRequired ? { taskChecklistRequired: true } : {}),
+      ...(this.taskTodos.length ? { taskTodos: this.taskTodos } : {}),
+      ...(this.taskTodoReceipts.length ? { taskTodoReceipts: [...this.taskTodoReceipts] } : {}),
       rootObjective: this.rootObjective,
       activeInstruction: this.activeInstruction,
       intentHistory: this.intentHistory,
@@ -489,35 +634,16 @@ export class HarnessKernel {
 
   private autoLinkVerificationEvidence(entry: ReturnType<ContextLedger['recordToolResult']>): void {
     if (!this.contract?.criteria || !isTrustedEvidence(entry)) return;
-    const command =
-      typeof entry.metadata?.command === 'string' ? entry.metadata.command : undefined;
-    const kind = verificationKindForEntry(entry);
-    if (kind === 'generic' && classifyVerificationCommand(command) === 'generic') return;
-
-    const candidates = this.contract.criteria.filter(criterion =>
-      requiredVerificationKinds(criterion.statement).includes(kind)
-    );
-    if (candidates.length === 0) return;
-
-    const normalizedCommand = command?.trim().toLowerCase();
-    const exact = normalizedCommand
-      ? candidates.find(criterion => criterion.statement.toLowerCase().includes(normalizedCommand))
-      : undefined;
-    const selected =
-      exact ??
-      candidates.find(criterion => {
-        const evaluation = evaluateCompletionGate({
-          contract: {
-            ...this.contract!,
-            criteria: [criterion],
-            successCriteria: [criterion.statement],
-          },
-          ledger: this.ledger.getEntries(),
-        }).criterionResults?.[0];
-        return evaluation?.status !== 'passed' && evaluation?.status !== 'waived';
-      }) ??
-      candidates[0];
-    this.updateCriterionEvidence(selected.id, entry.id);
+    const kind = verificationKindForEntry(entry, this.requireLocalVerificationReceipt);
+    if (kind === 'generic' && entry.type !== 'verification') return;
+    const workspace = this.contract.allowedScope.cwd;
+    for (const criterion of this.contract.criteria) {
+      if (!requiredVerificationKinds(criterion.statement).includes(kind)) continue;
+      const checks = requestedLocalChecks(criterion.statement).filter(check => check.kind === kind);
+      if (checks.length && !checks.some(check => matchesRequestedCheck(entry, check, workspace)))
+        continue;
+      this.updateCriterionEvidence(criterion.id, entry.id);
+    }
   }
 
   private updateCriterionEvidence(criterionId: string, evidenceRef: string): void {
@@ -534,6 +660,7 @@ export class HarnessKernel {
           criteria: [{ ...item, evidenceRefs }],
         },
         ledger: this.ledger.getEntries(),
+        requireLocalReceipt: this.requireLocalVerificationReceipt,
       }).criterionResults?.[0];
       return {
         ...item,
@@ -551,6 +678,27 @@ export class HarnessKernel {
   private touch(): void {
     this.updatedAt = Math.max(Date.now(), this.updatedAt + 1);
   }
+}
+
+function withTodoVerification(todo: TodoItem, id: string, previous?: TaskTodoItem): TaskTodoItem {
+  const required = new Set([...(previous?.verification ?? []), ...(todo.verification ?? [])]);
+  const command = classifyDirectVerificationCommand(todo.content);
+  if (isLocalVerificationKind(command)) required.add(command);
+  if (/^(?:(?:run|execute)\b|运行|执行)/iu.test(todo.content)) {
+    const inferred = requiredVerificationKinds(todo.content);
+    for (const kind of LOCAL_VERIFICATION_KINDS) {
+      if (inferred.includes(kind)) required.add(kind);
+    }
+    if (
+      /^(?:(?:run|execute)\s+(?:the\s+)?build\b|(?:运行|执行)(?:项目)?(?:构建|编译))/iu.test(
+        todo.content
+      )
+    ) {
+      required.add('build');
+    }
+  }
+  const verification = LOCAL_VERIFICATION_KINDS.filter(kind => required.has(kind));
+  return { ...todo, id, ...(verification.length ? { verification } : {}) };
 }
 
 export function createHarnessKernel(options: ContextHarnessOptions): HarnessKernel {

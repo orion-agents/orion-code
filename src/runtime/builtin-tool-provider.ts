@@ -37,6 +37,7 @@ const CORE = new Set([
   'list_files',
   'read_file',
   'subtask',
+  'todo_write',
   'write_file',
 ]);
 
@@ -240,7 +241,11 @@ function policyFor(name: string): BuiltinToolPolicyV1 {
   const destructive = DESTRUCTIVE.has(name);
   const fileEdit = FILE_EDITS.has(name);
   const risk = Object.freeze({
-    readOnly: !destructive && effect !== 'workspace_write' && effect !== 'external_write',
+    readOnly:
+      name !== 'todo_write' &&
+      !destructive &&
+      effect !== 'workspace_write' &&
+      effect !== 'external_write',
     destructive,
     fileEdit,
     effect,

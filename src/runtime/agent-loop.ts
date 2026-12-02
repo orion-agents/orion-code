@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { resolve } from 'path';
 
 import {
   query,
@@ -14,8 +15,14 @@ import { hasVisibleAssistantText } from '../utils/terminal-text';
 import { createLoopBudgetStopView } from './ui-view-model';
 import type { OrionCodeTool, ToolContext } from '../framework/tool';
 import { serializeToolResult } from '../framework/tool-serializer';
+import {
+  classifyDirectVerificationCommand,
+  isLocalVerificationKind,
+  type LocalVerificationReceipt,
+} from '../framework/verification-command';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
+import { isReadOnlyCommand } from '../tools/bash_security';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import { createThreadCompactCandidateDraftV1 } from './thread-compact-persistence';
 import type { TaskContextCompletionDecisionV1, TaskContextService } from './task-context-service';
@@ -107,6 +114,7 @@ export interface AgentLoopOptionsV1 {
   readonly streamCallbacks?: StreamCallbacks;
   readonly loopBudget?: Partial<LoopBudget>;
   readonly allowBudgetRecovery?: boolean;
+  readonly enableTaskTodos?: boolean;
   /** Publish the latest model-context pressure without giving UI code loop ownership. */
   readonly onContextUsage?: QueryParams['onContextUsage'];
   readonly onStepCaptured?: (snapshot: StepSnapshotV1) => void | Promise<void>;
@@ -202,12 +210,16 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       },
     };
 
+    const executionChecklist =
+      this.options.enableTaskTodos === true &&
+      (context.mode === 'build' || context.mode === 'auto');
     const harness = createQueryTaskContextAdapter(
       this.options.taskContext,
       decision => {
         taskContextCompletion = decision;
       },
-      context.mode === 'plan'
+      context.mode === 'plan',
+      executionChecklist
     );
     try {
       for await (const event of query({
@@ -247,6 +259,12 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         llm: this.options.llm,
         abortSignal: context.abortSignal,
         streamCallbacks,
+        holdAssistantUntilCompletionCheck: () =>
+          context.mode !== 'plan' &&
+          (this.options.taskContext.requiresVerification() ||
+            (executionChecklist &&
+              (this.options.taskContext.hasTaskTodos() ||
+                !!this.options.taskContext.missingExecutionChecklist()))),
         harness,
         input: context.input,
         toolContext: {
@@ -288,6 +306,13 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
             break;
           }
           case 'complete':
+            if (executionChecklist && event.stats?.finishReason === 'completion_gate') {
+              const item = context.startItem({ kind: 'message', role: 'system' });
+              context.completeItem(item, {
+                content: event.content,
+                summary: compactSummary(event.content),
+              });
+            }
             completeEvent = event;
             break;
           case 'prompt_assembly':
@@ -399,6 +424,15 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     metadata?: ToolExecutionMetadata
   ): Promise<ToolExecutorOutcome> {
     if (!metadata) throw new Error('ToolGateway execution requires provider call identity');
+    const executionChecklist =
+      this.options.enableTaskTodos === true &&
+      (context.mode === 'build' || context.mode === 'auto');
+    const unmetChecklist =
+      executionChecklist && this.options.taskContext.missingExecutionChecklist();
+    const prerequisiteFailure =
+      unmetChecklist && mayChangeWorkspace(snapshot.toolRouter.resolveDescriptor(name), args)
+        ? unmetChecklist
+        : undefined;
     const invocationId = deterministicRuntimeId([
       context.threadId,
       context.turnId,
@@ -410,6 +444,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       cwd: snapshot.environment.cwd,
       config: { name: 'orion-code', mode: context.mode },
     };
+    const activeTodo =
+      executionChecklist && name !== 'todo_write' && this.options.taskContext.activeTaskTodo();
     const invoked = await this.options.gateway.invoke({
       invocationId,
       snapshot,
@@ -417,13 +453,58 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       args,
       context: toolContext,
       abortSignal,
+      prerequisiteFailure,
     });
+    const receipt = invoked.receipt;
+    const verification = projectLocalVerificationReceipt(receipt, args, toolContext.cwd);
+    if (activeTodo && receipt.terminalPhase === 'execute' && (receipt.success || verification)) {
+      this.options.taskContext.recordTaskTodoReceipt(activeTodo, {
+        digest: receipt.digest,
+        passed: receipt.success,
+        kind: isLocalVerificationKind(verification?.kind) ? verification.kind : undefined,
+      });
+    }
     const permissionDecision = projectPermissionDecision(invoked.receipt);
     return {
       result: serializeToolResult(invoked.result),
       ...(permissionDecision ? { permissionDecision } : {}),
+      ...(verification ? { verification } : {}),
     };
   }
+}
+
+function mayChangeWorkspace(
+  descriptor: ToolBindingDescriptorV1 | undefined,
+  args: Record<string, unknown>
+): boolean {
+  if (descriptor?.risk.effect !== 'workspace_write') return false;
+  if (descriptor.name === 'edit_file' && args.preview === true) return false;
+  if (descriptor.name === 'exec_command' && typeof args.command === 'string') {
+    return !isReadOnlyCommand(args.command);
+  }
+  return true;
+}
+
+function projectLocalVerificationReceipt(
+  receipt: Awaited<ReturnType<ToolGateway['invoke']>>['receipt'],
+  args: Record<string, unknown>,
+  cwd: string
+): LocalVerificationReceipt | undefined {
+  if (
+    receipt.terminalPhase !== 'execute' ||
+    receipt.toolName !== 'exec_command' ||
+    typeof args.command !== 'string'
+  )
+    return undefined;
+  const kind = classifyDirectVerificationCommand(args.command);
+  if (!kind) return undefined;
+  return {
+    kind,
+    toolReceiptDigest: receipt.digest,
+    command: args.command,
+    cwd: resolve(cwd, typeof args.cwd === 'string' ? args.cwd : '.'),
+    passed: receipt.success,
+  };
 }
 
 function projectPermissionDecision(
@@ -574,14 +655,16 @@ function createSnapshotToolFacade(descriptor: ToolBindingDescriptorV1): OrionCod
 function createQueryTaskContextAdapter(
   taskContext: TaskContextService,
   onCompletion: (decision: TaskContextCompletionDecisionV1) => void,
-  planningPhase = false
+  planningPhase: boolean,
+  enforceTaskTodos: boolean
 ): QueryTaskContext {
   return {
     updateCapabilityProfile: input =>
       structuredClone(taskContext.observeCapability(input)) as unknown as ReturnType<
         QueryTaskContext['updateCapabilityProfile']
       >,
-    assembleMessages: (messages, options) => taskContext.assembleMessages(messages, options),
+    assembleMessages: (messages, options) =>
+      taskContext.assembleMessages(messages, { ...options, includeTaskTodos: enforceTaskTodos }),
     getCapsule: () => {
       const capsule = taskContext.getCapsule();
       return capsule
@@ -592,9 +675,11 @@ function createQueryTaskContextAdapter(
     recordAssistantResponse: response => taskContext.observeAssistantResponse(response),
     beforeToolUse: input => structuredClone(taskContext.checkToolUse(input)),
     asToolBlockedResult: result => taskContext.toolBlockedResult(result),
-    recordToolResult: input => taskContext.observeToolResult(input),
+    recordToolResult: input => {
+      if (input.name !== 'todo_write') taskContext.observeToolResult(input);
+    },
     beforeComplete: () => {
-      const decision = taskContext.auditCompletion();
+      const decision = taskContext.auditCompletion(enforceTaskTodos);
       onCompletion(decision);
       // PLAN completes a planning phase, not the parent implementation task.
       // Persist the unmodified audit for the PlanReceipt, while allowing the

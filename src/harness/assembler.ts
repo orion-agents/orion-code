@@ -9,10 +9,12 @@ import type {
   PromptAssemblyStats,
   PromptSectionManifestEntry,
 } from './types';
+import { isExecutionChecklist, TASK_CHECKLIST_REQUIRED } from './task-checklist';
 
 export interface PromptAssemblyOptions {
   input?: string;
   tools?: Array<{ name: string; description?: string }>;
+  includeTaskTodos?: boolean;
 }
 
 export interface HarnessContextBuildResult {
@@ -161,6 +163,22 @@ export function buildHarnessContext(
   pushList(coreLines, 'Non-goals', state.nonGoals ?? contract?.prohibitions, 8);
   pushList(coreLines, 'Open questions', state.openQuestions, 6);
   pushList(coreLines, 'Success criteria', contract?.successCriteria, 6);
+
+  if (options.includeTaskTodos) {
+    const todos = state.taskTodos ?? [];
+    if (state.taskChecklistRequired && !isExecutionChecklist(todos)) {
+      coreLines.push(TASK_CHECKLIST_REQUIRED);
+    }
+    if (todos.length) {
+      coreLines.push('Current task checklist:');
+      for (const todo of todos) {
+        const checks = todo.verification?.length
+          ? ` (required checks: ${todo.verification.join(', ')})`
+          : '';
+        coreLines.push(`- [${todo.status}] ${compact(todo.content, 120)}${checks}`);
+      }
+    }
+  }
 
   if (state.capsule) {
     const verification = state.capsule.verification;

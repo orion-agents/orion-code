@@ -9,6 +9,36 @@ import {
 } from '../src/harness';
 
 describe('v0.1.9 Harness contract compatibility', () => {
+  test('requires each requested selector and uses the latest result for that selector', () => {
+    const harness = createContextHarness({
+      cwd: '/repo',
+      modelId: 'test',
+      config: { completionGate: 'block' },
+    });
+    harness.updateContractFromUserInput('Run `npm test -- alpha` and `npm test -- beta`.');
+    const observe = (selector: string, success: boolean) =>
+      harness.recordToolResult({
+        name: 'exec_command',
+        args: { command: `npm test -- ${selector}` },
+        result: JSON.stringify({ success }),
+        duration: 1,
+        success,
+      });
+    observe('alpha', true);
+    expect(harness.beforeComplete().canComplete).toBe(false);
+    observe('beta', true);
+    expect(harness.beforeComplete().canComplete).toBe(true);
+    observe('alpha', false);
+    expect(harness.beforeComplete()).toMatchObject({
+      canComplete: false,
+      criterionResults: [{ status: 'failed', failedKinds: ['test'] }],
+    });
+    observe('unrelated', true);
+    expect(harness.beforeComplete().canComplete).toBe(false);
+    observe('alpha', true);
+    expect(harness.beforeComplete().canComplete).toBe(true);
+  });
+
   test('upgrades legacy success strings to stable criterion ids', () => {
     const legacy = createTaskContract('Implement the change and run npm test', '/repo');
     const first = normalizeTaskContract({ ...legacy, criteria: undefined });

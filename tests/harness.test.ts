@@ -149,6 +149,34 @@ describe('Context Harness', () => {
     ).toMatchObject({ canComplete: true, missing: [] });
   });
 
+  test('reopens a test todo restored with only a generic tool receipt', () => {
+    const harness = createContextHarness({
+      cwd: '/repo',
+      modelId: 'gpt-4o',
+      config: { completionGate: 'block' },
+      state: {
+        ledger: [],
+        updatedAt: 1,
+        taskTodos: [
+          { content: 'Run tests', activeForm: 'Running tests', status: 'completed' },
+          { content: 'Inspect test fixtures', activeForm: 'Inspecting', status: 'completed' },
+        ],
+        taskTodoReceipts: [
+          ['Run tests', 'read-receipt'],
+          ['Inspect test fixtures', 'inspect-receipt'],
+        ],
+      },
+    });
+    expect(harness.toJSON().taskTodos).toEqual([
+      expect.objectContaining({ content: 'Run tests', status: 'pending', verification: ['test'] }),
+      expect.objectContaining({ content: 'Inspect test fixtures', status: 'completed' }),
+    ]);
+    expect(harness.beforeComplete(true)).toMatchObject({
+      canComplete: false,
+      missing: ['Unfinished todo: Run tests'],
+    });
+  });
+
   test.each(['可执行', '可运行'])(
     'a line-count request with a %s example does not retry a completed answer',
     async qualifier => {

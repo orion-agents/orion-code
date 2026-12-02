@@ -189,6 +189,7 @@ export function createProductOrionRuntimeV1(
 
   const runtime = createOrionRuntimeV1({
     modelExecutor: options.llm,
+    enableTaskTodos: true,
     toolCatalog: options.toolCatalog,
     toolContext: {
       cwd: options.cwd,
