@@ -402,7 +402,7 @@ describe('inline surface: live render', () => {
 
     const makeCjkPromptFrame = (value: string, cursorColumn: number): TuiFrame => {
       const frame = createTuiFrame(39, 4);
-      writeFrameText(frame, 0, 0, 'MODE AUTO');
+      writeFrameText(frame, 0, 0, 'AUTO');
       writeFrameText(frame, 1, 0, `┌${'─'.repeat(37)}┐`);
       writeFrameText(frame, 2, 0, `│ › ${value}`);
       writeFrameText(frame, 2, 38, '│');

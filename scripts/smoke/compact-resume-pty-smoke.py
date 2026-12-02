@@ -117,7 +117,7 @@ def send(output, value, key=b"\r"):
         output.drain(0.01)
         flags = termios.tcgetattr(output.fd)[3]
         plain = output.plain()
-        if not flags & (termios.ICANON | termios.ECHO) and "MODE " in plain and "│ › " in plain:
+        if not flags & (termios.ICANON | termios.ECHO) and any(mode in plain for mode in ("BUILD", "PLAN", "AUTO")) and "│ › " in plain:
             break
     else:
         raise AssertionError("TUI did not acquire editable raw composer ownership")
@@ -396,7 +396,7 @@ def main():
             if "summary only" not in frame:
                 raise AssertionError(f"Inspector did not label the restored summary:\n{frame}")
             os.write(output.fd, b"q")
-            output.wait("MODE BUILD", timeout=8, start=inspector_start)
+            output.wait("BUILD", timeout=8, start=inspector_start)
             print("RESTORED_TOOL_INSPECTOR_OK", flush=True)
             helpers.exit_interactively(process, output)
             helpers.stop_process(process, master)

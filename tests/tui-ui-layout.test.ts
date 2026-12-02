@@ -36,7 +36,7 @@ describe('tui-ui layout', () => {
     expect(rows[1]).toContain('› 你好');
     expect(rows[2].trim()).toBe('');
     expect(rows[3]).toContain('收到');
-    expect(rows[6]).toContain('MODE BUILD');
+    expect(rows[6]).toContain('BUILD');
     expect(rows[6]).toContain('model=glm-5');
     expect(rows[7]).toBe('┌──────────────────────────────┐');
     expect(rows[8]).toContain('│ › 开源小？事收到');
@@ -48,7 +48,7 @@ describe('tui-ui layout', () => {
     });
   });
 
-  it('keeps MODE first and visible even when statusLine omits it or the terminal is narrow', () => {
+  it('keeps the mode name first without a MODE prefix even when statusLine omits it or the terminal is narrow', () => {
     const state = reduce([
       { type: 'setStatus', message: 'model=very-long-model-name' },
       {
@@ -60,7 +60,8 @@ describe('tui-ui layout', () => {
       renderTuiUiFrame(state, { width: 24, height: 8, statusLine: ['model'] })
     );
 
-    expect(rows[4]).toMatch(/^MODE BUILD → PLAN NEXT/u);
+    expect(rows[4]).toMatch(/^BUILD → PLAN NEXT/u);
+    expect(rows[4]).not.toContain('MODE');
   });
 
   it('keeps the CTX percentage ahead of lower-priority activity on a bounded status line', () => {
@@ -87,7 +88,7 @@ describe('tui-ui layout', () => {
     ]);
 
     const status = renderFrameRows(renderTuiUiFrame(state, { width: 78, height: 8 }))[4];
-    expect(status).toContain('MODE BUILD');
+    expect(status).toContain('BUILD');
     expect(status).toContain('model=ark-code-latest');
     expect(status).toContain('CTX=14%');
   });
@@ -117,7 +118,7 @@ describe('tui-ui layout', () => {
     ]);
     const rows = renderFrameRows(renderTuiUiFrame(state, { width: 42, height: 8 }));
     expect(rows[3]).toContain('⠋ Working · Esc to interrupt');
-    expect(rows[4]).toContain('MODE BUILD │ Working │ CTX=6%');
+    expect(rows[4]).toContain('BUILD │ Working │ CTX=6%');
     expect(rows[4]).toContain('model=');
     expect(rows[4]).toContain('…');
     expect(rows[5]).toBe(`┌${'─'.repeat(40)}┐`);
@@ -157,9 +158,9 @@ describe('tui-ui layout', () => {
   });
 
   it.each([
-    ['interactive', 'MODE BUILD', { r: 248, g: 250, b: 252 }],
-    ['plan', 'MODE PLAN', { r: 88, g: 190, b: 255 }],
-    ['auto', 'MODE AUTO', { r: 255, g: 189, b: 92 }],
+    ['interactive', 'BUILD', { r: 248, g: 250, b: 252 }],
+    ['plan', 'PLAN', { r: 88, g: 190, b: 255 }],
+    ['auto', 'AUTO', { r: 255, g: 189, b: 92 }],
   ] as const)(
     'renders %s mode badge, border and marker with a transparent input body',
     (mode, label, rgb) => {
@@ -396,7 +397,7 @@ describe('tui-ui layout', () => {
     expect(rows[6]).toContain('│ ›');
     expect(rows[7]).toBe('└──────────────────────┘');
     // Status row is above prompt (height=8 → status row = 4)
-    expect(rows[4]).toContain('MODE BUILD');
+    expect(rows[4]).toContain('BUILD');
   });
 
   it.each([24, 30, 40, 60, 80, 120, 154])(
@@ -547,7 +548,7 @@ describe('tui-ui layout', () => {
       ]);
 
       const status = renderFrameRows(renderTuiUiFrame(state, { width, height: 8 }))[4];
-      expect(status).toContain('MODE GOAL · BUILD');
+      expect(status).toContain('GOAL · BUILD');
       expect(status).toContain('tokens:581.6K');
       expect(status).not.toContain(String(Number.MAX_SAFE_INTEGER));
     }
@@ -705,7 +706,7 @@ describe('tui-ui layout', () => {
     ]);
     const activeFrame = renderTuiUiFrame(active, { width: 80, height: 8 });
 
-    expect(renderFrameRows(activeFrame)[4]).toContain('MODE GOAL · AUTO');
+    expect(renderFrameRows(activeFrame)[4]).toContain('GOAL · AUTO');
     expect(activeFrame.rows[4][0].style.foreground).toEqual({
       kind: 'rgb',
       r: 196,
@@ -718,7 +719,7 @@ describe('tui-ui layout', () => {
       event: { type: 'goal_cleared', goalId: 'goal-mode-overlay', reason: 'done' },
     });
     expect(renderFrameRows(renderTuiUiFrame(cleared, { width: 80, height: 8 }))[4]).toContain(
-      'MODE AUTO'
+      'AUTO'
     );
   });
 
@@ -758,7 +759,7 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width: 30, height: 8 });
     const rows = renderFrameRows(frame);
 
-    expect(rows[0]).toContain('MODE BUILD');
+    expect(rows[0]).toContain('BUILD');
     expect(rows.filter(row => row.startsWith('┌'))).toHaveLength(1);
     expect(rows.filter(row => row.startsWith('└'))).toHaveLength(1);
     expect(rows[1]).toBe('┌────────────────────────────┐');
@@ -785,7 +786,7 @@ describe('tui-ui layout', () => {
     expect(rows[8]).toContain('│ ›');
     expect(rows[9]).toBe('└────────────────────────────┘');
     // Status row must be above prompt
-    expect(rows[6]).toContain('MODE BUILD');
+    expect(rows[6]).toContain('BUILD');
     expect(rows[6]).toContain('model=gpt-4o');
   });
 
@@ -810,7 +811,7 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width: 72, height: 10 });
     const rows = renderFrameRows(frame);
     // Overlay occupies transcript rows, not status/prompt rows
-    expect(rows[6]).toContain('MODE BUILD'); // status
+    expect(rows[6]).toContain('BUILD'); // status
     expect(rows[7]).toContain('┌'); // prompt top border
     expect(rows[8]).toContain('│ ›'); // prompt input
     expect(rows[9]).toContain('└'); // prompt bottom border
@@ -916,7 +917,7 @@ describe('tui-ui layout', () => {
     expect(rows[16]).toContain('│ › test');
     expect(rows[17]).toBe('└──────────────────────────────────────┘');
     // status at bandRows-4 = 14
-    expect(rows[14]).toContain('MODE BUILD');
+    expect(rows[14]).toContain('BUILD');
     expect(rows[14]).toContain('model=glm-5');
     // live transcript visible in rows above status
     expect(rows[0]).toContain('• #1 grep pattern');
@@ -938,7 +939,7 @@ describe('tui-ui layout', () => {
     expect(rows[6]).toContain('│ › min');
     expect(rows[7]).toContain('└');
     // status at bandRows-4 = 4
-    expect(rows[4]).toContain('MODE BUILD');
+    expect(rows[4]).toContain('BUILD');
   });
 
   it('keeps finalized history in the live frame until queued for scrollback', () => {
@@ -953,6 +954,6 @@ describe('tui-ui layout', () => {
     const rows = renderFrameRows(frame).join('\n');
     expect(rows).not.toContain('queued entry');
     expect(rows).toContain('recent entry');
-    expect(rows).toContain('MODE BUILD');
+    expect(rows).toContain('BUILD');
   });
 });

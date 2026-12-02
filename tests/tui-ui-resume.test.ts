@@ -53,7 +53,7 @@ describe('resume: live frame geometry after restore', () => {
     const joined = rows.join('\n');
     expect(joined).not.toContain('restored-000');
     expect(joined).toContain('restored-059');
-    expect(joined).toContain('MODE BUILD');
+    expect(joined).toContain('BUILD');
     expect(joined).toContain('┌');
     expect(joined).toContain('└');
   });

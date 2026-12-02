@@ -694,7 +694,7 @@ def run_renderer(repo: Path, renderer: str) -> None:
                 send(output, "/goal status")
                 output.wait("No Goal exists; the previous Goal was cleared.", timeout=10)
                 if renderer == "tui":
-                    output.wait("MODE BUILD", timeout=10)
+                    output.wait("BUILD", timeout=10)
                 session_id = thread_id_from_log(config_dir)
                 exit_interactively(process, output)
             finally:

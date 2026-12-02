@@ -709,16 +709,16 @@ def main() -> int:
 
         # Shift+Tab is a fixed product shortcut. It cycles the base Agent mode
         # without modifying the draft or stealing ordinary Tab completion.
-        wait_for(master, output, "MODE BUILD", timeout=8)
+        wait_for(master, output, "BUILD", timeout=8)
         os.write(master, b"mode-draft")
         wait_for(master, output, "mode-draft", timeout=5)
         os.write(master, b"\x1b[Z")
-        wait_for(master, output, "MODE PLAN", timeout=5)
+        wait_for(master, output, "PLAN", timeout=5)
         wait_for(master, output, "mode-draft", timeout=5)
         os.write(master, b"\x1b[Z")
-        wait_for(master, output, "MODE AUTO", timeout=5)
+        wait_for(master, output, "AUTO", timeout=5)
         os.write(master, b"\x1b[Z")
-        wait_for(master, output, "MODE BUILD", timeout=5)
+        wait_for(master, output, "BUILD", timeout=5)
         os.write(master, b"\x15")
         expect_prompt_frame("after mode cycle")
 
@@ -743,7 +743,7 @@ def main() -> int:
         os.write(master, b"\x15narrow status probe\r")
         wait_for(master, output, "narrow-status-active", timeout=8, start_offset=narrow_start)
         narrow = sync_screen()
-        if not any(line.startswith("MODE BUILD") and "Working" in line for line in narrow.splitlines()):
+        if not any(line.startswith("BUILD") and "Working" in line for line in narrow.splitlines()):
             raise AssertionError(f"TUI hid the running state at 42 columns:\n{narrow}")
         spinner_frames = set()
         animation_deadline = time.monotonic() + 0.6
@@ -887,7 +887,7 @@ def main() -> int:
         # notification may be replaced by the next renderer frame immediately.
         wait_for(master, output, "QUEUE 1/16", timeout=8, start_offset=queue_start)
         wait_for(master, output, "queued-followup-response", timeout=12, start_offset=queue_start)
-        wait_for(master, output, "MODE BUILD", timeout=5, start_offset=queue_start)
+        wait_for(master, output, "BUILD", timeout=5, start_offset=queue_start)
         expect_prompt_frame("after queued follow-up")
 
         # Escape owns interruption; it must not enter the Ctrl+C exit flow.
@@ -931,7 +931,7 @@ def main() -> int:
         wait_for(master, output, "Orion Code Tool Inspector", timeout=8, start_offset=inspector_start)
         wait_for(master, output, "list_files", timeout=8, start_offset=inspector_start)
         os.write(master, b"q")
-        wait_for(master, output, "MODE BUILD", timeout=8, start_offset=inspector_start)
+        wait_for(master, output, "BUILD", timeout=8, start_offset=inspector_start)
         expect_prompt_frame("after tool final response")
 
         # --- v0.2.22 Markdown semantic rendering ---
@@ -1119,7 +1119,7 @@ def main() -> int:
         wait_for(master, output, "Orion Code Tool Inspector", timeout=8, start_offset=inspector_start)
         wait_for(master, output, "No tool output recorded.", timeout=4, start_offset=inspector_start)
         os.write(master, b"q")
-        wait_for(master, output, "MODE BUILD", timeout=8, start_offset=inspector_start)
+        wait_for(master, output, "BUILD", timeout=8, start_offset=inspector_start)
         print("TOOL_INSPECTOR_SESSION_SWITCH_OK", flush=True)
 
         # --- Repeated interrupt / alternate screen restore ---
