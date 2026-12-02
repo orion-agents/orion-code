@@ -3,6 +3,7 @@ import { resolve } from 'path';
 import type { ToolContext } from '../framework/tool';
 import type { StopDecision } from '../framework/stop-decision';
 import type { HarnessState } from '../harness/types';
+import { supportsExecutionChecklist } from '../harness/task-checklist';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
 import {
   AgentLoopV1,
@@ -941,7 +942,7 @@ export class OrionRuntimeV1 {
           const subagentTurn = await resolveSubagentTurn(input, configured.compiler.authority);
           const dynamic = mergeDynamicTools(
             mergeDynamicTools(configured.dynamicTools, subagentTurn?.catalog),
-            input.mode === 'build' || input.mode === 'auto' ? todoCatalog : undefined
+            supportsExecutionChecklist(input.mode) ? todoCatalog : undefined
           );
           const registry = new Map(this.options.toolCatalog.bindings);
           for (const [bindingId, binding] of dynamic?.bindings ?? []) {

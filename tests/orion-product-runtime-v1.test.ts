@@ -1130,6 +1130,104 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
+  test('uses one Goal checklist for first-write admission and completion after reopening', async () => {
+    writeFileSync(
+      join(projectPath, 'package.json'),
+      JSON.stringify({ scripts: { test: 'node verify.cjs' } })
+    );
+    writeFileSync(
+      join(projectPath, 'verify.cjs'),
+      "const { strictEqual } = require('node:assert'); const { readFileSync } = require('node:fs'); strictEqual(readFileSync('a.ts', 'utf8') + readFileSync('b.ts', 'utf8'), 'AB');"
+    );
+    const session = createSession(projectPath, 'model-test');
+    const work = {
+      content: 'Update a.ts and b.ts',
+      activeForm: 'Editing files',
+      status: 'in_progress',
+    };
+    const verify = { content: 'Run `npm test`', activeForm: 'Running tests', status: 'pending' };
+    const usage = { promptTokens: 10, completionTokens: 5 };
+    const tool = (id: string, name: string, args: Record<string, unknown>): LLMResponse => ({
+      content: '',
+      model: 'model-test',
+      usage,
+      toolCalls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+    });
+    const answer = { content: 'Done.', model: 'model-test', usage };
+    const verifiedChecklistNotDone = [
+      { ...work, status: 'completed' },
+      { ...verify, status: 'in_progress' },
+    ];
+    const firstLlm = createFakeLlm([
+      tool('early-write', 'write_file', { path: 'early.txt', content: 'premature' }),
+      tool('declare', 'todo_write', { todos: [work, verify] }),
+      tool('real-a', 'write_file', { path: 'a.ts', content: 'A' }),
+      tool('real-b', 'write_file', { path: 'b.ts', content: 'B' }),
+      tool('advance', 'todo_write', { todos: verifiedChecklistNotDone }),
+      tool('verify', 'exec_command', { command: 'npm test' }),
+      answer,
+    ]);
+    const fixture = createProductFixture(firstLlm);
+    fixture.config.agentLoop = { continuation: 'manual' };
+    const core = createFirstPartyCoreToolProviderV1({
+      context: {
+        cwd: projectPath,
+        config: { name: fixture.config.name, mode: fixture.config.mode },
+      },
+    });
+    const options = { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true };
+    const first = createProductOrionRuntimeV1(options, session.id);
+    await first.start();
+    try {
+      await first.controlGoal({
+        action: 'create',
+        objective: 'Update a.ts and b.ts.\nRun `npm test`.',
+      });
+      await first.thread.waitForIdle();
+      expect(first.graph.goal.state?.status).toBe('paused');
+      expect(existsSync(join(projectPath, 'early.txt'))).toBe(false);
+      expect(readFileSync(join(projectPath, 'a.ts'), 'utf8')).toBe('A');
+      expect(readFileSync(join(projectPath, 'b.ts'), 'utf8')).toBe('B');
+      const state = first.graph.taskContext.exportState();
+      expect(state.taskTodos).toMatchObject(verifiedChecklistNotDone);
+      expect(state.contract?.criteria).toMatchObject([{ status: 'passed' }]);
+      expect(JSON.stringify(firstLlm.chatStream.mock.calls)).toContain('Unfinished todo: Run');
+      expect(JSON.stringify(firstLlm.chatStream.mock.calls)).toContain(
+        'before changing the workspace'
+      );
+    } finally {
+      await first.close('Goal checkpoint verified');
+    }
+
+    const resumedLlm = createFakeLlm([
+      tool('finish-resumed', 'todo_write', {
+        todos: verifiedChecklistNotDone.map(todo => ({ ...todo, status: 'completed' })),
+      }),
+      answer,
+    ]);
+    const resumed = createProductOrionRuntimeV1({ ...options, llm: resumedLlm }, session.id);
+    await resumed.start();
+    try {
+      expect(resumed.graph.goal.state?.status).toBe('paused');
+      expect(resumed.graph.taskContext.exportState().taskTodos).toMatchObject(
+        verifiedChecklistNotDone
+      );
+      await resumed.controlGoal({ action: 'resume' });
+      await resumed.thread.waitForIdle();
+      expect(resumed.graph.goal.state).toMatchObject({
+        status: 'completed',
+        lastStopDecision: { reason: { code: 'verified_completion' } },
+      });
+      expect(resumed.graph.taskContext.exportState().taskTodos?.map(todo => todo.status)).toEqual([
+        'completed',
+        'completed',
+      ]);
+      expect(resumedLlm.chatStream).toHaveBeenCalledTimes(2);
+    } finally {
+      await resumed.close('Goal checklist completed');
+    }
+  });
+
   test('commits PLAN with full tools and executes only after exact durable review approval', async () => {
     const session = createLegacySession('plan lifecycle context');
     const config: OrionCodeCLIConfig = {

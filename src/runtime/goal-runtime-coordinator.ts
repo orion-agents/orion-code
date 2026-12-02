@@ -577,14 +577,16 @@ function checkpointEvidence(
     })
     .map(entry => entry.id);
   return {
-    unfinishedPlan: turn.taskContextState.ledger.some(entry => entry.type === 'todo')
-      ? (turn.taskContextState.capsule?.currentPlan.some(step => step.status !== 'completed') ??
-        false)
-      : (turn.taskContextState.contract?.criteria?.some(
-          criterion =>
-            criterion.status !== 'passed' &&
-            !(criterion.status === 'waived' && criterion.waiver?.authorizedBy === 'user')
-        ) ?? false),
+    unfinishedPlan:
+      turn.taskContextState.taskTodos?.some(todo => todo.status !== 'completed') === true ||
+      (turn.taskContextState.ledger.some(entry => entry.type === 'todo')
+        ? (turn.taskContextState.capsule?.currentPlan.some(step => step.status !== 'completed') ??
+          false)
+        : (turn.taskContextState.contract?.criteria?.some(
+            criterion =>
+              criterion.status !== 'passed' &&
+              !(criterion.status === 'waived' && criterion.waiver?.authorizedBy === 'user')
+          ) ?? false)),
     verificationRefs,
   };
 }

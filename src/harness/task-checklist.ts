@@ -14,6 +14,10 @@ const checkInstruction = /^(?:(?:verify|validate|check|review)\b|验收|验证|�
 export const TASK_CHECKLIST_REQUIRED =
   'Create an execution checklist with todo_write before changing the workspace. Include distinct implementation and verification steps. You can inspect files first.';
 
+export function supportsExecutionChecklist(mode: string): boolean {
+  return mode === 'build' || mode === 'auto' || mode === 'goal';
+}
+
 function modificationClauses(instruction: string): string[] {
   return instruction
     .replace(/^[ \t]*\x60{3}[^\r\n]*\r?\n[\s\S]*?^[ \t]*\x60{3}[^\r\n]*/gmu, '')

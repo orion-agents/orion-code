@@ -13,6 +13,7 @@ import {
 } from '../framework/query';
 import { hasVisibleAssistantText } from '../utils/terminal-text';
 import { workspaceArtifactPath } from '../harness/verification';
+import { supportsExecutionChecklist } from '../harness/task-checklist';
 import { createLoopBudgetStopView } from './ui-view-model';
 import type { OrionCodeTool, ToolContext } from '../framework/tool';
 import { serializeToolResult } from '../framework/tool-serializer';
@@ -218,8 +219,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     };
 
     const executionChecklist =
-      this.options.enableTaskTodos === true &&
-      (context.mode === 'build' || context.mode === 'auto');
+      this.options.enableTaskTodos === true && supportsExecutionChecklist(context.mode);
     const harness = createQueryTaskContextAdapter(
       this.options.taskContext,
       decision => {
@@ -442,8 +442,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
   ): Promise<ToolExecutorOutcome> {
     if (!metadata) throw new Error('ToolGateway execution requires provider call identity');
     const executionChecklist =
-      this.options.enableTaskTodos === true &&
-      (context.mode === 'build' || context.mode === 'auto');
+      this.options.enableTaskTodos === true && supportsExecutionChecklist(context.mode);
     const unmetChecklist =
       executionChecklist && this.options.taskContext.missingExecutionChecklist();
     const prerequisiteFailure =
