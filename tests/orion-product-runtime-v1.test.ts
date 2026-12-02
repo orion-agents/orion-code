@@ -1173,11 +1173,135 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     await runtime.close('plan execution lifecycle complete');
   });
 
+  test('keeps the approved Plan active after a Build commit, then clears it durably on cancel', async () => {
+    writeFileSync(
+      join(projectPath, 'package.json'),
+      JSON.stringify({ name: 'plan-follow-up-fixture', scripts: { test: 'node verify.cjs' } })
+    );
+    writeFileSync(
+      join(projectPath, 'verify.cjs'),
+      "require('node:assert/strict').equal(2 + 2, 4);"
+    );
+    const session = createLegacySession('Plan and follow-up');
+    const plan = '# Durable implementation plan\n\n1. Inspect\n2. Implement\n3. Verify';
+    const llm = createFakeLlm([
+      { content: plan, model: 'model-test' },
+      {
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id: 'approved-plan-test',
+            type: 'function',
+            function: { name: 'exec_command', arguments: JSON.stringify({ command: 'npm test' }) },
+          },
+          {
+            id: 'approved-plan-artifact-check',
+            type: 'function',
+            function: {
+              name: 'exec_command',
+              arguments: JSON.stringify({ command: 'test -f verify.cjs' }),
+            },
+          },
+        ],
+      },
+      { content: 'The approved run is complete.', model: 'model-test' },
+    ]);
+    const fixture = createProductFixture(llm);
+    const core = createFirstPartyCoreToolProviderV1({
+      context: {
+        cwd: projectPath,
+        config: { name: fixture.config.name, mode: fixture.config.mode },
+      },
+    });
+    const runtime = createProductOrionRuntimeV1(
+      { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true },
+      session.id
+    );
+    await runtime.start();
+    let planDigest: string;
+    try {
+      runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Prepare a plan to run `npm test` and ensure it passes.', mode: 'plan' },
+      });
+      await runtime.thread.waitForIdle();
+      planDigest = runtime.thread.getProjection().planReview!.planDigest;
+      resolvePlanReviewV1(runtime, { action: 'approve', planDigest });
+      await runtime.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(3);
+      const latest = Object.values(runtime.thread.getProjection().turns).at(-1)!;
+      expect(latest).toMatchObject({ mode: 'build', status: 'completed' });
+      expect(JSON.parse(latest.commit!.outcome!)).toMatchObject({ finishReason: 'completed' });
+      expect(parseTurnCommitV1(latest.commit!.receipt).planReceipt).toBeUndefined();
+    } finally {
+      await runtime.close('Restart after executing the approved plan');
+    }
+    const restartedLlm = createFakeLlm([{ content: 'Follow-up.', model: 'model-test' }]);
+    const restartedFixture = createProductFixture(restartedLlm);
+    const restarted = createProductOrionRuntimeV1(restartedFixture, session.id);
+    await restarted.start();
+    try {
+      expect(restarted.thread.getProjection().planReview).toMatchObject({
+        status: 'approved',
+        planDigest,
+      });
+      expect(restartedFixture.store.getSnapshot().currentPlan).toBe(plan);
+      expect(restartedLlm.chatStream).not.toHaveBeenCalled();
+      restarted.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Continue the same approved plan.', mode: 'build' },
+      });
+      await restarted.thread.waitForIdle();
+      const request = restartedLlm.chatStream.mock.calls[0]?.[0] as Message[];
+      expect(
+        request.some(message => message.role === 'system' && message.content.includes(plan))
+      ).toBe(true);
+      expect(resolvePlanReviewV1(restarted, { action: 'cancel', planDigest })).toMatchObject({
+        state: { status: 'cancelled', planDigest },
+        admission: { status: 'cancelled' },
+      });
+    } finally {
+      await restarted.close('Restart after cancelling the approved plan');
+    }
+    const cancelledLlm = createFakeLlm([{ content: 'No active plan.', model: 'model-test' }]);
+    const cancelledFixture = createProductFixture(cancelledLlm);
+    const cancelled = createProductOrionRuntimeV1(cancelledFixture, session.id);
+    await cancelled.start();
+    try {
+      expect(cancelled.thread.getProjection().planReview).toMatchObject({
+        status: 'cancelled',
+        planDigest,
+      });
+      expect(cancelledFixture.store.getSnapshot().currentPlan).toBeNull();
+      expect(cancelledLlm.chatStream).not.toHaveBeenCalled();
+      cancelled.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Summarize the last interaction.', mode: 'build' },
+      });
+      await cancelled.thread.waitForIdle();
+      const request = cancelledLlm.chatStream.mock.calls[0]?.[0] as Message[];
+      expect(
+        request.some(
+          message =>
+            message.role === 'system' && message.content.includes('[Durable PlanReceipt V1]')
+        )
+      ).toBe(false);
+    } finally {
+      await cancelled.close('Cancellation projection verified');
+    }
+  });
+
   test('recovers an awaiting plan across restart, rejects stale review, continues, then cancels', async () => {
     const session = createLegacySession('durable plan review recovery');
     const firstPlan = '# First durable plan\n\n1. Inspect\n2. Implement\n3. Verify';
     const firstRuntime = createProductOrionRuntimeV1(
-      createProductFixture(createFakeLlm([{ content: firstPlan, model: 'model-test' }])),
+      createProductFixture(
+        createFakeLlm([
+          { content: firstPlan, model: 'model-test' },
+          { content: 'Ordinary reply while the review waits.', model: 'model-test' },
+        ])
+      ),
       session.id
     );
 
@@ -1189,11 +1313,17 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     await firstRuntime.thread.waitForIdle();
     const awaitingBeforeRestart = firstRuntime.thread.getProjection().planReview;
     expect(awaitingBeforeRestart).toMatchObject({ status: 'awaiting_review' });
+    firstRuntime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Summarize the discussion without starting the plan.', mode: 'build' },
+    });
+    await firstRuntime.thread.waitForIdle();
     await firstRuntime.close('restart at plan review boundary');
 
     const revisedPlan = '# Revised durable plan\n\n1. Inspect safely\n2. Implement\n3. Verify';
     const restartedLlm = createFakeLlm([{ content: revisedPlan, model: 'model-test' }]);
-    const restarted = createProductOrionRuntimeV1(createProductFixture(restartedLlm), session.id);
+    const restartedFixture = createProductFixture(restartedLlm);
+    const restarted = createProductOrionRuntimeV1(restartedFixture, session.id);
     await restarted.start();
 
     expect(restarted.thread.getProjection().planReview).toMatchObject({
@@ -1201,6 +1331,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       planDigest: awaitingBeforeRestart?.planDigest,
       status: 'awaiting_review',
     });
+    expect(restartedFixture.store.getSnapshot().currentPlan).toBe(firstPlan);
     expect(restartedLlm.chatStream).not.toHaveBeenCalled();
     expect(() =>
       resolvePlanReviewV1(restarted, {
@@ -1228,6 +1359,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       status: 'awaiting_review',
       planDigest: expect.not.stringMatching(awaitingBeforeRestart!.planDigest),
     });
+    expect(restartedFixture.store.getSnapshot().currentPlan).toBe(revisedPlan);
     expect(restartedLlm.chatStream).toHaveBeenCalledTimes(1);
     expect((restartedLlm.chatStream.mock.calls[0]?.[0] as Message[]).at(-1)?.content).toContain(
       'Add an explicit safety verification step.'

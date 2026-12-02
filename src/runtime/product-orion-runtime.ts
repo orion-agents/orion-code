@@ -71,7 +71,12 @@ import type {
 } from './skills';
 import type { FirstPartyApprovalHandlerV1 } from './first-party-tool-services';
 import type { ThreadSessionRuntimeActivationV1 } from './thread-session-view';
-import { ensurePlanReviewRequestedV1, recoverResolvedPlanReviewV1 } from './plan-review';
+import type { PlanReviewProjectionV1, ThreadProjectionV1 } from './thread-projection';
+import {
+  ensurePlanReviewRequestedV1,
+  findPlanReceiptForReviewV1,
+  recoverResolvedPlanReviewV1,
+} from './plan-review';
 import { normalizeSessionModelHistoryV1 } from './session-history-recovery';
 import {
   createAuthoritySnapshotV1,
@@ -299,13 +304,28 @@ export function createProductOrionRuntimeV1(
             options.store.getSnapshot().currentModel
           );
           projectPlanReceipt(options.store, planReceipt, review.status);
+        } else {
+          const projection = runtime.graph.eventStore.loadProjection();
+          const review = projection.planReview;
+          const currentPlan =
+            review && review.status !== 'cancelled'
+              ? findPlanReceiptForReviewV1(projection, review).plan
+              : null;
+          if (options.store.getSnapshot().currentPlan !== currentPlan) {
+            options.store.setState({ currentPlan });
+          }
         }
       },
       onRuntimeStarted: ({ restoredCommit, eventStore }) => {
         synchronizeSessionThreadReadModel(sessionId, storage.generation, eventStore);
         if (restoredCommit) projectRestoredTurnCommit(options.store, restoredCommit);
         const planReceipt = latestDurablePlanReceipt(eventStore);
-        if (!planReceipt) return;
+        if (!planReceipt) {
+          if (options.store.getSnapshot().currentPlan !== null) {
+            options.store.setState({ currentPlan: null });
+          }
+          return;
+        }
         const review = ensurePlanReviewRequestedV1(
           eventStore,
           planReceipt,
@@ -762,12 +782,17 @@ async function buildProductMessages(
   readonly loadedSkills: readonly LoadedSkillDefinitionV1[];
   readonly explicitSkillIds: readonly string[];
 }> {
-  const durable = latestDurableHistory(eventStore);
+  const projection = eventStore.loadProjection();
+  const durable = latestDurableHistory(projection);
   const history = durable ?? legacyHistory(sessionId);
   const withoutOldSystem = history.filter(message => message.role !== 'system');
   const snapshot = options.store.getSnapshot();
   const goalContent = buildGoalRuntimeContext(composition.goal.state);
-  const planReceipt = mode === 'plan' ? undefined : latestDurablePlanReceipt(eventStore);
+  const review = projection.planReview;
+  const planReceipt =
+    mode !== 'plan' && review?.status === 'approved'
+      ? findPlanReceiptForReviewV1(projection, review)
+      : undefined;
   const memory = buildMemoryPromptContext(input, options.cwd).content;
   const skillCatalog = await composition.skills.observe(
     { id: `project:${digestRuntimeValue(options.cwd)}` },
@@ -972,7 +997,7 @@ function productPromptSections(input: {
               `Receipt: ${input.plan.digest}`,
               `Planning turn: ${input.plan.turnId}`,
               `Execution mode: ${input.plan.returnMode.toUpperCase()}`,
-              'Execute this saved plan now; do not return to planning unless new evidence invalidates it.',
+              'When the current request continues this approved plan, use the recorded evidence and remaining steps. Do not repeat completed work.',
               '',
               input.plan.plan,
             ].join('\n')
@@ -997,10 +1022,8 @@ function productPromptSections(input: {
   };
 }
 
-function latestDurableHistory(
-  store: Parameters<NonNullable<Parameters<typeof createOrionRuntimeV1>[0]['loadBaseMessages']>>[0]
-): Message[] | undefined {
-  const commits = Object.values(store.loadProjection().turns)
+function latestDurableHistory(projection: ThreadProjectionV1): Message[] | undefined {
+  const commits = Object.values(projection.turns)
     .map(turn => turn.commit)
     .filter((commit): commit is NonNullable<typeof commit> => Boolean(commit))
     .sort((left, right) => left.seq - right.seq);
@@ -1032,16 +1055,17 @@ function projectRestoredTurnCommit(store: Store, commit: TurnCommitV1): void {
   });
 }
 
-function latestDurablePlanReceipt(
-  store: Parameters<NonNullable<Parameters<typeof createOrionRuntimeV1>[0]['loadBaseMessages']>>[0]
-): PlanReceiptV1 | undefined {
-  const latest = Object.values(store.loadProjection().turns)
+function latestDurablePlanReceipt(store: ThreadEventStore): PlanReceiptV1 | undefined {
+  const commits = Object.values(store.loadProjection().turns)
+    .filter(turn => turn.mode === 'plan')
     .map(turn => turn.commit)
     .filter((commit): commit is NonNullable<typeof commit> => Boolean(commit))
-    .sort((left, right) => left.seq - right.seq)
-    .at(-1);
-  if (!latest) return undefined;
-  return planReceiptFromCommit(parseTurnCommitV1(latest.receipt));
+    .sort((left, right) => right.seq - left.seq);
+  for (const commit of commits) {
+    const receipt = planReceiptFromCommit(parseTurnCommitV1(commit.receipt));
+    if (receipt) return receipt;
+  }
+  return undefined;
 }
 
 function planReceiptFromCommit(commit: TurnCommitV1): PlanReceiptV1 | undefined {
@@ -1138,7 +1162,7 @@ function productPlanReturnMode(store: Store): PlanExecutionModeV1 {
 function projectPlanReceipt(
   store: Store,
   receipt: PlanReceiptV1,
-  reviewStatus: 'awaiting_review' | 'approved' | 'continued' | 'cancelled'
+  reviewStatus: PlanReviewProjectionV1['status']
 ): void {
   const agentMode =
     reviewStatus === 'awaiting_review' || reviewStatus === 'continued' ? 'plan' : 'interactive';
@@ -1146,7 +1170,7 @@ function projectPlanReceipt(
     agentMode,
     planMode: agentMode === 'plan',
     planReturnMode: receipt.returnMode === 'auto' ? 'auto' : 'interactive',
-    currentPlan: receipt.plan,
+    currentPlan: reviewStatus === 'cancelled' ? null : receipt.plan,
   });
 }
 

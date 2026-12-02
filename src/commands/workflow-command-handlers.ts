@@ -23,7 +23,10 @@ async function handlePlan(ctx: CommandContext, args: string): Promise<CommandRes
         output: `Plan ${state.planDigest.slice(0, 12)} · ${state.status} · revision ${state.revision}`,
       };
     }
-    if (state.status !== 'awaiting_review') {
+    if (
+      state.status === 'cancelled' ||
+      (subcommand !== 'cancel' && state.status !== 'awaiting_review')
+    ) {
       return { success: false, error: `Plan review is already ${state.status}.` };
     }
     const feedback = tail.join(' ').trim();
@@ -37,6 +40,7 @@ async function handlePlan(ctx: CommandContext, args: string): Promise<CommandRes
       action,
       ...(feedback ? { feedback } : {}),
     });
+    if (action === 'cancel') ctx.store.setState({ currentPlan: null });
     const nextMode = action === 'approve' ? 'interactive' : action === 'continue' ? 'plan' : null;
     if (nextMode) {
       if (ctx.agentModeLifecycle) ctx.agentModeLifecycle.setMode(nextMode);

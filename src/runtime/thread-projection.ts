@@ -600,8 +600,12 @@ function resolvePlanReview(state: MutableThreadProjectionV1, event: RuntimeEvent
   }
   const current = state.planReview;
   const data = event.payload.data;
-  if (!current || current.status !== 'awaiting_review') {
-    throw invariant('no plan is awaiting review', event);
+  if (
+    !current ||
+    current.status === 'cancelled' ||
+    (data.action !== 'cancel' && current.status !== 'awaiting_review')
+  ) {
+    throw invariant('no plan accepts this review action', event);
   }
   if (
     current.reviewId !== data.reviewId ||
