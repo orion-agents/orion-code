@@ -8,7 +8,10 @@ import { ProviderRequestGate } from '../src/services/provider-resilience/request
 import { estimateMessagesTokens } from '../src/utils/token-estimate';
 
 const eventLoopStep = () => new Promise<void>(resolve => setImmediate(resolve));
-const summaryResponse = { content: 'prepared summary from the selected model', model: 'gpt-4o' };
+const summaryResponse: LLMResponse = {
+  content: 'prepared summary from the selected model',
+  model: 'gpt-4o',
+};
 
 function history(count = 28, width = 160): Message[] {
   return Array.from({ length: count }, (_, index) => ({
@@ -42,6 +45,46 @@ function atPressure(auto: AutoCompact, fraction: number) {
 }
 
 describe('background compact checkpoints', () => {
+  it('starts from an answer that raises context pressure before the next request', async () => {
+    const provider = deferredSummary();
+    const auto = createAutomatic(provider.chat);
+    const historyAfterAnswer = history();
+    const belowHardLimit = await auto.checkAndCompactOutcome(
+      historyAfterAnswer,
+      atPressure(auto, 0.72)
+    );
+    expect(belowHardLimit.status).toBe('not_needed');
+    await eventLoopStep();
+    expect(provider.chat).toHaveBeenCalledTimes(1);
+    expect(auto.getStats().backgroundCompact).toMatchObject({
+      state: 'preparing',
+      summaryAttempts: 1,
+      summaryResponses: 0,
+    });
+    provider.complete({
+      ...summaryResponse,
+      usage: { promptTokens: 300, completionTokens: 18 },
+    });
+    await eventLoopStep();
+    expect(auto.getStats().backgroundCompact).toMatchObject({
+      state: 'ready',
+      summaryAttempts: 1,
+      summaryResponses: 1,
+      summaryRoute: 'llm',
+      promptTokens: 300,
+      completionTokens: 18,
+    });
+    const incoming: Message = { role: 'user', content: 'Read the next issue and continue.' };
+    const next = await auto.checkPredictiveCompactOutcome(
+      [...historyAfterAnswer, incoming],
+      atPressure(auto, 0.98)
+    );
+    expect(next).toMatchObject({ status: 'compacted', result: { summarySource: 'llm' } });
+    expect(next.messages.at(-1)).toEqual(incoming);
+    expect(auto.getStats().backgroundCompact?.state).toBe('adopted');
+    expect(provider.chat).toHaveBeenCalledTimes(1);
+  });
+
   it('allows a foreground query to start during preparation and commits a fresh checkpoint after the answer', async () => {
     const provider = deferredSummary();
     const coordinator = new CompactCoordinator({

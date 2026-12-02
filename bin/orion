@@ -27,7 +27,7 @@ function loadEnvFile(filePath) {
   if (fs.existsSync(filePath)) {
     require('dotenv').config({
       path: filePath,
-      ...(process.argv[2] === 'acp' ? { quiet: true } : {}),
+      quiet: true,
     });
     return true;
   }

@@ -28,6 +28,7 @@ import {
   type SessionMeta,
 } from '../services/session-storage';
 import { estimateMessagesTokens } from '../utils/token-estimate';
+import { resolveProviderCredential } from '../services/model-client-pool';
 import type {
   ModelSwitchCompactPreflightReceipt,
   ModelSwitchCompactPreflightRequest,
@@ -197,7 +198,7 @@ export class SessionComposerControlServiceV1 {
     const unavailableProviders = Object.freeze(
       registry
         ? [...registry.providers.values()]
-            .filter(provider => !providerCredentialAvailable(provider.apiKey))
+            .filter(provider => !resolveProviderCredential(provider.apiKey).apiKey)
             .map(provider =>
               Object.freeze({
                 id: provider.id,
@@ -542,6 +543,7 @@ export class SessionComposerControlServiceV1 {
         usedTokens: afterTokens,
         source: 'estimated',
         outputReserveTokens: request.to.resolvedMaxOutputTokens,
+        contextWindow: request.to.resolvedContextWindow,
       }),
       contextWindow: request.to.resolvedContextWindow,
       safeInputBudget: request.safeInputBudget,
@@ -566,10 +568,4 @@ function restoreSessionObject(target: SessionMeta, source: SessionComposerPrefer
   target.model = source.model;
   if (source.effortPreference === undefined) delete target.effortPreference;
   else target.effortPreference = source.effortPreference;
-}
-
-function providerCredentialAvailable(apiKey: string): boolean {
-  if (!apiKey.trim()) return false;
-  if (!apiKey.startsWith('$')) return true;
-  return Boolean(process.env[apiKey.slice(1)]?.trim());
 }

@@ -80,6 +80,12 @@ export class OrionSessionRunnerV1 implements AgentRuntimeRunnerV1 {
     return new Set(ids.filter(id => Object.prototype.hasOwnProperty.call(turns, id)));
   }
 
+  conversationTurnCount(sessionId: string): number | undefined {
+    if (this.active?.sessionId !== sessionId) return undefined;
+    const turns = this.active.runtime.thread.getProjection().turns;
+    return Object.values(turns).filter(turn => turn.mode !== 'maintenance').length;
+  }
+
   compactRecoveryWarning(sessionId: string): string | undefined {
     if (this.active?.sessionId !== sessionId) return;
     const events = this.active.runtime.thread.getProjection().compactEvents;

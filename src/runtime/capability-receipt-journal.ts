@@ -66,6 +66,7 @@ interface StepSnapshotDurableReceiptV1 {
   readonly snapshotDigest: string;
   readonly toolRouter: ReturnType<StepSnapshotV1['toolRouter']['toReceipt']>;
   readonly promptDigest: string;
+  readonly model: StepSnapshotV1['model'];
   readonly taskContextRevision: number;
   readonly stepReceipt: CapabilityStepReceiptV1;
   readonly capabilityReceiptDigest: string;
@@ -316,6 +317,7 @@ function createStepSnapshotDurableReceipt(
     toolRouter: bundle.snapshot.toolRouter.toReceipt(),
     promptDigest: bundle.snapshot.prompt.digest,
     taskContextRevision: bundle.snapshot.taskContextRevision,
+    model: bundle.snapshot.model,
     stepReceipt: bundle.receipt,
     capabilityReceiptDigest: bundle.capabilityReceipt.digest,
   };

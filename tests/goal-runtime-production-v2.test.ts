@@ -5,7 +5,7 @@ import { join } from 'path';
 
 import type { LoopFinishReason, LoopStats, QueryEvent } from '../src/framework/query';
 import { createStopDecision } from '../src/framework/stop-decision';
-import type { HarnessState } from '../src/harness/types';
+import type { HarnessState, ProgressReason, TaskPlanStop } from '../src/harness/types';
 import { createContextCapsule } from '../src/harness/capsule';
 import type { AgentLoopTurnCommitV1 } from '../src/runtime/agent-loop';
 import {
@@ -198,6 +198,84 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
       status: 'paused',
       lastStopDecision: { reason: { code: 'blocked' } },
     });
+  });
+
+  test.each([
+    { code: 'task_step_blocked', requests: 4, usage: true, status: 'blocked', tokens: 15 },
+    { code: 'task_deferred', requests: 0, usage: false, status: 'stopped', tokens: 0 },
+  ] as const)('pauses and persists $code without scheduling another Goal turn', scenario => {
+    const goal = createCoordinator();
+    const taskPlanStop = { code: scenario.code, message: 'Checklist work needs user input.' };
+    const turn = createAgentCommit({
+      turnId: randomUUID(),
+      progress: false,
+      finishReason: 'completion_gate',
+      taskPlanStop,
+      llmRequests: scenario.requests,
+      includeUsage: scenario.usage,
+    });
+    goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
+    expect(goal.state).toMatchObject({
+      status: 'paused',
+      tokensUsed: scenario.tokens,
+      continuationCount: 1,
+      lastStopDecision: {
+        scope: 'goal',
+        disposition: 'pause_scope',
+        status: scenario.status,
+        reason: taskPlanStop,
+      },
+    });
+    expect(goal.afterDurableTerminal(turn.turnId, 'completed')).toBeUndefined();
+    const restored = new GoalRuntimeCoordinatorV2({
+      restoredCommit: {
+        terminal: 'completed',
+        turnId: turn.turnId,
+        goalState: JSON.stringify(goal.state),
+        goalStateDigest: digestRuntimeValue(goal.state),
+      } as TurnCommitV1,
+    });
+    expect(restored.state).toEqual(goal.state);
+    expect(restored.takeRestoredContinuation()).toBeUndefined();
+  });
+
+  test('fails closed when a task-plan stop followed an unaccounted provider request', () => {
+    const goal = createCoordinator();
+    const turn = createAgentCommit({
+      turnId: randomUUID(),
+      progress: false,
+      finishReason: 'completion_gate',
+      taskPlanStop: { code: 'task_deferred', message: 'Deferred by the user.' },
+      llmRequests: 1,
+      includeUsage: false,
+    });
+    goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
+    expect(goal.state).toMatchObject({
+      status: 'failed',
+      lastStopDecision: { reason: { code: 'persistence_error' } },
+    });
+    expect(goal.afterDurableTerminal(turn.turnId, 'completed')).toBeUndefined();
+  });
+
+  test('does not advance Goal engineering progress on novel reads or model prose', () => {
+    const goal = createCoordinator();
+    const reasons = ['readonly_exploration', 'agent_output'] as const;
+    for (const [index, reason] of reasons.entries()) {
+      const turn = createAgentCommit({
+        turnId: randomUUID(),
+        progress: true,
+        progressReason: reason,
+      });
+      commitAndTerminal(goal, turn, 'completed');
+      expect(goal.state?.noProgressCount).toBe(index + 1);
+    }
+    const edit = createAgentCommit({
+      turnId: randomUUID(),
+      progress: true,
+      progressReason: 'workspace_change',
+    });
+    commitAndTerminal(goal, edit, 'completed');
+    expect(goal.state).toMatchObject({ status: 'active', noProgressCount: 0 });
   });
 
   test('checkpoints a budget boundary only with fresh successful verification and unfinished work', () => {
@@ -570,17 +648,23 @@ function createAgentCommit(input: {
   readonly turnId: string;
   readonly revision?: number;
   readonly progress: boolean;
+  readonly progressReason?: ProgressReason;
   readonly complete?: boolean;
   readonly includeUsage?: boolean;
+  readonly llmRequests?: number;
   readonly finishReason?: LoopFinishReason;
   readonly providerFailure?: boolean;
   readonly blocked?: boolean;
+  readonly taskPlanStop?: TaskPlanStop;
 }): AgentLoopTurnCommitV1 {
   const revision = input.revision ?? 1;
   const finishReason = input.finishReason ?? 'completed';
+  const stopReason =
+    input.taskPlanStop ??
+    (input.blocked ? { code: 'blocked', message: 'Waiting for external state.' } : undefined);
   const stats: LoopStats = {
     turnsStarted: 1,
-    llmRequests: 1,
+    llmRequests: input.llmRequests ?? 1,
     toolCalls: input.progress ? 1 : 0,
     readOnlyToolCalls: 0,
     unsafeToolCalls: 0,
@@ -594,13 +678,13 @@ function createAgentCommit(input: {
     singleReadOnlyStreak: 0,
     batchReadSuggestionCount: 0,
     localFastPathUsed: false,
-    ...(input.blocked
+    ...(stopReason
       ? {
           stopDecision: createStopDecision({
             scope: 'request',
-            status: 'blocked',
+            status: input.taskPlanStop ? 'stopped' : 'blocked',
             disposition: 'resume_allowed',
-            reason: { code: 'blocked', message: 'Waiting for external state.' },
+            reason: stopReason,
             evidence: [{ kind: 'runtime', source: 'test', detail: 'same blocker remains' }],
             nextActions: [{ kind: 'resume', label: 'Resume after resolving the blocker.' }],
             resources: {},
@@ -623,6 +707,7 @@ function createAgentCommit(input: {
       lastDelta: {
         schemaVersion: 1,
         changed: input.progress,
+        reason: input.progressReason,
         criterionChanges: [],
         newEvidenceRefs: [],
         newChangedFiles: input.progress ? [`file-${revision}.ts`] : [],

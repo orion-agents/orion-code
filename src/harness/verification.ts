@@ -1,4 +1,4 @@
-import { resolve } from 'path';
+import { isAbsolute, relative, resolve, sep } from 'path';
 import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
@@ -16,8 +16,65 @@ const KIND_ORDER: VerificationKind[] = [
   'git',
   'ci',
   'release',
+  'file',
   'generic',
 ];
+
+/** An explicit file deliverable can be checked against its durable tool readback. */
+export function requestedFileArtifact(
+  statement: string
+): { path: string; contains?: string } | undefined {
+  const objective = statement.replace(/^(?:Address the objective:|Objective:|目标[:：])\s*/iu, '');
+  const match =
+    /^(?:(?:please\s+)?(?:create|write)\s+(?:(?:a|the)\s+file\s+)?|(?:请\s*)?(?:创建|新建|写入)\s*)(?:`([^`]+)`|"([^"]+)"|'([^']+)'|([^\s，。]+\.[\p{L}\p{N}]+))(?:\s+(?:containing|with content)\s+|\s*[,，]?\s*(?:包含|内容为)\s*)?(.*)$/iu.exec(
+      objective
+    );
+  if (!match) return undefined;
+  const path = match[1] ?? match[2] ?? match[3] ?? match[4];
+  const tail = match[5].trim();
+  if (!path || !path.includes('.')) return undefined;
+  if (!tail || tail === '.' || tail === '。') return { path };
+  if (!/\b(?:containing|with content)\s|(?:包含|内容为)/iu.test(objective)) return undefined;
+  const quoted = /^(?:`([^`]+)`|"([^"]+)"|'([^']+)'|“([^”]+)”)/u.exec(tail);
+  const contains = quoted
+    ? (quoted[1] ?? quoted[2] ?? quoted[3] ?? quoted[4])
+    : tail.replace(/[.。]$/u, '');
+  return contains ? { path, contains } : undefined;
+}
+
+export function workspaceArtifactPath(root: string, path: string): string | undefined {
+  const candidate = relative(root, resolve(root, path));
+  return candidate &&
+    candidate !== '..' &&
+    !candidate.startsWith(`..${sep}`) &&
+    !isAbsolute(candidate)
+    ? candidate
+    : undefined;
+}
+
+export function latestArtifactWrite(
+  ledger: readonly ContextLedgerEntry[],
+  contractId: string,
+  cwd: string,
+  path: string
+): ContextLedgerEntry | undefined {
+  const target = workspaceArtifactPath(cwd, path);
+  if (!target) return;
+  for (let index = ledger.length - 1; index >= 0; index--) {
+    const entry = ledger[index];
+    const metadata = entry.metadata;
+    if (
+      (metadata?.toolName === 'write_file' || metadata?.toolName === 'edit_file') &&
+      metadata.taskContractId === contractId &&
+      typeof metadata.toolReceiptDigest === 'string' &&
+      metadata.success === true &&
+      isTrustedEvidence(entry) &&
+      metadata.changedFile === target
+    )
+      return entry;
+  }
+  return undefined;
+}
 
 function uniqueKinds(kinds: VerificationKind[]): VerificationKind[] {
   const found = new Set(kinds);
@@ -193,6 +250,17 @@ export function verificationKindForEntry(
 export function isTrustedEvidence(entry: ContextLedgerEntry): boolean {
   return (
     entry.metadata?.resultTrust === 'structured' && typeof entry.metadata?.success === 'boolean'
+  );
+}
+
+export function isFreshVerification(
+  entry: ContextLedgerEntry,
+  workspaceRevision?: number
+): boolean {
+  return (
+    workspaceRevision === undefined ||
+    (entry.type !== 'verification' && entry.type !== 'test_result') ||
+    entry.metadata?.workspaceRevision === workspaceRevision
   );
 }
 

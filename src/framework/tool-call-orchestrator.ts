@@ -48,6 +48,8 @@ export interface ToolExecutorOutcome {
   readonly result: string;
   readonly permissionDecision?: ToolPermissionDecision;
   readonly verification?: LocalVerificationReceipt;
+  readonly toolReceiptDigest?: string;
+  readonly changedFile?: string;
 }
 
 export type AuthoritativeToolExecutor = (
@@ -83,6 +85,8 @@ export interface ExecutedToolCall {
   readonly strategyError?: string;
   readonly permissionDecision?: ToolPermissionDecision;
   readonly verification?: LocalVerificationReceipt;
+  readonly toolReceiptDigest?: string;
+  readonly changedFile?: string;
 }
 
 export interface PrepareToolCallsOptions {
@@ -247,6 +251,8 @@ async function executePreparedTool(
   return {
     ...parseExecution(prepared, outcome.result, startedAt, outcome.permissionDecision),
     verification: outcome.verification,
+    toolReceiptDigest: outcome.toolReceiptDigest,
+    changedFile: outcome.changedFile,
   };
 }
 

@@ -1,8 +1,10 @@
 import { createStopDecision, type StopDecision } from '../framework/stop-decision';
+import { isFreshVerification } from '../harness/verification';
 import type { AgentLoopTurnCommitV1 } from './agent-loop';
 import {
   GoalLifecycleServiceV2,
   assertGoalLifecycleStateV2,
+  isTaskPlanStopDecision,
   type GoalLifecycleBudgetV2,
   type GoalLifecycleStateV2,
   type GoalTurnObservationV2,
@@ -416,12 +418,13 @@ export class GoalRuntimeCoordinatorV2 {
     const failed = turn.queryComplete.stats?.finishReason === 'failed';
     const aborted = turn.queryComplete.stats?.finishReason === 'cancelled';
     const providerFailure = isProviderFailureDecision(requestDecision);
-    // A provider stream cancelled by explicit user control commonly has no
-    // terminal usage frame. That is an expected abort boundary, not corrupted
-    // accounting. Every non-cancelled Goal turn still fails closed when usage
-    // is absent, so autonomous work cannot continue on unknown cost.
+    // A checklist deferral can stop before the first provider request.
+    const taskPlanStoppedBeforeRequests =
+      isTaskPlanStopDecision(requestDecision) &&
+      turn.queryComplete.stats?.llmRequests === 0 &&
+      subagentTokens === 0;
     const accountingFailure =
-      usage || aborted
+      usage || aborted || (failed && providerFailure) || taskPlanStoppedBeforeRequests
         ? undefined
         : 'Goal usage accounting is unavailable; autonomous continuation is stopped fail-closed.';
     const runtimeFailure =
@@ -504,6 +507,17 @@ function parseGoalPersistence(commit: TurnCommitV1 | undefined): {
   return { state };
 }
 
+/** Keep a crashed Goal's saved budget and require a deliberate resume. */
+export function recoverInterruptedGoalState(commit: TurnCommitV1 | undefined) {
+  const { state, tombstone } = parseGoalPersistence(commit);
+  return state?.status === 'active'
+    ? createLifecycleFromState(state, Date.now).pause(
+        'Goal turn was interrupted by a process restart.',
+        'runtime_restarted_before_terminal_commit'
+      )
+    : (state ?? tombstone);
+}
+
 function requestDecisionForGoal(turn: AgentLoopTurnCommitV1): StopDecision | undefined {
   const current = turn.queryComplete.stats?.stopDecision;
   if (current?.status === 'failed' && current.disposition === 'resume_allowed') return current;
@@ -540,11 +554,14 @@ function requestDecisionForGoal(turn: AgentLoopTurnCommitV1): StopDecision | und
 }
 
 function madeProgress(turn: AgentLoopTurnCommitV1): boolean {
-  const completionDelta = turn.taskContextCompletion?.progressDelta;
-  if (completionDelta) return completionDelta.changed;
-  const stateDelta = turn.taskContextState.progressState?.lastDelta;
-  if (stateDelta) return stateDelta.changed;
-  return turn.queryComplete.stats?.lastToolSuccess === true;
+  const delta =
+    turn.taskContextCompletion?.progressDelta ?? turn.taskContextState.progressState?.lastDelta;
+  if (!delta?.reason) return delta?.changed ?? turn.queryComplete.stats?.lastToolSuccess === true;
+  return (
+    delta.reason === 'workspace_change' ||
+    delta.reason === 'verification_change' ||
+    delta.reason === 'explicit_task_state'
+  );
 }
 
 function checkpointEvidence(
@@ -560,6 +577,7 @@ function checkpointEvidence(
       const metadata = entry.metadata;
       return (
         entry.type === 'verification' &&
+        isFreshVerification(entry, turn.taskContextState.workspaceRevision) &&
         entry.ttl === 'task' &&
         entry.source.kind === 'test' &&
         entry.createdAt >= startedAt &&
@@ -577,14 +595,16 @@ function checkpointEvidence(
     })
     .map(entry => entry.id);
   return {
-    unfinishedPlan: turn.taskContextState.ledger.some(entry => entry.type === 'todo')
-      ? (turn.taskContextState.capsule?.currentPlan.some(step => step.status !== 'completed') ??
-        false)
-      : (turn.taskContextState.contract?.criteria?.some(
-          criterion =>
-            criterion.status !== 'passed' &&
-            !(criterion.status === 'waived' && criterion.waiver?.authorizedBy === 'user')
-        ) ?? false),
+    unfinishedPlan:
+      turn.taskContextState.taskTodos?.some(todo => todo.status !== 'completed') === true ||
+      (turn.taskContextState.ledger.some(entry => entry.type === 'todo')
+        ? (turn.taskContextState.capsule?.currentPlan.some(step => step.status !== 'completed') ??
+          false)
+        : (turn.taskContextState.contract?.criteria?.some(
+            criterion =>
+              criterion.status !== 'passed' &&
+              !(criterion.status === 'waived' && criterion.waiver?.authorizedBy === 'user')
+          ) ?? false)),
     verificationRefs,
   };
 }

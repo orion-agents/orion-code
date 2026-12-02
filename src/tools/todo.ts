@@ -18,7 +18,7 @@ const TODO_PROMPT = `Use this tool to create and manage a structured task list f
 
 ## When to Use This Tool
 
-If the task context requires a checklist, create it before changing the workspace. Include a step that starts with an implementation action and a separate verification step.
+If the task context requires a checklist, create it before changing the workspace. Name the exact target paths in the implementation steps and include a separate verification step.
 
 1. Complex multi-step tasks - When a task requires 3 or more distinct steps
 2. Non-trivial tasks - Tasks that require careful planning or multiple operations
@@ -57,8 +57,8 @@ For verification steps, also include verification with the required check kinds 
 - Only mark a step completed after running its work and checks while it is in progress.
 - Run each verification command directly with exec_command and use its cwd argument for the project directory. If a check fails, retry that check successfully before completing the step.`;
 
-const MAX_TODOS = 8;
-const MAX_TODO_TEXT = 120;
+export const MAX_TODOS = 8;
+export const MAX_TODO_TEXT = 120;
 
 export function createTodoWriteTool(save: (todos: TodoItem[]) => string | void): OrionCodeTool {
   const todoWriteTool: OrionCodeTool = buildTool({
@@ -161,6 +161,7 @@ ${TODO_PROMPT}`,
         success: true,
         output: formatTodosForDisplay(normalized),
         summary: `${completed}/${normalized.length} complete${current ? ` · ${current.activeForm}` : ''}`,
+        metadata: { taskTodos: normalized },
       };
     },
     isReadOnly: () => false,

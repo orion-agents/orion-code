@@ -190,6 +190,7 @@ async function commitModelSwitchCompact(
       usedTokens: result.afterTokens,
       source: 'estimated',
       outputReserveTokens: request.to.resolvedMaxOutputTokens,
+      contextWindow: request.to.resolvedContextWindow,
     }),
     contextWindow: request.to.resolvedContextWindow,
     safeInputBudget: request.safeInputBudget,
@@ -237,6 +238,7 @@ async function commitModelSwitchCompact(
         usedTokens: currentTokens,
         source: 'estimated',
         outputReserveTokens: request.from.resolvedMaxOutputTokens,
+        contextWindow: request.from.resolvedContextWindow,
       }),
       afterUsage,
       strategy: 'model-switch-semantic-v2',
@@ -507,20 +509,22 @@ async function handleModel(ctx: CommandContext, args: string): Promise<CommandRe
     global: loadGlobalConfig().defaultEffort ?? ctx.config.defaultEffort,
   });
 
-  if (registryProfile) {
-    const provider = ctx.config.modelRegistry?.providers.get(registryProfile.provider);
-    if (provider && ctx.config.modelClientPool && 'setProviderClient' in ctx.llm) {
-      ctx.llm.setProviderClient(ctx.config.modelClientPool.getClient(provider));
+  const registry = ctx.config.modelRegistry;
+  const pool = ctx.config.modelClientPool;
+  if (registryProfile && registry && pool && typeof ctx.llm.setModelRoutes === 'function') {
+    pool.bindModel(ctx.llm, registry, registryProfile, effort.requested);
+  } else {
+    const provider = registryProfile && registry?.providers.get(registryProfile.provider);
+    if (provider && pool && 'setProviderClient' in ctx.llm) {
+      ctx.llm.setProviderClient(pool.getClient(provider));
     }
-  }
-  ctx.llm.setModel(resolvedModel);
-  if (registryProfile) {
-    const provider = ctx.config.modelRegistry?.providers.get(registryProfile.provider);
+    ctx.llm.setModel(resolvedModel);
     if (provider && typeof ctx.llm.setEffortContext === 'function') {
       ctx.llm.setEffortContext({
         preference: effort.requested,
         protocol: provider.protocol,
-        capability: registryProfile.reasoningCapability,
+        capability: registryProfile?.reasoningCapability,
+        fallbackCapability: registry?.fallbackProfile?.reasoningCapability,
       });
     }
   }
@@ -735,6 +739,7 @@ async function handleEffort(ctx: CommandContext, args: string): Promise<CommandR
         preference: effective.requested,
         protocol: provider.protocol,
         capability: profile?.reasoningCapability,
+        fallbackCapability: ctx.config.modelRegistry?.fallbackProfile?.reasoningCapability,
       });
     }
   }

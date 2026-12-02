@@ -1,6 +1,8 @@
 import { createHash } from 'crypto';
+import { resolve } from 'path';
 import type { LLMResponse, Message } from '../services/llm';
 import type { TodoItem } from '../framework/tool-state';
+import { parseToolResultEnvelope } from '../framework/tool-serializer';
 import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
@@ -18,17 +20,23 @@ import { ProgressController } from './progress-controller';
 import { upgradeHarnessState } from './state';
 import { StopController } from './stop-controller';
 import {
-  isExecutionChecklist,
-  requiresExecutionChecklist,
-  TASK_CHECKLIST_REQUIRED,
+  executionChecklistIssue,
+  isImplementationTodo,
+  MAX_TASK_STEP_FAILURES,
+  requestedTaskDeferral,
+  requestedWorkspaceChanges,
+  workspaceChangeTargets,
 } from './task-checklist';
 import { createTurnSummary, type CreateTurnSummaryInput } from './turn-summary';
 import {
   isTrustedEvidence,
+  latestArtifactWrite,
   matchesRequestedCheck,
+  requestedFileArtifact,
   requestedLocalChecks,
   requiredVerificationKinds,
   verificationKindForEntry,
+  workspaceArtifactPath,
 } from './verification';
 import type {
   CompletionGateResult,
@@ -37,12 +45,16 @@ import type {
   DriftCheckResult,
   EvidenceRecord,
   HarnessConfig,
+  HarnessProgressState,
   HarnessState,
   IntentUpdate,
+  ProgressDelta,
   PromptAssemblyStats,
+  TaskPlanStop,
   TaskTodoObservation,
   TaskTodoItem,
   TaskTodoReceipt,
+  TaskWorkspaceAction,
   ToolResultObservation,
   TurnSummary,
 } from './types';
@@ -89,6 +101,8 @@ export class HarnessKernel {
   private completionBlockCount: number;
   private taskEpoch: number;
   private taskChecklistRequired: boolean;
+  private taskChecklistTargets: string[];
+  private goalTaskId?: string;
   private taskTodos: TaskTodoItem[];
   private readonly taskTodoReceipts: TaskTodoReceipt[];
   private rootObjective?: string;
@@ -115,15 +129,19 @@ export class HarnessKernel {
     this.requireLocalVerificationReceipt = options.requireLocalVerificationReceipt === true;
     const state = upgradeHarnessState(options.state, { cwd: options.cwd });
     this.contract = state.contract;
-    this.ledger = new ContextLedger(state.ledger);
+    this.ledger = new ContextLedger(state.ledger, state.workspaceRevision);
     this.capsule = state.capsule;
     this.completionBlockCount = state.completionBlockCount ?? 0;
     this.taskEpoch = state.taskEpoch ?? 1;
-    this.taskChecklistRequired =
-      state.taskChecklistRequired ??
-      requiresExecutionChecklist(state.activeInstruction ?? this.contract?.userIntent ?? '');
+    this.goalTaskId = state.goalTaskId;
+    const restoredChanges = requestedWorkspaceChanges(
+      state.activeInstruction ?? this.contract?.userIntent ?? ''
+    );
+    this.taskChecklistRequired = state.taskChecklistRequired ?? restoredChanges.checklistRequired;
+    this.taskChecklistTargets =
+      state.taskChecklistTargets ?? workspaceChangeTargets(this.cwd, restoredChanges.paths);
     const todos = (state.taskTodos ?? []).map(saved =>
-      withTodoVerification(saved, saved.id ?? this.taskTodoId(saved.content))
+      withTodoVerification(saved, saved.id ?? this.taskTodoId(saved.content), saved)
     );
     const byDescription = new Map(todos.map(todo => [todo.content, todo.id]));
     this.taskTodoReceipts = (state.taskTodoReceipts ?? []).map(([savedId, ...receipt]) => [
@@ -155,19 +173,56 @@ export class HarnessKernel {
     this.updatedAt = state.updatedAt;
   }
 
-  updateContractFromUserInput(input: string): IntentUpdate | undefined {
+  updateContractFromUserInput(input: string, goalTaskId?: string): IntentUpdate | undefined {
     if (this.config.enabled === false) return;
-    const intent = classifyIntent(input, this.toJSON());
+    if (goalTaskId && this.goalTaskId === goalTaskId && this.contract) return;
+    const deferral = requestedTaskDeferral(input);
+    if (
+      deferral &&
+      this.goalTaskId === goalTaskId &&
+      this.taskTodos.some(todo => todo.status !== 'completed')
+    ) {
+      this.deferTaskTodos(deferral);
+      return;
+    }
+    const classified = classifyIntent(input, this.toJSON());
+    const ownerChanged = this.goalTaskId !== goalTaskId;
+    const intent: IntentUpdate = ownerChanged
+      ? {
+          ...classified,
+          kind: 'new_task',
+          rootObjectiveChanged: true,
+          reason: 'explicit Goal task boundary',
+          confidence: 1,
+          taskEpoch: this.contract ? this.taskEpoch + 1 : classified.taskEpoch,
+        }
+      : classified;
     this.contract = this.contract
       ? updateTaskContract(this.contract, input, this.cwd, intent)
       : createTaskContract(input, this.cwd);
+    this.goalTaskId = goalTaskId;
     if (intent.taskEpoch !== this.taskEpoch) {
       this.taskChecklistRequired = false;
+      this.taskChecklistTargets = [];
       this.taskTodos = [];
       this.taskTodoReceipts.length = 0;
+      this.completionBlockCount = 0;
+      this.activeConstraints = [];
+      this.nonGoals = [];
+      this.openQuestions = [];
+    } else if (
+      intent.kind === 'continue_current_task' &&
+      this.taskTodos.some(todo => todo.deferredReason)
+    ) {
+      this.taskTodos = this.taskTodos.map(todo => ({ ...todo, deferredReason: undefined }));
     }
     this.taskEpoch = intent.taskEpoch;
-    this.taskChecklistRequired ||= requiresExecutionChecklist(input);
+    const changes = requestedWorkspaceChanges(input);
+    this.taskChecklistRequired ||= changes.checklistRequired;
+    this.taskChecklistTargets = workspaceChangeTargets(this.cwd, [
+      ...this.taskChecklistTargets,
+      ...changes.paths,
+    ]);
     if (intent.rootObjectiveChanged || !this.rootObjective) {
       this.rootObjective = this.contract.objective;
     }
@@ -189,17 +244,103 @@ export class HarnessKernel {
   }
 
   activeTaskTodo(): string | undefined {
-    return this.taskTodos.find(todo => todo.status === 'in_progress')?.id;
+    return this.taskTodos.find(todo => todo.status === 'in_progress' && !todo.deferredReason)?.id;
   }
 
   hasTaskTodos(): boolean {
     return this.taskTodos.length > 0;
   }
 
-  missingExecutionChecklist(): string | undefined {
-    return this.taskChecklistRequired && !isExecutionChecklist(this.taskTodos)
-      ? TASK_CHECKLIST_REQUIRED
-      : undefined;
+  missingExecutionChecklist(action?: TaskWorkspaceAction): string | undefined {
+    if (this.hasOnlyDeferredWork()) {
+      return 'The user deferred the remaining steps. Wait for explicit continuation.';
+    }
+    if (action && this.taskTodos.some(todo => todo.deferredReason)) {
+      const scoped = this.checkDeferredWorkspaceAction(action);
+      if (scoped) return scoped;
+    }
+    if (!this.taskChecklistRequired) return undefined;
+    return executionChecklistIssue(this.taskTodos, this.taskChecklistTargets, this.cwd);
+  }
+
+  private checkDeferredWorkspaceAction(action: TaskWorkspaceAction): string | undefined {
+    const target = action.path ? workspaceArtifactPath(this.cwd, action.path) : undefined;
+    if (target) {
+      const covering = this.taskTodos.filter(todo =>
+        workspaceChangeTargets(this.cwd, requestedWorkspaceChanges(todo.content).paths).includes(
+          target
+        )
+      );
+      return covering.length > 0 && covering.every(todo => todo.deferredReason)
+        ? `The user deferred the checklist step that changes ${target}.`
+        : undefined;
+    }
+    const active = this.taskTodos.find(todo => todo.status === 'in_progress');
+    const kind = action.command ? classifyDirectVerificationCommand(action.command) : undefined;
+    if (active && isLocalVerificationKind(kind) && active.verification?.includes(kind)) {
+      const expected = todoChecks(active.content).filter(check => check.kind === kind);
+      if (
+        !expected.length ||
+        expected.some(check => matchesTodoCheck({ ...action, kind }, check, this.cwd))
+      )
+        return;
+    }
+    return 'The user deferred part of the checklist. Use a file tool for the active step or run its required check before making other workspace changes.';
+  }
+
+  prepareTaskPlanStopCheck(): () => TaskPlanStop | undefined {
+    const initialFailures = new Map(
+      this.taskTodos.map(todo => [todo.id, todo.recovery?.failures ?? 0])
+    );
+    return () => {
+      if (this.hasOnlyDeferredWork()) {
+        return {
+          code: 'task_deferred',
+          message:
+            'The remaining checklist steps are deferred at your request. Say “continue” to resume them.',
+        };
+      }
+      const step = this.taskTodos.find(todo => todo.status === 'in_progress');
+      const recovery = step?.recovery;
+      if (
+        !step ||
+        !recovery ||
+        Math.min(
+          recovery.consecutiveFailures,
+          recovery.failures - (initialFailures.get(step.id) ?? 0)
+        ) < MAX_TASK_STEP_FAILURES
+      )
+        return;
+      return {
+        code: 'task_step_blocked',
+        message: `Blocked at “${step.content}” after ${recovery.consecutiveFailures} failed attempts (${recovery.strategies.length} distinct strategies). Last failure: ${recovery.lastFailure}. Inspect the results before resuming.`,
+      };
+    };
+  }
+
+  private hasOnlyDeferredWork(): boolean {
+    return (
+      this.taskTodos.some(todo => todo.deferredReason) &&
+      this.taskTodos.every(todo => todo.deferredReason || todo.status === 'completed')
+    );
+  }
+
+  private deferTaskTodos(scope: NonNullable<ReturnType<typeof requestedTaskDeferral>>): void {
+    const selected =
+      scope === 'first'
+        ? this.taskTodos[0]
+        : scope === 'current'
+          ? (this.taskTodos.find(todo => todo.status === 'in_progress') ??
+            this.taskTodos.find(todo => todo.status !== 'completed'))
+          : undefined;
+    this.taskTodos = this.taskTodos.map(todo => {
+      if (todo.status === 'completed') return todo;
+      return todo === selected
+        ? { ...todo, status: 'in_progress', deferredReason: undefined }
+        : { ...todo, status: 'pending', deferredReason: 'Deferred by user request' };
+    });
+    this.refreshCapsule();
+    this.touch();
   }
 
   requiresVerification(): boolean {
@@ -217,18 +358,43 @@ export class HarnessKernel {
   recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void {
     const todo = this.taskTodos.find(item => item.status === 'in_progress');
     if (todo?.id !== step) return;
-    const { digest, kind, passed } = observation;
-    const required = todo.verification ?? [];
-    if (required.length ? !kind || !required.includes(kind) : !passed) return;
+    const { digest, kind, passed, changedFile, command, cwd } = observation;
     if (this.taskTodoReceipts.some(([, recordedDigest]) => recordedDigest === digest)) return;
-    const verification = required.length && kind ? { kind, passed } : undefined;
+    const required = todo.verification ?? [];
+    let evidence: TaskTodoReceipt[2];
+    if (required.length) {
+      if (!kind || !required.includes(kind)) return;
+      const requested = todoChecks(todo.content).filter(check => check.kind === kind);
+      if (
+        requested.length &&
+        !requested.some(check => matchesTodoCheck(observation, check, this.cwd))
+      )
+        return;
+      evidence = {
+        kind,
+        passed,
+        workspaceRevision: this.ledger.workspaceRevision,
+        ...(requested.length ? { command, cwd: resolve(this.cwd, cwd ?? '.') } : {}),
+      };
+    } else if (isImplementationTodo(todo)) {
+      if (!passed || !changedFile) return;
+      const path = workspaceArtifactPath(this.cwd, changedFile);
+      const targets = workspaceChangeTargets(
+        this.cwd,
+        requestedWorkspaceChanges(todo.content).paths
+      );
+      if (!path || (targets.length && !targets.includes(path))) return;
+      evidence = { changedFile: path };
+    } else if (!passed) {
+      return;
+    }
     const index = this.taskTodoReceipts.findIndex(
-      ([name, , previous]) => name === step && previous?.kind === verification?.kind
+      ([name, , previous]) => name === step && sameTodoEvidenceTarget(previous, evidence)
     );
     if (index < 0) {
-      this.taskTodoReceipts.push(verification ? [step, digest, verification] : [step, digest]);
-    } else if (verification) {
-      this.taskTodoReceipts[index] = [step, digest, verification];
+      this.taskTodoReceipts.push(evidence ? [step, digest, evidence] : [step, digest]);
+    } else if (evidence && 'kind' in evidence) {
+      this.taskTodoReceipts[index] = [step, digest, evidence];
     } else {
       return;
     }
@@ -247,9 +413,15 @@ export class HarnessKernel {
       })
     );
     if (next.size !== todos.length) return 'Todo descriptions must be unique.';
+    if (this.taskTodos.some(todo => todo.deferredReason) && next.size > previousTodos.size) {
+      return 'The user deferred part of the checklist. Wait for their continuation before adding steps.';
+    }
     for (const previous of this.taskTodos) {
       const replacement = next.get(previous.content);
       if (!replacement) return `Keep the existing todo "${previous.content}" in the checklist.`;
+      if (previous.deferredReason && replacement.status !== 'pending') {
+        return `The user deferred "${previous.content}". Keep it pending until they explicitly continue.`;
+      }
       if (previous.status === 'completed' && replacement.status !== 'completed') {
         return `Add a new todo for further work on "${previous.content}".`;
       }
@@ -274,11 +446,42 @@ export class HarnessKernel {
   private missingTodoEvidence(todo: TaskTodoItem): string | undefined {
     const receipts = this.taskTodoReceipts.filter(([step]) => step === todo.id);
     if (todo.verification?.length) {
-      const missing = todo.verification.filter(
-        kind => !receipts.some(([, , result]) => result?.kind === kind && result.passed)
+      const expected = todoChecks(todo.content);
+      const verified = receipts.flatMap(([, , result]) =>
+        result &&
+        'kind' in result &&
+        result.passed &&
+        result.workspaceRevision === this.ledger.workspaceRevision
+          ? [result]
+          : []
       );
+      const missing = todo.verification.flatMap(kind => {
+        const selectors = expected.filter(check => check.kind === kind);
+        if (selectors.length) {
+          return selectors
+            .filter(check => !verified.some(result => matchesTodoCheck(result, check, this.cwd)))
+            .map(check => check.command);
+        }
+        return verified.some(result => result.kind === kind) ? [] : [kind];
+      });
       if (missing.length === 0) return undefined;
       return `Keep "${todo.content}" open until its required checks pass: ${missing.join(', ')}. Run each check directly with exec_command while this todo is in progress.`;
+    }
+    if (isImplementationTodo(todo)) {
+      const changedFiles = new Set(
+        receipts.flatMap(([, , result]) =>
+          result && 'changedFile' in result ? [result.changedFile] : []
+        )
+      );
+      const targets = workspaceChangeTargets(
+        this.cwd,
+        requestedWorkspaceChanges(todo.content).paths
+      );
+      const remaining = targets.filter(target => !changedFiles.has(target));
+      if (remaining.length)
+        return `Keep "${todo.content}" open until there are verified file changes for: ${remaining.join(', ')}.`;
+      if (changedFiles.size) return undefined;
+      return `Keep "${todo.content}" open until a successful workspace change is recorded for that step.`;
     }
     if (receipts.some(([, , result]) => !result)) return undefined;
     return `Keep "${todo.content}" open until a successful tool receipt is recorded for that step.`;
@@ -380,8 +583,74 @@ export class HarnessKernel {
 
   recordToolResult(params: ToolResultObservation): void {
     if (this.config.enabled === false) return;
-    const entry = this.ledger.recordToolResult(params, this.requireLocalVerificationReceipt);
+    const entry = this.ledger.recordToolResult(
+      params,
+      this.requireLocalVerificationReceipt,
+      this.contract?.id
+    );
+    if (entry.metadata?.changedFile) this.invalidateVerificationAfterWrite();
+    this.recordTaskStepAttempt(params);
     this.autoLinkVerificationEvidence(entry);
+    this.autoLinkArtifactReadback(entry, params);
+    this.refreshCapsule();
+    this.touch();
+  }
+
+  private recordTaskStepAttempt(params: ToolResultObservation): void {
+    if (!params.toolReceiptDigest) return;
+    const index = this.taskTodos.findIndex(
+      todo => todo.status === 'in_progress' && !todo.deferredReason
+    );
+    if (index < 0) return;
+    const step = this.taskTodos[index];
+    const previous = step.recovery;
+    if (params.success) {
+      if (
+        previous?.consecutiveFailures &&
+        this.taskTodoReceipts.some(
+          ([id, receipt]) => id === step.id && receipt === params.toolReceiptDigest
+        )
+      ) {
+        this.taskTodos[index] = {
+          ...step,
+          recovery: { ...previous, consecutiveFailures: 0, strategies: [] },
+        };
+      }
+      return;
+    }
+    // Track actual attempted work. Read-only probes have their own loop progress policy.
+    if (
+      !params.verification &&
+      params.name !== 'edit_file' &&
+      params.name !== 'write_file' &&
+      (params.name !== 'exec_command' || params.readOnly !== false)
+    )
+      return;
+    const args = Object.entries(params.args).sort(([left], [right]) => left.localeCompare(right));
+    const strategy = createHash('sha256')
+      .update(JSON.stringify([params.name, args]))
+      .digest('hex')
+      .slice(0, 16);
+    this.taskTodos[index] = {
+      ...step,
+      recovery: {
+        failures: (previous?.failures ?? 0) + 1,
+        consecutiveFailures: (previous?.consecutiveFailures ?? 0) + 1,
+        strategies: [...new Set([...(previous?.strategies ?? []), strategy])].slice(
+          -MAX_TASK_STEP_FAILURES
+        ),
+        lastFailure: params.verification
+          ? `${params.verification.kind} verification failed`
+          : `${params.name} failed`,
+      },
+    };
+  }
+
+  /** A crash left a write intent without enough evidence to prove its effect. */
+  noteIndeterminateWorkspaceChange(): void {
+    if (this.config.enabled === false) return;
+    this.ledger.advanceWorkspaceRevision();
+    this.invalidateVerificationAfterWrite();
     this.refreshCapsule();
     this.touch();
   }
@@ -412,12 +681,49 @@ export class HarnessKernel {
     return summary;
   }
 
-  beforeComplete(enforceTaskTodos = false): CompletionGateResult {
+  progressState(): HarnessProgressState {
+    return this.progressController.toJSON();
+  }
+
+  recordProgress(
+    baseline?: HarnessProgressState,
+    unconfirmedWorkspaceRevisions = 0
+  ): ProgressDelta {
+    const delta = this.progressController.observe(
+      {
+        contract: this.contract,
+        ledger: this.ledger.getEntries(),
+        diagnostics: this.diagnostics,
+        workspaceRevision: this.ledger.workspaceRevision,
+        unconfirmedWorkspaceRevisions,
+        taskTodos: this.taskTodos,
+      },
+      baseline
+    );
+    this.touch();
+    return delta;
+  }
+
+  beforeComplete(enforceTaskTodos = false, requireEveryCriterion = false): CompletionGateResult {
     const result = evaluateCompletionGate({
       contract: this.contract,
       ledger: this.ledger.getEntries(),
+      workspaceRevision: this.ledger.workspaceRevision,
       requireLocalReceipt: this.requireLocalVerificationReceipt,
+      requireEveryCriterion,
     });
+    if (requireEveryCriterion && this.contract?.criteria) {
+      const statuses = new Map(
+        result.criterionResults?.map(criterion => [criterion.criterionId, criterion.status])
+      );
+      this.contract = {
+        ...this.contract,
+        criteria: this.contract.criteria.map(criterion => ({
+          ...criterion,
+          status: statuses.get(criterion.id) ?? criterion.status,
+        })),
+      };
+    }
     if (enforceTaskTodos) {
       const checklist = this.missingExecutionChecklist();
       if (checklist) result.missing.push(checklist);
@@ -426,14 +732,9 @@ export class HarnessKernel {
       }
       if (result.missing.length > 0) result.canComplete = false;
     }
-    const progressDelta = this.progressController.observe({
-      contract: this.contract,
-      ledger: this.ledger.getEntries(),
-      diagnostics: this.diagnostics,
-    });
+    const progressDelta = this.recordProgress();
     result.progressDelta = progressDelta;
     result.stopDecision = this.stopController.decideCompletion(result, progressDelta);
-    this.touch();
 
     const mode =
       this.config.completionGate === true
@@ -458,7 +759,7 @@ export class HarnessKernel {
     // Block completion until evidence is provided. Track consecutive blocks
     // so callers can detect a stalled loop, but never silently pass the gate
     // without evidence.
-    if (!result.canComplete && mode === 'block') {
+    if (!result.canComplete && (mode === 'block' || requireEveryCriterion)) {
       this.completionBlockCount++;
       this.touch();
       return result;
@@ -582,10 +883,15 @@ export class HarnessKernel {
       version: 2,
       contract: this.contract,
       ledger: this.ledger.toJSON(),
+      workspaceRevision: this.ledger.workspaceRevision,
       capsule: this.capsule,
       completionBlockCount: this.completionBlockCount,
       taskEpoch: this.taskEpoch,
       ...(this.taskChecklistRequired ? { taskChecklistRequired: true } : {}),
+      ...(this.taskChecklistTargets.length
+        ? { taskChecklistTargets: this.taskChecklistTargets }
+        : {}),
+      ...(this.goalTaskId ? { goalTaskId: this.goalTaskId } : {}),
       ...(this.taskTodos.length ? { taskTodos: this.taskTodos } : {}),
       ...(this.taskTodoReceipts.length ? { taskTodoReceipts: [...this.taskTodoReceipts] } : {}),
       rootObjective: this.rootObjective,
@@ -608,7 +914,11 @@ export class HarnessKernel {
 
   private refreshCapsule(): void {
     if (!this.contract && this.ledger.getEntries().length === 0) return;
-    this.capsule = createContextCapsule(this.contract, this.ledger.getEntries());
+    this.capsule = createContextCapsule(
+      this.contract,
+      this.ledger.getEntries(),
+      this.ledger.workspaceRevision
+    );
     this.refreshEvidenceIndex();
   }
 
@@ -632,6 +942,25 @@ export class HarnessKernel {
     return Math.max(0, Math.min(80, Math.floor(configured)));
   }
 
+  private invalidateVerificationAfterWrite(): void {
+    if (this.contract?.criteria) {
+      this.contract = {
+        ...this.contract,
+        criteria: this.contract.criteria.map(criterion =>
+          (criterion.status === 'passed' || criterion.status === 'failed') &&
+          requiredVerificationKinds(criterion.statement).length > 0
+            ? { ...criterion, status: 'pending' }
+            : criterion
+        ),
+      };
+    }
+    this.taskTodos = this.taskTodos.map(todo =>
+      todo.status === 'completed' && todo.verification?.length && this.missingTodoEvidence(todo)
+        ? { ...todo, status: 'pending' }
+        : todo
+    );
+  }
+
   private autoLinkVerificationEvidence(entry: ReturnType<ContextLedger['recordToolResult']>): void {
     if (!this.contract?.criteria || !isTrustedEvidence(entry)) return;
     const kind = verificationKindForEntry(entry, this.requireLocalVerificationReceipt);
@@ -642,6 +971,40 @@ export class HarnessKernel {
       const checks = requestedLocalChecks(criterion.statement).filter(check => check.kind === kind);
       if (checks.length && !checks.some(check => matchesRequestedCheck(entry, check, workspace)))
         continue;
+      this.updateCriterionEvidence(criterion.id, entry.id);
+    }
+  }
+
+  private autoLinkArtifactReadback(
+    entry: ReturnType<ContextLedger['recordToolResult']>,
+    input: ToolResultObservation
+  ): void {
+    const contract = this.contract;
+    const metadata = entry.metadata;
+    if (
+      !contract?.criteria ||
+      !metadata ||
+      input.name !== 'read_file' ||
+      !input.toolReceiptDigest ||
+      !isTrustedEvidence(entry) ||
+      typeof metadata.path !== 'string'
+    )
+      return;
+    const cwd = contract.allowedScope.cwd;
+    const path = workspaceArtifactPath(cwd, metadata.path);
+    if (!path) return;
+    const output = parseToolResultEnvelope(input.result).output;
+    for (const criterion of contract.criteria) {
+      const artifact = requestedFileArtifact(criterion.statement);
+      if (!artifact || workspaceArtifactPath(cwd, artifact.path) !== path) continue;
+      const write = latestArtifactWrite(this.ledger.getEntries(), contract.id, cwd, artifact.path);
+      if (!write) continue;
+      metadata.artifactMatches = {
+        ...(metadata.artifactMatches as Record<string, boolean> | undefined),
+        [criterion.id]:
+          metadata.success === true && (!artifact.contains || output.includes(artifact.contains)),
+      };
+      this.updateCriterionEvidence(criterion.id, write.id);
       this.updateCriterionEvidence(criterion.id, entry.id);
     }
   }
@@ -660,7 +1023,9 @@ export class HarnessKernel {
           criteria: [{ ...item, evidenceRefs }],
         },
         ledger: this.ledger.getEntries(),
+        workspaceRevision: this.ledger.workspaceRevision,
         requireLocalReceipt: this.requireLocalVerificationReceipt,
+        requireEveryCriterion: !!requestedFileArtifact(item.statement),
       }).criterionResults?.[0];
       return {
         ...item,
@@ -680,8 +1045,15 @@ export class HarnessKernel {
   }
 }
 
-function withTodoVerification(todo: TodoItem, id: string, previous?: TaskTodoItem): TaskTodoItem {
+function withTodoVerification(
+  todo: TodoItem,
+  id: string,
+  previous?: Omit<TaskTodoItem, 'id'>
+): TaskTodoItem {
   const required = new Set([...(previous?.verification ?? []), ...(todo.verification ?? [])]);
+  for (const check of todoChecks(todo.content)) {
+    if (isLocalVerificationKind(check.kind)) required.add(check.kind);
+  }
   const command = classifyDirectVerificationCommand(todo.content);
   if (isLocalVerificationKind(command)) required.add(command);
   if (/^(?:(?:run|execute)\b|运行|执行)/iu.test(todo.content)) {
@@ -698,7 +1070,47 @@ function withTodoVerification(todo: TodoItem, id: string, previous?: TaskTodoIte
     }
   }
   const verification = LOCAL_VERIFICATION_KINDS.filter(kind => required.has(kind));
-  return { ...todo, id, ...(verification.length ? { verification } : {}) };
+  return {
+    content: todo.content,
+    activeForm: todo.activeForm,
+    status: todo.status,
+    id,
+    ...(verification.length ? { verification } : {}),
+    ...(previous?.deferredReason ? { deferredReason: previous.deferredReason } : {}),
+    ...(previous?.recovery ? { recovery: previous.recovery } : {}),
+  };
+}
+
+function todoChecks(content: string) {
+  const requested = requestedLocalChecks(content);
+  const command = content.trim();
+  const direct = classifyDirectVerificationCommand(command);
+  if (isLocalVerificationKind(direct)) requested.push({ kind: direct, command });
+  return requested;
+}
+
+function matchesTodoCheck(
+  observed: { kind?: TaskTodoObservation['kind']; command?: string; cwd?: string },
+  check: ReturnType<typeof todoChecks>[number],
+  workspace: string
+): boolean {
+  return (
+    observed.kind === check.kind &&
+    observed.command === check.command &&
+    (!check.cwd || resolve(workspace, observed.cwd ?? '.') === resolve(workspace, check.cwd))
+  );
+}
+
+function sameTodoEvidenceTarget(previous: TaskTodoReceipt[2], next: TaskTodoReceipt[2]): boolean {
+  if (!previous || !next) return !previous && !next;
+  if ('kind' in previous && 'kind' in next) {
+    return (
+      previous.kind === next.kind && previous.command === next.command && previous.cwd === next.cwd
+    );
+  }
+  return (
+    'changedFile' in previous && 'changedFile' in next && previous.changedFile === next.changedFile
+  );
 }
 
 export function createHarnessKernel(options: ContextHarnessOptions): HarnessKernel {

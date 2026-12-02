@@ -11,7 +11,7 @@ import { buildMemoryPromptContext } from '../memory/prompt-context';
 import type { HarnessState } from '../harness';
 import { buildReferencedFilesPrompt } from '../services/file-context';
 import { loadGoal } from '../services/goal-storage';
-import { LLMService, type LLMConfig, type Message } from '../services/llm';
+import { LLMService, type Message } from '../services/llm';
 import {
   loadSessionHarnessState,
   readSessionMessages,
@@ -71,7 +71,15 @@ import type {
 } from './skills';
 import type { FirstPartyApprovalHandlerV1 } from './first-party-tool-services';
 import type { ThreadSessionRuntimeActivationV1 } from './thread-session-view';
-import { ensurePlanReviewRequestedV1, recoverResolvedPlanReviewV1 } from './plan-review';
+import type { PlanReviewProjectionV1, ThreadProjectionV1 } from './thread-projection';
+import {
+  ensurePlanReviewRequestedV1,
+  findPlanReceiptForReviewV1,
+  planReviewTurnInput,
+  recoverResolvedPlanReviewV1,
+} from './plan-review';
+import { MAX_TODOS, MAX_TODO_TEXT } from '../tools/todo';
+import type { TodoItem } from '../framework/tool-state';
 import { normalizeSessionModelHistoryV1 } from './session-history-recovery';
 import {
   createAuthoritySnapshotV1,
@@ -136,6 +144,7 @@ export function createProductOrionRuntimeV1(
         readonly skillCatalog: SkillCatalogV1;
         readonly loadedSkills: readonly LoadedSkillDefinitionV1[];
         readonly explicitSkillIds: readonly string[];
+        readonly model: ReturnType<typeof resolveProductModel>;
       }
     | undefined;
   let openedStorage = activation
@@ -153,16 +162,7 @@ export function createProductOrionRuntimeV1(
   const existingProjection = openedStorage.store.loadProjection();
   const hasDurableTurnCommit = Object.values(existingProjection.turns).some(turn => turn.commit);
 
-  const selectedModel = options.store.getSnapshot().currentModel;
-  const profile = options.config.modelRegistry
-    ? (lookupProfile(options.config.modelRegistry, selectedModel) ??
-      options.config.modelRegistry.defaultProfile)
-    : undefined;
-  const provider = profile
-    ? options.config.modelRegistry?.providers.get(profile.provider)
-    : undefined;
-  const modelId = profile?.model ?? options.llm.getModel();
-  const contextWindow = profile?.contextWindow ?? 128_000;
+  const initialModel = resolveProductModel(options);
   // Legacy sidecars are migration seeds only. Once a TurnCommit exists, its
   // TaskContext and Goal state are the sole durable authority on restart.
   const taskState = hasDurableTurnCommit
@@ -179,13 +179,7 @@ export function createProductOrionRuntimeV1(
     sandboxBackend: 'configured-first-party',
     timeoutMs: 120_000,
   });
-  const subagents = createProductSubagentCompositionV1(options, {
-    modelId,
-    providerId: profile?.provider ?? 'configured-provider',
-    protocol: provider?.protocol ?? 'openai-compatible',
-    providerProtocol: provider?.protocol,
-    contextWindow,
-  });
+  const subagents = createProductSubagentCompositionV1(options);
 
   const runtime = createOrionRuntimeV1({
     modelExecutor: options.llm,
@@ -201,9 +195,11 @@ export function createProductOrionRuntimeV1(
       store: openedStorage.store,
     },
     projectPath: options.cwd,
+    loadImportedHistory: () =>
+      legacyHistory(sessionId).filter(message => message.role !== 'system'),
     taskContext: {
       cwd: options.cwd,
-      modelId,
+      modelId: initialModel.modelId,
       ...(taskState ? { state: taskState } : {}),
     },
     ...(goalSeed ? { goal: goalSeed } : {}),
@@ -230,10 +226,7 @@ export function createProductOrionRuntimeV1(
       return capabilityConfiguration({
         options,
         input,
-        modelId,
-        contextWindow,
-        providerId: profile?.provider ?? 'configured-provider',
-        protocol: provider?.protocol ?? 'openai-compatible',
+        ...promptState.model,
         executionPolicy,
         skillCatalog: promptState.skillCatalog,
         loadedSkills: promptState.loadedSkills,
@@ -243,6 +236,16 @@ export function createProductOrionRuntimeV1(
       });
     },
     loadBaseMessages: async (store, context, prompts, composition) => {
+      const model = resolveProductModel(options);
+      if (context.mode === 'build' && !composition.taskContext.hasTaskTodos()) {
+        const projection = store.loadProjection();
+        const review = projection.planReview;
+        if (review?.status === 'approved' && context.input === planReviewTurnInput(review)) {
+          const plan = findPlanReceiptForReviewV1(projection, review).plan;
+          const steps = planExecutionChecklist(plan);
+          if (steps.length) composition.taskContext.updateTaskTodos(steps);
+        }
+      }
       const assembled = await buildProductMessages(
         options,
         sessionId,
@@ -251,7 +254,7 @@ export function createProductOrionRuntimeV1(
         composition,
         context.input,
         context.mode,
-        contextWindow
+        model.contextWindow
       );
       promptState = {
         turnId: context.turnId,
@@ -261,6 +264,7 @@ export function createProductOrionRuntimeV1(
         skillCatalog: assembled.skillCatalog,
         loadedSkills: assembled.loadedSkills,
         explicitSkillIds: assembled.explicitSkillIds,
+        model,
       };
       return assembled.messages;
     },
@@ -314,13 +318,28 @@ export function createProductOrionRuntimeV1(
             options.store.getSnapshot().currentModel
           );
           projectPlanReceipt(options.store, planReceipt, review.status);
+        } else {
+          const projection = runtime.graph.eventStore.loadProjection();
+          const review = projection.planReview;
+          const currentPlan =
+            review && review.status !== 'cancelled'
+              ? findPlanReceiptForReviewV1(projection, review).plan
+              : null;
+          if (options.store.getSnapshot().currentPlan !== currentPlan) {
+            options.store.setState({ currentPlan });
+          }
         }
       },
       onRuntimeStarted: ({ restoredCommit, eventStore }) => {
         synchronizeSessionThreadReadModel(sessionId, storage.generation, eventStore);
         if (restoredCommit) projectRestoredTurnCommit(options.store, restoredCommit);
         const planReceipt = latestDurablePlanReceipt(eventStore);
-        if (!planReceipt) return;
+        if (!planReceipt) {
+          if (options.store.getSnapshot().currentPlan !== null) {
+            options.store.setState({ currentPlan: null });
+          }
+          return;
+        }
         const review = ensurePlanReviewRequestedV1(
           eventStore,
           planReceipt,
@@ -404,23 +423,28 @@ function synchronizeSessionThreadReadModel(
   }
 }
 
+function resolveProductModel(options: ProductOrionRuntimeOptionsV1) {
+  const registry = options.config.modelRegistry;
+  const selector = options.store.getSnapshot().currentModel;
+  const profile = registry ? (lookupProfile(registry, selector) ?? registry.defaultProfile) : null;
+  const provider = profile ? registry?.providers.get(profile.provider) : undefined;
+  return {
+    profile,
+    selector,
+    modelId: profile?.model ?? options.llm.getModel(),
+    providerId: provider?.id ?? 'configured-provider',
+    protocol: provider?.protocol ?? 'openai-compatible',
+    providerProtocol: provider?.protocol,
+    contextWindow: profile?.resolvedContextWindow ?? options.llm.getContextWindow?.() ?? 128_000,
+    maxOutputTokens: profile?.resolvedMaxOutputTokens ?? options.llm.getMaxTokens?.(),
+  };
+}
+
 function createProductSubagentCompositionV1(
-  options: ProductOrionRuntimeOptionsV1,
-  model: {
-    readonly modelId: string;
-    readonly providerId: string;
-    readonly protocol: string;
-    readonly providerProtocol?: LLMConfig['providerProtocol'];
-    readonly contextWindow: number;
-  }
+  options: ProductOrionRuntimeOptionsV1
 ): OrionSubagentCompositionV1 | undefined {
   const config = clampSubagentConfig(options.config.subagents ?? DEFAULT_SUBAGENT_CONFIG);
-  const selectedProfileId = options.store.getSnapshot().currentModel;
-  const selectedProfile = options.config.modelRegistry
-    ? lookupProfile(options.config.modelRegistry, selectedProfileId)
-    : null;
-  const rootLlmConfig = deriveRootLlmConfig(options.config, selectedProfileId);
-  if (config.mode === 'off' || !rootLlmConfig.apiKey) return undefined;
+  if (config.mode === 'off') return undefined;
 
   const allowedNames = new Set<string>(READ_ONLY_INVESTIGATION_TOOLS);
   const childTools = options.toolCatalog.entries
@@ -462,6 +486,9 @@ function createProductSubagentCompositionV1(
       input: OrionSubagentTurnFactoryInputV1
     ): Promise<OrionSubagentTurnCapabilityV1 | null> => {
       if (input.abortSignal.aborted) return null;
+      const model = resolveProductModel(options);
+      const rootLlmConfig = deriveRootLlmConfig(options.config, model.selector);
+      if (!rootLlmConfig.apiKey) return null;
       const parentForkSource = new ParentThreadStepForkSourceV1({
         store: input.store,
         flush: input.flush,
@@ -482,12 +509,7 @@ function createProductSubagentCompositionV1(
           createModelExecutor: childInput => {
             const executor = options.createSubagentModelExecutor
               ? options.createSubagentModelExecutor(childInput)
-              : createProductChildModelExecutor(
-                  options,
-                  rootLlmConfig,
-                  model.providerProtocol,
-                  selectedProfile?.reasoningCapability
-                );
+              : createProductChildModelExecutor(options, rootLlmConfig, model);
             if (executor === options.llm || issuedModels.has(executor)) {
               throw new Error(
                 'Subagent model factory must return a distinct LLMService for every child request.'
@@ -503,6 +525,9 @@ function createProductSubagentCompositionV1(
               modelId: context.modelId,
               protocol: model.protocol,
               contextWindow: model.contextWindow,
+              ...(model.maxOutputTokens === undefined
+                ? {}
+                : { maxOutputTokens: model.maxOutputTokens }),
             },
             executionPolicy: childExecutionPolicy,
             environment: {
@@ -601,15 +626,18 @@ function createProductSubagentRolePolicies(
 function createProductChildModelExecutor(
   options: ProductOrionRuntimeOptionsV1,
   rootConfig: Parameters<typeof createChildLlmConfig>[0],
-  providerProtocol: LLMConfig['providerProtocol'] | undefined,
-  reasoningCapability: LLMConfig['reasoningCapability'] | undefined
+  model: ReturnType<typeof resolveProductModel>
 ): LLMService {
   const executor = new LLMService({
     ...createChildLlmConfig(rootConfig),
-    providerProtocol,
-    reasoningCapability,
-    fallbackReasoningCapability: options.config.modelRegistry?.fallbackProfile?.reasoningCapability,
+    providerProtocol: model.providerProtocol,
+    reasoningCapability: model.profile?.reasoningCapability,
+    fallbackReasoningCapability: rootConfig.fallbackModel
+      ? options.config.modelRegistry?.fallbackProfile?.reasoningCapability
+      : undefined,
     effortPreference: options.config.defaultEffort,
+    maxOutputTokens: model.profile?.resolvedMaxOutputTokens,
+    contextWindow: model.profile?.resolvedContextWindow,
   });
   executor.resilience = options.llm.resilience;
   return executor;
@@ -622,6 +650,7 @@ function capabilityConfiguration(input: {
   >[0];
   readonly modelId: string;
   readonly contextWindow: number;
+  readonly maxOutputTokens?: number;
   readonly providerId: string;
   readonly protocol: string;
   readonly executionPolicy: ReturnType<typeof createExecutionPolicySnapshotV1>;
@@ -640,6 +669,7 @@ function capabilityConfiguration(input: {
       modelId: input.modelId,
       protocol: input.protocol,
       contextWindow: input.contextWindow,
+      ...(input.maxOutputTokens === undefined ? {} : { maxOutputTokens: input.maxOutputTokens }),
     },
     executionPolicy: input.executionPolicy,
     environment: {
@@ -772,12 +802,17 @@ async function buildProductMessages(
   readonly loadedSkills: readonly LoadedSkillDefinitionV1[];
   readonly explicitSkillIds: readonly string[];
 }> {
-  const durable = latestDurableHistory(eventStore);
+  const projection = eventStore.loadProjection();
+  const durable = latestDurableHistory(projection);
   const history = durable ?? legacyHistory(sessionId);
   const withoutOldSystem = history.filter(message => message.role !== 'system');
   const snapshot = options.store.getSnapshot();
   const goalContent = buildGoalRuntimeContext(composition.goal.state);
-  const planReceipt = mode === 'plan' ? undefined : latestDurablePlanReceipt(eventStore);
+  const review = projection.planReview;
+  const planReceipt =
+    mode !== 'plan' && review?.status === 'approved'
+      ? findPlanReceiptForReviewV1(projection, review)
+      : undefined;
   const memory = buildMemoryPromptContext(input, options.cwd).content;
   const skillCatalog = await composition.skills.observe(
     { id: `project:${digestRuntimeValue(options.cwd)}` },
@@ -982,7 +1017,7 @@ function productPromptSections(input: {
               `Receipt: ${input.plan.digest}`,
               `Planning turn: ${input.plan.turnId}`,
               `Execution mode: ${input.plan.returnMode.toUpperCase()}`,
-              'Execute this saved plan now; do not return to planning unless new evidence invalidates it.',
+              'When the current request continues this approved plan, use the recorded evidence and remaining steps. Do not repeat completed work.',
               '',
               input.plan.plan,
             ].join('\n')
@@ -1007,10 +1042,8 @@ function productPromptSections(input: {
   };
 }
 
-function latestDurableHistory(
-  store: Parameters<NonNullable<Parameters<typeof createOrionRuntimeV1>[0]['loadBaseMessages']>>[0]
-): Message[] | undefined {
-  const commits = Object.values(store.loadProjection().turns)
+function latestDurableHistory(projection: ThreadProjectionV1): Message[] | undefined {
+  const commits = Object.values(projection.turns)
     .map(turn => turn.commit)
     .filter((commit): commit is NonNullable<typeof commit> => Boolean(commit))
     .sort((left, right) => left.seq - right.seq);
@@ -1042,16 +1075,17 @@ function projectRestoredTurnCommit(store: Store, commit: TurnCommitV1): void {
   });
 }
 
-function latestDurablePlanReceipt(
-  store: Parameters<NonNullable<Parameters<typeof createOrionRuntimeV1>[0]['loadBaseMessages']>>[0]
-): PlanReceiptV1 | undefined {
-  const latest = Object.values(store.loadProjection().turns)
+function latestDurablePlanReceipt(store: ThreadEventStore): PlanReceiptV1 | undefined {
+  const commits = Object.values(store.loadProjection().turns)
+    .filter(turn => turn.mode === 'plan')
     .map(turn => turn.commit)
     .filter((commit): commit is NonNullable<typeof commit> => Boolean(commit))
-    .sort((left, right) => left.seq - right.seq)
-    .at(-1);
-  if (!latest) return undefined;
-  return planReceiptFromCommit(parseTurnCommitV1(latest.receipt));
+    .sort((left, right) => right.seq - left.seq);
+  for (const commit of commits) {
+    const receipt = planReceiptFromCommit(parseTurnCommitV1(commit.receipt));
+    if (receipt) return receipt;
+  }
+  return undefined;
 }
 
 function planReceiptFromCommit(commit: TurnCommitV1): PlanReceiptV1 | undefined {
@@ -1073,6 +1107,30 @@ function extractDecisionCompletePlan(commit: AgentLoopTurnCommitV1): string {
     throw new Error('PLAN output is not present in the authoritative model history.');
   }
   return plan;
+}
+
+/** Convert the explicitly reviewed checklist into the same steps used by todo_write. */
+function planExecutionChecklist(plan: string): TodoItem[] {
+  const sections = plan.split(/^#{1,6}[ \t]+/mu);
+  const checklist = sections.find(section =>
+    /^(?:Execution checklist|执行清单)[ \t]*\r?\n/iu.test(section)
+  );
+  if (!checklist) return [];
+  const contents = Array.from(
+    checklist.matchAll(/^[ \t]*[-*][ \t]+\[ \][ \t]+(.+?)[ \t]*$/gmu),
+    match => match[1].replace(/\s+/gu, ' ').trim()
+  );
+  if (
+    contents.length > MAX_TODOS ||
+    new Set(contents).size !== contents.length ||
+    contents.some(step => !step || step.length > MAX_TODO_TEXT)
+  )
+    return [];
+  return contents.map((content, index) => ({
+    content,
+    activeForm: content,
+    status: index === 0 ? 'in_progress' : 'pending',
+  }));
 }
 
 function createPlanStopDecision(
@@ -1148,7 +1206,7 @@ function productPlanReturnMode(store: Store): PlanExecutionModeV1 {
 function projectPlanReceipt(
   store: Store,
   receipt: PlanReceiptV1,
-  reviewStatus: 'awaiting_review' | 'approved' | 'continued' | 'cancelled'
+  reviewStatus: PlanReviewProjectionV1['status']
 ): void {
   const agentMode =
     reviewStatus === 'awaiting_review' || reviewStatus === 'continued' ? 'plan' : 'interactive';
@@ -1156,7 +1214,7 @@ function projectPlanReceipt(
     agentMode,
     planMode: agentMode === 'plan',
     planReturnMode: receipt.returnMode === 'auto' ? 'auto' : 'interactive',
-    currentPlan: receipt.plan,
+    currentPlan: reviewStatus === 'cancelled' ? null : receipt.plan,
   });
 }
 

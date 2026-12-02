@@ -97,6 +97,9 @@ export interface ToolResultObservation {
   readonly error?: string;
   readonly summary?: string;
   readonly verification?: LocalVerificationReceipt;
+  readonly toolReceiptDigest?: string;
+  readonly changedFile?: string;
+  readonly readOnly?: boolean;
 }
 
 export interface PlanStep {
@@ -252,27 +255,60 @@ export interface TaskTodoObservation {
   readonly digest: string;
   readonly passed: boolean;
   readonly kind?: LocalVerificationKind;
+  readonly changedFile?: string;
+  readonly command?: string;
+  readonly cwd?: string;
 }
 
 export interface TaskTodoItem extends TodoItem {
   readonly id: string;
+  readonly deferredReason?: string;
+  readonly recovery?: {
+    readonly failures: number;
+    readonly consecutiveFailures: number;
+    readonly strategies: readonly string[];
+    readonly lastFailure: string;
+  };
+}
+
+export interface TaskPlanStop {
+  readonly code: 'task_deferred' | 'task_step_blocked';
+  readonly message: string;
+}
+
+export interface TaskWorkspaceAction {
+  readonly path?: string;
+  readonly command?: string;
+  readonly cwd?: string;
 }
 
 export type TaskTodoReceipt = [
   stepId: string,
   toolReceiptDigest: string,
-  verification?: { kind: LocalVerificationKind; passed: boolean },
+  evidence?:
+    | {
+        kind: LocalVerificationKind;
+        passed: boolean;
+        command?: string;
+        cwd?: string;
+        workspaceRevision?: number;
+      }
+    | { changedFile: string },
 ];
 
 export interface HarnessState {
   version?: 2;
   contract?: TaskContract;
   ledger: ContextLedgerEntry[];
+  /** Monotonic revision of observed workspace writes, retained independently of the ledger. */
+  workspaceRevision?: number;
   capsule?: ContextCapsule;
   completionBlockCount?: number;
   taskEpoch?: number;
   taskChecklistRequired?: boolean;
-  taskTodos?: (TodoItem & { id?: string })[];
+  taskChecklistTargets?: string[];
+  goalTaskId?: string;
+  taskTodos?: (Omit<TaskTodoItem, 'id'> & { id?: string })[];
   taskTodoReceipts?: TaskTodoReceipt[];
   rootObjective?: string;
   activeInstruction?: string;
@@ -335,6 +371,7 @@ export type VerificationKind =
   | 'git'
   | 'ci'
   | 'release'
+  | 'file'
   | 'generic';
 
 export interface CompletionCriterionResult {
@@ -353,6 +390,11 @@ export interface ProgressSnapshot {
   criterionStates: Array<{ id: string; status: TaskCriterionStatus }>;
   evidenceRefs: string[];
   changedFiles: string[];
+  workspaceRevision?: number;
+  verificationObservations?: string[];
+  exploredPaths?: string[];
+  explorationObservations?: string[];
+  todoStateHash?: string;
   decisions: string[];
   blockers: string[];
   diagnostics: string[];
@@ -360,9 +402,18 @@ export interface ProgressSnapshot {
   workspaceStateHash: string;
 }
 
+export type ProgressReason =
+  | 'workspace_change'
+  | 'verification_change'
+  | 'explicit_task_state'
+  | 'readonly_exploration'
+  | 'agent_output'
+  | 'no_effect';
+
 export interface ProgressDelta {
   schemaVersion: 1;
   changed: boolean;
+  reason?: ProgressReason;
   criterionChanges: Array<{
     id: string;
     from?: TaskCriterionStatus;
@@ -370,6 +421,7 @@ export interface ProgressDelta {
   }>;
   newEvidenceRefs: string[];
   newChangedFiles: string[];
+  newExploredPaths?: string[];
   newDecisions: string[];
   newBlockers: string[];
   newDiagnostics: string[];

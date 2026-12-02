@@ -71,7 +71,7 @@ export function upgradeHarnessState(
   const capsule = state?.capsule
     ? normalizeContextCapsule(state.capsule, contract)
     : contract || ledger.length > 0
-      ? createContextCapsule(contract, ledger)
+      ? createContextCapsule(contract, ledger, state?.workspaceRevision)
       : undefined;
 
   if (state && state.version !== 2) {
@@ -104,12 +104,15 @@ export function upgradeHarnessState(
     version: 2,
     contract,
     ledger,
+    workspaceRevision: state?.workspaceRevision,
     capsule,
     completionBlockCount: state?.completionBlockCount ?? 0,
     taskEpoch,
     ...(state?.taskChecklistRequired !== undefined
       ? { taskChecklistRequired: state.taskChecklistRequired }
       : {}),
+    ...(state?.taskChecklistTargets ? { taskChecklistTargets: state.taskChecklistTargets } : {}),
+    ...(state?.goalTaskId ? { goalTaskId: state.goalTaskId } : {}),
     ...(state?.taskTodos ? { taskTodos: state.taskTodos } : {}),
     ...(state?.taskTodoReceipts ? { taskTodoReceipts: state.taskTodoReceipts } : {}),
     rootObjective,

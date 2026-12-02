@@ -19,6 +19,7 @@ import select
 import signal
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -88,6 +89,15 @@ class PtyOutput:
             time.sleep(0.05)
         raise AssertionError(f"Timed out waiting for {needle!r}. Tail:\n{plain[-4000:]}")
 
+    def wait_for_provider(self, started: threading.Event, timeout: float = 15.0) -> None:
+        # The UI can hold the assistant draft until its completion audit.
+        # Check provider admission while draining the real PTY.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not started.wait(0.05):
+            self.drain(0)
+        if not started.is_set():
+            raise AssertionError(f"Goal did not start its provider request. Tail:\n{self.plain()[-4000:]}")
+
     def _approve_visible_permission(self, plain: str) -> None:
         if not self.auto_approve_permissions:
             return
@@ -119,25 +129,45 @@ class PtyOutput:
         time.sleep(0.15)
 
 
-def send(output: PtyOutput, value: str) -> None:
+def owned_draft_visible(plain: str, value: str) -> bool:
+    """Only the last owned composer row may acknowledge the current draft."""
+    rows = re.findall(r"│ › ([^\r\n]*)", plain)
+    return bool(rows) and value[-48:] in rows[-1]
+
+
+def send(output: PtyOutput, value: str, key: bytes = b"\r") -> None:
     if output.renderer == "terminal":
         # The raw terminal parser processes text and Enter in order within one
         # batch, preventing an asynchronous permission modal from taking input
         # ownership between those events.
-        os.write(output.fd, value.encode("utf-8") + b"\r")
+        os.write(output.fd, value.encode("utf-8") + key)
         return
 
-    # Terminal renderers expose text and Enter as distinct key events. Wait for the input box
-    # to render the command instead of relying on a machine-speed-dependent
-    # sleep before Enter chooses submission over palette completion.
+    # The startup banner precedes raw mode and input ownership. Kernel echo
+    # cannot acknowledge a draft, and the palette may show intermediary rows.
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        output.drain(0.01)
+        flags = termios.tcgetattr(output.fd)[3]
+        plain = output.plain()
+        if (
+            not flags & (termios.ICANON | termios.ECHO)
+            and any(mode in plain for mode in ("BUILD", "PLAN", "AUTO"))
+            and "│ › " in plain
+        ):
+            break
+    else:
+        raise AssertionError("TUI did not acquire editable raw composer ownership")
+
     mark = output.mark()
     os.write(output.fd, value.encode("utf-8"))
-    # Long commands are left-truncated by the TUI to keep the cursor visible.
-    # Waiting for a stable tail proves that the renderer has consumed the entire draft
-    # without coupling the smoke test to a particular terminal width.
-    visible_tail = value[-48:]
-    output.wait(visible_tail, timeout=8, start=mark)
-    os.write(output.fd, b"\r")
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        output.drain(0.01)
+        if owned_draft_visible(output.plain(mark), value):
+            os.write(output.fd, key)
+            return
+    raise AssertionError(f"Current owned composer never acknowledged {value!r}: {output.plain(mark)[-1500:]}")
 
 
 def stop_process(process: subprocess.Popen[bytes], master: int) -> None:
@@ -662,9 +692,8 @@ def run_renderer(repo: Path, renderer: str) -> None:
                     output.wait("›", timeout=10)
                     time.sleep(0.2)
 
-                create_mark = output.mark()
                 send(output, "/goal Keep running until the durable Goal control smoke is cleared")
-                output.wait("READY_FOR_COMPACT", timeout=15, start=create_mark)
+                output.wait_for_provider(scenario.hold_started)
                 if latest_goal_state(config_dir).get("status") != "active":
                     raise AssertionError("Goal create was not committed as active")
 
@@ -681,7 +710,7 @@ def run_renderer(repo: Path, renderer: str) -> None:
                 send(output, "/goal resume")
                 output.wait("Goal resumed.", timeout=12, start=resume_mark)
                 output.wait("Goal: [active]", timeout=12, start=resume_mark)
-                output.wait("READY_FOR_COMPACT", timeout=15, start=resume_mark)
+                output.wait_for_provider(scenario.hold_started)
                 if latest_goal_state(config_dir).get("status") != "active":
                     raise AssertionError("Goal resume was not committed as active")
 
@@ -702,7 +731,8 @@ def run_renderer(repo: Path, renderer: str) -> None:
 
             # A cleared Goal must remain cleared after a real process restart and
             # /resume. No autonomous provider call may be resurrected.
-            scenario.hold_started.clear()
+            scenario.set_phase("restart_hold")
+            scenario.restart_hold_started.clear()
             restarted, restarted_master = spawn_orion(repo, project, config_dir, renderer)
             restarted_output = PtyOutput(restarted_master, renderer)
             try:
@@ -723,7 +753,7 @@ def run_renderer(repo: Path, renderer: str) -> None:
                 )
                 time.sleep(0.5)
                 restarted_output.drain()
-                if scenario.hold_started.is_set():
+                if scenario.restart_hold_started.is_set():
                     raise AssertionError("Restart resurrected a cleared Goal continuation")
                 exit_interactively(restarted, restarted_output)
             finally:

@@ -339,6 +339,7 @@ async function editFile_(
       return {
         success: true,
         output: `Fuzzy edited ${normalizedPath} (matched by ${fuzzyResult.strategy}, "${match.slice(0, 50)}...")`,
+        ...(newContent !== content ? { metadata: { workspaceWritePath: normalizedPath } } : {}),
       };
     }
 
@@ -366,6 +367,7 @@ async function editFile_(
     return {
       success: true,
       output: `Replaced ${count} occurrence(s) of old_string with new_string in ${normalizedPath}`,
+      ...(newContent !== content ? { metadata: { workspaceWritePath: normalizedPath } } : {}),
     };
   } catch (err) {
     return { success: false, output: '', error: errorMessage(err) };

@@ -488,7 +488,10 @@ export function contextUsageStatusText(usage: ContextUsageSnapshot | null | unde
 
 export function backgroundCompactStatusText(status?: BackgroundCompactStatus): string {
   if (status?.state === 'preparing') {
-    return status.summaryAttempts ? 'Compacting history' : 'Preparing compact';
+    if (!status.summaryAttempts) return 'Preparing compact';
+    return status.summaryResponses === undefined
+      ? 'Compacting history'
+      : `Compacting history ${status.summaryResponses}/${status.summaryAttempts}`;
   }
   return status?.state === 'ready' ? 'Compact ready' : '';
 }

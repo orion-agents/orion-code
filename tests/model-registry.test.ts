@@ -86,66 +86,57 @@ describe('Model Registry (Slice 1)', () => {
       expect(r.valid).toBe(false);
     });
 
-    it('validates explicit effort capability and provider adapter compatibility', () => {
+    it('validates and resolves the Chat Completions effort policy', () => {
       const valid = buildRegistry({
         providers: [VALID_PROVIDER],
         models: [
           {
             ...VALID_PROFILE,
-            reasoningCapability: {
-              kind: 'effort-level',
+            reasoningEffort: {
               supportedLevels: ['low', 'high'],
               defaultLevel: 'low',
-              adapter: 'openai-chat-reasoning-effort',
-              source: 'config',
             },
           },
         ],
       });
       expect(valid.valid).toBe(true);
+      expect(valid.registry?.defaultProfile?.reasoningCapability).toEqual({
+        supportedLevels: ['low', 'high'],
+        defaultLevel: 'low',
+        source: 'config',
+      });
 
       const wrongProtocol = buildRegistry({
         providers: [{ ...VALID_PROVIDER, protocol: 'anthropic-messages' }],
         models: [
           {
             ...VALID_PROFILE,
-            reasoningCapability: {
-              kind: 'effort-level',
+            reasoningEffort: {
               supportedLevels: ['low'],
-              adapter: 'openai-chat-reasoning-effort',
-              source: 'config',
             },
           },
         ],
       });
       expect(wrongProtocol.valid).toBe(false);
-      expect(wrongProtocol.errors.some(error => error.path.includes('reasoningCapability'))).toBe(
-        true
-      );
+      expect(wrongProtocol.errors[0].path).toBe('models.test-model.reasoningEffort');
 
       const malformed = buildRegistry({
         providers: [VALID_PROVIDER],
         models: [
           {
             ...VALID_PROFILE,
-            reasoningCapability: {
-              kind: 'unknown-kind',
+            reasoningEffort: {
               supportedLevels: ['high', 'high'],
               defaultLevel: 'max',
-              adapter: 'unknown-adapter',
-              source: 'guessed',
             },
-          } as unknown as typeof VALID_PROFILE,
+          },
         ],
       });
       expect(malformed.valid).toBe(false);
       expect(malformed.errors.map(error => error.path)).toEqual(
         expect.arrayContaining([
-          'models.test-model.reasoningCapability.kind',
-          'models.test-model.reasoningCapability.supportedLevels',
-          'models.test-model.reasoningCapability.defaultLevel',
-          'models.test-model.reasoningCapability.adapter',
-          'models.test-model.reasoningCapability.source',
+          'models.test-model.reasoningEffort.supportedLevels',
+          'models.test-model.reasoningEffort.defaultLevel',
         ])
       );
     });

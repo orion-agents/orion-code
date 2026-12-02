@@ -48,6 +48,7 @@ describe('/plan durable lifecycle contract', () => {
   it('cancels an awaiting review without silently leaving PLAN mode', async () => {
     const ctx = context();
     ctx.agentModeLifecycle!.setMode('plan');
+    ctx.store.setState({ currentPlan: 'Reviewed plan content' });
     const awaiting: PlanReviewProjectionV1 = {
       reviewId: 'review-id',
       planDigest: 'plan-digest',
@@ -72,6 +73,7 @@ describe('/plan durable lifecycle contract', () => {
       success: true,
     });
     expect(ctx.store.getSnapshot().agentMode).toBe('plan');
+    expect(ctx.store.getSnapshot().currentPlan).toBeNull();
   });
 
   it('instructs PLAN to use the shared tools and finish through a durable receipt', () => {

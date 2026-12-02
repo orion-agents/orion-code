@@ -562,7 +562,10 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
       let receipt: ToolInvocationReceiptV1 | undefined;
       const hasTerminalReceipt = terminal.receipt !== undefined;
       const hasDurableReceiptFact = durableReceiptFact !== undefined;
-      if (hasTerminalReceipt !== hasDurableReceiptFact) {
+      // A torn journal batch can leave a receipt fact without its terminal
+      // pair. Recovery publishes an indeterminate Item, never a receipt.
+      const abandonedReceipt = event.payload.type === 'item.indeterminate' && !hasTerminalReceipt;
+      if (!abandonedReceipt && hasTerminalReceipt !== hasDurableReceiptFact) {
         throw new ThreadUiAdapterError(
           hasTerminalReceipt
             ? `Tool item ${presentation.itemId} has a canonical receipt without its durable receipt fact.`

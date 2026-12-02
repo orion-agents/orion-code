@@ -1202,15 +1202,14 @@ function handleUsage(ctx: CommandContext): CommandResult {
   console.log();
 
   // Conversation stats
-  console.log(HEADER('  Conversation:'));
-  console.log(`    Messages    ${DIM(history.length.toString())}`);
-  console.log(`    Turns       ${DIM(Math.floor(history.length / 2).toString())}`);
-
-  // Count by role
   const byRole = { user: 0, assistant: 0, system: 0, tool: 0 };
   for (const msg of history) {
     byRole[msg.role] = (byRole[msg.role] || 0) + 1;
   }
+  const turns = ctx.getConversationTurnCount?.() ?? byRole.user;
+  console.log(HEADER('  Conversation:'));
+  console.log(`    Messages    ${DIM(history.length.toString())}`);
+  console.log(`    Turns       ${DIM(turns.toString())}`);
   console.log(`    User msgs   ${DIM(byRole.user.toString())}`);
   console.log(`    Assistant   ${DIM(byRole.assistant.toString())}`);
 
@@ -1225,6 +1224,8 @@ function handleUsage(ctx: CommandContext): CommandResult {
 
   console.log();
   handleLoopStats(ctx);
+  const lastProgress = snapshot.harnessState?.progressState?.lastDelta?.reason;
+  if (lastProgress) console.log(DIM('  Last recorded task progress: ' + lastProgress));
   handleCost(ctx);
   return { success: true };
 }

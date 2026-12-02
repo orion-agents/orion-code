@@ -32,8 +32,6 @@ export interface ProjectConfig {
    * Absent keys inherit the global value; the effective default is `profile: 'none'`.
    */
   sandbox?: SandboxConfig;
-  /** 最后会话 ID */
-  lastSessionId?: string;
   /** Project default reasoning effort. */
   defaultEffort?: EffortPreference;
 }
@@ -361,14 +359,9 @@ function validateSandboxDocument(value: unknown, field: string): void {
 
 function validateProjectDocument(value: unknown): void {
   if (!isRecord(value)) invalidField('projects.*');
-  validateKnownKeys(
-    value,
-    ['compactInstructions', 'sandbox', 'lastSessionId', 'defaultEffort'],
-    'projects.*'
-  );
+  validateKnownKeys(value, ['compactInstructions', 'sandbox', 'defaultEffort'], 'projects.*');
   validateOptionalString(value, 'compactInstructions', 'projects.*.compactInstructions');
   validateSandboxDocument(value.sandbox, 'projects.*.sandbox');
-  validateOptionalString(value, 'lastSessionId', 'projects.*.lastSessionId');
   if (value.defaultEffort !== undefined && !isEffortPreference(value.defaultEffort)) {
     invalidField('projects.*.defaultEffort');
   }
@@ -682,17 +675,16 @@ export function validateGlobalConfigDocumentStrict(
           'maxOutputTokens',
           'aliases',
           'enabled',
-          'reasoning',
-          'reasoningCapability',
+          'reasoningEffort',
         ],
         'models.*'
       );
-      if (model.reasoningCapability !== undefined) {
-        if (!isRecord(model.reasoningCapability)) invalidField('models.*.reasoningCapability');
+      if (model.reasoningEffort !== undefined) {
+        if (!isRecord(model.reasoningEffort)) invalidField('models.*.reasoningEffort');
         validateKnownKeys(
-          model.reasoningCapability,
-          ['kind', 'supportedLevels', 'defaultLevel', 'adapter', 'source'],
-          'models.*.reasoningCapability'
+          model.reasoningEffort,
+          ['supportedLevels', 'defaultLevel'],
+          'models.*.reasoningEffort'
         );
       }
       validateOptionalString(model, 'id', 'models.*.id', false);
@@ -710,7 +702,6 @@ export function validateGlobalConfigDocumentStrict(
       validateOptionalPositiveInteger(model, 'maxOutputTokens', 'models.*.maxOutputTokens');
       validateOptionalStringArray(model, 'aliases', 'models.*.aliases');
       validateOptionalBoolean(model, 'enabled', 'models.*.enabled');
-      validateOptionalBoolean(model, 'reasoning', 'models.*.reasoning');
     }
     let validation;
     try {
@@ -748,6 +739,21 @@ export function parseGlobalConfigDocumentStrict(content: string | Buffer): Globa
       undefined,
       reason
     );
+  }
+  // A retired YAML pointer cannot select a session. Strip it before exposing
+  // the document to configuration editors, including their next save.
+  if (isRecord(parsed) && isRecord(parsed.projects)) {
+    parsed = {
+      ...parsed,
+      projects: Object.fromEntries(
+        Object.entries(parsed.projects).map(([path, project]) => {
+          if (!isRecord(project)) return [path, project];
+          const settings = { ...project };
+          delete settings.lastSessionId;
+          return [path, settings];
+        })
+      ),
+    };
   }
   validateGlobalConfigDocumentStrict(parsed);
   return parsed;
@@ -886,7 +892,6 @@ function sanitizeProjectConfig(value: unknown): ProjectConfig {
   }
   const sandbox = sanitizeSandboxConfig(raw.sandbox);
   if (sandbox) sanitized.sandbox = sandbox;
-  if (typeof raw.lastSessionId === 'string') sanitized.lastSessionId = raw.lastSessionId;
   if (isEffortPreference(raw.defaultEffort)) sanitized.defaultEffort = raw.defaultEffort;
   return sanitized;
 }

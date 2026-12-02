@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { isFreshVerification } from './verification';
 import type {
   ContextCapsule,
   ContextLedgerEntry,
@@ -37,11 +38,16 @@ function fallbackNextAction(contract: TaskContract | undefined): string {
 
 export function createContextCapsule(
   contract: TaskContract | undefined,
-  entries: ContextLedgerEntry[]
+  entries: ContextLedgerEntry[],
+  workspaceRevision?: number
 ): ContextCapsule {
   const now = Date.now();
   const keyFacts = [...entries]
-    .filter(entry => entry.importance >= 4 || entry.type === 'user_requirement')
+    .filter(
+      entry =>
+        (entry.importance >= 4 || entry.type === 'user_requirement') &&
+        isFreshVerification(entry, workspaceRevision)
+    )
     .sort((a, b) => b.importance - a.importance || b.createdAt - a.createdAt)
     .slice(0, 12);
 
@@ -69,18 +75,22 @@ export function createContextCapsule(
     entry => entry.type === 'verification' || entry.type === 'test_result'
   );
   const passed = verificationEntries
-    .filter(entry => metadataBool(entry, 'success') === true)
+    .filter(
+      entry =>
+        metadataBool(entry, 'success') === true && isFreshVerification(entry, workspaceRevision)
+    )
     .map(entry => compactLine(entry.content));
   const failed = verificationEntries
-    .filter(entry => metadataBool(entry, 'success') === false)
+    .filter(
+      entry =>
+        metadataBool(entry, 'success') === false && isFreshVerification(entry, workspaceRevision)
+    )
     .map(entry => compactLine(entry.content));
   const commandsRun = unique(
     verificationEntries.map(entry => metadataString(entry, 'command') || '').filter(Boolean)
   );
   const changedFiles = unique(
-    entries
-      .map(entry => metadataString(entry, 'changedFile') || metadataString(entry, 'path') || '')
-      .filter(Boolean)
+    entries.map(entry => metadataString(entry, 'changedFile') || '').filter(Boolean)
   );
   const completed = entries
     .filter(

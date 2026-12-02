@@ -7,6 +7,9 @@ export const ADAPTIVE_CHECKPOINT_REQUESTS = 8;
 
 const DIRECT_REPOSITORY_READ =
   /^(?:(?:rg|grep|cat|head|tail|ls)|git\s+(?:grep|show|log|status|diff|ls-files))(?=\s|$)/u;
+// Credit bounded line printing, without interpreting arbitrary sed programs as reads.
+const SED_LINE_PRINT =
+  /^sed\s+-n\s+(?:-e\s+)?(['"]?)\d+(?:,\d+)?p\1\s+(?:--\s+)?(?:'[^'-][^']*'|"[^"-][^"]*"|[^-\s'"<>][^\s'"<>]*)$/u;
 const READ_TRUNCATION_NOTE =
   /\n\n\[\.\.\. truncated(?:, \d+ more lines; showing lines \d+-\d+ of \d+| at \d+B(?: of \d+B)?)\]$/u;
 
@@ -34,7 +37,8 @@ export class LoopProgress {
     const direct = name === 'exec_command' && !SHELL_CONTROL_OPERATOR.test(command);
     const verificationCommand =
       name === 'exec_command' && classifyDirectVerificationCommand(command) !== undefined;
-    const repositoryRead = direct && DIRECT_REPOSITORY_READ.test(command);
+    const repositoryRead =
+      direct && (DIRECT_REPOSITORY_READ.test(command) || SED_LINE_PRINT.test(command));
     if (name === 'exec_command' && !verified && !verificationCommand && !repositoryRead) return;
     if (
       name === 'edit_file' &&

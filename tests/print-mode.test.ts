@@ -3,7 +3,10 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
 import { launchPrintMode, PrintEventSink } from '../src/print-ui/launch';
+import { PrintEventStreamV1 } from '../src/print-ui/event-stream';
 import { AgentRuntimeController } from '../src/runtime/agent-runtime-controller';
+import type { RuntimeEventEnvelopeV1 } from '../src/runtime/protocol/runtime-protocol-v1';
+import type { ThreadRuntimeV1 } from '../src/runtime/thread-runtime';
 import type { OrionCodeUiRuntime } from '../src/runtime/ui-events';
 import { appendSessionMessage, createSession } from '../src/services/session-storage';
 import { canRunCliSmoke } from './support/env';
@@ -20,6 +23,50 @@ function findPython(): string | null {
   }
   return null;
 }
+
+test('JSONL keeps the user turn outcome when internal compact maintenance stops', () => {
+  const lines: string[] = [];
+  const stream = new PrintEventStreamV1(line => lines.push(line));
+  const events: Pick<RuntimeEventEnvelopeV1, 'turnId' | 'payload'>[] = [
+    {
+      turnId: 'user-turn',
+      payload: { type: 'turn.started', data: { input: 'answer', mode: 'build' } },
+    },
+    { turnId: 'user-turn', payload: { type: 'turn.completed', data: {} } },
+    {
+      turnId: 'compact-turn',
+      payload: { type: 'turn.started', data: { input: 'compact:threshold', mode: 'maintenance' } },
+    },
+    {
+      turnId: 'compact-turn',
+      payload: { type: 'turn.failed', data: { error: 'No candidate headroom' } },
+    },
+  ];
+  const thread = {
+    threadId: 'test-thread',
+    observeLiveEvents: (listener: (batch: readonly RuntimeEventEnvelopeV1[]) => void) => {
+      listener(
+        events.map<RuntimeEventEnvelopeV1>((event, index) => ({
+          ...event,
+          protocolVersion: 1,
+          eventId: String(index),
+          seq: index + 1,
+          threadId: 'test-thread',
+          timestamp: 0,
+          durability: 'durable',
+        }))
+      );
+      return () => undefined;
+    },
+  } as ThreadRuntimeV1;
+  stream.attach(thread, 'test-session', false);
+  expect(stream.finish({ status: 'failed', reasonCode: 'runtime_failure', resumable: false })).toBe(
+    0
+  );
+  const output = lines.map(line => JSON.parse(line));
+  expect(output.map(event => event.type)).toEqual(['thread.ready', 'turn.started', 'result']);
+  expect(output.at(-1)).toMatchObject({ turnId: 'user-turn', status: 'completed', exitCode: 0 });
+});
 
 describe('print mode smoke', () => {
   const python = findPython();
@@ -594,5 +641,4 @@ describe('print mode event sink', () => {
       stopSpy.mockRestore();
     }
   });
-
 });

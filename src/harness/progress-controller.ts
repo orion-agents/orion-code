@@ -3,10 +3,13 @@ import type {
   ContextLedgerEntry,
   HarnessProgressState,
   ProgressDelta,
+  ProgressReason,
   ProgressSnapshot,
   TaskContract,
   TaskCriterionStatus,
+  TaskTodoItem,
 } from './types';
+import { isFreshVerification, isTrustedEvidence } from './verification';
 
 function unique(values: Array<string | undefined>): string[] {
   return [
@@ -48,26 +51,44 @@ function latestToolSignature(ledger: ContextLedgerEntry[]): string | undefined {
   });
 }
 
-function buildSnapshot(params: {
+interface ProgressInput {
   contract?: TaskContract;
   ledger: ContextLedgerEntry[];
-  diagnostics: string[];
-}): ProgressSnapshot {
+  diagnostics?: string[];
+  workspaceRevision?: number;
+  unconfirmedWorkspaceRevisions?: number;
+  taskTodos?: readonly TaskTodoItem[];
+  now?: number;
+}
+
+function buildSnapshot(params: ProgressInput): ProgressSnapshot {
   const states = criterionStates(params.contract);
-  const evidenceRefs = unique(
-    params.ledger
-      .filter(
-        entry =>
-          (entry.type === 'verification' || entry.type === 'test_result') &&
-          entry.metadata?.resultTrust === 'structured'
-      )
-      .map(entry => entry.id)
+  const checks = params.ledger.filter(
+    entry =>
+      (entry.type === 'verification' || entry.type === 'test_result') &&
+      isFreshVerification(entry, params.workspaceRevision) &&
+      isTrustedEvidence(entry)
   );
-  const changedFiles = unique(
-    params.ledger.map(
-      entry => metadataString(entry, 'changedFile') ?? metadataString(entry, 'path')
-    )
+  const verificationByTarget = new Map<string, string>();
+  for (const entry of checks) {
+    const target = canonicalHash([
+      metadataString(entry, 'verificationKind'),
+      metadataString(entry, 'command') ?? entry.source.ref,
+      metadataString(entry, 'cwd'),
+    ]);
+    verificationByTarget.set(target, canonicalHash([target, entry.metadata?.success]));
+  }
+  const reads = params.ledger.filter(entry => metadataString(entry, 'readOnlyOutputHash'));
+  const explorationObservations = reads.map(entry =>
+    canonicalHash([
+      metadataString(entry, 'toolName'),
+      metadataString(entry, 'command'),
+      metadataString(entry, 'cwd'),
+      metadataString(entry, 'path'),
+      metadataString(entry, 'readOnlyOutputHash'),
+    ])
   );
+  const changedFiles = unique(params.ledger.map(entry => metadataString(entry, 'changedFile')));
   const decisions = unique(
     params.ledger.filter(entry => entry.type === 'decision').map(entry => entry.content)
   ).slice(-20);
@@ -76,13 +97,20 @@ function buildSnapshot(params: {
       .filter(entry => entry.type === 'blocker' || entry.type === 'risk')
       .map(entry => entry.content)
   ).slice(-20);
-  const diagnostics = unique(params.diagnostics).slice(-20);
+  const diagnostics = unique(params.diagnostics ?? []).slice(-20);
   const toolSignature = latestToolSignature(params.ledger);
-  const workspaceStateHash = canonicalHash(changedFiles);
+  const workspaceStateHash = canonicalHash([params.workspaceRevision, changedFiles]);
   const material = {
     criterionStates: states,
-    evidenceRefs,
+    evidenceRefs: unique(checks.map(entry => entry.id)),
     changedFiles,
+    workspaceRevision: params.workspaceRevision,
+    verificationObservations: unique([...verificationByTarget.values()]),
+    exploredPaths: unique(reads.map(entry => metadataString(entry, 'path'))),
+    explorationObservations: unique(explorationObservations),
+    todoStateHash: params.taskTodos?.length
+      ? canonicalHash(params.taskTodos.map(todo => [todo.id, todo.status]).sort())
+      : undefined,
     decisions,
     blockers,
     diagnostics,
@@ -97,6 +125,38 @@ function difference(current: string[], previous: string[]): string[] {
   return current.filter(item => !before.has(item));
 }
 
+function classifyProgress(
+  snapshot: ProgressSnapshot,
+  previous: ProgressSnapshot | undefined,
+  changes: Pick<ProgressDelta, 'newChangedFiles' | 'criterionChanges' | 'newDecisions'>,
+  unconfirmedWorkspaceRevisions = 0
+): ProgressReason {
+  if (
+    changes.newChangedFiles.length ||
+    (snapshot.workspaceRevision ?? 0) - (previous?.workspaceRevision ?? 0) >
+      unconfirmedWorkspaceRevisions
+  ) {
+    return 'workspace_change';
+  }
+  if (
+    difference(snapshot.verificationObservations ?? [], previous?.verificationObservations ?? [])
+      .length
+  ) {
+    return 'verification_change';
+  }
+  if (changes.criterionChanges.length || snapshot.todoStateHash !== previous?.todoStateHash) {
+    return 'explicit_task_state';
+  }
+  if (
+    difference(snapshot.explorationObservations ?? [], previous?.explorationObservations ?? [])
+      .length
+  ) {
+    return 'readonly_exploration';
+  }
+  if (changes.newDecisions.length) return 'agent_output';
+  return 'no_effect';
+}
+
 /** Harness-owned deterministic progress tracker used by all completion adapters. */
 export class ProgressController {
   private state: HarnessProgressState;
@@ -105,33 +165,33 @@ export class ProgressController {
     this.state = state?.schemaVersion === 1 ? structuredClone(state) : { schemaVersion: 1 };
   }
 
-  observe(params: {
-    contract?: TaskContract;
-    ledger: ContextLedgerEntry[];
-    diagnostics?: string[];
-    now?: number;
-  }): ProgressDelta {
-    const snapshot = buildSnapshot({
-      contract: params.contract,
-      ledger: params.ledger,
-      diagnostics: params.diagnostics ?? [],
-    });
-    const previous = this.state.snapshot;
+  observe(params: ProgressInput, baseline = this.state): ProgressDelta {
+    const snapshot = buildSnapshot(params);
+    const previous = baseline.snapshot;
     const previousStates = new Map(previous?.criterionStates.map(item => [item.id, item.status]));
     const criterionChanges = snapshot.criterionStates
       .filter(item => previousStates?.get(item.id) !== item.status)
       .map(item => ({ id: item.id, from: previousStates?.get(item.id), to: item.status }));
+    const newChangedFiles = difference(snapshot.changedFiles, previous?.changedFiles ?? []);
+    const newDecisions = difference(snapshot.decisions, previous?.decisions ?? []);
+    const reason = classifyProgress(
+      snapshot,
+      previous,
+      { newChangedFiles, criterionChanges, newDecisions },
+      params.unconfirmedWorkspaceRevisions
+    );
+    const changed = reason !== 'no_effect';
     const repeatedSignatureCount =
-      previous?.fingerprint === snapshot.fingerprint
-        ? (this.state.lastDelta?.repeatedSignatureCount ?? 0) + 1
-        : 0;
+      previous && !changed ? (baseline.lastDelta?.repeatedSignatureCount ?? 0) + 1 : 0;
     const delta: ProgressDelta = {
       schemaVersion: 1,
-      changed: previous === undefined || previous.fingerprint !== snapshot.fingerprint,
+      changed,
+      reason,
       criterionChanges,
       newEvidenceRefs: difference(snapshot.evidenceRefs, previous?.evidenceRefs ?? []),
-      newChangedFiles: difference(snapshot.changedFiles, previous?.changedFiles ?? []),
-      newDecisions: difference(snapshot.decisions, previous?.decisions ?? []),
+      newChangedFiles,
+      newExploredPaths: difference(snapshot.exploredPaths ?? [], previous?.exploredPaths ?? []),
+      newDecisions,
       newBlockers: difference(snapshot.blockers, previous?.blockers ?? []),
       newDiagnostics: difference(snapshot.diagnostics, previous?.diagnostics ?? []),
       toolSignature: snapshot.toolSignature,

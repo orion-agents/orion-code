@@ -36,7 +36,8 @@ export class ProviderResilienceCoordinator {
       attempt: number,
       signal?: AbortSignal,
       model?: string,
-      reporter?: ProviderAttemptReporter
+      reporter?: ProviderAttemptReporter,
+      providerKey?: string
     ) => Promise<{
       response: T;
       usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
@@ -65,6 +66,7 @@ export class ProviderResilienceCoordinator {
     const startedAt = Date.now();
     let lastError: unknown;
     let currentModel = ctx.requestedModel;
+    let currentProviderKey = ctx.providerKey;
     let fallbackUsed = false;
     let recoveredStream = false;
 
@@ -81,21 +83,22 @@ export class ProviderResilienceCoordinator {
         throw new ProviderRetryExhaustedError(diagnostics, 'aborted by signal');
       }
 
-      const attemptRecord = this.startAttempt(ctx, attempt, diagnostics, currentModel);
+      const attemptRecord = this.startAttempt(ctx, attempt, currentModel, currentProviderKey);
       diagnostics.attempts.push(attemptRecord);
       let gateLease: GateLease | undefined;
 
       try {
         gateLease = await this.requestGate?.acquire({
           priority: 0,
-          providerKey: ctx.providerKey,
+          providerKey: currentProviderKey,
           ...(ctx.abortSignal ? { abortSignal: ctx.abortSignal } : {}),
         });
         const result = await transport(
           attempt,
           ctx.abortSignal,
           currentModel,
-          this.createAttemptReporter(attemptRecord)
+          this.createAttemptReporter(attemptRecord),
+          currentProviderKey
         );
 
         attemptRecord.outcome = 'succeeded';
@@ -129,7 +132,7 @@ export class ProviderResilienceCoordinator {
         }
         if (classification.kind === 'rate_limit' && classification.retryAfterMs) {
           this.requestGate?.enterCooldown(
-            ctx.providerKey,
+            currentProviderKey,
             Date.now() + classification.retryAfterMs,
             `Provider rate limit; retry-after ${classification.retryAfterMs}ms`
           );
@@ -144,7 +147,8 @@ export class ProviderResilienceCoordinator {
           !fallbackUsed &&
           typeof ctx.fallbackModel === 'string' &&
           ctx.fallbackModel.length > 0 &&
-          ctx.fallbackModel !== currentModel &&
+          (ctx.fallbackModel !== currentModel ||
+            (ctx.fallbackProviderKey ?? ctx.providerKey) !== currentProviderKey) &&
           [
             'rate_limit',
             'provider_overloaded',
@@ -212,6 +216,7 @@ export class ProviderResilienceCoordinator {
             diagnostics.fallbackCount++;
             incrementDiagnosticMetric('provider.fallback');
             currentModel = ctx.fallbackModel as string;
+            currentProviderKey = ctx.fallbackProviderKey ?? ctx.providerKey;
             break;
 
           case 'defer_until_cooldown':
@@ -239,14 +244,15 @@ export class ProviderResilienceCoordinator {
   private startAttempt(
     ctx: ProviderRequestContext,
     attempt: number,
-    diag: ProviderRequestDiagnosticsV2,
-    model: string
+    model: string,
+    providerKey: string
   ): ProviderAttemptRecord {
     return {
       attemptId: randomUUID().slice(0, 8),
       logicalRequestId: ctx.logicalRequestId,
       attemptNumber: attempt,
       model,
+      providerKey,
       startedAt: Date.now(),
       endedAt: 0,
       semanticDeltaSeen: false,

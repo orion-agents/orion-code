@@ -23,7 +23,10 @@ async function handlePlan(ctx: CommandContext, args: string): Promise<CommandRes
         output: `Plan ${state.planDigest.slice(0, 12)} · ${state.status} · revision ${state.revision}`,
       };
     }
-    if (state.status !== 'awaiting_review') {
+    if (
+      state.status === 'cancelled' ||
+      (subcommand !== 'cancel' && state.status !== 'awaiting_review')
+    ) {
       return { success: false, error: `Plan review is already ${state.status}.` };
     }
     const feedback = tail.join(' ').trim();
@@ -37,6 +40,7 @@ async function handlePlan(ctx: CommandContext, args: string): Promise<CommandRes
       action,
       ...(feedback ? { feedback } : {}),
     });
+    if (action === 'cancel') ctx.store.setState({ currentPlan: null });
     const nextMode = action === 'approve' ? 'interactive' : action === 'continue' ? 'plan' : null;
     if (nextMode) {
       if (ctx.agentModeLifecycle) ctx.agentModeLifecycle.setMode(nextMode);
@@ -114,13 +118,16 @@ async function handleReview(ctx: CommandContext, args: string): Promise<CommandR
     };
   }
   const llm = ctx.llm;
+  const fileLabels = new Map<string, { readonly old: string; readonly new: string }>();
   const outcome = await runCodeReview({
     cwd: ctx.cwd,
     selector: parsed.selector,
     adapter: {
-      async complete(messages) {
+      async complete(messages, abortSignal) {
         const response = await llm.chat(
-          messages.map(message => ({ role: message.role, content: message.content }))
+          messages.map(message => ({ role: message.role, content: message.content })),
+          undefined,
+          { abortSignal }
         );
         return {
           content: response.content,
@@ -137,6 +144,11 @@ async function handleReview(ctx: CommandContext, args: string): Promise<CommandR
       sessionId: ctx.sessionId ?? 'pending-session',
       threadId: ctx.sessionId ?? 'pending-session',
       turnId: String(ctx.turnId ?? 'ad-hoc'),
+    },
+    onSnapshotCaptured(snapshot) {
+      for (const file of snapshot.files) {
+        fileLabels.set(file.fileKey, { old: file.oldPath ?? file.path, new: file.path });
+      }
     },
     ...(ctx.abortSignal ? { abortSignal: ctx.abortSignal } : {}),
   });
@@ -158,7 +170,7 @@ async function handleReview(ctx: CommandContext, args: string): Promise<CommandR
     }
     return { success: false, error: `Review output could not be parsed: ${failure.message}` };
   }
-  return { success: true, output: formatReviewReport(outcome.result) };
+  return { success: true, output: formatReviewReport(outcome.result, fileLabels) };
 }
 
 export { handlePlan, handleDiff, handleCommitPlan, continueAsSlashChat, handleReview };

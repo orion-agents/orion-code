@@ -29,12 +29,13 @@ function showCliHelp(): void {
   console.log();
   console.log(ACCENT('Usage:'));
   console.log('  orion             Start the default TUI renderer');
+  console.log('  orion init        Set up the first model in this profile');
   console.log('  orion doctor      Run local diagnostics and exit');
   console.log('  orion acp         Serve an Agent Client Protocol v1 client over stdio');
   console.log('  orion rsi         Propose, evaluate, and review local Skill improvements');
   console.log('  orion diff        Summarize current git workspace changes');
   console.log('  orion commit      Create a read-only commit plan and suggested message');
-  console.log('  orion -p "task"   Run an experimental non-interactive task');
+  console.log('  orion -p "task"   Run a non-interactive task');
   console.log('  orion --help      Show this help message');
   console.log('  orion --version   Show version');
   console.log('  orion --ui tui    Start the default TUI renderer explicitly');
@@ -43,13 +44,13 @@ function showCliHelp(): void {
   console.log(ACCENT('Options:'));
   console.log('  -h, --help     Show help');
   console.log('  -v, --version  Show version');
-  console.log('  -p, --print    Experimental non-interactive print mode');
+  console.log('  -p, --print    Run a non-interactive task');
   console.log(`  --ui <mode>    UI renderer: ${SUPPORTED_UI_RENDERERS.join(', ')}`);
-  console.log('  --output-format <text|json>  Print-mode output format');
+  console.log('  --output-format <text|json|jsonl>  Print-mode output format');
+  console.log('  --strict-exit  Use the JSONL exit-code contract with text or JSON');
+  console.log('  --resume <session-id>  Load a saved session before the print prompt');
   console.log();
-  console.log(
-    DIM('tui is the default product UI. terminal is the technical fallback; print is experimental.')
-  );
+  console.log(DIM('tui is the default product UI. terminal is the technical fallback.'));
   console.log();
 }
 
@@ -57,6 +58,8 @@ interface CliOptions {
   uiRenderer: UIRenderer;
   printMode: boolean;
   outputFormat: PrintOutputFormat;
+  strictExit: boolean;
+  resumeSessionId?: string;
   promptArgs: string[];
 }
 
@@ -64,6 +67,8 @@ function parseCliOptions(args: string[]): CliOptions {
   let uiRenderer: UIRenderer = DEFAULT_UI_RENDERER;
   let printMode = false;
   let outputFormat: PrintOutputFormat = 'text';
+  let strictExit = false;
+  let resumeSessionId: string | undefined;
   const promptArgs: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -77,10 +82,18 @@ function parseCliOptions(args: string[]): CliOptions {
       printMode = true;
       continue;
     }
+    if (arg === '--strict-exit') {
+      strictExit = true;
+      continue;
+    }
+    if (arg === '--resume' || arg.startsWith('--resume=')) {
+      resumeSessionId = arg === '--resume' ? (args[++i] ?? '') : arg.slice('--resume='.length);
+      continue;
+    }
 
     const uiValue =
       arg === '--ui'
-        ? args[i + 1]
+        ? (args[i + 1] ?? '')
         : arg.startsWith('--ui=')
           ? arg.slice('--ui='.length)
           : undefined;
@@ -100,27 +113,31 @@ function parseCliOptions(args: string[]): CliOptions {
 
     const outputFormatValue =
       arg === '--output-format'
-        ? args[i + 1]
+        ? (args[i + 1] ?? '')
         : arg.startsWith('--output-format=')
           ? arg.slice('--output-format='.length)
           : undefined;
 
     if (outputFormatValue !== undefined) {
       if (arg === '--output-format') i++;
-      if (outputFormatValue === 'text' || outputFormatValue === 'json') {
+      if (
+        outputFormatValue === 'text' ||
+        outputFormatValue === 'json' ||
+        outputFormatValue === 'jsonl'
+      ) {
         outputFormat = outputFormatValue;
         continue;
       }
 
       console.error(ERROR(`Invalid --output-format value: ${outputFormatValue}`));
-      console.error(DIM('Expected: text, json'));
+      console.error(DIM('Expected: text, json, jsonl'));
       process.exit(1);
     }
 
     promptArgs.push(arg);
   }
 
-  return { uiRenderer, printMode, outputFormat, promptArgs };
+  return { uiRenderer, printMode, outputFormat, strictExit, resumeSessionId, promptArgs };
 }
 
 async function bootstrapRuntime(uiRenderer: UIRenderer): Promise<OrionCodeUiRuntime> {
@@ -167,9 +184,24 @@ async function main(): Promise<void> {
     await runAcpStdio();
     return;
   }
+  if (args[0] === 'init' && args.length === 1) {
+    const { runInitCommand } = await import('./commands/init-command');
+    process.exitCode = await runInitCommand();
+    return;
+  }
 
   const options = parseCliOptions(args);
   const command = options.printMode ? undefined : options.promptArgs[0];
+  if (
+    !options.printMode &&
+    (options.outputFormat === 'jsonl' ||
+      options.strictExit ||
+      options.resumeSessionId !== undefined)
+  ) {
+    console.error(ERROR('JSONL, --strict-exit and --resume require --print.'));
+    process.exitCode = 1;
+    return;
+  }
 
   if (command === 'diff') {
     const maxFiles = readMaxFiles(options.promptArgs, 40);
@@ -217,16 +249,8 @@ async function main(): Promise<void> {
   }
 
   if (options.printMode) {
-    const { launchPrintMode, readPromptFromStdinIfAvailable } = await import('./print-ui/launch');
-    const prompt = options.promptArgs.join(' ').trim() || (await readPromptFromStdinIfAvailable());
-    if (!prompt) {
-      console.error(ERROR('Print mode requires a prompt argument or piped stdin.'));
-      process.exitCode = 1;
-      return;
-    }
-    const runtime = await bootstrapRuntime(options.uiRenderer);
-    const exitCode = await launchPrintMode(runtime, prompt, { outputFormat: options.outputFormat });
-    process.exit(exitCode);
+    const { runPrintCommand } = await import('./print-ui/launch');
+    process.exit(await runPrintCommand(options.promptArgs, options));
   }
 
   if (command !== undefined) {

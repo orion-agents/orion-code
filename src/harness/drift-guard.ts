@@ -9,8 +9,11 @@ import type {
 import { normalizeTaskContract } from './contract';
 import {
   criterionHasAuthorizedWaiver,
+  isFreshVerification,
   isTrustedEvidence,
+  latestArtifactWrite,
   matchesRequestedCheck,
+  requestedFileArtifact,
   requestedLocalChecks,
   requiredVerificationKinds,
   verificationKindForEntry,
@@ -369,7 +372,9 @@ export function checkToolDrift(params: {
 export function evaluateCompletionGate(params: {
   contract?: TaskContract;
   ledger: ContextLedgerEntry[];
+  workspaceRevision?: number;
   requireLocalReceipt?: boolean;
+  requireEveryCriterion?: boolean;
 }): CompletionGateResult {
   const evidence: string[] = [];
   const missing: string[] = [];
@@ -384,11 +389,16 @@ export function evaluateCompletionGate(params: {
   const contract = params.contract ? normalizeTaskContract(params.contract) : undefined;
   const criterionResults = (contract?.criteria ?? []).map(criterion => {
     const requiredKinds = requiredVerificationKinds(criterion.statement);
+    const artifact = params.requireEveryCriterion
+      ? requestedFileArtifact(criterion.statement)
+      : undefined;
+    if (artifact) requiredKinds.push('file');
     const applicable = requiredKinds.length > 0;
     const linked = criterion.evidenceRefs
       .map(ref => ({ ref, entry: byEvidenceRef.get(ref) }))
       .filter(
-        (item): item is { ref: string; entry: ContextLedgerEntry } => item.entry !== undefined
+        (item): item is { ref: string; entry: ContextLedgerEntry } =>
+          item.entry !== undefined && isFreshVerification(item.entry, params.workspaceRevision)
       );
 
     if (criterionHasAuthorizedWaiver(criterion)) {
@@ -412,6 +422,31 @@ export function evaluateCompletionGate(params: {
     const failedKinds: typeof requiredKinds = [];
     const missingKinds: typeof requiredKinds = [];
     for (const kind of requiredKinds) {
+      if (kind === 'file' && artifact) {
+        const write = latestArtifactWrite(
+          params.ledger,
+          contract!.id,
+          contract!.allowedScope.cwd,
+          artifact.path
+        );
+        const readback =
+          write &&
+          trusted.find(
+            entry =>
+              entry.metadata?.taskContractId === contract!.id &&
+              (position.get(entry.id) ?? -1) > (position.get(write.id) ?? -1) &&
+              typeof (entry.metadata.artifactMatches as Record<string, boolean> | undefined)?.[
+                criterion.id
+              ] === 'boolean'
+          );
+        const result =
+          readback && (readback.metadata?.artifactMatches as Record<string, boolean>)[criterion.id];
+        if (result !== true) missingKinds.push(kind);
+        if (result === false) failedKinds.push(kind);
+        if (readback && result === true && !evidence.includes(readback.content))
+          evidence.push(readback.content);
+        continue;
+      }
       const candidates = trusted.filter(
         entry =>
           verificationKindForEntry(entry, params.requireLocalReceipt) === kind &&
@@ -437,7 +472,9 @@ export function evaluateCompletionGate(params: {
       }
     }
     const status = !applicable
-      ? (criterion.status ?? 'pending')
+      ? params.requireEveryCriterion
+        ? 'pending'
+        : (criterion.status ?? 'pending')
       : missingKinds.length === 0
         ? 'passed'
         : failedKinds.length > 0
@@ -457,13 +494,24 @@ export function evaluateCompletionGate(params: {
   });
 
   const unsatisfied = criterionResults.filter(
-    result => result.applicable && result.status !== 'passed' && result.status !== 'waived'
+    result =>
+      (params.requireEveryCriterion || result.applicable) &&
+      result.status !== 'passed' &&
+      result.status !== 'waived'
   );
   if (
     unsatisfied.length > 0 ||
     (criterionResults.length === 0 && hasExplicitVerificationNeed(contract))
   ) {
-    missing.push('Required verification has not passed yet.');
+    if (params.requireEveryCriterion) {
+      for (const result of unsatisfied)
+        missing.push(`Verify the Goal criterion: ${result.statement}`);
+    } else {
+      missing.push('Required verification has not passed yet.');
+    }
+  }
+  if (params.requireEveryCriterion && !criterionResults.length) {
+    missing.push('Define a verifiable completion criterion for the active Goal.');
   }
 
   return {

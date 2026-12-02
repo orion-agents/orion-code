@@ -37,6 +37,7 @@ export interface AgentRuntimeRunnerV1 {
   restoreSession?(activation?: ThreadSessionRuntimeActivationV1): Promise<void>;
   /** Find the pending inputs that already crossed the durable turn.start boundary. */
   admittedFollowups?(sessionId: string, ids: readonly string[]): ReadonlySet<string>;
+  conversationTurnCount?(sessionId: string): number | undefined;
   compactRecoveryWarning?(sessionId: string): string | undefined;
   controlGoal?(control: GoalRuntimeControlV2): Promise<GoalRuntimeControlResultV2>;
   compact?(input?: AgentRuntimeCompactInputV1): Promise<AgentRuntimeCompactResultV1>;

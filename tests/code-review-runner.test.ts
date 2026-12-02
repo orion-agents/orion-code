@@ -11,10 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { verifyReceiptDigest } from '../src/services/code-review/contract';
-import {
-  runCodeReview,
-  type ReviewModelAdapterV1,
-} from '../src/services/code-review/runner';
+import { runCodeReview, type ReviewModelAdapterV1 } from '../src/services/code-review/runner';
 import type { ReviewGitRunner } from '../src/services/code-review/snapshot';
 
 function git(cwd: string, args: readonly string[]): string {
@@ -97,6 +94,107 @@ describe('v0.3.28 — runCodeReview', () => {
     const files = git(repo, ['diff', '--name-only', 'HEAD']).trim().split('\n');
     expect(files).toEqual(['app.ts']);
     expect(outcome.ok).toBe(true);
+  });
+
+  test('reviews untracked inserts and offsetting index and worktree changes independently', async () => {
+    writeFileSync(join(repo, 'app.ts'), 'const indexOnly = true;\n');
+    git(repo, ['add', 'app.ts']);
+    writeFileSync(join(repo, 'app.ts'), 'const a = 1;\nconst b = a / count;\n');
+    writeFileSync(join(repo, 'new [file].ts'), 'export const untracked = true;');
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), 'ignored.txt\n');
+    writeFileSync(join(repo, 'ignored.txt'), 'ignored file fixture\n');
+    const nestedCwd = join(repo, 'nested');
+    mkdirSync(nestedCwd);
+    const beforeStatus = git(repo, ['status', '--short']);
+    expect(beforeStatus).toContain('MM app.ts');
+    const complete = jest.fn(async (messages: readonly { content: string }[]) => {
+      const prompt = messages[1].content;
+      expect(prompt).toMatch(/\[staged [0-9a-f]+\]\n[\s\S]*\+const indexOnly = true/);
+      expect(prompt).toMatch(/\[unstaged [0-9a-f]+\]\n[\s\S]*-const indexOnly = true/);
+      expect(prompt).toMatch(/\[untracked [0-9a-f]+\]\n[\s\S]*\+export const untracked = true/);
+      expect(prompt).not.toContain('ignored file fixture');
+      const key = prompt.match(/^  ([0-9a-f]+) new \[file\]\.ts /m)?.[1] ?? '';
+      return {
+        content: findingPayload(key, { startLine: 1, endLine: 1 }),
+        model: 'fixture',
+      };
+    });
+
+    const outcome = await runCodeReview({
+      cwd: nestedCwd,
+      selector: { kind: 'worktree' },
+      adapter: { complete },
+      identity: IDENTITY,
+    });
+
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(outcome).toMatchObject({
+      ok: true,
+      result: {
+        state: 'completed',
+        conclusion: 'findings',
+        coverage: { inspectedFiles: ['app.ts', 'new [file].ts'], skipped: [] },
+      },
+    });
+    expect(git(repo, ['status', '--short'])).toBe(beforeStatus);
+  });
+
+  test('provider material excludes paths omitted by selection and redaction', async () => {
+    writeFileSync(join(repo, '.env'), 'TEST_FIXTURE_MARKER=excluded\n');
+    writeFileSync(join(repo, 'notes.txt'), 'another path fixture\n');
+    git(repo, ['add', '.env', 'notes.txt']);
+    const complete = jest.fn(async (messages: readonly { content: string }[]) => {
+      expect(messages[1].content).not.toContain('TEST_FIXTURE_MARKER');
+      expect(messages[1].content).not.toContain('another path fixture');
+      return { content: '{"findings":[]}', model: 'fixture' };
+    });
+    const outcome = await runCodeReview({
+      cwd: repo,
+      selector: { kind: 'worktree', paths: ['app.ts', '.env'] },
+      adapter: { complete },
+      identity: IDENTITY,
+      runGit: runner(repo),
+    });
+
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(outcome).toMatchObject({
+      ok: true,
+      result: {
+        state: 'partial',
+        conclusion: 'inconclusive',
+        coverage: {
+          inspectedFiles: ['app.ts'],
+          skipped: [{ fileKey: '.env', reason: 'sensitive' }],
+        },
+      },
+    });
+  });
+
+  test('a scope with every patch omitted is partial and avoids a model request', async () => {
+    const complete = jest.fn();
+    const outcome = await runCodeReview({
+      cwd: repo,
+      selector: { kind: 'worktree' },
+      budgets: { maxBodyBytes: 120 },
+      adapter: { complete },
+      identity: IDENTITY,
+      runGit: runner(repo),
+    });
+
+    expect(complete).not.toHaveBeenCalled();
+    expect(outcome).toMatchObject({
+      ok: true,
+      result: {
+        state: 'partial',
+        conclusion: 'inconclusive',
+        limits: ['prompt_material_truncated', 'no_reviewable_changes'],
+        coverage: {
+          inspectedFiles: [],
+          skipped: [{ fileKey: 'app.ts', reason: 'over_budget_bytes' }],
+        },
+        coverageAssertion: { complete: false },
+      },
+    });
   });
 
   test('empty scope completes without calling the model and is not a review pass', async () => {

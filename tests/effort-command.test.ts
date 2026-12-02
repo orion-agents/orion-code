@@ -44,17 +44,14 @@ describe('/effort command', () => {
           model: 'gpt-5',
           ...(withCapability
             ? {
-                reasoningCapability: {
-                  kind: 'effort-level' as const,
+                reasoningEffort: {
                   supportedLevels: ['low', 'medium', 'high'] as const as Array<
                     'low' | 'medium' | 'high'
                   >,
                   defaultLevel: 'medium' as const,
-                  adapter: 'openai-chat-reasoning-effort' as const,
-                  source: 'config' as const,
                 },
               }
-            : { reasoning: true }),
+            : {}),
         },
       ],
       defaultModel: 'test-model',
@@ -73,7 +70,7 @@ describe('/effort command', () => {
     };
   }
 
-  it('reports legacy reasoning=true as unavailable instead of guessing a wire field', async () => {
+  it('reports effort as unavailable when the model has no configured levels', async () => {
     const ctx = context(false);
     const status = await findCommand('effort')!.execute(ctx, 'status');
     expect(status.output).toContain('Supported: unavailable');

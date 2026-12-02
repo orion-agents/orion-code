@@ -32,7 +32,7 @@ import {
   type CostConfig,
 } from './global-config';
 import { buildRegistry, type ModelRegistry } from './model-registry';
-import { ModelClientPool } from './model-client-pool';
+import { ModelClientPool, resolveProviderCredential } from './model-client-pool';
 import type { EffortPreference } from './effort';
 import { DEFAULT_SUBAGENT_CONFIG, type SubagentConfig } from '../runtime/subagents/types';
 import { clampSubagentConfig } from '../runtime/subagents/policy';
@@ -362,23 +362,19 @@ export function loadConfig(overrides: Partial<OrionCodeCLIConfig> = {}): OrionCo
 }
 
 export function isConfigured(config: OrionCodeCLIConfig): boolean {
-  if (config.modelRegistry?.defaultProfile) {
-    const provider = config.modelRegistry.providers.get(
-      config.modelRegistry.defaultProfile.provider
-    );
-    if (provider) {
-      return provider.apiKey.length > 0;
-    }
-  }
-  return Boolean(config.apiKey);
+  return getConfigErrors(config).length === 0;
 }
 
 export function getConfigErrors(config: OrionCodeCLIConfig): string[] {
-  const errors: string[] = [];
-  if (!isConfigured(config)) {
-    errors.push('Missing API key. Set it in ~/.orion-code/orion.yaml.');
+  const registry = config.modelRegistry;
+  const provider = registry?.defaultProfile
+    ? registry.providers.get(registry.defaultProfile.provider)
+    : undefined;
+  if (registry && !provider) {
+    return ['No default model provider is configured in ~/.orion-code/orion.yaml.'];
   }
-  return errors;
+  const { error } = resolveProviderCredential(provider?.apiKey ?? config.apiKey);
+  return error ? [error] : [];
 }
 
 export function getConfigSummary(config: OrionCodeCLIConfig): Record<string, string> {

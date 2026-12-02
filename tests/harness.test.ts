@@ -177,6 +177,142 @@ describe('Context Harness', () => {
     });
   });
 
+  test('opens a fresh epoch for a distinct multi-file change with a verification suffix', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
+    harness.updateContractFromUserInput('Update a.ts and b.ts.\nKeep the old interface.');
+    harness.updateTaskTodos([
+      { content: 'Update a.ts and b.ts', activeForm: 'Editing', status: 'in_progress' },
+    ]);
+    const previous = harness.toJSON();
+    expect(harness.classifyIntent('继续')).toMatchObject({
+      kind: 'continue_current_task',
+      taskEpoch: previous.taskEpoch,
+    });
+    expect(harness.classifyIntent('继续前面的任务，修改 a.ts 和 b.ts')).toMatchObject({
+      rootObjectiveChanged: false,
+      taskEpoch: previous.taskEpoch,
+    });
+    const next = harness.updateContractFromUserInput('Update c.ts and d.ts then run tests.');
+    expect(next).toMatchObject({ kind: 'new_task', taskEpoch: previous.taskEpoch! + 1 });
+    expect(harness.toJSON()).toMatchObject({
+      taskEpoch: next!.taskEpoch,
+      taskChecklistTargets: ['c.ts', 'd.ts'],
+      activeConstraints: [],
+      contract: { taskEpoch: next!.taskEpoch, objective: 'Update c.ts and d.ts then run tests.' },
+    });
+    expect(harness.toJSON().taskTodos).toBeUndefined();
+    expect(harness.classifyIntent('修改 e.ts 和 f.ts 并运行测试')).toMatchObject({
+      kind: 'new_task',
+    });
+  });
+
+  test('keeps a referred single file out of the multi-file checklist gate', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
+    harness.updateContractFromUserInput('Read the hidden fixture and report its identifier.');
+    harness.updateContractFromUserInput(
+      'Fix normalizeName in normalize.mjs. Read and edit that file only, then run npm test.'
+    );
+    expect(harness.toJSON().taskChecklistRequired).toBeUndefined();
+    expect(harness.toJSON().taskChecklistTargets).toEqual(['normalize.mjs']);
+    harness.updateContractFromUserInput('Update a.ts and b.ts, then run npm test.');
+    expect(harness.toJSON()).toMatchObject({
+      taskChecklistRequired: true,
+      taskChecklistTargets: ['a.ts', 'b.ts'],
+    });
+  });
+
+  test('starts an unrelated explicit single-file task without inheriting prior check criteria', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
+    harness.updateContractFromUserInput('Update prior.ts and run `npm test -- prior`.');
+    const previous = harness.toJSON();
+    expect(
+      previous.contract?.criteria?.some(criterion =>
+        criterion.statement.includes('npm test -- prior')
+      )
+    ).toBe(true);
+    expect(harness.updateContractFromUserInput('Create current.ts for the fixture.')).toMatchObject(
+      {
+        kind: 'new_task',
+        taskEpoch: previous.taskEpoch! + 1,
+      }
+    );
+    const current = harness.toJSON();
+    expect(current.taskChecklistTargets).toEqual(['current.ts']);
+    expect(current.contract?.objective).toBe('Create current.ts for the fixture.');
+    expect(
+      current.contract?.criteria?.map(criterion => criterion.statement).join('\n') ?? ''
+    ).not.toContain('npm test -- prior');
+  });
+
+  test('requires every explicit checklist target but excludes read-only reference paths', () => {
+    const harness = createContextHarness({
+      cwd: '/repo',
+      modelId: 'gpt-4o',
+      config: { completionGate: 'block' },
+    });
+    harness.updateContractFromUserInput('Update a.ts and b.ts based on examples/reference.ts.');
+    const copy = () => harness.toJSON();
+    const step = {
+      content: 'Update a.ts',
+      activeForm: 'Updating a.ts',
+      status: 'in_progress',
+    } as const;
+    const verify = {
+      content: 'Verify the changes in a.ts and b.ts',
+      activeForm: 'Verifying',
+      status: 'pending',
+    } as const;
+    expect(harness.updateTaskTodos([step, verify])).toBeUndefined();
+    expect(copy().taskChecklistTargets).toEqual(['a.ts', 'b.ts']);
+    expect(harness.missingExecutionChecklist()).toContain('Include: b.ts.');
+    const restored = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o', state: copy() });
+    expect(restored.missingExecutionChecklist()).toContain('Include: b.ts.');
+    expect(
+      restored.updateTaskTodos([
+        step,
+        { ...step, content: 'Edit ./b.ts', status: 'pending' },
+        verify,
+      ])
+    ).toBeUndefined();
+    expect(restored.missingExecutionChecklist()).toBeUndefined();
+  });
+
+  test('requires a receipt matching an explicitly selected verification command and directory', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
+    harness.updateContractFromUserInput('Run the exact test.');
+    const step = {
+      content: 'Run `npm test -- --select=target` in `./packages/a`',
+      activeForm: 'Running the selected test',
+      status: 'in_progress',
+    } as const;
+    const done = [{ ...step, status: 'completed' }] as const;
+    expect(harness.updateTaskTodos([step])).toBeUndefined();
+    const id = harness.activeTaskTodo()!;
+    harness.recordTaskTodoReceipt(id, {
+      digest: 'wrong-directory',
+      kind: 'test',
+      passed: true,
+      command: 'npm test -- --select=target',
+      cwd: './packages/b',
+    });
+    harness.recordTaskTodoReceipt(id, {
+      digest: 'wrong-selector',
+      kind: 'test',
+      passed: true,
+      command: 'npm test -- --select=other',
+      cwd: './packages/a',
+    });
+    expect(harness.updateTaskTodos([...done])).toContain('npm test -- --select=target');
+    harness.recordTaskTodoReceipt(id, {
+      digest: 'matched-selector',
+      kind: 'test',
+      passed: true,
+      command: 'npm test -- --select=target',
+      cwd: '/repo/packages/a',
+    });
+    expect(harness.updateTaskTodos([...done])).toBeUndefined();
+  });
+
   test.each(['可执行', '可运行'])(
     'a line-count request with a %s example does not retry a completed answer',
     async qualifier => {

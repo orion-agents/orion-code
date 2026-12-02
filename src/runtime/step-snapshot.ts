@@ -12,6 +12,7 @@ export interface ModelSnapshotV1 {
   readonly modelId: string;
   readonly protocol: string;
   readonly contextWindow: number;
+  readonly maxOutputTokens?: number;
 }
 
 export interface AuthoritySnapshotV1 {

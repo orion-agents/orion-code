@@ -2,9 +2,7 @@ import { LLMService, type LLMUsageEvent } from '../src/services/llm';
 import type { ReasoningCapability } from '../src/services/effort';
 
 const capability: ReasoningCapability = {
-  kind: 'effort-level',
   supportedLevels: ['none', 'low', 'medium', 'high'],
-  adapter: 'openai-chat-reasoning-effort',
   source: 'config',
 };
 

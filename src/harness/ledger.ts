@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
@@ -80,9 +80,19 @@ function cwdFromArgs(args: Record<string, unknown>): string | undefined {
 export class ContextLedger {
   static readonly MAX_ENTRIES = 200;
   private entries: ContextLedgerEntry[];
+  private workspaceRevisionValue: number;
 
-  constructor(entries: ContextLedgerEntry[] = []) {
+  constructor(entries: ContextLedgerEntry[] = [], workspaceRevision = 0) {
     this.entries = [...entries];
+    this.workspaceRevisionValue = workspaceRevision;
+  }
+
+  get workspaceRevision(): number {
+    return this.workspaceRevisionValue;
+  }
+
+  advanceWorkspaceRevision(): void {
+    this.workspaceRevisionValue++;
   }
 
   add(input: AddLedgerEntryInput): ContextLedgerEntry {
@@ -134,7 +144,11 @@ export class ContextLedger {
     });
   }
 
-  recordToolResult(params: ToolResultObservation, requireLocalReceipt = false): ContextLedgerEntry {
+  recordToolResult(
+    params: ToolResultObservation,
+    requireLocalReceipt = false,
+    taskContractId?: string
+  ): ContextLedgerEntry {
     const parsed = parseToolPayload(params.result);
     const receipt = params.verification;
     const command = receipt?.command ?? commandFromArgs(params.args);
@@ -157,6 +171,8 @@ export class ContextLedger {
     const evidenceSuccess = parsed.structured
       ? parsed.success === true && params.success === true && (receipt?.passed ?? true)
       : undefined;
+    const changedFile = evidenceSuccess ? params.changedFile : undefined;
+    if (changedFile) this.advanceWorkspaceRevision();
     const type: LedgerEntryType = isVerification ? 'verification' : 'tool_result';
     const content = [
       parsed.structured
@@ -186,11 +202,20 @@ export class ContextLedger {
         recordedAt: Date.now(),
         freshness: 'current_run',
         verificationKind,
-        ...(receipt ? { toolReceiptDigest: receipt.toolReceiptDigest } : {}),
+        ...(isVerification ? { workspaceRevision: this.workspaceRevision } : {}),
+        toolReceiptDigest: receipt?.toolReceiptDigest ?? params.toolReceiptDigest,
+        taskContractId,
         success: evidenceSuccess,
         resultTrust: parsed.structured ? 'structured' : 'opaque',
         error: params.error || parsed.error,
-        changedFile: evidenceSuccess && /write|edit|patch/i.test(params.name) ? path : undefined,
+        changedFile,
+        ...(params.readOnly && evidenceSuccess
+          ? {
+              readOnlyOutputHash: createHash('sha256')
+                .update(parsed.output ?? '')
+                .digest('hex'),
+            }
+          : {}),
       },
     });
   }

@@ -78,6 +78,7 @@ export interface ProviderRequestContext {
   requestedModel: string;
   /** Optional model used once when the primary provider cannot serve the request. */
   fallbackModel?: string;
+  fallbackProviderKey?: string;
   abortSignal?: AbortSignal;
   estimatedPromptTokens?: number;
 }
@@ -87,6 +88,7 @@ export interface ProviderAttemptRecord {
   logicalRequestId: string;
   attemptNumber: number;
   model: string;
+  providerKey: string;
   startedAt: number;
   endedAt: number;
   providerRequestId?: string;

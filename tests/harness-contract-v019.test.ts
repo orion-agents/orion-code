@@ -39,6 +39,77 @@ describe('v0.1.9 Harness contract compatibility', () => {
     expect(harness.beforeComplete().canComplete).toBe(true);
   });
 
+  test('keeps a check stale after the causative edit is trimmed and the Harness is restored', () => {
+    const options = { cwd: '/repo', modelId: 'test', config: { completionGate: 'block' as const } };
+    let harness = createContextHarness(options);
+    harness.updateContractFromUserInput('Run `npm test -- alpha` and ensure it passes.');
+    const observe = (name: string, args: Record<string, unknown>, changedFile?: string) =>
+      harness.recordToolResult({
+        name,
+        args,
+        ...(changedFile ? { changedFile } : {}),
+        result: JSON.stringify({ success: true, output: 'observed' }),
+        duration: 1,
+        success: true,
+      });
+    const verify = (selector: string) =>
+      observe('exec_command', { command: `npm test -- ${selector}` });
+    verify('alpha');
+    observe('read_file', { path: 'sample.ts' });
+    expect(harness.beforeComplete().canComplete).toBe(true);
+    observe('edit_file', { path: 'sample.ts' }, 'sample.ts');
+    const originalCheck = harness.toJSON().ledger.find(entry => entry.type === 'verification')!;
+    expect(originalCheck.metadata?.workspaceRevision).toBe(0);
+    for (let index = 0; index < 210; index++) observe('read_file', { path: `read-${index}.txt` });
+    const state = harness.toJSON();
+    expect(state.workspaceRevision).toBe(1);
+    expect(state.ledger.some(entry => entry.metadata?.changedFile)).toBe(false);
+    expect(state.ledger.some(entry => entry.id === originalCheck.id)).toBe(true);
+
+    harness = createContextHarness({ ...options, state: JSON.parse(JSON.stringify(state)) });
+    expect(harness.getCapsule()?.verification.passed).toEqual([]);
+    expect(harness.beforeComplete()).toMatchObject({
+      canComplete: false,
+      criterionResults: [{ status: 'pending', evidenceRefs: [] }],
+    });
+    verify('beta');
+    expect(harness.beforeComplete().canComplete).toBe(false);
+    verify('alpha');
+    observe('read_file', { path: 'sample.ts' });
+    expect(harness.beforeComplete().canComplete).toBe(true);
+  });
+
+  test('reopens a completed verification todo after a proven write', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'test' });
+    const content = 'Run `npm test` and ensure it passes';
+    const todo = { content, activeForm: 'Running the requested test' };
+    const start = () => harness.updateTaskTodos([{ ...todo, status: 'in_progress' }]);
+    const complete = () => harness.updateTaskTodos([{ ...todo, status: 'completed' }]);
+    const record = (digest: string) =>
+      harness.recordTaskTodoReceipt(harness.activeTaskTodo()!, {
+        digest,
+        kind: 'test',
+        command: 'npm test',
+        passed: true,
+      });
+    expect(start()).toBeUndefined();
+    record('before-write');
+    expect(complete()).toBeUndefined();
+    harness.recordToolResult({
+      name: 'edit_file',
+      args: { path: 'sample.ts' },
+      changedFile: 'sample.ts',
+      result: JSON.stringify({ success: true }),
+      duration: 1,
+      success: true,
+    });
+    expect(harness.toJSON().taskTodos).toEqual([expect.objectContaining({ status: 'pending' })]);
+    expect(complete()).toContain('Keep');
+    expect(start()).toBeUndefined();
+    record('after-write');
+    expect(complete()).toBeUndefined();
+  });
+
   test('upgrades legacy success strings to stable criterion ids', () => {
     const legacy = createTaskContract('Implement the change and run npm test', '/repo');
     const first = normalizeTaskContract({ ...legacy, criteria: undefined });
@@ -287,6 +358,58 @@ describe('v0.1.9 Harness contract compatibility', () => {
       criterionStates: [{ id: contract.criteria![0].id, status: 'pending' }],
       progressDelta: { repeatedSignatureCount: 3 },
     });
+  });
+
+  test('classifies reads, prose, writes and distinct verification without confusing them', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'test' });
+    const progress = () => harness.beforeComplete().progressDelta;
+    const observe = (
+      name: string,
+      args: Record<string, unknown>,
+      effect: { readOnly?: boolean; changedFile?: string } = {}
+    ) =>
+      harness.recordToolResult({
+        name,
+        args,
+        ...effect,
+        result: JSON.stringify({ success: true, output: 'observed' }),
+        duration: 1,
+        success: true,
+      });
+    const read = (path: string) => observe('read_file', { path }, { readOnly: true });
+    const write = () => observe('edit_file', { path: 'sample.ts' }, { changedFile: 'sample.ts' });
+    const verify = () => observe('exec_command', { command: 'npm test' });
+    harness.updateContractFromUserInput('Inspect the working tree.');
+    expect(progress()?.reason).toBe('explicit_task_state');
+    read('first.ts');
+    expect(progress()).toMatchObject({
+      changed: true,
+      reason: 'readonly_exploration',
+      newChangedFiles: [],
+      newExploredPaths: ['first.ts'],
+    });
+    read('second.ts');
+    expect(progress()).toMatchObject({
+      reason: 'readonly_exploration',
+      newChangedFiles: [],
+      newExploredPaths: ['second.ts'],
+    });
+    expect(harness.getCapsule()?.changedFiles).toEqual([]);
+    read('second.ts');
+    expect(progress()).toMatchObject({ changed: false, reason: 'no_effect' });
+    harness.recordAssistantResponse({ model: 'test', content: 'I have some ideas.' });
+    expect(progress()).toMatchObject({ changed: true, reason: 'agent_output' });
+    write();
+    expect(progress()).toMatchObject({
+      reason: 'workspace_change',
+      newChangedFiles: ['sample.ts'],
+    });
+    write();
+    expect(progress()).toMatchObject({ reason: 'workspace_change', newChangedFiles: [] });
+    verify();
+    expect(progress()).toMatchObject({ reason: 'verification_change' });
+    verify();
+    expect(progress()).toMatchObject({ changed: false, reason: 'no_effect' });
   });
 
   test('versions immutable capability profiles only when runtime capability changes', () => {

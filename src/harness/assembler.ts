@@ -9,7 +9,7 @@ import type {
   PromptAssemblyStats,
   PromptSectionManifestEntry,
 } from './types';
-import { isExecutionChecklist, TASK_CHECKLIST_REQUIRED } from './task-checklist';
+import { executionChecklistIssue } from './task-checklist';
 
 export interface PromptAssemblyOptions {
   input?: string;
@@ -166,8 +166,13 @@ export function buildHarnessContext(
 
   if (options.includeTaskTodos) {
     const todos = state.taskTodos ?? [];
-    if (state.taskChecklistRequired && !isExecutionChecklist(todos)) {
-      coreLines.push(TASK_CHECKLIST_REQUIRED);
+    if (state.taskChecklistRequired) {
+      const issue = executionChecklistIssue(
+        todos,
+        state.taskChecklistTargets ?? [],
+        contract?.allowedScope.cwd ?? process.cwd()
+      );
+      if (issue) coreLines.push(issue);
     }
     if (todos.length) {
       coreLines.push('Current task checklist:');
@@ -175,7 +180,19 @@ export function buildHarnessContext(
         const checks = todo.verification?.length
           ? ` (required checks: ${todo.verification.join(', ')})`
           : '';
-        coreLines.push(`- [${todo.status}] ${compact(todo.content, 120)}${checks}`);
+        coreLines.push(
+          `- [${todo.deferredReason ? 'deferred' : todo.status}] ${compact(todo.content, 120)}${checks}`
+        );
+        if (todo.status === 'in_progress' && todo.recovery?.consecutiveFailures) {
+          coreLines.push(
+            `  ${todo.recovery.consecutiveFailures} consecutive failed attempts, ${todo.recovery.strategies.length} distinct strategies. Last result: ${todo.recovery.lastFailure}. Inspect the output and try a materially different bounded action.`
+          );
+        }
+      }
+      if (todos.some(todo => todo.deferredReason)) {
+        coreLines.push(
+          'The user deferred the listed steps. Keep them pending in todo_write and work only on the remaining active step.'
+        );
       }
     }
   }

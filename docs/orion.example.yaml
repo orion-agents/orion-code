@@ -15,6 +15,10 @@ models:
   - id: example-model
     provider: example
     model: example-model
+    # Uncomment only after the endpoint accepts these Chat Completions reasoning_effort values.
+    # reasoningEffort:
+    #   supportedLevels: [low, medium, high]
+    #   defaultLevel: medium
 
 # Use the local models[].id, not necessarily the provider's API model name.
 defaultModel: example-model

@@ -35,8 +35,6 @@ import { REVIEW_WORKFLOW_CONSTRAINTS } from './constraints';
 import {
   ReviewSnapshotError,
   captureReviewSnapshot,
-  createContainedWorktreeReader,
-  reviewUnifiedDiffArgs,
   type CodeReviewSnapshotV1,
   type ReviewGitRunner,
 } from './snapshot';
@@ -44,7 +42,8 @@ import {
 /** One bounded model completion. CLI wiring adapts `LLMService.chat`. */
 export interface ReviewModelAdapterV1 {
   complete(
-    messages: readonly { readonly role: 'system' | 'user'; readonly content: string }[]
+    messages: readonly { readonly role: 'system' | 'user'; readonly content: string }[],
+    abortSignal?: AbortSignal
   ): Promise<{
     readonly content: string;
     readonly model: string;
@@ -92,13 +91,18 @@ function sha256(value: string): string {
 
 /** Production git runner: argument arrays, no shell, read-only profile is the
  *  caller's responsibility (the runner only issues read commands). */
-export function createProcessGitRunner(cwd: string): ReviewGitRunner {
+export function createProcessGitRunner(cwd: string, signal?: AbortSignal): ReviewGitRunner {
   return async (args: readonly string[]) =>
     new Promise<string>((resolvePromise, reject) => {
       execFile(
         'git',
         args as string[],
-        { cwd, maxBuffer: 64 * 1024 * 1024 },
+        {
+          cwd,
+          signal,
+          maxBuffer: 64 * 1024 * 1024,
+          env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+        },
         (error, stdout, stderr) => {
           if (error) {
             reject(new Error(`git ${args.join(' ')} failed: ${stderr || error.message}`));
@@ -156,41 +160,54 @@ export function buildReviewSystemPrompt(rulesDigest: string): string {
 
 interface SnapshotMaterial {
   readonly text: string;
+  readonly files: CodeReviewSnapshotV1['files'];
+  readonly omitted: readonly string[];
   readonly truncated: boolean;
 }
 
-/** Assembles the bounded user prompt material from the frozen snapshot plus
- *  the diff text captured inside the admission window. */
+/** Admit whole per-file patches from the frozen snapshot; partial bytes cannot anchor findings. */
 function buildSnapshotMaterial(
   snapshot: CodeReviewSnapshotV1,
-  diffText: string,
   budgets: ReviewBudgetsV1
 ): SnapshotMaterial {
-  const sections: string[] = [
+  const heading = [
     `Snapshot: ${snapshot.snapshotId} (kind=${snapshot.kind}`,
     snapshot.kind === 'base'
       ? `base=${snapshot.baseOid} head=${snapshot.headOid})`
       : 'worktree scope)',
     `Input snapshot digest: ${snapshot.inputSnapshotDigest}`,
     'Changed files (fileKey -> path):',
-    ...snapshot.files.map(file => {
-      const sides = file.sides.map(side => side.source).join('+') || 'no-content';
-      return `  ${file.fileKey} ${file.path}${file.oldPath ? ` (from ${file.oldPath})` : ''} [${sides}]`;
-    }),
-    snapshot.skipped.length > 0
-      ? `Skipped by the host: ${snapshot.skipped.map(skip => `${skip.path} (${skip.reason})`).join('; ')}`
-      : 'Skipped by the host: none',
-    'Unified diff:',
-    diffText,
-  ];
-  const text = sections.join('\n');
-  if (Buffer.byteLength(text, 'utf8') <= budgets.maxBodyBytes) {
-    return { text, truncated: false };
+  ].join('\n');
+  const diffHeading = '\nUnified diff:';
+  let remaining = budgets.maxBodyBytes - Buffer.byteLength(heading + diffHeading);
+  const files = [];
+  const omitted = [];
+  const labels = [];
+  const bodies = [];
+  for (const file of snapshot.files) {
+    const sources = file.patches.map(patch => patch.source).join('+');
+    const path = JSON.stringify(file.path).slice(1, -1);
+    const oldPath = file.oldPath ? ` (from ${JSON.stringify(file.oldPath).slice(1, -1)})` : '';
+    const label = `\n  ${file.fileKey} ${path}${oldPath} [${sources}]`;
+    const body = file.patches
+      .map(patch => `\n[${patch.source} ${file.fileKey}]\n${patch.text}`)
+      .join('');
+    const bytes = Buffer.byteLength(label + body);
+    if (bytes > remaining) {
+      omitted.push(file.path);
+      continue;
+    }
+    remaining -= bytes;
+    files.push(file);
+    labels.push(label);
+    bodies.push(body);
   }
-  const clipped = Buffer.alloc(budgets.maxBodyBytes);
-  const written = Buffer.from(text, 'utf8').subarray(0, budgets.maxBodyBytes);
-  clipped.set(written);
-  return { text: clipped.toString('utf8'), truncated: true };
+  return {
+    text: heading + labels.join('') + diffHeading + bodies.join(''),
+    files,
+    omitted,
+    truncated: omitted.length > 0,
+  };
 }
 
 function extractFindingsPayload(content: string): { findings: readonly unknown[] } | null {
@@ -211,8 +228,11 @@ function extractFindingsPayload(content: string): { findings: readonly unknown[]
   }
 }
 
-function snapshotAuthorizesFile(snapshot: CodeReviewSnapshotV1, finding: ReviewFindingV1): boolean {
-  const file = snapshot.files.find(candidate => candidate.fileKey === finding.fileKey);
+function snapshotAuthorizesFile(
+  files: CodeReviewSnapshotV1['files'],
+  finding: ReviewFindingV1
+): boolean {
+  const file = files.find(candidate => candidate.fileKey === finding.fileKey);
   if (!file) return false;
   if (finding.side === 'old' && !file.oldPath && file.hunks.every(hunk => hunk.oldLines === 0)) {
     return false;
@@ -244,29 +264,19 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
   const aborted = (): boolean => options.abortSignal?.aborted === true;
   if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
 
-  const runGit = options.runGit ?? createProcessGitRunner(options.cwd);
+  const runGit = options.runGit ?? createProcessGitRunner(options.cwd, options.abortSignal);
   let snapshot: CodeReviewSnapshotV1;
-  let diffText: string;
   try {
+    const root = (await runGit(['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, '');
     snapshot = await captureReviewSnapshot({
-      root: options.cwd,
+      root,
       selector: options.selector,
       budgets: budgets.budgets,
-      runGit,
-      readWorktreeFile: createContainedWorktreeReader(options.cwd),
+      runGit: options.runGit ?? createProcessGitRunner(root, options.abortSignal),
     });
     options.onSnapshotCaptured?.(snapshot);
-    if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
-    // The exact same frozen diff arguments the snapshot used, against the
-    // OIDs the snapshot resolved; captured once inside the admission window
-    // and never re-read afterwards.
-    diffText = await runGit(
-      reviewUnifiedDiffArgs(options.selector, {
-        baseOid: snapshot.baseOid,
-        headOid: snapshot.headOid,
-      })
-    );
   } catch (error) {
+    if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
     const code = error instanceof ReviewSnapshotError ? error.code : 'not_a_repository';
     return {
       ok: false,
@@ -279,18 +289,37 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
   }
 
   const rulesDigest = await computeReviewRulesDigest(options.cwd);
+  if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
   const limits: string[] = [];
   const budgetExhausted: string[] = [];
+  const material = buildSnapshotMaterial(snapshot, budgets.budgets);
+  const skipped: ReviewCoverageV1['skipped'] = [
+    ...snapshot.skipped.map(skip => ({
+      fileKey: skip.path,
+      reason: skip.reason,
+      ...(skip.detail ? { detail: skip.detail } : {}),
+    })),
+    ...material.omitted.map((path): ReviewCoverageV1['skipped'][number] => ({
+      fileKey: path,
+      reason: 'over_budget_bytes',
+      detail: 'prompt material',
+    })),
+  ];
+  if (material.truncated) {
+    budgetExhausted.push('maxBodyBytes');
+    limits.push('prompt_material_truncated');
+  }
 
-  if (snapshot.files.length === 0) {
-    limits.push('empty_scope_no_changes');
+  if (material.files.length === 0) {
+    const empty = skipped.length === 0;
+    limits.push(empty ? 'empty_scope_no_changes' : 'no_reviewable_changes');
     const endedAt = now();
     const coverage: ReviewCoverageV1 = {
       inspectedFiles: [],
       inspectedRanges: [],
-      skipped: [],
-      truncated: false,
-      budgetExhausted: [],
+      skipped,
+      truncated: material.truncated,
+      budgetExhausted,
     };
     const base = {
       schemaVersion: 1 as const,
@@ -308,12 +337,12 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
       },
       inputSnapshotDigest: snapshot.inputSnapshotDigest,
       rulesDigest,
-      state: 'completed' as const,
-      conclusion: 'no_findings' as const,
+      state: empty ? ('completed' as const) : ('partial' as const),
+      conclusion: empty ? ('no_findings' as const) : ('inconclusive' as const),
       findings: [],
       invalidFindingCount: 0,
       coverage,
-      coverageAssertion: { complete: true },
+      coverageAssertion: { complete: empty },
       limits,
       model: { provider: 'none', model: 'none' },
       usage: { inputTokens: 0, outputTokens: 0 },
@@ -326,21 +355,19 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
     };
   }
 
-  const material = buildSnapshotMaterial(snapshot, diffText, budgets.budgets);
-  if (material.truncated) {
-    budgetExhausted.push('maxBodyBytes');
-    limits.push('prompt_material_truncated');
-  }
-
   if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
 
   let completion: Awaited<ReturnType<ReviewModelAdapterV1['complete']>>;
   try {
-    completion = await options.adapter.complete([
-      { role: 'system', content: buildReviewSystemPrompt(rulesDigest) },
-      { role: 'user', content: material.text },
-    ]);
+    completion = await options.adapter.complete(
+      [
+        { role: 'system', content: buildReviewSystemPrompt(rulesDigest) },
+        { role: 'user', content: material.text },
+      ],
+      options.abortSignal
+    );
   } catch (error) {
+    if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
     return {
       ok: false,
       failure: {
@@ -349,6 +376,7 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
       },
     };
   }
+  if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
 
   const durationExceeded = now() - startedAt > budgets.budgets.maxDurationMs;
   if (durationExceeded) budgetExhausted.push('maxDurationMs');
@@ -377,7 +405,7 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
       budgetExhausted.push('maxFindings');
       continue;
     }
-    if (!snapshotAuthorizesFile(snapshot, validated.finding)) {
+    if (!snapshotAuthorizesFile(material.files, validated.finding)) {
       invalidFindingCount += 1;
       continue;
     }
@@ -386,22 +414,16 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
 
   const truncated = material.truncated || budgetExhausted.includes('maxFindings');
   const coverage: ReviewCoverageV1 = {
-    inspectedFiles: snapshot.files.map(file => file.path),
+    inspectedFiles: material.files.map(file => file.path),
     inspectedRanges: [],
-    skipped: snapshot.skipped.map(skip => ({
-      fileKey: skip.path,
-      reason: skip.reason,
-      ...(skip.detail ? { detail: skip.detail } : {}),
-    })),
+    skipped,
     truncated,
     budgetExhausted: [...new Set(budgetExhausted)],
   };
-  const coverageComplete =
-    snapshot.skipped.length === 0 && !truncated && !durationExceeded && !material.truncated;
+  const coverageComplete = skipped.length === 0 && !truncated && !durationExceeded;
 
   let state: CodeReviewResultV1['state'] = 'completed';
-  if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
-  if (truncated || durationExceeded || snapshot.skipped.length > 0) state = 'partial';
+  if (truncated || durationExceeded || skipped.length > 0) state = 'partial';
 
   const conclusion = resolveReviewConclusion({
     state,

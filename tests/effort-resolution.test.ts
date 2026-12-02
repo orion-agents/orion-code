@@ -5,24 +5,32 @@ import {
 } from '../src/services/effort';
 
 const capability: ReasoningCapability = {
-  kind: 'effort-level',
   supportedLevels: ['none', 'low', 'medium', 'high'],
   defaultLevel: 'medium',
-  adapter: 'openai-chat-reasoning-effort',
   source: 'config',
 };
 
 describe('effort resolution', () => {
   it('resolves request, session, project, global, then provider default', () => {
     expect(
-      resolveEffort({ request: 'high', session: 'low', project: 'medium', global: 'none', capability })
+      resolveEffort({
+        request: 'high',
+        session: 'low',
+        project: 'medium',
+        global: 'none',
+        capability,
+      })
     ).toMatchObject({ requested: 'high', effective: 'high', source: 'request' });
-    expect(resolveEffort({ session: 'low', project: 'medium', global: 'none', capability })).toMatchObject({
+    expect(
+      resolveEffort({ session: 'low', project: 'medium', global: 'none', capability })
+    ).toMatchObject({
       requested: 'low',
       effective: 'low',
       source: 'session',
     });
-    expect(resolveEffort({ session: 'auto', project: 'medium', global: 'none', capability })).toMatchObject({
+    expect(
+      resolveEffort({ session: 'auto', project: 'medium', global: 'none', capability })
+    ).toMatchObject({
       requested: 'medium',
       source: 'project',
     });
@@ -45,7 +53,7 @@ describe('effort resolution', () => {
     });
   });
 
-  it('sends an explicit OpenAI Chat effort but never sends auto or unsupported values', () => {
+  it('sends explicit and model-default OpenAI Chat effort values', () => {
     const explicit = resolveEffort({ session: 'high', capability });
     expect(
       buildProviderEffortParams({
@@ -59,6 +67,14 @@ describe('effort resolution', () => {
         protocol: 'openai-completions',
         capability,
         resolved: resolveEffort({ session: 'auto', capability }),
+      })
+    ).toEqual({ reasoning_effort: 'medium' });
+    const providerDefault: ReasoningCapability = { ...capability, defaultLevel: undefined };
+    expect(
+      buildProviderEffortParams({
+        protocol: 'openai-completions',
+        capability: providerDefault,
+        resolved: resolveEffort({ capability: providerDefault }),
       })
     ).toEqual({});
     expect(

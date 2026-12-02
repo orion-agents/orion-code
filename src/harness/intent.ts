@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { requestedWorkspaceChanges, workspaceChangeTargets } from './task-checklist';
 import type { HarnessState, IntentKind, IntentUpdate } from './types';
 
 const MAX_SUMMARY = 220;
@@ -82,6 +83,12 @@ function isGenericContinue(input: string): boolean {
   );
 }
 
+function isExplicitContinuation(input: string): boolean {
+  return /^(?:(?:please\s+)?(?:continue(?:\s+the)?|keep working on|refine)\b|(?:请\s*)?(?:继续|接着))/iu.test(
+    input
+  );
+}
+
 function isShortFeedback(input: string): boolean {
   const text = normalize(input);
   if (text.length > 18) return false;
@@ -122,6 +129,30 @@ function classifyKind(
       confidence: 0.72,
       reason: 'short feedback should not replace the root objective',
     };
+  }
+
+  const change = requestedWorkspaceChanges(input);
+  if (
+    (change.checklistRequired || change.paths.length > 0) &&
+    !isExplicitContinuation(text) &&
+    !isVersionScopedRefinement(text)
+  ) {
+    const root = state?.contract?.allowedScope.cwd ?? '.';
+    const previousTargets = workspaceChangeTargets(root, [
+      ...(state?.taskChecklistTargets ?? []),
+      ...requestedWorkspaceChanges(state?.rootObjective ?? state?.contract?.objective ?? '').paths,
+    ]);
+    const targets = workspaceChangeTargets(root, change.paths);
+    const previousCompleted = Boolean(
+      state?.taskTodos?.length && state.taskTodos.every(todo => todo.status === 'completed')
+    );
+    if (
+      !hasRoot ||
+      previousCompleted ||
+      (targets.length && targets.every(path => !previousTargets.includes(path)))
+    ) {
+      return { kind: 'new_task', confidence: 0.86, reason: 'distinct scoped workspace change' };
+    }
   }
 
   if (

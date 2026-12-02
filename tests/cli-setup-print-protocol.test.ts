@@ -1,0 +1,583 @@
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+jest.setTimeout(40_000);
+
+const root = resolve(__dirname, '..');
+const entry = realpathSync(process.env.ORION_CLI_TEST_ENTRY ?? join(root, 'bin', 'orion'));
+const register = join(root, 'node_modules', 'ts-node', 'register', 'transpile-only');
+const runtimeFlags = entry.endsWith('.ts') ? ['--require', register] : [];
+const secret = 'setup-invalid-credential-sentinel';
+const validCredential = 'only-a-local-fixture-key';
+const python = ['python3', 'python'].find(
+  command => spawnSync(command, ['--version'], { timeout: 3000 }).status === 0
+);
+
+type Message = { role: string; content: string | null; tool_call_id?: string };
+type WireRequest = { stream?: boolean; model: string; messages: Message[] };
+type Frame = {
+  schemaVersion: number;
+  sequence: number;
+  sessionId: string | null;
+  threadId: string | null;
+  turnId: string | null;
+  itemId?: string;
+  type: string;
+  status?: string;
+  reasonCode?: string;
+  content?: string;
+};
+
+function sendChunk(
+  response: ServerResponse,
+  delta: Record<string, unknown>,
+  finishReason: 'stop' | 'tool_calls' | null = null
+): void {
+  response.write(
+    'data: ' +
+      JSON.stringify({
+        id: 'print-fixture',
+        object: 'chat.completion.chunk',
+        created: 1,
+        model: 'fixture',
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      }) +
+      '\n\n'
+  );
+}
+
+function finishText(response: ServerResponse, content: string): void {
+  if (content) sendChunk(response, { content });
+  sendChunk(response, {}, 'stop');
+  response.end('data: [DONE]\n\n');
+}
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 12_000;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for process fixture');
+    await new Promise(ready => setTimeout(ready, 10));
+  }
+}
+
+describe('CLI automation events and model-only setup', () => {
+  let rootDir: string;
+  let cwd: string;
+  let configDir: string;
+  let baseUrl: string;
+  let env: NodeJS.ProcessEnv;
+  let releaseStream: (() => void) | undefined;
+  let cancelling: boolean;
+  let resumeSawTool: boolean;
+  let setupRequests: Array<{ model: string; authorization?: string }>;
+  let setupResponse: (() => void) | undefined;
+  let nextEndpointError: unknown;
+  const children = new Set<ReturnType<typeof spawn>>();
+  const server = createServer((request, response) => {
+    void reply(request, response).catch(error => {
+      nextEndpointError = error;
+      response.destroy();
+    });
+  });
+
+  async function reply(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (request.method === 'GET') {
+      response.end(JSON.stringify({ data: [{ id: 'fixture' }] }));
+      return;
+    }
+    let bytes = '';
+    for await (const chunk of request) bytes += chunk;
+    const body = JSON.parse(bytes) as WireRequest;
+    const prompt = body.messages.filter(message => message.role === 'user').at(-1)?.content ?? '';
+    if (!body.stream) {
+      setupRequests.push({ model: body.model, authorization: request.headers.authorization });
+      if (request.headers.authorization !== 'Bearer ' + validCredential) {
+        response.writeHead(401, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'Invalid API key ' + secret } }));
+      } else {
+        setupResponse?.();
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            id: 'setup-check',
+            object: 'chat.completion',
+            created: 1,
+            model: 'fixture',
+            choices: [
+              { index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } },
+            ],
+          })
+        );
+      }
+      return;
+    }
+    if (prompt === 'PROVIDER_FAILURE') {
+      response.writeHead(401, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'Unauthorized', type: 'auth_error' } }));
+      return;
+    }
+    if (prompt === 'CANCEL_PROVIDER') {
+      cancelling = true;
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (prompt === 'STREAM_PROOF') {
+      sendChunk(response, { reasoning_content: 'hidden fixture reasoning' });
+      sendChunk(response, { content: 'Streaming proof' });
+      releaseStream = () => finishText(response, ' continued');
+      return;
+    }
+    if (prompt === 'CONTINUE_NOTE') {
+      resumeSawTool = body.messages.some(message => message.tool_call_id === 'fixture-call');
+      finishText(response, resumeSawTool ? 'Recovered the prior tool' : 'Prior tool missing');
+      return;
+    }
+    const priorTool = body.messages.some(message => message.tool_call_id === 'fixture-call');
+    let tool: { id: string; name: string; args: Record<string, string> } | undefined;
+    if (
+      ['ADD_NOTE', 'SETUP_TASK', 'NEEDS_APPROVAL', 'START_BUDGET'].includes(prompt) &&
+      !priorTool
+    ) {
+      tool =
+        prompt === 'START_BUDGET'
+          ? { id: 'fixture-call', name: 'read_file', args: { path: 'initial.txt' } }
+          : {
+              id: 'fixture-call',
+              name: 'write_file',
+              args: { path: 'note.txt', content: 'Verified note\n' },
+            };
+    } else if (
+      prompt === 'SETUP_TASK' &&
+      !body.messages.some(message => message.tool_call_id === 'fixture-check')
+    ) {
+      tool = { id: 'fixture-check', name: 'exec_command', args: { command: 'npm test' } };
+    }
+    if (tool) {
+      sendChunk(response, {
+        tool_calls: [
+          {
+            id: tool.id,
+            index: 0,
+            type: 'function',
+            function: { name: tool.name, arguments: JSON.stringify(tool.args) },
+          },
+        ],
+      });
+      sendChunk(response, {}, 'tool_calls');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    finishText(response, 'Done');
+  }
+
+  function start(command: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
+    const child = spawn(command, args, {
+      cwd,
+      env: { ...env, ...extraEnv },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    children.add(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', data => (stdout += data));
+    child.stderr.setEncoding('utf8').on('data', data => (stderr += data));
+    const timeout = setTimeout(() => child.kill('SIGKILL'), 27_000);
+    const done = new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      stdout: string;
+      stderr: string;
+    }>((resolveExit, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => {
+        clearTimeout(timeout);
+        children.delete(child);
+        resolveExit({ code, signal, stdout, stderr });
+      });
+    });
+    child.stdin.on('error', () => undefined);
+    return {
+      child,
+      done,
+      get stdout() {
+        return stdout;
+      },
+    };
+  }
+
+  function orion(args: string[], preload?: string) {
+    const run = start(process.execPath, [
+      ...runtimeFlags,
+      ...(preload ? ['--require', preload] : []),
+      entry,
+      ...args,
+    ]);
+    run.child.stdin.end();
+    return run;
+  }
+
+  async function jsonLines(args: string[], preload?: string) {
+    const result = await orion(['--print', '--output-format', 'jsonl', ...args], preload).done;
+    return { ...result, ...parseProtocol(result.stdout) };
+  }
+
+  function parseProtocol(stdout: string) {
+    const frames = stdout
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line) as Frame);
+    const terminal = frames.at(-1);
+    expect(frames).toEqual(
+      frames.map((_, index) => expect.objectContaining({ schemaVersion: 1, sequence: index + 1 }))
+    );
+    expect(terminal?.type).toBe('result');
+    expect(frames.filter(frame => frame.type === 'result')).toHaveLength(1);
+    return { frames, terminal: terminal! };
+  }
+
+  function configure(budget?: number): void {
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, 'orion.yaml'),
+      [
+        'providers:',
+        '  - id: fixture',
+        '    baseUrl: ' + baseUrl,
+        '    apiKey: "$ORION_FIXTURE_CREDENTIAL"',
+        '    protocol: openai-completions',
+        'models:',
+        '  - id: fixture',
+        '    provider: fixture',
+        '    model: fixture',
+        'defaultModel: fixture',
+        ...(budget === undefined
+          ? []
+          : [
+              'agentLoop:',
+              '  budgetPolicy: fixed',
+              '  budget:',
+              '    maxLlmRequestsPerUserTurn: ' + budget,
+            ]),
+        '',
+      ].join('\n')
+    );
+  }
+
+  beforeAll(async () => {
+    await new Promise<void>(ready => server.listen(0, '127.0.0.1', ready));
+    baseUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1';
+  });
+
+  beforeEach(() => {
+    rootDir = mkdtempSync(join(tmpdir(), 'orion-cli-contract-'));
+    cwd = join(rootDir, 'workspace');
+    configDir = join(rootDir, 'profile');
+    mkdirSync(cwd);
+    writeFileSync(join(cwd, 'initial.txt'), 'Fixture read\n');
+    env = {
+      ...process.env,
+      ORION_CODE_CONFIG_DIR: configDir,
+      ORION_CODE_DISABLE_ENV_FILES: '1',
+      ORION_FIXTURE_CREDENTIAL: validCredential,
+      TS_NODE_PROJECT: join(root, 'tsconfig.json'),
+      TERM: 'xterm-256color',
+      NO_COLOR: '1',
+      FORCE_COLOR: '0',
+    };
+    releaseStream = undefined;
+    cancelling = false;
+    resumeSawTool = false;
+    setupRequests = [];
+    setupResponse = undefined;
+    nextEndpointError = undefined;
+  });
+
+  afterEach(() => {
+    for (const child of children) child.kill('SIGKILL');
+    server.closeAllConnections();
+    rmSync(rootDir, { recursive: true, force: true });
+    expect(nextEndpointError).toBeUndefined();
+  });
+
+  afterAll(async () => {
+    await new Promise<void>(ready => server.close(() => ready()));
+  });
+
+  test('streams a real assistant delta before the provider completes and omits reasoning', async () => {
+    configure();
+    const run = orion(['-p', '--output-format=jsonl', 'STREAM_PROOF']);
+    await waitFor(() => Boolean(releaseStream) && run.stdout.includes('"type":"item.delta"'));
+    expect(run.stdout).not.toContain('"type":"result"');
+    releaseStream!();
+    const result = await run.done;
+    const { frames, terminal } = parseProtocol(result.stdout);
+    expect(result.code).toBe(0);
+    expect(result.stdout).not.toContain('hidden fixture reasoning');
+    expect(frames.find(frame => frame.type === 'item.completed')?.content).toBe(
+      'Streaming proof continued'
+    );
+    expect(terminal).toMatchObject({ exitCode: 0, status: 'completed' });
+    expect(terminal.sessionId).toBeTruthy();
+    expect(terminal.turnId).toBeTruthy();
+  });
+
+  test('streams a write receipt and resumes the same Thread without replaying tools', async () => {
+    configure();
+    const first = await jsonLines(['ADD_NOTE']);
+    const startTool = first.frames.find(frame => frame.type === 'tool.started');
+    expect(first.code).toBe(0);
+    expect(startTool).toMatchObject({ name: 'write_file', turnId: first.terminal.turnId });
+    expect(first.frames).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.finished',
+        itemId: startTool?.itemId,
+        name: 'write_file',
+        status: 'completed',
+        receiptDigest: expect.any(String),
+      })
+    );
+    const note = join(cwd, 'note.txt');
+    expect(readFileSync(note, 'utf8')).toBe('Verified note\n');
+    const writtenAt = statSync(note).mtimeMs;
+    const second = await jsonLines(['--resume', first.terminal.sessionId!, 'CONTINUE_NOTE']);
+    expect(second.code).toBe(0);
+    expect(second.frames[0]).toMatchObject({ type: 'thread.ready', resumed: true });
+    expect(second.terminal).toMatchObject({
+      sessionId: first.terminal.sessionId,
+      threadId: first.terminal.threadId,
+      status: 'completed',
+    });
+    expect(second.terminal.turnId).not.toBe(first.terminal.turnId);
+    expect(second.frames.some(frame => frame.type === 'tool.started')).toBe(false);
+    expect(resumeSawTool).toBe(true);
+    expect(statSync(note).mtimeMs).toBe(writtenAt);
+  });
+
+  test('uses strict incomplete exits for budget stops and preserves legacy JSON status', async () => {
+    configure(1);
+    const budget = await jsonLines(['START_BUDGET']);
+    expect(budget.terminal).toMatchObject({
+      status: 'incomplete',
+      reasonCode: 'llm_request_budget',
+      exitCode: 2,
+      resumable: true,
+    });
+    expect(budget.code).toBe(2);
+    expect((await orion(['-p', '--strict-exit', 'START_BUDGET']).done).code).toBe(2);
+    expect((await orion(['-p', '--output-format', 'json', 'START_BUDGET']).done).code).toBe(0);
+  });
+
+  test('reports provider failure and signal cancellation once each', async () => {
+    configure();
+    const failure = await jsonLines(['PROVIDER_FAILURE']);
+    expect(failure.code).toBe(1);
+    expect(failure.terminal).toMatchObject({
+      status: 'failed',
+      exitCode: 1,
+      reasonCode: 'provider_auth_failed',
+    });
+    const run = orion(['-p', '--output-format=jsonl', 'CANCEL_PROVIDER']);
+    await waitFor(() => cancelling);
+    run.child.kill('SIGINT');
+    const cancelled = await run.done;
+    expect(cancelled.code).toBe(130);
+    expect(parseProtocol(cancelled.stdout).terminal).toMatchObject({
+      status: 'cancelled',
+      exitCode: 130,
+      reasonCode: 'cancelled',
+    });
+  });
+
+  test('reports required approval without executing a write', async () => {
+    configure();
+    // Exercise the product approval path without adding a user-facing permission setting.
+    const preload = join(rootDir, 'ask-fixture.cjs');
+    const packageRoot = resolve(entry, '../..');
+    const compiled = join(packageRoot, 'dist', 'services', 'config.js');
+    const useSource = entry.endsWith('.ts') || !existsSync(compiled);
+    writeFileSync(
+      preload,
+      [
+        ...(useSource ? ['require(' + JSON.stringify(register) + ');'] : []),
+        'const settings = require(' +
+          JSON.stringify(useSource ? join(packageRoot, 'src', 'services', 'config.ts') : compiled) +
+          ');',
+        'const load = settings.loadConfig;',
+        'settings.loadConfig = (options) => load({ ...options, toolConfirmation: "ask" });',
+      ].join('\n')
+    );
+    const result = await jsonLines(['NEEDS_APPROVAL'], preload);
+    expect(result.terminal).toMatchObject({ status: 'approval_required', exitCode: 3 });
+    expect(result.code).toBe(3);
+    expect(result.frames).toContainEqual(
+      expect.objectContaining({ type: 'approval.requested', name: 'write_file' })
+    );
+    expect(existsSync(join(cwd, 'note.txt'))).toBe(false);
+  });
+
+  test('does not run a prompt when the requested session is invalid or missing', async () => {
+    configure();
+    const bad = await jsonLines(['--resume', 'not-a-session', 'ADD_NOTE']);
+    expect(bad.terminal).toMatchObject({ status: 'failed', reasonCode: 'invalid_session_id' });
+    const missing = await jsonLines([
+      '--resume',
+      '12345678-1234-4321-8321-123456789abc',
+      'ADD_NOTE',
+    ]);
+    expect(missing.terminal).toMatchObject({ status: 'failed', reasonCode: 'resume_failed' });
+    expect(existsSync(join(cwd, 'note.txt'))).toBe(false);
+  });
+
+  async function guidedInit(
+    action: 'cancel' | 'check' | 'accept',
+    variable = 'ORION_FIXTURE_CREDENTIAL'
+  ) {
+    const runner = start(python!, [
+      '-c',
+      setupDriver,
+      join(root, 'scripts', 'smoke', 'terminal-ui-pty-smoke.py'),
+      baseUrl,
+      variable,
+      action,
+      process.execPath,
+      ...runtimeFlags,
+      entry,
+      'init',
+    ]);
+    runner.child.stdin.end();
+    return runner.done;
+  }
+
+  const posixTest = process.platform === 'win32' || !python ? test.skip : test;
+  posixTest(
+    'cancels and rejects missing or invalid credentials without creating YAML',
+    async () => {
+      const cancelled = await guidedInit('cancel');
+      expect(cancelled.stdout + cancelled.stderr).toContain('Setup cancelled');
+      expect(cancelled.code).toBe(130);
+      expect(existsSync(join(configDir, 'orion.yaml'))).toBe(false);
+      delete env.ORION_FIXTURE_CREDENTIAL;
+      const missing = await guidedInit('check');
+      expect(missing.stdout + missing.stderr).toContain(
+        'Missing environment variable ORION_FIXTURE_CREDENTIAL'
+      );
+      expect(missing.code).toBe(1);
+      expect(setupRequests).toHaveLength(0);
+      env.ORION_FIXTURE_CREDENTIAL = secret;
+      const rejected = await guidedInit('check');
+      expect(rejected.stdout + rejected.stderr).toContain('Connection test failed (HTTP 401)');
+      expect(rejected.stdout + rejected.stderr).not.toContain(secret);
+      expect(rejected.code).toBe(1);
+      expect(existsSync(join(configDir, 'orion.yaml'))).toBe(false);
+      expect(setupRequests).toHaveLength(1);
+    }
+  );
+
+  posixTest(
+    'creates one minimal profile, checks the real endpoint once, and runs a task',
+    async () => {
+      const setup = await guidedInit('check');
+      expect(setup.stdout + setup.stderr).toContain('Configuration saved');
+      expect(setup.code).toBe(0);
+      expect(setupRequests).toEqual([
+        { model: 'fixture', authorization: 'Bearer ' + validCredential },
+      ]);
+      const path = join(configDir, 'orion.yaml');
+      const bytes = readFileSync(path, 'utf8');
+      expect(bytes).toContain('$ORION_FIXTURE_CREDENTIAL');
+      expect(bytes).not.toContain(validCredential);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      const again = await orion(['init']).done;
+      expect(again.code).toBe(1);
+      expect(again.stderr).toContain('Configuration already exists');
+      expect(readFileSync(path, 'utf8')).toBe(bytes);
+      writeFileSync(
+        join(cwd, 'package.json'),
+        JSON.stringify({ scripts: { test: 'node verify.cjs' } })
+      );
+      writeFileSync(
+        join(cwd, 'verify.cjs'),
+        "const fs = require('node:fs');\n" +
+          "if (fs.readFileSync('note.txt', 'utf8') !== 'Verified note\\n') process.exit(1);\n" +
+          "fs.appendFileSync('verification.log', 'passed\\n');\n"
+      );
+      const run = await jsonLines(['SETUP_TASK']);
+      expect(run.code).toBe(0);
+      expect(readFileSync(join(cwd, 'note.txt'), 'utf8')).toBe('Verified note\n');
+      expect(readFileSync(join(cwd, 'verification.log'), 'utf8')).toBe('passed\n');
+      const resumed = await jsonLines(['--resume', run.terminal.sessionId!, 'CONTINUE_NOTE']);
+      expect(resumed.code).toBe(0);
+      expect(resumeSawTool).toBe(true);
+      expect(readFileSync(join(cwd, 'verification.log'), 'utf8')).toBe('passed\n');
+    }
+  );
+
+  posixTest('saves a validated profile without contacting the provider when declined', async () => {
+    const setup = await guidedInit('accept');
+    expect(setup.stdout + setup.stderr).toContain('Configuration saved');
+    expect(setup.code).toBe(0);
+    expect(existsSync(join(configDir, 'orion.yaml'))).toBe(true);
+    expect(setupRequests).toHaveLength(0);
+  });
+
+  posixTest('preserves a profile created while the provider check is in flight', async () => {
+    const configPath = join(configDir, 'orion.yaml');
+    const content = '# Hand-written profile\n';
+    setupResponse = () => {
+      mkdirSync(configDir);
+      writeFileSync(configPath, content);
+    };
+    const setup = await guidedInit('check');
+    expect(setup.stdout + setup.stderr).toContain('Configuration already exists');
+    expect(setup.code).toBe(1);
+    expect(readFileSync(configPath, 'utf8')).toBe(content);
+  });
+});
+
+const setupDriver = [
+  'import os, pty, runpy, subprocess, sys, time',
+  'sys.path.insert(0, os.path.dirname(sys.argv[1]))',
+  'helpers = runpy.run_path(sys.argv[1])',
+  'url, variable, action, *command = sys.argv[2:]',
+  'master, slave = pty.openpty()',
+  'helpers["set_window_size"](slave, 26, 112)',
+  'child = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)',
+  'os.close(slave)',
+  'output = []',
+  'try:',
+  '    helpers["wait_for"](master, output, "OpenAI-compatible provider URL")',
+  '    if action == "cancel":',
+  '        os.write(master, b"\\x03")',
+  '    else:',
+  '        os.write(master, url.encode() + b"\\r")',
+  '        helpers["wait_for"](master, output, "Model ID")',
+  '        os.write(master, b"fixture\\r")',
+  '        helpers["wait_for"](master, output, "API key environment variable name")',
+  '        os.write(master, variable.encode() + b"\\r")',
+  '        if os.environ.get(variable):',
+  '            helpers["wait_for"](master, output, "Test the connection")',
+  '            os.write(master, b"y\\r" if action == "check" else b"\\r")',
+  '    deadline = time.monotonic() + 16',
+  '    while child.poll() is None:',
+  '        output.append(helpers["read_available"](master, timeout=0.05))',
+  '        if time.monotonic() > deadline:',
+  '            raise TimeoutError("Orion setup did not exit")',
+  '    sys.exit(child.returncode)',
+  'finally:',
+  '    output.append(helpers["read_available"](master))',
+  '    print(helpers["strip_ansi"](b"".join(output).decode(errors="replace")))',
+  '    helpers["stop_process"](child, master)',
+].join('\n');

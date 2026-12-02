@@ -40,6 +40,15 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
         messages = request.get("messages", [])
         last_user = next((message.get("content", "") for message in reversed(messages) if message.get("role") == "user"), "")
         has_tool_result = any(message.get("role") == "tool" for message in messages)
+        if last_user == "provider failure after tool" and has_tool_result:
+            failed = json.dumps({"error": {"message": "fixture private provider error", "code": "invalid_api_key"}}).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(failed)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(failed)
+            return
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -52,14 +61,17 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             self.respond_budget(model, request)
             return
 
-        tool_probe = last_user in {"workspace write probe", "workspace boundary probe"}
+        tool_probe = last_user in {"workspace write probe", "workspace boundary probe", "provider failure after tool"}
         if tool_probe and not has_tool_result:
             if last_user == "workspace write probe":
                 tool_name = "write_file"
                 tool_args = {"path": "allowed.txt", "content": "print fixture\n"}
-            else:
+            elif last_user == "workspace boundary probe":
                 tool_name = "exec_command"
                 tool_args = {"cwd": "../outside", "command": "printf escaped > escaped.txt"}
+            else:
+                tool_name = "read_file"
+                tool_args = {"path": "allowed.txt"}
             payload = {
                 "id": "chatcmpl-orion-code-print",
                 "object": "chat.completion.chunk",
@@ -99,7 +111,10 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             return
 
-        if tool_probe and has_tool_result:
+        partial_finish = last_user.removeprefix("provider partial ")
+        if partial_finish in {"length", "max_tokens"}:
+            text_chunks = ["PARTIAL_PROVIDER_TEXT"]
+        elif tool_probe and has_tool_result:
             text_chunks = ["print tool probe complete"]
         else:
             text_chunks = ["print-mode ", "ok: ", last_user]
@@ -120,7 +135,11 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             "object": "chat.completion.chunk",
             "created": int(time.time()),
             "model": "mock-print",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": partial_finish if partial_finish in {"length", "max_tokens"} else "stop",
+            }],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
         }
         self.wfile.write(f"data: {json.dumps(done)}\n\n".encode("utf-8"))
@@ -398,6 +417,35 @@ def main() -> int:
         if not any('"status":"blocked"' in status for status in boundary_statuses):
             raise AssertionError(f"print did not expose a blocked StopDecision:\n{boundary.stdout}")
 
+        for prompt, stop_code in (
+            ("provider failure after tool", "provider_auth_failed"),
+            ("provider partial length", "provider_output_limit"),
+            ("provider partial max_tokens", "provider_output_limit"),
+        ):
+            failure = run_cli(
+                workspace, base_command, env,
+                ["--print", "--output-format", "json", prompt],
+            )
+            payload = json.loads(failure.stdout)
+            if failure.returncode != 1 or not payload["errors"]:
+                raise AssertionError(f"{prompt} did not return a failed print result: {failure.stdout}")
+            if "fixture private provider error" in failure.stdout + failure.stderr:
+                raise AssertionError("Provider error payload leaked into output")
+            if stop_code == "provider_output_limit" and payload["content"] != "PARTIAL_PROVIDER_TEXT":
+                raise AssertionError("The failed turn did not preserve the partial text")
+            logs = list(config_dir.glob(f"projects/*/threads-v2/{payload['sessionId']}.events.v1.jsonl"))
+            assert len(logs) == 1, logs
+            events = [json.loads(line)["event"]["payload"] for line in logs[0].read_text().splitlines()]
+            commit = next(event["data"] for event in events if event["type"] == "turn.committed")
+            receipt = json.loads(commit["receipt"])
+            decision = json.loads(receipt["stopDecision"])
+            if commit["terminal"] != "failed" or decision["reason"]["code"] != stop_code:
+                raise AssertionError(f"{prompt} did not commit a typed failed outcome: {decision}")
+            if not any(event["type"] == "turn.failed" for event in events):
+                raise AssertionError("The persisted failed result was not projected")
+            if stop_code == "provider_auth_failed" and not receipt["toolReceiptDigests"]:
+                raise AssertionError("Provider failure lost the earlier successful tool receipt")
+        print("PRINT_PROVIDER_FAILURE_AND_OUTPUT_LIMIT_OK", flush=True)
         verify_budget_recovery(server, base_url, workspace, scratch, base_command, env)
         print("PRINT_MODE_SMOKE_OK")
         return 0

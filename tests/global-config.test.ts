@@ -236,14 +236,28 @@ describe('global-config', () => {
     test('saveProjectConfig saves project config', () => {
       const projectConfig: ProjectConfig = {
         compactInstructions: 'retain decisions and verification receipts',
-        lastSessionId: 'session-123',
       };
 
       saveProjectConfig(projectPath, projectConfig);
 
       const loaded = getProjectConfig(projectPath);
       expect(loaded.compactInstructions).toBe('retain decisions and verification receipts');
-      expect(loaded.lastSessionId).toBe('session-123');
+    });
+
+    test('loads and resaves existing YAML without importing the retired session pointer', () => {
+      const path = join(testDir, 'orion.yaml');
+      const original = JSON.stringify({
+        projects: { [projectPath]: { lastSessionId: 'old-session', defaultEffort: 'low' } },
+      });
+      writeFileSync(path, original);
+
+      expect(getProjectConfig(projectPath)).toEqual({ defaultEffort: 'low' });
+      expect(readFileSync(path, 'utf8')).toBe(original);
+      updateGlobalConfig({ defaultEffort: 'high' });
+      expect(loadYaml(readFileSync(path, 'utf8'))).toMatchObject({
+        projects: { [projectPath]: { defaultEffort: 'low' } },
+      });
+      expect(readFileSync(path, 'utf8')).not.toContain('lastSessionId');
     });
   });
 
@@ -267,6 +281,19 @@ describe('global-config', () => {
 });
 
 describe('YAML strict validation (v0.4)', () => {
+  const modelDocument = (modelFields: Record<string, unknown>) =>
+    JSON.stringify({
+      providers: [
+        {
+          id: 'test',
+          baseUrl: 'https://example.invalid/v1',
+          apiKey: 'fixture',
+          protocol: 'openai-completions',
+        },
+      ],
+      models: [{ id: 'fixture', model: 'fixture-wire', provider: 'test', ...modelFields }],
+    });
+
   test('rejects duplicate top-level keys', () => {
     expect(() => parseGlobalConfigDocumentStrict('defaultModel: a\ndefaultModel: b\n')).toThrow();
   });
@@ -277,5 +304,43 @@ describe('YAML strict validation (v0.4)', () => {
   test('accepts a valid minimal YAML document', () => {
     const parsed = parseGlobalConfigDocumentStrict('schemaVersion: 1\ndefaultModel: a\n');
     expect(parsed.defaultModel).toBe('a');
+  });
+
+  test.each(['thinking-level', 'thinking-budget'])(
+    'rejects the unsupported %s capability',
+    kind => {
+      expect(() =>
+        parseGlobalConfigDocumentStrict(
+          modelDocument({
+            reasoningCapability: {
+              kind,
+              adapter: 'openai-chat-reasoning-effort',
+              source: 'config',
+              supportedLevels: ['low'],
+            },
+          })
+        )
+      ).toThrow('models.*.reasoningCapability');
+    }
+  );
+
+  test('requires wire-effective reasoning settings in the public schema', () => {
+    expect(() => parseGlobalConfigDocumentStrict(modelDocument({ reasoning: false }))).toThrow(
+      'models.*.reasoning'
+    );
+    expect(() =>
+      parseGlobalConfigDocumentStrict(
+        modelDocument({ reasoningEffort: { supportedLevels: ['low'], source: 'discovery' } })
+      )
+    ).toThrow('models.*.reasoningEffort.source');
+    expect(
+      parseGlobalConfigDocumentStrict(
+        modelDocument({
+          reasoningEffort: { supportedLevels: ['low', 'high'], defaultLevel: 'low' },
+        })
+      ).models
+    ).toMatchObject([
+      { reasoningEffort: { supportedLevels: ['low', 'high'], defaultLevel: 'low' } },
+    ]);
   });
 });

@@ -11,6 +11,7 @@ import { isAbsolute, join } from 'node:path';
 import { CONFIG_FILE_NAME } from '../product/identity';
 import { getConfigDir } from '../product/paths';
 import type { AgentRuntimeRunnerV1 } from '../runtime/agent-runtime-runner';
+import { OrionRuntimeV1Error } from '../runtime/orion-runtime-v1';
 import { FirstPartyMcpAdapterError, type FirstPartyMcpServerConfigV1 } from '../runtime/mcp';
 import { createProductUiRuntime } from '../runtime/product-bootstrap';
 import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
@@ -333,6 +334,12 @@ export class AcpSessions {
         releaseLease?.();
       }
       if (error instanceof RequestError) throw error;
+      if (error instanceof OrionRuntimeV1Error && error.code === 'ORION_RUNTIME_OWNER_CONFLICT') {
+        throw RequestError.invalidRequest(
+          { sessionId },
+          'This session is active in another Orion process'
+        );
+      }
       if (
         error instanceof FirstPartyMcpAdapterError &&
         error.code === 'ORION_MCP_DUPLICATE_SERVER'

@@ -539,36 +539,44 @@ export function calculateCtxPercent(usedTokens: number, modelId: string): number
 
 export function resolveContextBudget(
   modelId: string,
-  requestedOutputTokens?: number
+  requestedOutputTokens?: number,
+  resolvedContextWindow?: number
 ): ContextBudget {
   const model = resolveModelContext(modelId);
+  const contextWindow = resolvedContextWindow ?? model.contextWindow;
   const requested = Number.isFinite(requestedOutputTokens)
     ? Math.max(0, Math.round(requestedOutputTokens ?? 0))
     : (model.maxOutputTokens ?? 8192);
 
   // 输出预留最多占上下文窗口的一半：某些条目的 maxOutputTokens 等于（甚至接近）
   // contextWindow，直接相减会把可用输入预算打到 0/负数。
-  const reservedCeiling = Math.max(1, Math.floor(model.contextWindow * MAX_OUTPUT_RESERVE_RATIO));
-  const reservedOutputTokens = Math.min(
-    requested,
-    model.maxOutputTokens ?? requested,
-    reservedCeiling
-  );
-  const safetyMarginTokens = Math.max(1024, Math.ceil(model.contextWindow * 0.02));
+  const reservedCeiling = Math.max(1, Math.floor(contextWindow * MAX_OUTPUT_RESERVE_RATIO));
+  const reservedOutputTokens =
+    resolvedContextWindow === undefined
+      ? Math.min(requested, model.maxOutputTokens ?? requested, reservedCeiling)
+      : Math.min(requested, Math.max(0, contextWindow - 1));
+  const defaultMargin = Math.max(1024, Math.ceil(contextWindow * 0.02));
+  const safetyMarginTokens =
+    resolvedContextWindow === undefined
+      ? defaultMargin
+      : Math.min(
+          defaultMargin,
+          Math.max(0, Math.floor((contextWindow - reservedOutputTokens) / 2))
+        );
 
   // 兜底：`Math.max(1, …)` 会把配置错误伪装成一个「看起来合理」的 1，
   // 而 safeInputBudget 是 auto-compact 与状态栏占比的分母 —— ratio = used / 1
   // 恒 ≥ 阈值，于是从第一条消息起每轮都触发压缩、状态栏钉死 100%。
   // 非正数时退回按窗口比例估算，并记录一次告警。
-  const rawBudget = model.contextWindow - reservedOutputTokens - safetyMarginTokens;
+  const rawBudget = contextWindow - reservedOutputTokens - safetyMarginTokens;
   let safeInputBudget = rawBudget;
   if (safeInputBudget <= 0) {
-    safeInputBudget = Math.max(1, Math.floor(model.contextWindow * FALLBACK_INPUT_BUDGET_RATIO));
-    warnUnusableBudgetOnce(model.matchedId || modelId, model.contextWindow, safeInputBudget);
+    safeInputBudget = Math.max(1, Math.floor(contextWindow * FALLBACK_INPUT_BUDGET_RATIO));
+    warnUnusableBudgetOnce(model.matchedId || modelId, contextWindow, safeInputBudget);
   }
 
   return {
-    contextWindow: model.contextWindow,
+    contextWindow,
     reservedOutputTokens,
     safetyMarginTokens,
     safeInputBudget,
@@ -583,8 +591,13 @@ export function createContextUsageSnapshot(input: {
   autoCompactThreshold?: number;
   autoCompactEnabled?: boolean;
   outputReserveTokens?: number;
+  contextWindow?: number;
 }): ContextUsageSnapshot {
-  const budget = resolveContextBudget(input.modelId, input.outputReserveTokens);
+  const budget = resolveContextBudget(
+    input.modelId,
+    input.outputReserveTokens,
+    input.contextWindow
+  );
   const contextWindow = budget.contextWindow;
   const usedTokens = Number.isFinite(input.usedTokens)
     ? Math.max(0, Math.round(input.usedTokens))

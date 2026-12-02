@@ -82,6 +82,40 @@ describe('doctor report', () => {
     expect(store.getSnapshot().projectInstructionsContent).toContain('Follow repository rules.');
   });
 
+  it('reports missing provider environment credentials without exposing resolved values', () => {
+    const variable = 'ORION_TEST_DOCTOR_PROVIDER_KEY';
+    delete process.env[variable];
+    writeFileSync(
+      join(configDir, 'orion.yaml'),
+      JSON.stringify({
+        providers: [
+          {
+            id: 'fixture',
+            apiKey: '${ORION_TEST_DOCTOR_PROVIDER_KEY}',
+            baseUrl: 'https://fixture.example/v1',
+            protocol: 'openai-completions',
+          },
+        ],
+        models: [{ id: 'fixture-model', model: 'fixture-wire', provider: 'fixture' }],
+      })
+    );
+    const config = loadConfig();
+    const store = new Store({ config, tools: TOOLS, currentModel: config.model });
+    const check = (llm: ReturnType<typeof makeLlm> | null) =>
+      collectDoctorReport({ cwd: projectDir, config, store, llm: llm as any });
+    const missing = check(null);
+    expect(missing.checks.find(item => item.id === 'config')?.status).toBe('fail');
+    expect(missing.checks.find(item => item.id === 'provider-config')?.status).toBe('fail');
+    expect(formatDoctorReport(missing)).toContain(`Missing environment variable ${variable}`);
+    process.env[variable] = '   ';
+    expect(check(null).checks.find(item => item.id === 'config')?.status).toBe('fail');
+    process.env[variable] = 'fixture-private-provider-key';
+    const ready = check(makeLlm('fixture-wire'));
+    expect(ready.checks.find(item => item.id === 'config')?.status).toBe('ok');
+    expect(ready.checks.find(item => item.id === 'provider-config')?.status).toBe('ok');
+    expect(formatDoctorReport(ready)).not.toContain(process.env[variable]);
+  });
+
   it('reports static provider config diagnostics without network checks or key leaks', () => {
     const originalFetch = (globalThis as any).fetch;
     const fetchMock = jest.fn();

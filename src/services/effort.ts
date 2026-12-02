@@ -5,13 +5,13 @@ export const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh
 export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 export type EffortPreference = 'auto' | EffortLevel;
 export type EffortScope = 'session' | 'project' | 'global';
-export type EffortAdapterId = 'openai-chat-reasoning-effort' | 'anthropic-output-config-effort';
-
-export interface ReasoningCapability {
-  kind: 'effort-level' | 'thinking-level' | 'thinking-budget';
+export interface ReasoningEffortPolicy {
   supportedLevels: EffortLevel[];
   defaultLevel?: EffortLevel;
-  adapter: EffortAdapterId;
+}
+
+/** Resolved registry metadata, never read from the public configuration document. */
+export interface ReasoningCapability extends ReasoningEffortPolicy {
   source: 'config' | 'discovery' | 'builtin';
 }
 
@@ -55,7 +55,7 @@ export function resolveEffort(input: EffortResolutionInput): ResolvedEffort {
       source,
       supported: false,
       supportedLevels: [],
-      warning: 'capability levels and provider adapter are not configured',
+      warning: 'reasoning effort capability is not configured',
     };
   }
   if (requested === 'auto') {
@@ -94,27 +94,19 @@ export interface ProviderEffortSnapshot {
   resolved: ResolvedEffort;
 }
 
-/** Build an immutable provider fragment. `auto` intentionally sends no override. */
+/** An inherited preference sends an override only when the model has a configured level. */
 export function buildProviderEffortParams(
   snapshot: ProviderEffortSnapshot
 ): Record<string, unknown> {
   if (
+    snapshot.protocol !== 'openai-completions' ||
     !snapshot.resolved.supported ||
-    snapshot.resolved.requested === 'auto' ||
     !snapshot.resolved.effective ||
     !snapshot.capability
   ) {
     return {};
   }
-  if (
-    snapshot.protocol === 'openai-completions' &&
-    snapshot.capability.adapter === 'openai-chat-reasoning-effort'
-  ) {
-    return { reasoning_effort: snapshot.resolved.effective };
-  }
-  // Anthropic Messages is not sent through Orion's current OpenAI SDK seam.
-  // Keep it unavailable until a native protocol adapter owns the full request.
-  return {};
+  return { reasoning_effort: snapshot.resolved.effective };
 }
 
 export function resolveProfileEffort(

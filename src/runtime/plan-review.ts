@@ -90,10 +90,15 @@ export function resolvePlanReviewV1(
     );
   }
   const current = projection.planReview;
-  if (!current || current.status !== 'awaiting_review' || current.planDigest !== input.planDigest) {
+  if (
+    !current ||
+    current.planDigest !== input.planDigest ||
+    current.status === 'cancelled' ||
+    (input.action !== 'cancel' && current.status !== 'awaiting_review')
+  ) {
     throw new PlanReviewControlError(
       'plan_review_stale',
-      'The plan review no longer matches the latest awaiting plan.'
+      'The plan review no longer matches a plan that accepts this action.'
     );
   }
   const feedback = input.feedback?.trim();
@@ -192,7 +197,7 @@ function admitResolvedPlanReviewV1(
   };
 }
 
-function planReviewTurnInput(review: PlanReviewProjectionV1): string {
+export function planReviewTurnInput(review: PlanReviewProjectionV1): string {
   const authority = [
     '[Orion Plan Review V1]',
     `reviewId=${review.reviewId}`,
@@ -217,8 +222,8 @@ function requireBoundPlanReceipt(
   projection: ThreadProjectionV1,
   review: PlanReviewProjectionV1
 ): PlanReceiptV1 {
-  for (const turn of Object.values(projection.turns)) {
-    if (!turn.commit) continue;
+  for (const turn of Object.values(projection.turns).reverse()) {
+    if (!turn.commit || turn.commit.seq >= review.requestedSeq) continue;
     const commit = parseTurnCommitV1(turn.commit.receipt);
     if (!commit.planReceipt) continue;
     const receipt = parsePlanReceiptV1(commit.planReceipt);

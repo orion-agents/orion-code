@@ -1,5 +1,6 @@
 import { AgentRuntimeController } from '../runtime/agent-runtime-controller';
 import { emitToUiEventSink, type AgentRuntimeEventSink } from '../runtime/agent-runtime-protocol';
+import { isRuntimeId } from '../runtime/protocol/runtime-protocol-v1';
 import { resolveUiRendererCapabilities } from '../runtime/ui-events';
 import type {
   EditPreviewRequest,
@@ -23,11 +24,15 @@ import {
   type ResearchStatusProjection,
 } from '../runtime/ui-view-model';
 import { sanitizeTerminalText } from '../tui-core/style';
+import { GlobalConfigDocumentValidationError, type UIRenderer } from '../services/global-config';
+import { PrintEventStreamV1, type PrintOutcome } from './event-stream';
 
-export type PrintOutputFormat = 'text' | 'json';
+export type PrintOutputFormat = 'text' | 'json' | 'jsonl';
 
 export interface PrintModeOptions {
   outputFormat?: PrintOutputFormat;
+  resumeSessionId?: string;
+  eventStream?: PrintEventStreamV1;
 }
 
 export interface PrintModeResult {
@@ -243,7 +248,14 @@ export class PrintEventSink implements UiEventSink {
       entries,
       toolEvents: [...this.toolEvents],
       statuses: [...this.statuses],
-      errors: [...this.errors],
+      errors: [
+        ...new Set([
+          ...this.errors,
+          ...entries
+            .filter(entry => entry.role === 'error' && entry.content)
+            .map(entry => entry.content),
+        ]),
+      ],
       goalEvents: [...this.goalEvents],
       researchEvents: [...this.researchEvents],
       budgetStops: entries.flatMap(entry => (entry.budgetStop ? [entry.budgetStop] : [])),
@@ -269,7 +281,7 @@ export class PrintEventSink implements UiEventSink {
 
   private printEntry(entry: TranscriptEntry, finalized: boolean): void {
     if (
-      this.outputFormat === 'json' ||
+      this.outputFormat !== 'text' ||
       !entry.content ||
       (entry.role === 'tool' && entry.toolActivity?.callId)
     ) {
@@ -292,7 +304,6 @@ export class PrintEventSink implements UiEventSink {
     this.printedContent.set(entry.id, entry.content);
 
     if (entry.role === 'error') {
-      this.errors.push(entry.content);
       stderrLine(entry.content);
       return;
     }
@@ -345,19 +356,26 @@ export async function launchPrintMode(
   const outputFormat = options.outputFormat ?? 'text';
 
   const events = new PrintEventSink(runtime, outputFormat);
+  let restoring = false;
   const eventSink: AgentRuntimeEventSink = {
     emit: event => {
       if (event.type !== 'permission_requested') {
+        if (event.type === 'transcript_append' && event.entry.role !== 'error') {
+          if (restoring) return undefined;
+          if (event.entry.role === 'system') options.eventStream?.output(event.entry.content);
+        }
         return emitToUiEventSink(events, event);
       }
 
       events.showPermissionRequest(event.request);
+      options.eventStream?.approval(event.request);
       controller.handle({
         type: 'permission_decision',
         requestId: event.request.id,
         approved: false,
         source: 'programmatic',
       });
+      if (options.eventStream) controller.handle({ type: 'interrupt', source: 'programmatic' });
       return undefined;
     },
   };
@@ -373,12 +391,37 @@ export async function launchPrintMode(
   let requestedExitCode: number | undefined;
   let lifecycleError: unknown;
   let hasLifecycleError = false;
+  let failureReason: string | undefined;
+  let cancelled = false;
+  const interrupt = () => {
+    cancelled = true;
+    controller.handle({ type: 'interrupt', source: 'programmatic' });
+  };
+  if (options.eventStream) {
+    process.on('SIGINT', interrupt);
+    process.on('SIGTERM', interrupt);
+  }
   try {
-    const result = controller.handle({ type: 'submit', text: input, source: 'programmatic' });
-    if (result.type === 'exit_requested' || result.type === 'empty') {
-      requestedExitCode = result.type === 'empty' ? 1 : 0;
-    } else {
+    if (options.resumeSessionId) {
+      restoring = true;
+      controller.handle({
+        type: 'select_session',
+        sessionId: options.resumeSessionId,
+        source: 'programmatic',
+      });
       await controller.waitForIdle();
+      restoring = false;
+      if (events.hasErrors() || runtime.getSession()?.id !== options.resumeSessionId) {
+        failureReason = 'resume_failed';
+      }
+    }
+    if (!failureReason && !cancelled) {
+      const result = controller.handle({ type: 'submit', text: input, source: 'programmatic' });
+      if (result.type === 'exit_requested' || result.type === 'empty') {
+        requestedExitCode = result.type === 'empty' ? 1 : 0;
+      } else {
+        await controller.waitForIdle();
+      }
     }
   } catch (error) {
     lifecycleError = error;
@@ -402,6 +445,11 @@ export async function launchPrintMode(
     // nested-finally behavior when stopping and shutdown both failed.
     lifecycleError = error;
     hasLifecycleError = true;
+  } finally {
+    if (options.eventStream) {
+      process.removeListener('SIGINT', interrupt);
+      process.removeListener('SIGTERM', interrupt);
+    }
   }
 
   let outputError: unknown;
@@ -409,7 +457,7 @@ export async function launchPrintMode(
   try {
     if (outputFormat === 'json') {
       await flushStdout(`${JSON.stringify(events.result(), null, 2)}\n`);
-    } else {
+    } else if (outputFormat === 'text') {
       // `src/cli.ts` exits immediately after this promise resolves. Queueing an
       // empty write behind the streamed text guarantees every prior write has
       // reached the underlying descriptor before that explicit process exit.
@@ -432,9 +480,94 @@ export async function launchPrintMode(
     }
   }
 
-  if (hasLifecycleError) throw lifecycleError;
+  if (hasLifecycleError && !options.eventStream) throw lifecycleError;
   if (hasOutputError) throw outputError;
-
-  if (events.hasErrors()) return 1;
+  if (options.eventStream) {
+    let fallback: PrintOutcome = {
+      status: 'completed',
+      reasonCode: 'completed',
+      resumable: false,
+    };
+    if (cancelled) {
+      fallback = { status: 'cancelled', reasonCode: 'cancelled', resumable: true };
+    } else if (
+      hasLifecycleError ||
+      failureReason ||
+      events.hasErrors() ||
+      requestedExitCode === 1
+    ) {
+      fallback = {
+        status: 'failed',
+        reasonCode: failureReason ?? 'runtime_failure',
+        resumable: false,
+      };
+    }
+    return options.eventStream.finish(fallback, cancelled || hasLifecycleError || !!failureReason);
+  }
+  if (failureReason || events.hasErrors()) return 1;
   return requestedExitCode ?? 0;
+}
+
+/** Keep the shell transport separate from incidental product stdout and restore it on exit. */
+export async function runPrintCommand(
+  promptArgs: readonly string[],
+  options: {
+    uiRenderer: UIRenderer;
+    outputFormat: PrintOutputFormat;
+    strictExit: boolean;
+    resumeSessionId?: string;
+  }
+): Promise<number> {
+  const jsonl = options.outputFormat === 'jsonl';
+  const stdout = process.stdout;
+  const originalWrite = stdout.write;
+  const write = originalWrite.bind(stdout);
+  const stream =
+    jsonl || options.strictExit
+      ? new PrintEventStreamV1(jsonl ? line => write(line) : undefined)
+      : undefined;
+  const fail = (reasonCode: string) =>
+    stream?.finish({ status: 'failed', reasonCode, resumable: false }, true) ?? 1;
+
+  if (jsonl) stdout.write = process.stderr.write.bind(process.stderr);
+  try {
+    const prompt = promptArgs.join(' ').trim() || (await readPromptFromStdinIfAvailable());
+    if (!prompt) {
+      stderrLine('Print mode requires a prompt argument or piped stdin.');
+      return fail('prompt_required');
+    }
+    if (options.resumeSessionId !== undefined && !isRuntimeId(options.resumeSessionId)) {
+      stderrLine('Use a saved session UUID with --resume.');
+      return fail('invalid_session_id');
+    }
+
+    const { createProductUiRuntime } = await import('../runtime/product-bootstrap');
+    const runtime = await createProductUiRuntime({
+      cwd: process.cwd(),
+      uiRenderer: options.uiRenderer,
+      shutdownReason: 'Orion CLI shutdown',
+      ...(stream && {
+        onActiveSessionRuntime: (active, sessionId) =>
+          stream.attach(active.thread, sessionId, sessionId === options.resumeSessionId),
+      }),
+    });
+    return await launchPrintMode(runtime, prompt, {
+      outputFormat: options.outputFormat,
+      resumeSessionId: options.resumeSessionId,
+      eventStream: stream,
+    });
+  } catch (error) {
+    if (!jsonl) throw error;
+    if (error instanceof GlobalConfigDocumentValidationError) {
+      stderrLine(error.message);
+      return fail('invalid_configuration');
+    }
+    stderrLine('Orion print failed to start or shut down.');
+    return fail('runtime_failure');
+  } finally {
+    if (jsonl) {
+      stdout.write = originalWrite;
+      await Promise.all([flushStdout(), flushStderr()]);
+    }
+  }
 }

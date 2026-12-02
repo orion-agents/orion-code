@@ -29,6 +29,7 @@ import { CompactCoordinator } from '../src/services/compact/coordinator';
 import { assertToolCallGroups } from '../src/services/compact/tool-call-groups';
 import { createGoal } from '../src/services/goal-storage';
 import type { LLMResponse, LLMService, Message } from '../src/services/llm';
+import { toLLMProviderError } from '../src/services/provider-diagnostics';
 import {
   appendSessionMessage,
   appendSessionMessages,
@@ -779,6 +780,158 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
+  test('keeps an authentication failure resumable without starting work on reopen', async () => {
+    const session = createSession(projectPath, 'model-test');
+    const llm = createFakeLlm([]);
+    llm.chatStream.mockRejectedValue(
+      toLLMProviderError(Object.assign(new Error('fixture authorization error'), { status: 401 }))
+    );
+    const fixture = createProductFixture(llm);
+    const runtime = createProductOrionRuntimeV1(fixture, session.id);
+    const paused = {
+      status: 'paused',
+      lastStopDecision: {
+        status: 'failed',
+        disposition: 'pause_scope',
+        reason: { code: 'provider_auth_failed' },
+      },
+    };
+    await runtime.start();
+    try {
+      await runtime.controlGoal({ action: 'create', objective: 'Verify by running npm test.' });
+      await runtime.thread.waitForIdle();
+      expect(runtime.graph.goal.state).toMatchObject(paused);
+      expect(llm.chatStream).toHaveBeenCalledTimes(1);
+      const turns = Object.values(runtime.thread.getProjection().turns).filter(
+        turn => turn.mode === 'goal'
+      );
+      expect(turns).toHaveLength(1);
+      expect(turns[0]).toMatchObject({ status: 'failed', commit: { terminal: 'failed' } });
+    } finally {
+      await runtime.close('provider failure recorded');
+    }
+
+    const reopened = createProductOrionRuntimeV1(fixture, session.id);
+    await reopened.start();
+    try {
+      await reopened.thread.waitForIdle();
+      expect(reopened.graph.goal.state).toMatchObject(paused);
+      expect(llm.chatStream).toHaveBeenCalledTimes(1);
+      await reopened.controlGoal({ action: 'resume' });
+      await reopened.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(reopened.graph.goal.state).toMatchObject(paused);
+    } finally {
+      await reopened.close('explicit provider retry verified');
+    }
+  });
+
+  test.each([false, true])(
+    'requires a Goal artifact write and readback (with tools: %s)',
+    async withTools => {
+      const session = createSession(projectPath, 'model-test');
+      const usage = { promptTokens: 10, completionTokens: 5 };
+      const answer = {
+        content: 'I have completed the requested work.',
+        model: 'model-test',
+        usage,
+      };
+      const toolCall = (name: string, args: Record<string, unknown>): LLMResponse => ({
+        content: '',
+        model: 'model-test',
+        usage,
+        toolCalls: [
+          {
+            id: name,
+            type: 'function',
+            function: { name, arguments: JSON.stringify(args) },
+          },
+        ],
+      });
+      const llm = createFakeLlm(
+        withTools
+          ? [
+              toolCall('write_file', { path: 'proof.txt', content: 'TARGET_COMPLETE\n' }),
+              toolCall('read_file', { path: './proof.txt' }),
+              answer,
+            ]
+          : [answer]
+      );
+      const fixture = createProductFixture(llm);
+      fixture.config.agentLoop = { continuation: 'manual' };
+      const core = createFirstPartyCoreToolProviderV1({
+        context: {
+          cwd: projectPath,
+          config: { name: fixture.config.name, mode: fixture.config.mode },
+        },
+      });
+      const options = { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true };
+      const runtime = createProductOrionRuntimeV1(options, session.id);
+      await runtime.start();
+      const status = withTools ? 'completed' : 'paused';
+      try {
+        await runtime.controlGoal({
+          action: 'create',
+          objective: 'Create proof.txt containing TARGET_COMPLETE.',
+        });
+        await runtime.thread.waitForIdle();
+        const turn = Object.values(runtime.thread.getProjection().turns).find(
+          item => item.mode === 'goal'
+        );
+        expect(turn?.commit).toBeDefined();
+        const receipt = parseTurnCommitV1(turn!.commit!.receipt);
+        expect(JSON.parse(receipt.goalState!)).toMatchObject({ status });
+        const state = JSON.parse(
+          receipt.taskContext
+        ) as import('../src/harness/types').HarnessState;
+        expect(state.contract?.criteria).toEqual([
+          expect.objectContaining({
+            status: withTools ? 'passed' : 'pending',
+            evidenceRefs: withTools ? [expect.any(String), expect.any(String)] : [],
+          }),
+        ]);
+        if (withTools) {
+          expect(readFileSync(join(projectPath, 'proof.txt'), 'utf8')).toBe('TARGET_COMPLETE\n');
+          expect(receipt.toolReceiptDigests).toHaveLength(2);
+          expect(JSON.parse(receipt.stopDecision!).evidenceRefs).toEqual(
+            state.contract?.criteria?.[0].evidenceRefs
+          );
+        } else {
+          expect(existsSync(join(projectPath, 'proof.txt'))).toBe(false);
+          expect(receipt.toolReceiptDigests).toHaveLength(0);
+          expect(receipt.history).not.toContain(answer.content);
+        }
+      } finally {
+        await runtime.close('artifact proof checked');
+      }
+
+      const requestCount = llm.chatStream.mock.calls.length;
+      const reopened = createProductOrionRuntimeV1(options, session.id);
+      await reopened.start();
+      try {
+        expect(reopened.graph.goal.state?.status).toBe(status);
+        expect(llm.chatStream).toHaveBeenCalledTimes(requestCount);
+        if (withTools) {
+          const previous = reopened.graph.taskContext.exportState();
+          await reopened.controlGoal({ action: 'clear' });
+          await reopened.thread.waitForIdle();
+          const objective = 'Review the follow-up delivery.';
+          await reopened.controlGoal({ action: 'create', objective });
+          await reopened.thread.waitForIdle();
+          const state = reopened.graph.taskContext.exportState();
+          expect(reopened.graph.goal.state).toMatchObject({ status: 'paused', objective });
+          expect(state.taskEpoch).toBe(previous.taskEpoch! + 1);
+          expect(state.goalTaskId).not.toBe(previous.goalTaskId);
+          expect(state.contract?.criteria).toEqual([
+            expect.objectContaining({ status: 'pending', evidenceRefs: [] }),
+          ]);
+        }
+      } finally {
+        await reopened.close('artifact proof restored');
+      }
+    }
+  );
+
   test('continues a verified budget checkpoint through the real product loop and pauses a read-only checkpoint', async () => {
     writeFileSync(
       join(projectPath, 'package.json'),
@@ -905,6 +1058,319 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
+  test('stops an active Goal before executing tools proposed by the token-crossing response', async () => {
+    const session = createSession(projectPath, 'model-test');
+    const usage = { promptTokens: 20, completionTokens: 5 };
+    const responses: LLMResponse[] = ['first.txt', 'over-budget.txt'].map((path, index) => ({
+      content: '',
+      model: 'model-test',
+      usage,
+      toolCalls: [
+        {
+          id: `goal-budget-read-${index}`,
+          type: 'function',
+          function: { name: 'read_file', arguments: JSON.stringify({ path }) },
+        },
+      ],
+    }));
+    const llm = createFakeLlm([
+      ...responses,
+      { content: 'Finished inspecting files.', model: 'model-test', usage },
+    ]);
+    const read = jest.fn(async (args: Record<string, unknown>) => ({
+      success: true,
+      output: String(args.path),
+    }));
+    const fixture = createProductFixture(llm, readFileTool(read));
+    fixture.config.agentLoop = { goalBudget: { maxTokens: 40 } };
+    const runtime = createProductOrionRuntimeV1(fixture, session.id);
+    await runtime.start();
+    try {
+      await runtime.controlGoal({ action: 'create', objective: 'Inspect both fixture files.' });
+      await runtime.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read.mock.calls[0][0]).toMatchObject({ path: 'first.txt' });
+      const turn = Object.values(runtime.thread.getProjection().turns).find(
+        item => item.mode === 'goal'
+      );
+      const commit = parseTurnCommitV1(turn!.commit!.receipt);
+      expect(commit.toolReceiptDigests).toHaveLength(1);
+      expect(
+        JSON.parse(commit.history).filter((message: Message) => message.role === 'tool')
+      ).toHaveLength(1);
+      expect(commit.history).not.toContain('goal-budget-read-1');
+      expect(JSON.parse(commit.goalState!)).toMatchObject({ status: 'paused', tokensUsed: 50 });
+      expect(JSON.parse(commit.stopDecision!)).toMatchObject({
+        reason: { code: 'goal_budget' },
+        resources: { tokens: { used: 50, limit: 40 } },
+      });
+    } finally {
+      await runtime.close('Goal token ceiling verified');
+    }
+    const restarted = createProductOrionRuntimeV1(fixture, session.id);
+    await restarted.start();
+    try {
+      expect(restarted.graph.goal.state).toMatchObject({ status: 'paused', tokensUsed: 50 });
+      await expect(restarted.controlGoal({ action: 'resume' })).resolves.toMatchObject({
+        accepted: false,
+        scheduleContinuation: false,
+      });
+      await restarted.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      await restarted.close('Goal token ceiling restart verified');
+    }
+  });
+
+  test('commits Goal progress from the whole turn when the next request is over budget', async () => {
+    const session = createSession(projectPath, 'model-test');
+    const usage = { promptTokens: 10, completionTokens: 2 };
+    const paths = ['first.txt', 'second.txt'];
+    const toolCalls = paths.map((path, index) => ({
+      type: 'function' as const,
+      id: `goal-progress-write-${index}`,
+      function: { name: 'write_file', arguments: JSON.stringify({ path, content: 'changed' }) },
+    }));
+    const llm = createFakeLlm([
+      { content: 'Finished.', model: 'model-test', usage },
+      { content: '', model: 'model-test', toolCalls, usage },
+    ]);
+    const fixture = createProductFixture(llm);
+    fixture.config.agentLoop = { budget: { maxLlmRequestsPerUserTurn: 2 } };
+    const core = createFirstPartyCoreToolProviderV1({
+      context: {
+        cwd: projectPath,
+        config: { name: fixture.config.name, mode: fixture.config.mode },
+      },
+    });
+    const runtime = createProductOrionRuntimeV1(
+      { ...fixture, toolCatalog: core.catalog },
+      session.id
+    );
+    await runtime.start();
+    try {
+      await runtime.controlGoal({
+        action: 'create',
+        objective: 'Run `npm test` and ensure it passes.',
+      });
+      await runtime.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      for (const path of paths)
+        expect(readFileSync(join(projectPath, path), 'utf8')).toBe('changed');
+      const turn = Object.values(runtime.thread.getProjection().turns).find(
+        item => item.mode === 'goal'
+      );
+      const commit = parseTurnCommitV1(turn!.commit!.receipt);
+      expect(commit.toolReceiptDigests).toHaveLength(2);
+      const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+      expect(state.progressState?.snapshot?.changedFiles).toEqual(paths);
+      expect(state.progressState?.lastDelta).toMatchObject({
+        changed: true,
+        newChangedFiles: paths,
+      });
+      expect(state.completionBlockCount).toBe(1);
+      expect(runtime.graph.goal.state).toMatchObject({ status: 'paused', noProgressCount: 0 });
+    } finally {
+      await runtime.close('Goal budget progress verified');
+    }
+  });
+
+  test('uses one Goal checklist for first-write admission and completion after reopening', async () => {
+    writeFileSync(
+      join(projectPath, 'package.json'),
+      JSON.stringify({ scripts: { test: 'node verify.cjs' } })
+    );
+    writeFileSync(
+      join(projectPath, 'verify.cjs'),
+      "const { strictEqual } = require('node:assert'); const { readFileSync } = require('node:fs'); strictEqual(readFileSync('a.ts', 'utf8') + readFileSync('b.ts', 'utf8'), 'AB');"
+    );
+    const session = createSession(projectPath, 'model-test');
+    const work = {
+      content: 'Update a.ts and b.ts',
+      activeForm: 'Editing files',
+      status: 'in_progress',
+    };
+    const verify = { content: 'Run `npm test`', activeForm: 'Running tests', status: 'pending' };
+    const usage = { promptTokens: 10, completionTokens: 5 };
+    const tool = (id: string, name: string, args: Record<string, unknown>): LLMResponse => ({
+      content: '',
+      model: 'model-test',
+      usage,
+      toolCalls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+    });
+    const answer = { content: 'Done.', model: 'model-test', usage };
+    const verifiedChecklistNotDone = [
+      { ...work, status: 'completed' },
+      { ...verify, status: 'in_progress' },
+    ];
+    const firstLlm = createFakeLlm([
+      tool('early-write', 'write_file', { path: 'early.txt', content: 'premature' }),
+      tool('declare', 'todo_write', { todos: [work, verify] }),
+      tool('real-a', 'write_file', { path: 'a.ts', content: 'A' }),
+      tool('real-b', 'write_file', { path: 'b.ts', content: 'B' }),
+      tool('advance', 'todo_write', { todos: verifiedChecklistNotDone }),
+      tool('verify', 'exec_command', { command: 'npm test' }),
+      answer,
+    ]);
+    const fixture = createProductFixture(firstLlm);
+    fixture.config.agentLoop = { continuation: 'manual' };
+    const core = createFirstPartyCoreToolProviderV1({
+      context: {
+        cwd: projectPath,
+        config: { name: fixture.config.name, mode: fixture.config.mode },
+      },
+    });
+    const options = { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true };
+    const first = createProductOrionRuntimeV1(options, session.id);
+    await first.start();
+    try {
+      await first.controlGoal({
+        action: 'create',
+        objective: 'Update a.ts and b.ts.\nRun `npm test`.',
+      });
+      await first.thread.waitForIdle();
+      expect(first.graph.goal.state?.status).toBe('paused');
+      expect(existsSync(join(projectPath, 'early.txt'))).toBe(false);
+      expect(readFileSync(join(projectPath, 'a.ts'), 'utf8')).toBe('A');
+      expect(readFileSync(join(projectPath, 'b.ts'), 'utf8')).toBe('B');
+      const state = first.graph.taskContext.exportState();
+      expect(state.taskTodos).toMatchObject(verifiedChecklistNotDone);
+      expect(state.contract?.criteria).toMatchObject([{ status: 'passed' }]);
+      expect(JSON.stringify(firstLlm.chatStream.mock.calls)).toContain('Unfinished todo: Run');
+      expect(JSON.stringify(firstLlm.chatStream.mock.calls)).toContain(
+        'before changing the workspace'
+      );
+    } finally {
+      await first.close('Goal checkpoint verified');
+    }
+
+    const resumedLlm = createFakeLlm([
+      tool('finish-resumed', 'todo_write', {
+        todos: verifiedChecklistNotDone.map(todo => ({ ...todo, status: 'completed' })),
+      }),
+      answer,
+    ]);
+    const resumed = createProductOrionRuntimeV1({ ...options, llm: resumedLlm }, session.id);
+    await resumed.start();
+    try {
+      expect(resumed.graph.goal.state?.status).toBe('paused');
+      expect(resumed.graph.taskContext.exportState().taskTodos).toMatchObject(
+        verifiedChecklistNotDone
+      );
+      await resumed.controlGoal({ action: 'resume' });
+      await resumed.thread.waitForIdle();
+      expect(resumed.graph.goal.state).toMatchObject({
+        status: 'completed',
+        lastStopDecision: { reason: { code: 'verified_completion' } },
+      });
+      expect(resumed.graph.taskContext.exportState().taskTodos?.map(todo => todo.status)).toEqual([
+        'completed',
+        'completed',
+      ]);
+      expect(resumedLlm.chatStream).toHaveBeenCalledTimes(2);
+    } finally {
+      await resumed.close('Goal checklist completed');
+    }
+  });
+
+  test('requires a fresh real npm check after a committed edit and restart', async () => {
+    writeFileSync(
+      join(projectPath, 'package.json'),
+      JSON.stringify({ name: 'fresh-verification-fixture', scripts: { test: 'node verify.cjs' } })
+    );
+    const script = "require('node:assert/strict').equal(2 + 2, 4);\n";
+    writeFileSync(join(projectPath, 'verify.cjs'), script);
+    const session = createSession(projectPath, 'model-test');
+    const toolCall = (id: string, name: string, args: Record<string, unknown>): LLMResponse => ({
+      content: '',
+      model: 'model-test',
+      toolCalls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+    });
+    const terminalReply: LLMResponse = {
+      content: 'The verification is finished.',
+      model: 'model-test',
+    };
+    const llm = createFakeLlm([
+      toolCall('check-before-edit', 'exec_command', { command: 'npm test -- alpha' }),
+      toolCall('edit-after-check', 'write_file', { path: 'verify.cjs', content: script + '\n' }),
+      terminalReply,
+    ]);
+    const fixture = createProductFixture(llm);
+    const core = createFirstPartyCoreToolProviderV1({
+      context: {
+        cwd: projectPath,
+        config: { name: fixture.config.name, mode: fixture.config.mode },
+      },
+    });
+    const runtime = createProductOrionRuntimeV1(
+      { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true },
+      session.id
+    );
+    await runtime.start();
+    try {
+      runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Run `npm test -- alpha` and ensure it passes.', mode: 'build' },
+      });
+      await runtime.thread.waitForIdle();
+      const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
+      const commit = parseTurnCommitV1(turn.commit!.receipt);
+      expect(JSON.parse(commit.outcome!)).toMatchObject({ finishReason: 'completion_gate' });
+      expect(commit.toolReceiptDigests).toHaveLength(2);
+      expect(readFileSync(join(projectPath, 'verify.cjs'), 'utf8')).toBe(script + '\n');
+      const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+      expect(state.workspaceRevision).toBe(1);
+      expect(state.ledger.filter(entry => entry.type === 'verification')).toEqual([
+        expect.objectContaining({
+          metadata: expect.objectContaining({ success: true, workspaceRevision: 0 }),
+        }),
+      ]);
+    } finally {
+      await runtime.close('Edit and stale verification committed');
+    }
+    const resumedLlm = createFakeLlm([
+      toolCall('wrong-selector', 'exec_command', { command: 'npm test -- beta' }),
+      terminalReply,
+      terminalReply,
+      toolCall('matching-selector', 'exec_command', { command: 'npm test -- alpha' }),
+      toolCall('read-after-check', 'read_file', { path: 'verify.cjs' }),
+      terminalReply,
+    ]);
+    const restarted = createProductOrionRuntimeV1(
+      {
+        ...createProductFixture(resumedLlm),
+        toolCatalog: core.catalog,
+        approvalHandler: async () => true,
+      },
+      session.id
+    );
+    await restarted.start();
+    try {
+      const resume = async () => {
+        restarted.thread.dispatch({ type: 'turn.start', data: { input: '继续', mode: 'build' } });
+        await restarted.thread.waitForIdle();
+        const turn = Object.values(restarted.thread.getProjection().turns).at(-1)!;
+        return parseTurnCommitV1(turn.commit!.receipt);
+      };
+      const blocked = await resume();
+      expect(JSON.parse(blocked.outcome!)).toMatchObject({ finishReason: 'completion_gate' });
+      const completed = await resume();
+      expect(JSON.parse(completed.outcome!)).toMatchObject({ finishReason: 'completed' });
+      const state = JSON.parse(
+        completed.taskContext
+      ) as import('../src/harness/types').HarnessState;
+      expect(state.workspaceRevision).toBe(1);
+      expect(state.capsule?.verification.passed).toEqual([
+        expect.stringContaining('npm test -- beta'),
+        expect.stringContaining('npm test -- alpha'),
+      ]);
+    } finally {
+      await restarted.close('Fresh verification and readback verified');
+    }
+  });
+
   test('commits PLAN with full tools and executes only after exact durable review approval', async () => {
     const session = createLegacySession('plan lifecycle context');
     const config: OrionCodeCLIConfig = {
@@ -931,6 +1397,9 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       '1. Keep the prepared workspace artifacts.',
       '2. Implement the requested feature in AUTO.',
       '3. Run focused verification before completing.',
+      '',
+      '## Execution checklist',
+      '- [ ] Inspect plan-prepared.txt',
     ].join('\n');
     const llm = createFakeLlm([
       {
@@ -956,6 +1425,42 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         ],
       },
       { content: plan, model: 'model-test' },
+      {
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id: 'approved-read',
+            type: 'function',
+            function: {
+              name: 'read_file',
+              arguments: JSON.stringify({ path: 'plan-prepared.txt' }),
+            },
+          },
+        ],
+      },
+      {
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id: 'approved-progress',
+            type: 'function',
+            function: {
+              name: 'todo_write',
+              arguments: JSON.stringify({
+                todos: [
+                  {
+                    content: 'Inspect plan-prepared.txt',
+                    activeForm: 'Inspecting the prepared file',
+                    status: 'completed',
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      },
       { content: 'Execution completed and verified.', model: 'model-test' },
     ]);
     const runtime = createProductOrionRuntimeV1(
@@ -1050,15 +1555,147 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     expect(
       executionRequest.some(message => message.role === 'system' && message.content.includes(plan))
     ).toBe(true);
+    expect(
+      executionRequest.some(message =>
+        message.content.includes('[in_progress] Inspect plan-prepared.txt')
+      )
+    ).toBe(true);
+    expect(runtime.graph.taskContext.exportState().taskTodos).toMatchObject([
+      { content: 'Inspect plan-prepared.txt', status: 'completed' },
+    ]);
 
     await runtime.close('plan execution lifecycle complete');
+  });
+
+  test('keeps the approved Plan active after a Build commit, then clears it durably on cancel', async () => {
+    writeFileSync(
+      join(projectPath, 'package.json'),
+      JSON.stringify({ name: 'plan-follow-up-fixture', scripts: { test: 'node verify.cjs' } })
+    );
+    writeFileSync(
+      join(projectPath, 'verify.cjs'),
+      "require('node:assert/strict').equal(2 + 2, 4);"
+    );
+    const session = createLegacySession('Plan and follow-up');
+    const plan = '# Durable implementation plan\n\n1. Inspect\n2. Implement\n3. Verify';
+    const llm = createFakeLlm([
+      { content: plan, model: 'model-test' },
+      {
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id: 'approved-plan-test',
+            type: 'function',
+            function: { name: 'exec_command', arguments: JSON.stringify({ command: 'npm test' }) },
+          },
+          {
+            id: 'approved-plan-artifact-check',
+            type: 'function',
+            function: {
+              name: 'exec_command',
+              arguments: JSON.stringify({ command: 'test -f verify.cjs' }),
+            },
+          },
+        ],
+      },
+      { content: 'The approved run is complete.', model: 'model-test' },
+    ]);
+    const fixture = createProductFixture(llm);
+    const core = createFirstPartyCoreToolProviderV1({
+      context: {
+        cwd: projectPath,
+        config: { name: fixture.config.name, mode: fixture.config.mode },
+      },
+    });
+    const runtime = createProductOrionRuntimeV1(
+      { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true },
+      session.id
+    );
+    await runtime.start();
+    let planDigest: string;
+    try {
+      runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Prepare a plan to run `npm test` and ensure it passes.', mode: 'plan' },
+      });
+      await runtime.thread.waitForIdle();
+      planDigest = runtime.thread.getProjection().planReview!.planDigest;
+      resolvePlanReviewV1(runtime, { action: 'approve', planDigest });
+      await runtime.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(3);
+      const latest = Object.values(runtime.thread.getProjection().turns).at(-1)!;
+      expect(latest).toMatchObject({ mode: 'build', status: 'completed' });
+      expect(JSON.parse(latest.commit!.outcome!)).toMatchObject({ finishReason: 'completed' });
+      expect(parseTurnCommitV1(latest.commit!.receipt).planReceipt).toBeUndefined();
+    } finally {
+      await runtime.close('Restart after executing the approved plan');
+    }
+    const restartedLlm = createFakeLlm([{ content: 'Follow-up.', model: 'model-test' }]);
+    const restartedFixture = createProductFixture(restartedLlm);
+    const restarted = createProductOrionRuntimeV1(restartedFixture, session.id);
+    await restarted.start();
+    try {
+      expect(restarted.thread.getProjection().planReview).toMatchObject({
+        status: 'approved',
+        planDigest,
+      });
+      expect(restartedFixture.store.getSnapshot().currentPlan).toBe(plan);
+      expect(restartedLlm.chatStream).not.toHaveBeenCalled();
+      restarted.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Continue the same approved plan.', mode: 'build' },
+      });
+      await restarted.thread.waitForIdle();
+      const request = restartedLlm.chatStream.mock.calls[0]?.[0] as Message[];
+      expect(
+        request.some(message => message.role === 'system' && message.content.includes(plan))
+      ).toBe(true);
+      expect(resolvePlanReviewV1(restarted, { action: 'cancel', planDigest })).toMatchObject({
+        state: { status: 'cancelled', planDigest },
+        admission: { status: 'cancelled' },
+      });
+    } finally {
+      await restarted.close('Restart after cancelling the approved plan');
+    }
+    const cancelledLlm = createFakeLlm([{ content: 'No active plan.', model: 'model-test' }]);
+    const cancelledFixture = createProductFixture(cancelledLlm);
+    const cancelled = createProductOrionRuntimeV1(cancelledFixture, session.id);
+    await cancelled.start();
+    try {
+      expect(cancelled.thread.getProjection().planReview).toMatchObject({
+        status: 'cancelled',
+        planDigest,
+      });
+      expect(cancelledFixture.store.getSnapshot().currentPlan).toBeNull();
+      expect(cancelledLlm.chatStream).not.toHaveBeenCalled();
+      cancelled.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Summarize the last interaction.', mode: 'build' },
+      });
+      await cancelled.thread.waitForIdle();
+      const request = cancelledLlm.chatStream.mock.calls[0]?.[0] as Message[];
+      expect(
+        request.some(
+          message =>
+            message.role === 'system' && message.content.includes('[Durable PlanReceipt V1]')
+        )
+      ).toBe(false);
+    } finally {
+      await cancelled.close('Cancellation projection verified');
+    }
   });
 
   test('recovers an awaiting plan across restart, rejects stale review, continues, then cancels', async () => {
     const session = createLegacySession('durable plan review recovery');
     const firstPlan = '# First durable plan\n\n1. Inspect\n2. Implement\n3. Verify';
     const firstRuntime = createProductOrionRuntimeV1(
-      createProductFixture(createFakeLlm([{ content: firstPlan, model: 'model-test' }])),
+      createProductFixture(
+        createFakeLlm([
+          { content: firstPlan, model: 'model-test' },
+          { content: 'Ordinary reply while the review waits.', model: 'model-test' },
+        ])
+      ),
       session.id
     );
 
@@ -1070,11 +1707,17 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     await firstRuntime.thread.waitForIdle();
     const awaitingBeforeRestart = firstRuntime.thread.getProjection().planReview;
     expect(awaitingBeforeRestart).toMatchObject({ status: 'awaiting_review' });
+    firstRuntime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Summarize the discussion without starting the plan.', mode: 'build' },
+    });
+    await firstRuntime.thread.waitForIdle();
     await firstRuntime.close('restart at plan review boundary');
 
     const revisedPlan = '# Revised durable plan\n\n1. Inspect safely\n2. Implement\n3. Verify';
     const restartedLlm = createFakeLlm([{ content: revisedPlan, model: 'model-test' }]);
-    const restarted = createProductOrionRuntimeV1(createProductFixture(restartedLlm), session.id);
+    const restartedFixture = createProductFixture(restartedLlm);
+    const restarted = createProductOrionRuntimeV1(restartedFixture, session.id);
     await restarted.start();
 
     expect(restarted.thread.getProjection().planReview).toMatchObject({
@@ -1082,6 +1725,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       planDigest: awaitingBeforeRestart?.planDigest,
       status: 'awaiting_review',
     });
+    expect(restartedFixture.store.getSnapshot().currentPlan).toBe(firstPlan);
     expect(restartedLlm.chatStream).not.toHaveBeenCalled();
     expect(() =>
       resolvePlanReviewV1(restarted, {
@@ -1109,6 +1753,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       status: 'awaiting_review',
       planDigest: expect.not.stringMatching(awaitingBeforeRestart!.planDigest),
     });
+    expect(restartedFixture.store.getSnapshot().currentPlan).toBe(revisedPlan);
     expect(restartedLlm.chatStream).toHaveBeenCalledTimes(1);
     expect((restartedLlm.chatStream.mock.calls[0]?.[0] as Message[]).at(-1)?.content).toContain(
       'Add an explicit safety verification step.'

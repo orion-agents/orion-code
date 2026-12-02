@@ -17,7 +17,7 @@ export class ThreadToolInvocationJournalV1 implements ToolInvocationJournalV1 {
     if (item.kind !== 'command' || !item.intent) {
       throw new Error(`Thread item ${invocationId} is not a durable tool invocation intent`);
     }
-    const intent = parseIntent(item.intent);
+    const intent = parseToolInvocationIntentV1(item.intent);
     const receipt = item.receipt ? parseReceipt(item.receipt) : undefined;
     if (receipt && receipt.intentDigest !== intent.digest) {
       throw new Error(`Tool receipt ${invocationId} does not match its durable intent`);
@@ -121,8 +121,11 @@ function toTerminalPayload(
   }
 }
 
-function parseIntent(value: string): ToolInvocationIntentV1 {
+export function parseToolInvocationIntentV1(value: string): ToolInvocationIntentV1 {
   const parsed = JSON.parse(value) as ToolInvocationIntentV1;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Durable tool invocation intent must be an object');
+  }
   const { digest, ...content } = parsed;
   if (
     parsed?.version !== 1 ||

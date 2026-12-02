@@ -167,6 +167,7 @@ export class AgentRuntimeController {
     }
   >();
   private activeRun: Promise<void> | null = null;
+  private activeReview?: AbortController;
   private pendingAgentMode: AgentMode | null = null;
   private readonly goalControlRuns = new Set<Promise<void>>();
   private activeGoalRuntimeTransitions = 0;
@@ -230,7 +231,7 @@ export class AgentRuntimeController {
   }
 
   hasActiveTurn(): boolean {
-    return this.compacting || this.turnController.hasActiveTurn();
+    return this.compacting || Boolean(this.activeReview) || this.turnController.hasActiveTurn();
   }
 
   getFollowupQueue(): readonly FollowupQueueItem[] {
@@ -587,10 +588,15 @@ export class AgentRuntimeController {
 
     if (parsedInput.isCommand) {
       const command = findCommand(parsedInput.name) as RegisteredSlashCommand;
+      const isReview = command.name === 'review';
+      if (isReview && (this.activeRun || this.goalControlRuns.size > 0 || this.goalRuntimeActive)) {
+        this.emitStatus('/review rejected: an agent operation is active.');
+        return { type: 'command_rejected_busy', commandId: command.id };
+      }
       if (this.hasActiveTurn()) {
         if (
           command.busyPolicy === 'reject-busy' ||
-          (this.compacting && command.busyPolicy !== 'immediate')
+          ((this.compacting || this.activeReview) && command.busyPolicy !== 'immediate')
         ) {
           this.emitStatus(`/${command.name} rejected: an agent turn is active.`);
           return { type: 'command_rejected_busy', commandId: command.id };
@@ -609,7 +615,11 @@ export class AgentRuntimeController {
         return { type: 'command_queued', commandId: command.id };
       }
 
-      const run = this.runCommand(command, parsedInput.args)
+      const run = (
+        isReview
+          ? this.runTrackedReview(command, parsedInput.args)
+          : this.runCommand(command, parsedInput.args)
+      )
         .catch(error => this.handleCommandError(command, error))
         .finally(() => {
           if (this.activeRun === run) this.activeRun = null;
@@ -618,7 +628,7 @@ export class AgentRuntimeController {
       return { type: 'command_handled' };
     }
 
-    if (this.compacting) return this.queueFollowup(submitted);
+    if (this.compacting || this.activeReview) return this.queueFollowup(submitted);
 
     if (this.turnController.hasActiveTurn()) {
       this.turnController.clearExitIntent();
@@ -680,7 +690,30 @@ export class AgentRuntimeController {
     this.emitStatus(`/${name} acknowledged; active turn continues.`);
   }
 
-  private async runCommand(command: RegisteredSlashCommand, args: string): Promise<void> {
+  private async runTrackedReview(command: RegisteredSlashCommand, args: string): Promise<void> {
+    const review = new AbortController();
+    this.activeReview = review;
+    this.options.runtime.store.setProcessing(true);
+    this.emitProcessing(true);
+    this.emitStatus('Review running…');
+    try {
+      await this.runCommand(command, args, review.signal);
+    } finally {
+      this.activeReview = undefined;
+      this.options.runtime.store.setProcessing(false);
+      this.emitProcessing(false);
+    }
+    if (!this.stopping) {
+      const pending = this.nextPendingFollowup();
+      if (pending) await this.runTurn(pending.request, pending.id);
+    }
+  }
+
+  private async runCommand(
+    command: RegisteredSlashCommand,
+    args: string,
+    abortSignal?: AbortSignal
+  ): Promise<void> {
     if (command.risk !== 'read-only') await this.options.runtime.synchronizeSettings?.();
     const renderer =
       this.options.uiRenderer ?? this.options.runtime.config.ui?.renderer ?? 'terminal';
@@ -695,7 +728,7 @@ export class AgentRuntimeController {
       return;
     }
 
-    const context = this.createCommandContext();
+    const context = this.createCommandContext(abortSignal);
     const { result, output } = await captureCommandOutput(() => command.execute(context, args));
     const commandMeta = commandIdentity(command, result.success);
 
@@ -755,7 +788,7 @@ export class AgentRuntimeController {
     }
   }
 
-  private createCommandContext(): CommandContext {
+  private createCommandContext(abortSignal?: AbortSignal): CommandContext {
     const renderer =
       this.options.uiRenderer ?? this.options.runtime.config.ui?.renderer ?? 'terminal';
     return {
@@ -763,6 +796,7 @@ export class AgentRuntimeController {
       config: this.options.runtime.config,
       store: this.options.runtime.store,
       llm: this.options.runtime.llm,
+      abortSignal,
       compactCoordinator: this.options.runtime.compactCoordinator,
       modelCoordinator: this.options.runtime.modelCoordinator,
       sessionComposerControls: this.options.runtime.sessionComposerControls,
@@ -790,6 +824,10 @@ export class AgentRuntimeController {
       uiCapabilities: resolveUiRendererCapabilities(this.options.uiCapabilities, renderer),
       agentModeLifecycle: this.agentModeLifecycle,
       getHarnessDiagnostics: this.options.runtime.getHarnessDiagnostics,
+      getConversationTurnCount: () => {
+        const sessionId = this.options.runtime.getSession()?.id;
+        return sessionId ? this.runner.conversationTurnCount?.(sessionId) : undefined;
+      },
       settingsCoordinator: this.options.runtime.settingsCoordinator,
       describeSettings: this.options.runtime.describeSettings,
       updateSettings: this.options.runtime.updateSettings,
@@ -821,8 +859,12 @@ export class AgentRuntimeController {
   interrupt(): AgentRuntimeInterruptResult {
     const shouldExit = this.turnController.registerExitIntent();
     if (this.hasActiveTurn() || this.goalControlRuns.size > 0) {
-      this.turnController.interruptActiveTurn();
-      this.runner.interrupt?.('user interrupted');
+      if (this.activeReview) {
+        this.activeReview.abort('user interrupted');
+      } else {
+        this.turnController.interruptActiveTurn();
+        this.runner.interrupt?.('user interrupted');
+      }
       if (shouldExit) return { type: 'exit_requested' };
       this.emitStatus(this.options.interruptedStatus ?? 'Interrupted. Press Ctrl+C again to exit.');
       return { type: 'interrupted' };
@@ -835,6 +877,7 @@ export class AgentRuntimeController {
 
   async stopActiveTurn(): Promise<void> {
     this.stopping = true;
+    this.activeReview?.abort('runtime stopping');
     this.turnController.interruptActiveTurn();
     this.runner.interrupt?.('runtime stopping');
     this.rejectPendingPermissions();

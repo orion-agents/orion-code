@@ -494,20 +494,16 @@ describe('Settings runtime integration', () => {
               id: 'reasoner',
               provider: 'test-provider',
               model: 'reasoner-wire',
-              reasoningCapability: {
-                kind: 'effort-level',
+              reasoningEffort: {
                 supportedLevels: ['minimal', 'low', 'medium', 'high'],
                 defaultLevel: 'medium',
-                adapter: 'openai-chat-reasoning-effort',
-                source: 'config',
               },
             },
             {
               id: 'alternate',
               provider: 'test-provider',
               model: 'alternate-wire',
-              reasoningCapability: {
-                kind: 'effort-level',
+              reasoningEffort: {
                 supportedLevels: options.alternateSupportedLevels ?? [
                   'minimal',
                   'low',
@@ -515,8 +511,6 @@ describe('Settings runtime integration', () => {
                   'high',
                 ],
                 defaultLevel: 'low',
-                adapter: 'openai-chat-reasoning-effort',
-                source: 'config',
               },
             },
           ],

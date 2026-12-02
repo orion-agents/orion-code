@@ -517,10 +517,11 @@ export class AutoCompact {
 
     // 达到阈值才触发
     if (!shouldCompact) {
-      const transport =
-        this.preCompactArmed && mode === 'predictive'
-          ? this.config.backgroundSummaryTransport?.()
-          : undefined;
+      // An answer can cross the early threshold on its own. Prepare from
+      // that complete history before the next user turn reaches the hard limit.
+      const transport = this.preCompactArmed
+        ? this.config.backgroundSummaryTransport?.()
+        : undefined;
       if (transport) {
         this.background.offer(
           messages,
@@ -756,8 +757,11 @@ export class AutoCompact {
   }
 
   private getSafeInputBudget(): number {
-    return resolveContextBudget(this.config.modelId, this.config.outputReserveTokens)
-      .safeInputBudget;
+    return resolveContextBudget(
+      this.config.modelId,
+      this.config.outputReserveTokens,
+      this.config.llm?.getContextWindow?.()
+    ).safeInputBudget;
   }
 
   /** Translate provider-observed correction into the estimator budget. */
@@ -854,6 +858,7 @@ export class AutoCompact {
     backgroundCompact?: BackgroundCompactStatus;
   } {
     const model = resolveModelContext(this.config.modelId);
+    const configuredWindow = this.config.llm?.getContextWindow?.();
     return {
       compactCount: this.compactCount,
       lastCompactTime: this.lastCompactTime,
@@ -862,8 +867,9 @@ export class AutoCompact {
       predictiveCompactThreshold: this.config.predictiveCompactThreshold,
       enabled: this.config.enabled,
       modelId: this.config.modelId,
-      contextWindow: model.contextWindow,
-      maxOutputTokens: model.maxOutputTokens,
+      contextWindow: configuredWindow ?? model.contextWindow,
+      maxOutputTokens:
+        configuredWindow === undefined ? model.maxOutputTokens : this.config.outputReserveTokens,
       ctxPercent: this.lastCtxPercent,
       lastTokenCount: this.lastTokenCount,
       preCompactArmed: this.preCompactArmed,

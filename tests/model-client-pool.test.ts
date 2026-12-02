@@ -70,9 +70,39 @@ describe('ModelClientPool', () => {
     expect(pool.size).toBe(0);
   });
 
+  it('refreshes an environment credential and refuses a removed value', () => {
+    const variable = 'ORION_TEST_CLIENT_POOL_KEY';
+    const provider: ProviderConfig = {
+      id: 'fixture',
+      baseUrl: 'https://fixture.example/v1',
+      apiKey: '$' + variable,
+      protocol: 'openai-completions',
+    };
+    try {
+      process.env[variable] = 'fixture-old-value';
+      const old = pool.getClient(provider);
+      process.env[variable] = 'fixture-new-value';
+      expect(pool.getClient(provider)).not.toBe(old);
+      delete process.env[variable];
+      expect(() => pool.getClient(provider)).toThrow(`Missing environment variable ${variable}`);
+    } finally {
+      delete process.env[variable];
+    }
+  });
+
   it('clear removes all clients', () => {
-    const p1: ProviderConfig = { id: 'a', baseUrl: 'https://a.example.com/v1', apiKey: 'sk-a', protocol: 'openai-completions' };
-    const p2: ProviderConfig = { id: 'b', baseUrl: 'https://b.example.com/v1', apiKey: 'sk-b', protocol: 'openai-completions' };
+    const p1: ProviderConfig = {
+      id: 'a',
+      baseUrl: 'https://a.example.com/v1',
+      apiKey: 'sk-a',
+      protocol: 'openai-completions',
+    };
+    const p2: ProviderConfig = {
+      id: 'b',
+      baseUrl: 'https://b.example.com/v1',
+      apiKey: 'sk-b',
+      protocol: 'openai-completions',
+    };
     pool.getClient(p1);
     pool.getClient(p2);
     expect(pool.size).toBe(2);
