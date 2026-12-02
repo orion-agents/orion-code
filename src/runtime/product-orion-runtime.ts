@@ -422,6 +422,7 @@ function resolveProductModel(options: ProductOrionRuntimeOptionsV1) {
     protocol: provider?.protocol ?? 'openai-compatible',
     providerProtocol: provider?.protocol,
     contextWindow: profile?.resolvedContextWindow ?? options.llm.getContextWindow?.() ?? 128_000,
+    maxOutputTokens: profile?.resolvedMaxOutputTokens ?? options.llm.getMaxTokens?.(),
   };
 }
 
@@ -510,6 +511,9 @@ function createProductSubagentCompositionV1(
               modelId: context.modelId,
               protocol: model.protocol,
               contextWindow: model.contextWindow,
+              ...(model.maxOutputTokens === undefined
+                ? {}
+                : { maxOutputTokens: model.maxOutputTokens }),
             },
             executionPolicy: childExecutionPolicy,
             environment: {
@@ -632,6 +636,7 @@ function capabilityConfiguration(input: {
   >[0];
   readonly modelId: string;
   readonly contextWindow: number;
+  readonly maxOutputTokens?: number;
   readonly providerId: string;
   readonly protocol: string;
   readonly executionPolicy: ReturnType<typeof createExecutionPolicySnapshotV1>;
@@ -650,6 +655,7 @@ function capabilityConfiguration(input: {
       modelId: input.modelId,
       protocol: input.protocol,
       contextWindow: input.contextWindow,
+      ...(input.maxOutputTokens === undefined ? {} : { maxOutputTokens: input.maxOutputTokens }),
     },
     executionPolicy: input.executionPolicy,
     environment: {
