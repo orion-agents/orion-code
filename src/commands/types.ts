@@ -83,6 +83,8 @@ export interface CommandContext {
   agentModeLifecycle?: import('../framework/agent-mode').AgentModeLifecycleController;
   /** Read-only v0.2 runtime diagnostics; does not activate lazy Skill or MCP providers. */
   getHarnessDiagnostics?: () => Promise<OrionRuntimeDiagnosticsV1 | undefined>;
+  /** Count durable conversation turns in the active Session. */
+  getConversationTurnCount?: () => number | undefined;
   /** Product-owned durable Settings authority; commands must never construct their own. */
   settingsCoordinator?: SettingsCoordinatorV1;
   /** Describe effective Settings with current Session overrides. */

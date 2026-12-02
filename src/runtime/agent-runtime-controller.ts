@@ -790,6 +790,10 @@ export class AgentRuntimeController {
       uiCapabilities: resolveUiRendererCapabilities(this.options.uiCapabilities, renderer),
       agentModeLifecycle: this.agentModeLifecycle,
       getHarnessDiagnostics: this.options.runtime.getHarnessDiagnostics,
+      getConversationTurnCount: () => {
+        const sessionId = this.options.runtime.getSession()?.id;
+        return sessionId ? this.runner.conversationTurnCount?.(sessionId) : undefined;
+      },
       settingsCoordinator: this.options.runtime.settingsCoordinator,
       describeSettings: this.options.runtime.describeSettings,
       updateSettings: this.options.runtime.updateSettings,

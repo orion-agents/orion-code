@@ -688,6 +688,27 @@ describe('/status context diagnostics', () => {
     expect(rendered).toContain('Budget hit yes');
   });
 
+  it('counts durable conversation turns independently of tool steps and compacted history', async () => {
+    const cwd = join(root, 'packages', 'cli');
+    const config = loadConfig({ apiKey: 'test-key' });
+    const store = new Store({ config, tools: TOOLS, currentModel: 'gpt-4o' });
+    store.addMessage({ role: 'system', content: 'Context carried over from a prior turn.' });
+    store.addMessage({ role: 'user', content: 'Read two files.' });
+    store.addMessage({ role: 'assistant', content: 'Reading the first file.' });
+    store.addMessage({ role: 'tool', content: 'First contents.' });
+    store.addMessage({ role: 'assistant', content: 'Reading the second file.' });
+    store.addMessage({ role: 'tool', content: 'Second contents.' });
+    store.addMessage({ role: 'assistant', content: 'Both files read.' });
+    const ctx: CommandContext = { cwd, config, store, llm: null };
+
+    await findCommand('usage')!.execute({ ...ctx, getConversationTurnCount: () => 2 }, '');
+    expect(stripAnsi(logs.join('\n'))).toMatch(/Messages\s+7\s+Turns\s+2\s+User msgs\s+1/);
+
+    logs.length = 0;
+    await findCommand('usage')!.execute(ctx, '');
+    expect(stripAnsi(logs.join('\n'))).toMatch(/Messages\s+7\s+Turns\s+1\s+User msgs\s+1/);
+  });
+
   it('shows a structured turn timeline from /trace', async () => {
     const previousConfigDir = process.env.ORION_CODE_CONFIG_DIR;
     process.env.ORION_CODE_CONFIG_DIR = join(root, 'config');
