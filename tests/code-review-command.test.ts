@@ -10,6 +10,10 @@ import { join } from 'node:path';
 
 import { WORKFLOW_COMMANDS } from '../src/commands/workflow-commands';
 import type { CommandContext } from '../src/commands/types';
+import { Store } from '../src/framework/store';
+import { AgentRuntimeController } from '../src/runtime/agent-runtime-controller';
+import type { AgentRuntimeEvent } from '../src/runtime/agent-runtime-protocol';
+import { loadConfig } from '../src/services/config';
 
 function minimalContext(overrides: Partial<CommandContext> = {}): CommandContext {
   return {
@@ -108,5 +112,81 @@ describe('v0.3.28 — /review command wiring', () => {
     expect(result.success).toBe(true);
     expect(result.output).toContain('Location: before.txt old:2-2');
     expect(result.output).toContain('Location: after.txt new:2-2');
+  });
+
+  test('keeps review busy and discards a model reply after cancellation', async () => {
+    const { cwd } = trackedContext();
+    const git = (...args: string[]) => execFileSync('git', args, { cwd });
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(cwd, 'sample.txt'), 'before\n');
+    git('add', 'sample.txt');
+    git(
+      '-c',
+      'user.name=Orion Test',
+      '-c',
+      'user.email=test@example.invalid',
+      'commit',
+      '-qm',
+      'base'
+    );
+    writeFileSync(join(cwd, 'sample.txt'), 'after\n');
+
+    let announceRequest!: (signal: AbortSignal | undefined) => void;
+    const requestStarted = new Promise<AbortSignal | undefined>(
+      resolve => (announceRequest = resolve)
+    );
+    let sendReply!: (response: { content: string; model: string }) => void;
+    const reply = new Promise<{ content: string; model: string }>(resolve => (sendReply = resolve));
+    const llm = {
+      chat(_messages: unknown, _tools: unknown, options?: { abortSignal?: AbortSignal }) {
+        announceRequest(options?.abortSignal);
+        return reply;
+      },
+    } as unknown as CommandContext['llm'];
+    const config = loadConfig({ model: 'fixture', apiKey: 'test-key' });
+    const store = new Store({ config, tools: [], currentModel: 'fixture' });
+    const events: AgentRuntimeEvent[] = [];
+    const runInput = jest.fn(async () => undefined);
+    const controller = new AgentRuntimeController({
+      runtime: {
+        cwd,
+        version: 'test',
+        config,
+        store,
+        llm,
+        isConfigured: true,
+        ensureSession: jest.fn(),
+        setSession: jest.fn(),
+        getSession: () => null,
+        async shutdown() {},
+      },
+      eventSink: { emit: event => void events.push(event) },
+      runner: { runInput },
+      uiRenderer: 'tui',
+    });
+
+    controller.submit('/review all');
+    try {
+      const signal = await requestStarted;
+      expect(controller.hasActiveTurn()).toBe(true);
+      expect(store.getSnapshot().isProcessing).toBe(true);
+      expect(controller.interrupt()).toEqual({ type: 'interrupted' });
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      sendReply({ content: '{"findings":[]}', model: 'fixture' });
+      await controller.waitForIdle();
+    }
+
+    expect(controller.hasActiveTurn()).toBe(false);
+    expect(store.getSnapshot().isProcessing).toBe(false);
+    expect(
+      events.flatMap(event => (event.type === 'processing_changed' ? [event.processing] : []))
+    ).toEqual([true, false]);
+    expect(JSON.stringify(events)).toContain('Review cancelled.');
+    expect(JSON.stringify(events)).not.toContain('Review completed.');
+
+    expect(controller.submit('Follow-up after review.')).toEqual({ type: 'started' });
+    await controller.waitForIdle();
+    expect(runInput).toHaveBeenCalledWith('Follow-up after review.', expect.anything());
   });
 });

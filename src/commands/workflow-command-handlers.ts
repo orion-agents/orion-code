@@ -119,9 +119,11 @@ async function handleReview(ctx: CommandContext, args: string): Promise<CommandR
     cwd: ctx.cwd,
     selector: parsed.selector,
     adapter: {
-      async complete(messages) {
+      async complete(messages, abortSignal) {
         const response = await llm.chat(
-          messages.map(message => ({ role: message.role, content: message.content }))
+          messages.map(message => ({ role: message.role, content: message.content })),
+          undefined,
+          { abortSignal }
         );
         return {
           content: response.content,

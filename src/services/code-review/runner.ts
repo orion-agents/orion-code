@@ -44,7 +44,8 @@ import {
 /** One bounded model completion. CLI wiring adapts `LLMService.chat`. */
 export interface ReviewModelAdapterV1 {
   complete(
-    messages: readonly { readonly role: 'system' | 'user'; readonly content: string }[]
+    messages: readonly { readonly role: 'system' | 'user'; readonly content: string }[],
+    abortSignal?: AbortSignal
   ): Promise<{
     readonly content: string;
     readonly model: string;
@@ -92,13 +93,13 @@ function sha256(value: string): string {
 
 /** Production git runner: argument arrays, no shell, read-only profile is the
  *  caller's responsibility (the runner only issues read commands). */
-export function createProcessGitRunner(cwd: string): ReviewGitRunner {
+export function createProcessGitRunner(cwd: string, signal?: AbortSignal): ReviewGitRunner {
   return async (args: readonly string[]) =>
     new Promise<string>((resolvePromise, reject) => {
       execFile(
         'git',
         args as string[],
-        { cwd, maxBuffer: 64 * 1024 * 1024 },
+        { cwd, signal, maxBuffer: 64 * 1024 * 1024 },
         (error, stdout, stderr) => {
           if (error) {
             reject(new Error(`git ${args.join(' ')} failed: ${stderr || error.message}`));
@@ -244,7 +245,7 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
   const aborted = (): boolean => options.abortSignal?.aborted === true;
   if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
 
-  const runGit = options.runGit ?? createProcessGitRunner(options.cwd);
+  const runGit = options.runGit ?? createProcessGitRunner(options.cwd, options.abortSignal);
   let snapshot: CodeReviewSnapshotV1;
   let diffText: string;
   try {
@@ -267,6 +268,7 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
       })
     );
   } catch (error) {
+    if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
     const code = error instanceof ReviewSnapshotError ? error.code : 'not_a_repository';
     return {
       ok: false,
@@ -279,6 +281,7 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
   }
 
   const rulesDigest = await computeReviewRulesDigest(options.cwd);
+  if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
   const limits: string[] = [];
   const budgetExhausted: string[] = [];
 
@@ -336,11 +339,15 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
 
   let completion: Awaited<ReturnType<ReviewModelAdapterV1['complete']>>;
   try {
-    completion = await options.adapter.complete([
-      { role: 'system', content: buildReviewSystemPrompt(rulesDigest) },
-      { role: 'user', content: material.text },
-    ]);
+    completion = await options.adapter.complete(
+      [
+        { role: 'system', content: buildReviewSystemPrompt(rulesDigest) },
+        { role: 'user', content: material.text },
+      ],
+      options.abortSignal
+    );
   } catch (error) {
+    if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
     return {
       ok: false,
       failure: {
@@ -349,6 +356,7 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
       },
     };
   }
+  if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
 
   const durationExceeded = now() - startedAt > budgets.budgets.maxDurationMs;
   if (durationExceeded) budgetExhausted.push('maxDurationMs');
@@ -400,7 +408,6 @@ export async function runCodeReview(options: ReviewRunOptionsV1): Promise<Review
     snapshot.skipped.length === 0 && !truncated && !durationExceeded && !material.truncated;
 
   let state: CodeReviewResultV1['state'] = 'completed';
-  if (aborted()) return { ok: false, failure: { kind: 'cancelled' } };
   if (truncated || durationExceeded || snapshot.skipped.length > 0) state = 'partial';
 
   const conclusion = resolveReviewConclusion({
