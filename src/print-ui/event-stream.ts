@@ -133,6 +133,7 @@ export class PrintEventStreamV1 {
   private project(event: RuntimeEventEnvelopeV1): void {
     const { payload, turnId, itemId } = event;
     if (payload.type === 'turn.started' && turnId) {
+      if (payload.data.mode === 'maintenance') return;
       this.turnId = turnId;
       this.committedOutcome = undefined;
       this.terminalOutcome = undefined;
