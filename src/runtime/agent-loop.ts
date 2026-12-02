@@ -117,6 +117,9 @@ export interface AgentLoopOptionsV1 {
   readonly remainingGoalTokens?: QueryParams['remainingGoalTokens'];
   readonly allowBudgetRecovery?: boolean;
   readonly enableTaskTodos?: boolean;
+  readonly resolveGoalTask?: () =>
+    | { readonly goalId: string; readonly objective: string }
+    | undefined;
   /** Publish the latest model-context pressure without giving UI code loop ownership. */
   readonly onContextUsage?: QueryParams['onContextUsage'];
   readonly onStepCaptured?: (snapshot: StepSnapshotV1) => void | Promise<void>;
@@ -138,7 +141,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
 
   async run(context: ThreadTurnExecutionContextV1): Promise<ThreadTurnOutcomeV1> {
     const progressAtAdmission = this.options.taskContext.progressState();
-    this.options.taskContext.observeUserInput(context.input);
+    const goal = context.mode === 'goal' ? this.options.resolveGoalTask?.() : undefined;
+    this.options.taskContext.observeUserInput(goal?.objective ?? context.input, goal?.goalId);
     const messages = (await this.options.loadBaseMessages(context)).map(message => ({
       ...message,
     }));

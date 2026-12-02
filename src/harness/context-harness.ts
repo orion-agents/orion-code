@@ -98,6 +98,7 @@ export class HarnessKernel {
   private taskEpoch: number;
   private taskChecklistRequired: boolean;
   private taskChecklistTargets: string[];
+  private goalTaskId?: string;
   private taskTodos: TaskTodoItem[];
   private readonly taskTodoReceipts: TaskTodoReceipt[];
   private rootObjective?: string;
@@ -128,6 +129,7 @@ export class HarnessKernel {
     this.capsule = state.capsule;
     this.completionBlockCount = state.completionBlockCount ?? 0;
     this.taskEpoch = state.taskEpoch ?? 1;
+    this.goalTaskId = state.goalTaskId;
     const restoredChanges = requestedWorkspaceChanges(
       state.activeInstruction ?? this.contract?.userIntent ?? ''
     );
@@ -167,12 +169,25 @@ export class HarnessKernel {
     this.updatedAt = state.updatedAt;
   }
 
-  updateContractFromUserInput(input: string): IntentUpdate | undefined {
+  updateContractFromUserInput(input: string, goalTaskId?: string): IntentUpdate | undefined {
     if (this.config.enabled === false) return;
-    const intent = classifyIntent(input, this.toJSON());
+    if (goalTaskId && this.goalTaskId === goalTaskId && this.contract) return;
+    const classified = classifyIntent(input, this.toJSON());
+    const ownerChanged = this.goalTaskId !== goalTaskId;
+    const intent: IntentUpdate = ownerChanged
+      ? {
+          ...classified,
+          kind: 'new_task',
+          rootObjectiveChanged: true,
+          reason: 'explicit Goal task boundary',
+          confidence: 1,
+          taskEpoch: this.contract ? this.taskEpoch + 1 : classified.taskEpoch,
+        }
+      : classified;
     this.contract = this.contract
       ? updateTaskContract(this.contract, input, this.cwd, intent)
       : createTaskContract(input, this.cwd);
+    this.goalTaskId = goalTaskId;
     if (intent.taskEpoch !== this.taskEpoch) {
       this.taskChecklistRequired = false;
       this.taskChecklistTargets = [];
@@ -686,6 +701,7 @@ export class HarnessKernel {
       ...(this.taskChecklistTargets.length
         ? { taskChecklistTargets: this.taskChecklistTargets }
         : {}),
+      ...(this.goalTaskId ? { goalTaskId: this.goalTaskId } : {}),
       ...(this.taskTodos.length ? { taskTodos: this.taskTodos } : {}),
       ...(this.taskTodoReceipts.length ? { taskTodoReceipts: [...this.taskTodoReceipts] } : {}),
       rootObjective: this.rootObjective,

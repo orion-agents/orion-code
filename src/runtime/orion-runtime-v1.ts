@@ -991,6 +991,7 @@ export class OrionRuntimeV1 {
         steps: stepFactory,
         gateway,
         enableTaskTodos: this.options.enableTaskTodos,
+        resolveGoalTask: () => goal.state,
         loadBaseMessages: context =>
           loadRuntimeBaseMessages(
             compactPersistence,

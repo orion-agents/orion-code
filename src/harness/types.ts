@@ -280,6 +280,7 @@ export interface HarnessState {
   taskEpoch?: number;
   taskChecklistRequired?: boolean;
   taskChecklistTargets?: string[];
+  goalTaskId?: string;
   taskTodos?: (TodoItem & { id?: string })[];
   taskTodoReceipts?: TaskTodoReceipt[];
   rootObjective?: string;

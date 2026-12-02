@@ -864,6 +864,21 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       try {
         expect(reopened.graph.goal.state?.status).toBe(status);
         expect(llm.chatStream).toHaveBeenCalledTimes(requestCount);
+        if (withTools) {
+          const previous = reopened.graph.taskContext.exportState();
+          await reopened.controlGoal({ action: 'clear' });
+          await reopened.thread.waitForIdle();
+          const objective = 'Review the follow-up delivery.';
+          await reopened.controlGoal({ action: 'create', objective });
+          await reopened.thread.waitForIdle();
+          const state = reopened.graph.taskContext.exportState();
+          expect(reopened.graph.goal.state).toMatchObject({ status: 'paused', objective });
+          expect(state.taskEpoch).toBe(previous.taskEpoch! + 1);
+          expect(state.goalTaskId).not.toBe(previous.goalTaskId);
+          expect(state.contract?.criteria).toEqual([
+            expect.objectContaining({ status: 'pending', evidenceRefs: [] }),
+          ]);
+        }
       } finally {
         await reopened.close('artifact proof restored');
       }

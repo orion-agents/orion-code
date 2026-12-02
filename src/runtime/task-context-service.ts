@@ -91,7 +91,7 @@ export interface TaskContextExplanation {
 export interface TaskContextService {
   readonly serviceId: 'task-context';
   readonly revision: number;
-  observeUserInput(input: string): DeepReadonly<IntentUpdate> | undefined;
+  observeUserInput(input: string, goalTaskId?: string): DeepReadonly<IntentUpdate> | undefined;
   classifyIntent(input: string): DeepReadonly<IntentUpdate>;
   observeCapability(input: CapabilityProfileInput): DeepReadonly<HarnessState['capabilityProfile']>;
   assembleMessages(messages: Message[], options?: PromptAssemblyOptions): Message[];
@@ -163,8 +163,8 @@ class HarnessKernelTaskContextService implements TaskContextService {
     return this.revisionValue;
   }
 
-  observeUserInput(input: string): DeepReadonly<IntentUpdate> | undefined {
-    const result = this.mutate(() => this.kernel.updateContractFromUserInput(input));
+  observeUserInput(input: string, goalTaskId?: string): DeepReadonly<IntentUpdate> | undefined {
+    const result = this.mutate(() => this.kernel.updateContractFromUserInput(input, goalTaskId));
     return result ? immutableClone(result) : undefined;
   }
 
