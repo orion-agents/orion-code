@@ -15,7 +15,7 @@
  * locks, no arbitrary subcommands exposed to the model.
  */
 import { createHash } from 'crypto';
-import { realpathSync, statSync } from 'fs';
+import { lstatSync, realpathSync, statSync } from 'fs';
 import { readFile as readFilePromise } from 'fs/promises';
 import { resolve, sep } from 'path';
 
@@ -23,7 +23,7 @@ import { isSensitiveFilePath } from '../redaction';
 import { DEFAULT_REVIEW_BUDGETS, type ReviewBudgetsV1, type ReviewSelectorV1 } from './contract';
 
 export interface ReviewSnapshotFileSideV1 {
-  readonly source: 'staged' | 'unstaged' | 'base' | 'head';
+  readonly source: 'staged' | 'unstaged' | 'untracked' | 'base' | 'head';
   readonly oid: string | null;
   readonly contentDigest: string;
   readonly byteSize: number;
@@ -38,14 +38,11 @@ export interface ReviewSnapshotHunkV1 {
   readonly header: string;
 }
 
-/** Mutable build-time shape; frozen into ReviewSnapshotFileV1 at return. */
-interface MutableReviewFile {
-  readonly fileKey: string;
-  readonly path: string;
-  readonly oldPath: string | null;
-  readonly sensitive: boolean;
-  sides: ReviewSnapshotFileSideV1[];
-  hunks: ReviewSnapshotHunkV1[];
+type ReviewPatchSourceV1 = 'staged' | 'unstaged' | 'untracked' | 'base';
+
+interface ReviewSnapshotPatchV1 {
+  readonly source: ReviewPatchSourceV1;
+  readonly text: string;
 }
 
 export interface ReviewSnapshotFileV1 {
@@ -55,6 +52,7 @@ export interface ReviewSnapshotFileV1 {
   readonly sensitive: boolean;
   readonly sides: readonly ReviewSnapshotFileSideV1[];
   readonly hunks: readonly ReviewSnapshotHunkV1[];
+  readonly patches: readonly ReviewSnapshotPatchV1[];
 }
 
 export interface ReviewSnapshotSkipV1 {
@@ -147,42 +145,24 @@ function parseNameStatusZ(records: readonly string[]): NameStatusEntry[] {
   return parsed;
 }
 
-interface DiffFileAccumulator {
-  path: string;
-  hunks: ReviewSnapshotHunkV1[];
-  diffBytes: number;
-}
-
-function parseDiffHunks(diffText: string): DiffFileAccumulator[] {
-  const files: DiffFileAccumulator[] = [];
-  let current: DiffFileAccumulator | undefined;
+function parseDiffHunks(diffText: string): ReviewSnapshotHunkV1[] {
+  const hunks: ReviewSnapshotHunkV1[] = [];
   const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
   for (const line of diffText.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      const rest = line.slice('diff --git '.length);
-      const split = rest.indexOf(' b/');
-      current = {
-        path: split >= 0 ? rest.slice(split + 3) : rest,
-        hunks: [],
-        diffBytes: 0,
-      };
-      files.push(current);
-      continue;
-    }
-    if (!current) continue;
-    current.diffBytes += line.length + 1;
     const header = HUNK.exec(line);
     if (header) {
-      current.hunks.push({
-        oldStart: Number(header[1]),
-        oldLines: header[2] === undefined ? 1 : Number(header[2]),
-        newStart: Number(header[3]),
-        newLines: header[4] === undefined ? 1 : Number(header[4]),
-        header: line,
-      });
+      hunks.push(
+        Object.freeze({
+          oldStart: Number(header[1]),
+          oldLines: header[2] === undefined ? 1 : Number(header[2]),
+          newStart: Number(header[3]),
+          newLines: header[4] === undefined ? 1 : Number(header[4]),
+          header: line,
+        })
+      );
     }
   }
-  return files;
+  return hunks;
 }
 
 export interface ReviewSnapshotOptionsV1 {
@@ -200,17 +180,58 @@ function pathMatches(path: string, requestedPaths: readonly string[]): boolean {
   return requestedPaths.some(filter => path === filter || path.startsWith(`${filter}/`));
 }
 
-/** The read-only git arguments for the scope's unified diff. Exported so the
- *  v0.3.28 runner captures the exact same diff the snapshot froze instead of
- *  re-deriving OIDs after admission. */
-export function reviewUnifiedDiffArgs(
-  selector: ReviewSelectorV1,
-  oids: { readonly baseOid: string | null; readonly headOid: string | null }
-): string[] {
-  return selector.kind === 'base'
-    ? ['diff', '--no-ext-diff', '--no-textconv', oids.baseOid as string, oids.headOid as string]
-    : ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'];
+interface ReviewFileChange {
+  readonly source: ReviewPatchSourceV1;
+  readonly revisionArgs: readonly string[];
+  readonly status: string;
+  readonly paths: readonly string[];
 }
+
+function diffArgs(revisionArgs: readonly string[]): string[] {
+  return [
+    '--literal-pathspecs',
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-color',
+    '--find-renames',
+    ...revisionArgs,
+  ];
+}
+
+async function resolveIndexOid(runGit: ReviewGitRunner, path: string): Promise<string | null> {
+  const entries = await runGit(['--literal-pathspecs', 'ls-files', '-s', '-z', '--', path]);
+  const stageZero = entries.split('\0').find(entry => entry.split('\t', 1)[0].endsWith(' 0'));
+  return stageZero?.split(' ')[1] ?? null;
+}
+
+async function blobSide(
+  runGit: ReviewGitRunner,
+  source: ReviewSnapshotFileSideV1['source'],
+  oid: string
+): Promise<ReviewSnapshotFileSideV1> {
+  return Object.freeze({
+    source,
+    oid,
+    contentDigest: oid,
+    byteSize: Number((await runGit(['cat-file', '-s', oid])).trim()) || 0,
+    truncated: false,
+  });
+}
+
+function untrackedPatch(path: string, content: string): string {
+  const oldPath = JSON.stringify(`a/${path}`);
+  const newPath = JSON.stringify(`b/${path}`);
+  const header = `diff --git ${oldPath} ${newPath}\nnew file (untracked)\n`;
+  if (!content) return header;
+  const trailingNewline = content.endsWith('\n');
+  const lines = (trailingNewline ? content.slice(0, -1) : content).split('\n');
+  const body = lines.map(line => `+${line}`).join('\n');
+  const endMarker = trailingNewline ? '' : '\\ No newline at end of file\n';
+  return `${header}--- /dev/null\n+++ ${newPath}\n@@ -0,0 +1,${lines.length} @@\n${body}\n${endMarker}`;
+}
+
+class ReviewWorktreeFileTooLarge extends Error {}
 
 /** Resolves the selector to a frozen snapshot. Every OID and digest in the
  *  returned object was taken at admission time; callers persist the returned
@@ -218,18 +239,35 @@ export function reviewUnifiedDiffArgs(
 export async function captureReviewSnapshot(
   options: ReviewSnapshotOptionsV1
 ): Promise<CodeReviewSnapshotV1> {
-  const budgets: ReviewBudgetsV1 = { ...DEFAULT_REVIEW_BUDGETS, ...options.budgets };
+  const budgets = { ...DEFAULT_REVIEW_BUDGETS, ...options.budgets };
   const { runGit } = options;
   const requestedPaths = (options.selector.paths ?? []).map(assertSafePath);
-
+  const headOid = (await runGit(['rev-parse', '--verify', 'HEAD']).catch(() => '')).trim() || null;
   let baseOid: string | null = null;
-  let headOid: string | null = null;
-  let nameStatusArgs: string[];
-  let unifiedArgs: string[];
+  const changesByPath = new Map<string, ReviewFileChange[]>();
+  const record = (change: ReviewFileChange): void => {
+    const path = change.paths.at(-1);
+    if (!path || !pathMatches(path, requestedPaths)) return;
+    for (const value of change.paths) assertSafePath(value);
+    const changes = changesByPath.get(path);
+    if (changes) changes.push(change);
+    else changesByPath.set(path, [change]);
+  };
+  const recordDiff = async (source: ReviewPatchSourceV1, revisionArgs: string[]): Promise<void> => {
+    const raw = await runGit([...diffArgs(revisionArgs), '--name-status', '-z']);
+    for (const change of parseNameStatusZ(raw.split('\0'))) {
+      record({ ...change, source, revisionArgs });
+    }
+  };
+
   if (options.selector.kind === 'base') {
-    headOid = (await runGit(['rev-parse', '--verify', 'HEAD'])).trim();
     const refOid = (
-      await runGit(['rev-parse', '--verify', `${options.selector.ref}^{commit}`]).catch(() => '')
+      await runGit([
+        'rev-parse',
+        '--verify',
+        '--end-of-options',
+        `${options.selector.ref}^{commit}`,
+      ]).catch(() => '')
     ).trim();
     if (!refOid) {
       throw new ReviewSnapshotError(
@@ -237,160 +275,146 @@ export async function captureReviewSnapshot(
         'ref_unresolved'
       );
     }
-    baseOid = (await runGit(['merge-base', refOid, headOid]).catch(() => '')).trim();
-    if (!baseOid) {
+    if (headOid) baseOid = (await runGit(['merge-base', refOid, headOid]).catch(() => '')).trim();
+    if (!baseOid || !headOid) {
       throw new ReviewSnapshotError(
         `No merge base between ${options.selector.ref} and HEAD`,
         'no_merge_base'
       );
     }
-    nameStatusArgs = [
-      'diff',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--find-renames',
-      '--name-status',
-      '-z',
-      baseOid,
-      headOid,
-    ];
-    unifiedArgs = reviewUnifiedDiffArgs(options.selector, { baseOid, headOid });
+    await recordDiff('base', [baseOid, headOid]);
   } else {
-    nameStatusArgs = [
-      'diff',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--find-renames',
-      '--name-status',
-      '-z',
-      'HEAD',
-    ];
-    unifiedArgs = reviewUnifiedDiffArgs(options.selector, { baseOid, headOid });
+    await recordDiff('staged', headOid ? ['--cached', headOid] : ['--cached']);
+    await recordDiff('unstaged', []);
+    const untracked = await runGit(['ls-files', '--others', '--exclude-standard', '-z']);
+    for (const path of untracked.split('\0').filter(Boolean)) {
+      record({ source: 'untracked', revisionArgs: [], status: 'A', paths: [path] });
+    }
   }
 
-  const nameStatusRaw = await runGit(nameStatusArgs);
-  const changed = parseNameStatusZ(nameStatusRaw.split('\0')).filter(entry => {
-    const path = entry.paths.at(-1);
-    return Boolean(path) && pathMatches(path as string, requestedPaths);
-  });
-
-  const files: MutableReviewFile[] = [];
+  const files: ReviewSnapshotFileV1[] = [];
   const skipped: ReviewSnapshotSkipV1[] = [];
-  const seenPaths = new Set<string>();
-
-  for (const entry of changed) {
-    const path = assertSafePath(entry.paths.at(-1) as string);
-    if (seenPaths.has(path)) continue;
+  const readWorkingFile =
+    options.readWorktreeFile ??
+    (options.selector.kind === 'worktree'
+      ? createContainedWorktreeReader(options.root, budgets.maxBodyBytes)
+      : undefined);
+  let diffBytes = 0;
+  for (const [path, changes] of changesByPath) {
+    if (changes.some(change => change.paths.some(isSensitiveFilePath))) {
+      skipped.push({ path, reason: 'sensitive' });
+      continue;
+    }
     if (files.length >= budgets.maxFiles) {
       skipped.push({ path, reason: 'over_budget_files' });
       continue;
     }
-    seenPaths.add(path);
-    const oldPath = entry.status === 'R' || entry.status === 'C' ? (entry.paths[0] ?? null) : null;
-    const sensitive = isSensitiveFilePath(path) || (oldPath ? isSensitiveFilePath(oldPath) : false);
-    if (sensitive) {
-      skipped.push({ path, reason: 'sensitive' });
+    if (changes.some(change => change.status === 'U')) {
+      skipped.push({ path, reason: 'unreadable', detail: 'unmerged file' });
       continue;
     }
-    if (entry.status === 'B') {
-      skipped.push({ path, reason: 'binary' });
-      continue;
-    }
-    files.push({
-      fileKey: sha256(`${entry.status}:${oldPath ?? ''}:${path}`).slice(0, 16),
-      path,
-      oldPath,
-      sensitive: false,
-      sides: [],
-      hunks: [],
-    });
-  }
 
-  const parsedFiles = parseDiffHunks(await runGit(unifiedArgs));
-  for (const file of files) {
-    const match = parsedFiles.find(candidate => candidate.path === file.path);
-    if (match) file.hunks.push(...match.hunks);
-  }
+    const oldPath = changes.find(change => change.paths.length > 1)?.paths[0] ?? null;
+    const working = changes.filter(
+      change => change.source === 'unstaged' || change.source === 'untracked'
+    );
+    const readWorking = working.length > 0 && readWorkingFile;
+    try {
+      const worktreeContent = readWorking ? await readWorking(path) : null;
+      if (
+        readWorking &&
+        worktreeContent === null &&
+        working.some(change => change.status !== 'D')
+      ) {
+        skipped.push({ path, reason: 'unreadable' });
+        continue;
+      }
+      const indexOid =
+        options.selector.kind === 'worktree' ? await resolveIndexOid(runGit, path) : null;
+      const patches: ReviewSnapshotPatchV1[] = [];
+      for (const change of changes) {
+        const patch =
+          change.source === 'untracked'
+            ? untrackedPatch(path, worktreeContent ?? '')
+            : await runGit([...diffArgs(change.revisionArgs), '--patch', '--', ...change.paths]);
+        if (!patch) {
+          throw new ReviewSnapshotError(
+            `File changed while snapshotting: ${path}`,
+            'worktree_changed'
+          );
+        }
+        patches.push(Object.freeze({ source: change.source, text: patch }));
+      }
+      if (
+        patches.some(
+          patch =>
+            patch.text.includes('\0') ||
+            /^Binary files .* differ$|^GIT binary patch$/m.test(patch.text)
+        )
+      ) {
+        skipped.push({ path, reason: 'binary' });
+        continue;
+      }
+      const fileDiffBytes = patches.reduce(
+        (bytes, patch) => bytes + Buffer.byteLength(patch.text),
+        0
+      );
+      if (diffBytes + fileDiffBytes > budgets.maxDiffBytes) {
+        skipped.push({ path, reason: 'over_budget_bytes' });
+        continue;
+      }
 
-  for (const file of files) {
-    const totalDiff = file.hunks.reduce((sum, hunk) => sum + hunk.oldLines + hunk.newLines, 0);
-    if (totalDiff * 128 > budgets.maxDiffBytes) {
-      skipped.push({ path: file.path, reason: 'over_budget_bytes' });
-      continue;
-    }
-    if (options.selector.kind === 'base') {
-      const headOidForPath = (
-        await runGit(['rev-parse', '--verify', `${headOid as string}:${file.path}`]).catch(() => '')
-      ).trim();
-      const baseOidForPath = (
-        await runGit([
+      const sides: ReviewSnapshotFileSideV1[] = [];
+      if (options.selector.kind === 'base') {
+        const targetSide = await runGit(['rev-parse', '--verify', `${headOid}:${path}`]).catch(
+          () => ''
+        );
+        const baseSide = await runGit([
           'rev-parse',
           '--verify',
-          `${baseOid as string}:${file.oldPath ?? file.path}`,
-        ]).catch(() => '')
-      ).trim();
-      if (headOidForPath) {
-        file.sides.push({
-          source: 'head',
-          oid: headOidForPath,
-          contentDigest: headOidForPath,
-          byteSize: Number((await runGit(['cat-file', '-s', headOidForPath])).trim()) || 0,
-          truncated: false,
-        });
-      }
-      if (baseOidForPath) {
-        file.sides.push({
-          source: 'base',
-          oid: baseOidForPath,
-          contentDigest: baseOidForPath,
-          byteSize: Number((await runGit(['cat-file', '-s', baseOidForPath])).trim()) || 0,
-          truncated: false,
-        });
-      }
-    } else {
-      const indexOid = (
-        await runGit(['ls-files', '-s', '-z', '--', file.path]).then(raw => {
-          const record = raw.split('\0').find(item => item.length > 0);
-          return record ? (record.split(' ')[1] ?? '') : '';
-        })
-      ).trim();
-      if (indexOid) {
-        file.sides.push({
-          source: 'staged',
-          oid: indexOid,
-          contentDigest: indexOid,
-          byteSize: Number((await runGit(['cat-file', '-s', indexOid])).trim()) || 0,
-          truncated: false,
-        });
-      }
-      if (options.readWorktreeFile) {
-        const before = await options.readWorktreeFile(file.path);
-        if (before === null) {
-          file.sides.push({
-            source: 'unstaged',
-            oid: null,
-            contentDigest: sha256(''),
-            byteSize: 0,
-            truncated: false,
-          });
-        } else {
-          const beforeDigest = sha256(before);
-          const after = await options.readWorktreeFile(file.path);
-          if (after === null || sha256(after) !== beforeDigest) {
-            throw new ReviewSnapshotError(
-              `Working file changed while snapshotting: ${file.path}`,
-              'worktree_changed'
-            );
-          }
-          file.sides.push({
-            source: 'unstaged',
-            oid: null,
-            contentDigest: beforeDigest,
-            byteSize: Buffer.byteLength(before, 'utf8'),
-            truncated: before.length > budgets.maxBodyBytes,
-          });
+          `${baseOid}:${oldPath ?? path}`,
+        ]).catch(() => '');
+        if (targetSide.trim()) sides.push(await blobSide(runGit, 'head', targetSide.trim()));
+        if (baseSide.trim()) sides.push(await blobSide(runGit, 'base', baseSide.trim()));
+      } else {
+        const workingChanged = readWorking && (await readWorking(path)) !== worktreeContent;
+        if (workingChanged || indexOid !== (await resolveIndexOid(runGit, path))) {
+          throw new ReviewSnapshotError(
+            `Working file changed while snapshotting: ${path}`,
+            'worktree_changed'
+          );
+        }
+        if (indexOid) sides.push(await blobSide(runGit, 'staged', indexOid));
+        if (readWorking) {
+          const content = worktreeContent ?? '';
+          sides.push(
+            Object.freeze({
+              source: working.some(change => change.source === 'untracked')
+                ? 'untracked'
+                : 'unstaged',
+              oid: null,
+              contentDigest: sha256(content),
+              byteSize: Buffer.byteLength(content),
+              truncated: false,
+            })
+          );
         }
       }
+      diffBytes += fileDiffBytes;
+      files.push(
+        Object.freeze({
+          fileKey: sha256(`${changes[0].status}:${oldPath ?? ''}:${path}`).slice(0, 16),
+          path,
+          oldPath,
+          sensitive: false,
+          sides: Object.freeze(sides),
+          hunks: Object.freeze(patches.flatMap(patch => parseDiffHunks(patch.text))),
+          patches: Object.freeze(patches),
+        })
+      );
+    } catch (error) {
+      if (!(error instanceof ReviewWorktreeFileTooLarge)) throw error;
+      skipped.push({ path, reason: 'over_budget_bytes' });
     }
   }
 
@@ -403,29 +427,20 @@ export async function captureReviewSnapshot(
       fileKey: file.fileKey,
       path: file.path,
       oldPath: file.oldPath,
-      sides: file.sides.map(side => ({ source: side.source, contentDigest: side.contentDigest })),
+      sides: file.sides,
+      patches: file.patches.map(patch => ({ source: patch.source, digest: sha256(patch.text) })),
     })),
+    skipped,
   };
   const inputSnapshotDigest = sha256(JSON.stringify(manifest));
-  const snapshotId = `${options.snapshotIdPrefix ?? 'rev'}-${inputSnapshotDigest.slice(0, 16)}`;
-
   return Object.freeze({
     schemaVersion: 1 as const,
-    snapshotId,
+    snapshotId: `${options.snapshotIdPrefix ?? 'rev'}-${inputSnapshotDigest.slice(0, 16)}`,
     kind: options.selector.kind,
     baseOid,
     headOid,
-    requestedPaths,
-    files: Object.freeze(
-      files.map(
-        file =>
-          Object.freeze({
-            ...file,
-            sides: Object.freeze(file.sides),
-            hunks: Object.freeze(file.hunks),
-          }) as ReviewSnapshotFileV1
-      )
-    ),
+    requestedPaths: Object.freeze(requestedPaths),
+    files: Object.freeze(files),
     inputSnapshotDigest,
     skipped: Object.freeze(skipped),
   });
@@ -435,7 +450,8 @@ export async function captureReviewSnapshot(
  *  repository root (same containment discipline as the v0.3.25 conflict
  *  reader). Returns null when the file is missing or unreadable. */
 export function createContainedWorktreeReader(
-  rootInput: string
+  rootInput: string,
+  maxBytes = DEFAULT_REVIEW_BUDGETS.maxBodyBytes
 ): (relativePath: string) => Promise<string | null> {
   const root = realpathSync(rootInput);
   return async (relativePath: string): Promise<string | null> => {
@@ -443,9 +459,15 @@ export function createContainedWorktreeReader(
       const absolute = resolve(root, relativePath);
       const fileReal = realpathSync(absolute);
       if (fileReal !== root && !fileReal.startsWith(root + sep)) return null;
-      if (!statSync(fileReal).isFile()) return null;
-      return await readFilePromise(fileReal, 'utf8');
-    } catch {
+      if (lstatSync(absolute).isSymbolicLink()) return null;
+      const stat = statSync(fileReal);
+      if (!stat.isFile()) return null;
+      if (stat.size > maxBytes) throw new ReviewWorktreeFileTooLarge();
+      const content = await readFilePromise(fileReal);
+      if (content.length > maxBytes) throw new ReviewWorktreeFileTooLarge();
+      return content.toString('utf8');
+    } catch (error) {
+      if (error instanceof ReviewWorktreeFileTooLarge) throw error;
       return null;
     }
   };
