@@ -61,6 +61,8 @@ const STREAM_ACTIONS: ReadonlySet<string> = new Set([
   'researchEvent',
   'agentModeChanged',
 ]);
+const MAX_REFLOW_RECORDS = 128;
+const REFLOW_RESERVED_ROWS = 5; // Three composer rows, status, and activity.
 
 export interface TuiRunnerOptions {
   output: Pick<NodeJS.WriteStream, 'write'>;
@@ -131,12 +133,14 @@ export class TuiRunner {
   private modalTransition: Promise<void> = Promise.resolve();
   private commitSequence = 0;
   private commitInFlight = false;
+  private flushAllTranscript = false;
   private commitMismatchRetries = 0;
   private state: TuiUiState;
   private width: number;
   private height: number;
   private lastFrame: TuiFrame | null = null;
   private surfaceResizePending = false;
+  private transcriptChangedDuringResize = false;
   private resizeEpoch = 0;
   private surfaceResizeGeneration = 0;
   readonly counters: TuiRunnerCounters = {
@@ -236,7 +240,10 @@ export class TuiRunner {
         .then(() => {
           if (resizeEpoch !== this.resizeEpoch) return;
           this.surfaceResizePending = false;
-          this.tryCommit(this.state, true);
+          if (this.transcriptChangedDuringResize) {
+            this.transcriptChangedDuringResize = false;
+            this.tryCommit(this.state, true);
+          }
           this.scheduler.request('immediate');
           this.scheduler.flush();
         })
@@ -300,8 +307,8 @@ export class TuiRunner {
 
   /**
    * Render the live region via InlineTerminalSurface.
-   * When surface is available, only ephemeral content (live transcript, overlay,
-   * status, prompt) is painted into the live region.
+   * In inline mode, recent transcript entries stay in the live region so
+   * their source can be laid out again after a resize.
    * When no surface (test mode), renders the full frame including committed
    * transcript so tests can inspect complete content via getLastFrame().
    */
@@ -360,18 +367,25 @@ export class TuiRunner {
    * but not yet queued.
    */
   private tryCommit(prevState: TuiUiState, force = false): void {
-    if (!this.surface || this.surfaceResizePending || this.state.inspector || this.commitInFlight)
-      return;
-
+    if (!this.surface || this.surfaceFailed) return;
     const prevCommittable = prevState.committableTranscriptCount;
     const currCommittable = this.state.committableTranscriptCount;
     const generationChanged = this.state.transcriptGeneration !== prevState.transcriptGeneration;
 
     if (!force && !generationChanged && currCommittable <= prevCommittable) return;
+    if (this.surfaceResizePending) {
+      this.transcriptChangedDuringResize = true;
+      return;
+    }
+    if (this.state.inspector || this.commitInFlight) return;
     if (currCommittable <= this.state.queuedTranscriptCount) return;
 
-    // Gather entries to commit: from queued boundary to new committable boundary.
-    const entriesToCommit = pendingCommitRecords(this.state);
+    // Keep a viewport-sized suffix as source records. Terminal scrollback
+    // owns older rows, which cannot be rewritten safely by the application.
+    const pending = pendingCommitRecords(this.state);
+    const entriesToCommit = this.flushAllTranscript
+      ? pending
+      : pending.slice(0, this.historyOverflowStart(pending));
     if (entriesToCommit.length === 0) return;
 
     // Advance the queued boundary so we don't double-commit.
@@ -465,6 +479,20 @@ export class TuiRunner {
       });
   }
 
+  private historyOverflowStart(pending: TuiTranscriptRecord[]): number {
+    let remaining = Math.max(
+      1,
+      (this.surface?.getLiveBandRows() ?? this.height) - REFLOW_RESERVED_ROWS
+    );
+    const firstAllowed = Math.max(0, pending.length - MAX_REFLOW_RECORDS);
+    let index = pending.length;
+    for (; index > firstAllowed; index -= 1) {
+      remaining -= this.layoutTranscriptRecord(pending[index - 1], this.transcriptWidth).length;
+      if (remaining < 0) break;
+    }
+    return index;
+  }
+
   /** Layout a transcript record once per revision/width/theme combination. */
   private layoutTranscriptRecord(entry: TuiTranscriptRecord, width: number): StyledRow[] {
     const cached = this.transcriptCache.get(
@@ -510,13 +538,17 @@ export class TuiRunner {
   }
 
   private startAnimation(): void {
-    if (this.animationTimer || this.options.motion !== 'full' || this.options.mascot === false) {
+    if (this.animationTimer || this.options.motion === 'off') {
       return;
     }
-    this.animationTimer = setInterval(() => {
-      this.animationFrame = (this.animationFrame + 1) % 2;
-      this.scheduler.request('stream');
-    }, 250);
+    this.animationTimer = setInterval(
+      () => {
+        if (this.state.overlay?.type === 'permission' || this.state.inspector) return;
+        this.animationFrame = (this.animationFrame + 1) % 8;
+        this.scheduler.request('stream');
+      },
+      this.options.motion === 'reduced' ? 500 : 250
+    );
     this.animationTimer.unref?.();
   }
 
@@ -1188,13 +1220,18 @@ export class TuiRunner {
   /** Flush every finalized transcript batch, including batches queued by acknowledgements. */
   async flushTranscriptCommits(): Promise<void> {
     if (!this.surface || this.surfaceFailed) return;
-    for (let attempt = 0; attempt < 1024; attempt += 1) {
-      await this.surface.whenIdle();
-      await Promise.resolve();
-      if (!this.commitInFlight && pendingCommitRecords(this.state).length === 0) return;
-      if (!this.commitInFlight) this.tryCommit(this.state, true);
+    this.flushAllTranscript = true;
+    try {
+      for (let attempt = 0; attempt < 1024; attempt += 1) {
+        await this.surface.whenIdle();
+        await Promise.resolve();
+        if (!this.commitInFlight && pendingCommitRecords(this.state).length === 0) return;
+        if (!this.commitInFlight) this.tryCommit(this.state, true);
+      }
+      throw new Error('TUI transcript commits did not settle');
+    } finally {
+      this.flushAllTranscript = false;
     }
-    throw new Error('TUI transcript commits did not settle');
   }
 
   private openToolInspector(): void {
@@ -1241,6 +1278,7 @@ export class TuiRunner {
             this.height
           );
         }
+        this.tryCommit(this.state, true);
         this.scheduler.request('immediate');
       })
       .catch(error => this.handleSurfaceError(error));

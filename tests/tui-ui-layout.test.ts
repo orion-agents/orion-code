@@ -92,6 +92,70 @@ describe('tui-ui layout', () => {
     expect(status).toContain('CTX=14%');
   });
 
+  it('keeps live activity and context visible with a long model name at 42 columns', () => {
+    const state = reduce([
+      { type: 'setProcessing', processing: true },
+      {
+        type: 'setStatusSnapshot',
+        phase: 'running',
+        snapshot: createStatusSnapshot({
+          renderer: 'tui',
+          model: 'orion-long-model-profile-evidence',
+          context: {
+            modelId: 'orion-long-model-profile-evidence',
+            usedTokens: 6_000,
+            contextWindow: 100_000,
+            percent: 6,
+            source: 'estimated',
+            warningThresholdPercent: 80,
+            autoCompactThresholdPercent: 95,
+            autoCompactEnabled: true,
+          },
+        }),
+      },
+      { type: 'setStatus', message: 'A verbose activity update\nmust stay inside its row' },
+    ]);
+    const rows = renderFrameRows(renderTuiUiFrame(state, { width: 42, height: 8 }));
+    expect(rows[3]).toContain('⠋ Working · Esc to interrupt');
+    expect(rows[4]).toContain('MODE BUILD │ Working │ CTX=6%');
+    expect(rows[4]).toContain('model=');
+    expect(rows[4]).toContain('…');
+    expect(rows[5]).toBe(`┌${'─'.repeat(40)}┐`);
+  });
+
+  it('keeps compaction visible alongside the live request in a narrow frame', () => {
+    const state = reduce([
+      { type: 'setProcessing', processing: true },
+      {
+        type: 'setStatusSnapshot',
+        phase: 'running',
+        snapshot: createStatusSnapshot({
+          renderer: 'tui',
+          model: 'orion-long-model-profile-evidence',
+          backgroundCompact: { state: 'preparing', elapsedMs: 500, summaryAttempts: 1 },
+        }),
+      },
+    ]);
+    const status = renderFrameRows(renderTuiLiveFrame(state, { width: 41, height: 8 }))[4];
+    expect(status).toContain('COMPACTING');
+    expect(status).toContain('Working');
+  });
+
+  it('keeps wide graphemes on both sides of a middle cursor in a long draft', () => {
+    const before = '前文 '.repeat(25) + 'LEFT';
+    const after = '👩‍💻右边文字 ' + '后续 '.repeat(25);
+    const value = before + after;
+    const state = reduce([{ type: 'setPrompt', value, cursor: before.length }]);
+    const frame = renderTuiLiveFrame(state, { width: 42, height: 8 });
+    const prompt = renderFrameRows(frame)[frame.cursor.row];
+
+    expect(prompt).toContain('…');
+    expect(prompt).toContain('LEFT👩‍💻右边');
+    expect(prompt.trimEnd()).toMatch(/…\s*│$/u);
+    expect(frame.rows[frame.cursor.row][frame.cursor.column].char).toBe('👩‍💻');
+    expect(state.prompt.value).toBe(value);
+  });
+
   it.each([
     ['interactive', 'MODE BUILD', { r: 248, g: 250, b: 252 }],
     ['plan', 'MODE PLAN', { r: 88, g: 190, b: 255 }],
@@ -877,31 +941,18 @@ describe('tui-ui layout', () => {
     expect(rows[4]).toContain('MODE BUILD');
   });
 
-  it('renderTuiLiveFrame excludes committed transcript entries', () => {
-    // User entries are auto-finalized; assistant entries need explicit finalization.
+  it('keeps finalized history in the live frame until queued for scrollback', () => {
     const state = reduce([
-      { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'old committed' } },
+      { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'queued entry' } },
+      { type: 'appendTranscript', entry: { id: 'u2', role: 'user', content: 'recent entry' } },
     ]);
-
-    // Append a second finalized entry and manually advance committableTranscriptCount
-    // to simulate what runner.tryCommit does after dispatch.
-    const state2 = {
-      ...tuiUiReducer(state, {
-        type: 'appendTranscript',
-        entry: { id: 'u2', role: 'user', content: 'more committed' },
-      }),
-      // Both user entries are auto-finalized. Make them committable.
-      committableTranscriptCount: 2,
-    };
-
-    const frame = renderTuiLiveFrame(state2, { width: 40, height: 18 });
+    const frame = renderTuiLiveFrame(
+      { ...state, queuedTranscriptCount: 1 },
+      { width: 40, height: 18 }
+    );
     const rows = renderFrameRows(frame).join('\n');
-
-    // With committableTranscriptCount=2, no entries are in the live region.
-    // Only status + prompt should be visible.
-    expect(rows).not.toContain('old committed');
-    expect(rows).not.toContain('more committed');
-    // Status row still present
+    expect(rows).not.toContain('queued entry');
+    expect(rows).toContain('recent entry');
     expect(rows).toContain('MODE BUILD');
   });
 });

@@ -1,6 +1,12 @@
 import stringWidth from 'string-width';
 import { createTuiFrame, setFrameCursor, writeFrameText, type TuiFrame } from '../tui-core/frame';
-import { DEFAULT_THEME, type StyledRow, type TuiTheme } from '../tui-core/style';
+import {
+  DEFAULT_THEME,
+  sanitizeTerminalText,
+  type StyledRow,
+  type TuiTheme,
+} from '../tui-core/style';
+import { segmentGraphemes } from '../runtime/composer/grapheme';
 import {
   createEditPreviewPickerState,
   createModelPickerState,
@@ -43,9 +49,8 @@ export interface TuiLayoutOptions extends TuiTranscriptLayoutOptions {
 /**
  * Options for the live-region-only layout (renderTuiLiveFrame).
  * This function produces a frame for the inline surface's live region only,
- * containing: live transcript entries, timeline (if any), overlay, status, and
- * prompt. Committed (static) transcript entries are handled by surface.commit()
- * separately and are NOT included in this frame.
+ * containing the reflowable transcript tail, timeline, overlay, status, and
+ * prompt. Entries queued for native scrollback are rendered separately.
  */
 export interface TuiLiveLayoutOptions extends TuiTranscriptLayoutOptions {
   width: number;
@@ -58,6 +63,7 @@ const MIN_HEIGHT = 8;
 const PROMPT_BORDER_ROWS = 2;
 const MAX_TIMELINE_ROWS = 6;
 const STATUS_ROWS = 1;
+const ACTIVITY_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'] as const;
 
 export interface TuiLayoutBudget {
   promptLineCount: number;
@@ -65,6 +71,7 @@ export interface TuiLayoutBudget {
   promptRows: number;
   /** Rows consumed by the timeline strip (0 when there is no activity). */
   timelineRows: number;
+  activityRows: number;
   /** Rows available for the (live) transcript region at the top. */
   transcriptRows: number;
 }
@@ -78,20 +85,18 @@ export interface TuiLayoutBudget {
  * scrollable history region. For a single-line prompt with no activity this
  * collapses to the original fixed layout (prompt = 3 rows at the bottom).
  */
-function computeBudget(
-  height: number,
-  promptValue: string,
-  timelineCount: number
-): TuiLayoutBudget {
-  const totalPromptLines = Math.max(1, promptValue.split('\n').length);
-  const maxPromptLines = Math.max(1, height - PROMPT_BORDER_ROWS - STATUS_ROWS);
+function computeBudget(height: number, state: TuiUiState): TuiLayoutBudget {
+  const activityRows = state.processing ? 1 : 0;
+  const timelineCount = countTimelineEntries(state);
+  const totalPromptLines = Math.max(1, state.prompt.value.split('\n').length);
+  const maxPromptLines = Math.max(1, height - PROMPT_BORDER_ROWS - STATUS_ROWS - activityRows);
   const promptLineCount = Math.min(totalPromptLines, maxPromptLines);
   const promptRows = PROMPT_BORDER_ROWS + promptLineCount;
-  const maxTimelineRows = Math.max(0, height - promptRows - STATUS_ROWS);
+  const maxTimelineRows = Math.max(0, height - promptRows - STATUS_ROWS - activityRows);
   const timelineRows =
     timelineCount > 0 ? Math.min(MAX_TIMELINE_ROWS, timelineCount, maxTimelineRows) : 0;
-  const transcriptRows = Math.max(0, height - promptRows - STATUS_ROWS - timelineRows);
-  return { promptLineCount, promptRows, timelineRows, transcriptRows };
+  const transcriptRows = maxTimelineRows - timelineRows;
+  return { promptLineCount, promptRows, timelineRows, activityRows, transcriptRows };
 }
 
 function countTimelineEntries(state: TuiUiState): number {
@@ -129,16 +134,11 @@ export function measureTuiLiveFrameHeight(
   const safeMaxHeight = Math.max(MIN_HEIGHT, Math.floor(maxHeight));
   if (state.overlay) return safeMaxHeight;
 
-  const promptLines = Math.min(
-    Math.max(1, state.prompt.value.split('\n').length),
-    Math.max(1, safeMaxHeight - PROMPT_BORDER_ROWS - STATUS_ROWS)
-  );
-  const promptRows = PROMPT_BORDER_ROWS + promptLines;
-  const timelineRows = Math.min(MAX_TIMELINE_ROWS, countTimelineEntries(state));
-  const fixedRows = promptRows + STATUS_ROWS + timelineRows;
-  const transcriptRows = liveTuiTranscriptRecords(state).flatMap(entry =>
-    layoutRecord(entry, transcriptWidth, options)
-  ).length;
+  const budget = computeBudget(safeMaxHeight, state);
+  const fixedRows = safeMaxHeight - budget.transcriptRows;
+  const transcriptRows = state.transcript
+    .slice(state.queuedTranscriptCount)
+    .reduce((count, entry) => count + layoutRecord(entry, transcriptWidth, options).length, 0);
 
   return Math.min(safeMaxHeight, Math.max(MIN_HEIGHT, fixedRows + transcriptRows));
 }
@@ -148,7 +148,7 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
   const height = Math.max(MIN_HEIGHT, Math.floor(options.height));
   const frame = createTuiFrame(width, height);
 
-  const budget = computeBudget(height, state.prompt.value, countTimelineEntries(state));
+  const budget = computeBudget(height, state);
   // Honour an explicit cap on the transcript region (used by a test to pin a
   // small tail); otherwise the whole transcript region is used.
   const transcriptRows = Math.max(
@@ -157,7 +157,8 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
   );
   const promptTop = height - budget.promptRows;
   const statusRow = promptTop - 1;
-  const timelineTop = statusRow - budget.timelineRows;
+  const activityRow = statusRow - budget.activityRows;
+  const timelineTop = activityRow - budget.timelineRows;
 
   renderTranscript(frame, state, 0, transcriptRows, options);
   if (budget.timelineRows > 0)
@@ -165,7 +166,8 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
   renderStatus(frame, state, statusRow, options);
   renderPrompt(frame, state, promptTop, width, budget.promptLineCount, options.theme);
   // Overlay covers the region above status (transcript + timeline).
-  renderOverlay(frame, state, statusRow);
+  renderOverlay(frame, state, activityRow);
+  if (budget.activityRows) renderActivity(frame, state, activityRow, options);
 
   return frame;
 }
@@ -173,10 +175,8 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
 /**
  * Render the live-region frame for InlineTerminalSurface.
  *
- * This frame contains ONLY the ephemeral content that sits at the bottom of
- * the terminal: live (uncommitted) transcript entries, timeline (if any),
- * overlay (if active), status bar, and prompt. Committed transcript entries are
- * written to scrollback by surface.commit() and are NOT included in this frame.
+ * This frame owns the reflowable transcript tail, timeline, overlay, status,
+ * and prompt. Older entries leave this frame once queued for native scrollback.
  *
  * The frame height should be sized to fill the terminal viewport's bottom band
  * (see InlineTerminalSurface.getLiveBandRows); the dynamic budget allocates the
@@ -187,17 +187,19 @@ export function renderTuiLiveFrame(state: TuiUiState, options: TuiLiveLayoutOpti
   const height = Math.max(MIN_HEIGHT, Math.floor(options.height));
   const frame = createTuiFrame(width, height);
 
-  const budget = computeBudget(height, state.prompt.value, countTimelineEntries(state));
+  const budget = computeBudget(height, state);
   const promptTop = height - budget.promptRows;
   const statusRow = promptTop - 1;
-  const timelineTop = statusRow - budget.timelineRows;
+  const activityRow = statusRow - budget.activityRows;
+  const timelineTop = activityRow - budget.timelineRows;
 
   renderLiveTranscript(frame, state, 0, budget.transcriptRows, options);
   if (budget.timelineRows > 0)
     renderTimeline(frame, state, timelineTop, budget.timelineRows, options.theme);
   renderStatus(frame, state, statusRow, options);
   renderPrompt(frame, state, promptTop, width, budget.promptLineCount, options.theme);
-  renderOverlay(frame, state, statusRow);
+  renderOverlay(frame, state, activityRow);
+  if (budget.activityRows) renderActivity(frame, state, activityRow, options);
 
   return frame;
 }
@@ -211,9 +213,9 @@ function renderLiveTranscript(
   options: TuiTranscriptLayoutOptions
 ): void {
   const width = resolveTranscriptWidth(frame.width, options.transcriptWidth);
-  const rows = liveTuiTranscriptRecords(state).flatMap(entry =>
-    layoutRecord(entry, width, options)
-  );
+  const rows = state.transcript
+    .slice(state.queuedTranscriptCount)
+    .flatMap(entry => layoutRecord(entry, width, options));
   const visible = rows.slice(Math.max(0, rows.length - maxRows));
 
   visible.forEach((row, index) => {
@@ -274,44 +276,78 @@ function renderStatus(
   const secondary = chrome.segments
     .filter(segment => segment.id !== 'mode')
     .sort((a, b) => b.priority - a.priority);
+  const theme = options.theme ?? DEFAULT_THEME;
+  const separator = ' │ ';
+  const separatorWidth = stringWidth(separator);
   let column = 0;
 
-  const write = (text: string, style?: TuiStyle): boolean => {
-    const remaining = Math.max(0, frame.width - column);
-    if (remaining <= 0) return false;
-    const clipped = truncateCells(text, remaining);
-    writeFrameText(frame, row, column, clipped, style);
-    column += stringWidth(clipped);
-    return clipped === text;
+  const write = (text: string, style?: TuiStyle): void => {
+    writeFrameText(frame, row, column, text, style);
+    column += stringWidth(text);
   };
 
-  if (mode) write(mode.label, segmentStyle(mode, options.theme ?? DEFAULT_THEME, state));
+  if (mode) write(ellipsizeCells(mode.label, frame.width), segmentStyle(mode, theme, state));
 
-  if (options.mascot !== false && frame.width >= 48) {
-    const badge = ` │ ${pixelHunterBadge(chrome.pose, options.animationFrame)}`;
-    if (column + stringWidth(badge) <= frame.width) write(badge, options.theme?.mascot);
+  // Claim space for compact labels before letting any single long label expand.
+  // A model name or Goal objective must not crowd out the current phase or queue.
+  let remaining = frame.width - column;
+  const visible = secondary.flatMap(segment => {
+    const label = singleLine(segment.label);
+    const compact = segment.compactLabel
+      ? singleLine(segment.compactLabel)
+      : segment.id === 'model'
+        ? ellipsizeCells(label, 10)
+        : label;
+    const needed = separatorWidth + stringWidth(compact);
+    if (!compact || needed > remaining) return [];
+    remaining -= needed;
+    return [{ segment, label, compact }];
+  });
+
+  for (const { segment, label, compact } of visible) {
+    const baseWidth = stringWidth(compact);
+    const budget = baseWidth + remaining;
+    const text =
+      stringWidth(label) <= budget
+        ? label
+        : segment.id === 'model'
+          ? ellipsizeCells(label, budget)
+          : compact;
+    remaining -= stringWidth(text) - baseWidth;
+    if (column > 0) write(separator, theme.statusText);
+    write(text, segmentStyle(segment, theme, state));
   }
 
-  for (const segment of secondary) {
-    const separator = column > 0 ? ' │ ' : '';
-    const needed = stringWidth(separator) + stringWidth(segment.label);
-    if (column + needed <= frame.width) {
-      write(separator, options.theme?.statusText);
-      write(segment.label, segmentStyle(segment, options.theme ?? DEFAULT_THEME, state));
-      continue;
-    }
-    if (segment.critical) {
-      const remaining = frame.width - column - stringWidth(separator);
-      if (remaining >= 8) {
-        write(separator, options.theme?.statusText);
-        write(
-          truncateCells(segment.label, remaining),
-          segmentStyle(segment, options.theme ?? DEFAULT_THEME, state)
-        );
-      }
-    }
-    break;
+  if (!state.processing && options.mascot !== false && frame.width >= 48) {
+    const badge = `${separator}${pixelHunterBadge(chrome.pose, options.animationFrame)}`;
+    if (column + stringWidth(badge) <= frame.width) write(badge, theme.mascot);
   }
+}
+
+function renderActivity(
+  frame: TuiFrame,
+  state: TuiUiState,
+  row: number,
+  options: TuiTranscriptLayoutOptions
+): void {
+  const theme = options.theme ?? DEFAULT_THEME;
+  if (state.overlay?.type === 'permission') {
+    writeFrameText(frame, row, 0, '◇ Waiting for approval', theme.warning);
+    return;
+  }
+  const spinner = ACTIVITY_SPINNER[(options.animationFrame ?? 0) % ACTIVITY_SPINNER.length];
+  const phase =
+    state.statusState.activeTools > 0
+      ? 'Running tools'
+      : state.statusState.activeSubtasks > 0
+        ? 'Running agents'
+        : 'Working';
+  const label = `${spinner} ${phase} · Esc to interrupt`;
+  writeFrameText(frame, row, 0, truncateCells(label, frame.width), theme.activityRunning);
+}
+
+function singleLine(value: string): string {
+  return sanitizeTerminalText(value).replace(/\s+/gu, ' ').trim();
 }
 
 /**
@@ -331,27 +367,35 @@ function renderPrompt(
   const lines = value.split('\n');
   const innerWidth = Math.max(0, width - 2);
   const { line: cursorLine, col: cursorCol } = lineColOfCursor(value, state.prompt.cursor);
-  const viewportStart = Math.max(0, Math.min(cursorLine, lines.length - visibleLineCount));
+  const viewportStart = Math.max(
+    0,
+    Math.min(cursorLine - Math.floor((visibleLineCount - 1) / 2), lines.length - visibleLineCount)
+  );
   const viewportLines = lines.slice(viewportStart, viewportStart + visibleLineCount);
 
   const resolvedTheme = theme ?? DEFAULT_THEME;
   const borderStyle = promptModeStyle(state, resolvedTheme);
+  // The frame reserves four cells for the border and prompt marker, and one
+  // trailing blank cell so the cursor can sit after the last painted grapheme.
+  const bodyWidth = Math.max(0, innerWidth - 4);
+  let cursorColumn = 4;
   writeFrameText(frame, top, 0, `┌${'─'.repeat(innerWidth)}┐`, borderStyle);
   for (let i = 0; i < viewportLines.length; i++) {
     const absoluteLine = viewportStart + i;
-    const prefix = absoluteLine === 0 ? '› ' : '  ';
-    const fixed = ` ${prefix}`;
-    const bodyWidth = Math.max(0, innerWidth - stringWidth(fixed) - 1);
-    const viewport =
-      absoluteLine === cursorLine
-        ? promptLineViewport(viewportLines[i], cursorCol, bodyWidth)
-        : { text: truncateCells(viewportLines[i], bodyWidth), cursorCells: 0 };
+    let text: string;
+    if (absoluteLine === cursorLine) {
+      const viewport = promptLineViewport(viewportLines[i], cursorCol, bodyWidth);
+      text = viewport.text;
+      cursorColumn += viewport.cursorCells;
+    } else {
+      text = ellipsizeCells(viewportLines[i], bodyWidth);
+    }
     const contentRow = top + 1 + i;
     writeFrameText(frame, contentRow, 0, '│', borderStyle);
     writeFrameText(frame, contentRow, 1, ' ');
     if (absoluteLine === 0) writeFrameText(frame, contentRow, 2, '›', borderStyle);
     writeFrameText(frame, contentRow, 3, ' ');
-    writeFrameText(frame, contentRow, 4, viewport.text, resolvedTheme.userText);
+    writeFrameText(frame, contentRow, 4, text, resolvedTheme.userText);
     writeFrameText(frame, contentRow, width - 1, '│', borderStyle);
   }
   writeFrameText(
@@ -362,11 +406,6 @@ function renderPrompt(
     borderStyle
   );
 
-  const cursorPrefix = cursorLine === 0 ? '› ' : '  ';
-  const cursorFixed = ` ${cursorPrefix}`;
-  const cursorBodyWidth = Math.max(0, innerWidth - stringWidth(cursorFixed) - 1);
-  const cursorViewport = promptLineViewport(lines[cursorLine], cursorCol, cursorBodyWidth);
-  const cursorColumn = 1 + stringWidth(cursorFixed) + cursorViewport.cursorCells;
   setFrameCursor(frame, top + 1 + cursorLine - viewportStart, cursorColumn, true);
 }
 
@@ -409,32 +448,29 @@ function promptLineViewport(
 ): { text: string; cursorCells: number } {
   if (width <= 0) return { text: '', cursorCells: 0 };
 
-  const safeCursor = Math.max(0, Math.min(cursor, value.length));
-  const before = Array.from(graphemeIterate(value.slice(0, safeCursor)));
-  const after = value.slice(safeCursor);
-  let visibleBefore = before.join('');
-  let marker = '';
+  const graphemes = segmentGraphemes(value);
+  const rightIndex = graphemes.findIndex(part => part.index + part.segment.length > cursor);
+  const boundary = rightIndex < 0 ? value.length : graphemes[rightIndex].index;
+  const after = value.slice(boundary);
+  const rightBudget = Math.min(stringWidth(after), Math.ceil(width / 3));
+  const beforeBudget = width - rightBudget;
+  let left = value.slice(0, boundary);
+  let cursorCells = stringWidth(left);
 
-  if (stringWidth(visibleBefore) > width) {
-    marker = '…';
-    const available = Math.max(0, width - stringWidth(marker));
-    let used = 0;
-    const tail: string[] = [];
-    for (let index = before.length - 1; index >= 0; index -= 1) {
-      const grapheme = before[index];
-      const graphemeWidth = Math.max(0, stringWidth(grapheme));
-      if (used + graphemeWidth > available) break;
-      tail.unshift(grapheme);
-      used += graphemeWidth;
+  if (cursorCells > beforeBudget) {
+    cursorCells = 1;
+    let start = rightIndex < 0 ? graphemes.length : rightIndex;
+    while (start > 0) {
+      const cells = stringWidth(graphemes[start - 1].segment);
+      if (cursorCells + cells > beforeBudget) break;
+      cursorCells += cells;
+      start--;
     }
-    visibleBefore = tail.join('');
+    left = `…${value.slice(graphemes[start]?.index ?? boundary, boundary)}`;
   }
-
-  const left = `${marker}${visibleBefore}`;
-  const visibleAfter = truncateCells(after, Math.max(0, width - stringWidth(left)));
   return {
-    text: `${left}${visibleAfter}`,
-    cursorCells: stringWidth(left),
+    text: `${left}${ellipsizeCells(after, width - cursorCells)}`,
+    cursorCells,
   };
 }
 
@@ -662,13 +698,18 @@ function truncateCells(value: string, width: number): string {
   if (width <= 0) return '';
   let output = '';
   let used = 0;
-  for (const char of graphemeIterate(value)) {
+  for (const { segment: char } of segmentGraphemes(value)) {
     const charWidth = Math.max(0, stringWidth(char));
     if (used + charWidth > width) break;
     output += char;
     used += charWidth;
   }
   return output;
+}
+
+function ellipsizeCells(value: string, width: number): string {
+  if (width <= 0) return '';
+  return stringWidth(value) <= width ? value : `${truncateCells(value, width - 1)}…`;
 }
 
 /** Map an absolute character cursor to {line, col} within a multi-line value. */
@@ -685,17 +726,4 @@ function lineColOfCursor(value: string, cursor: number): { line: number; col: nu
   }
   const last = lines.length - 1;
   return { line: last, col: lines[last].length };
-}
-
-/** Iterate by grapheme cluster (not code point) to preserve ZWJ emoji etc. */
-function* graphemeIterate(text: string): Generator<string> {
-  const Segmenter = Intl.Segmenter;
-  if (Segmenter) {
-    const segmenter = new Segmenter(undefined, { granularity: 'grapheme' });
-    for (const part of segmenter.segment(text)) {
-      yield part.segment;
-    }
-  } else {
-    yield* Array.from(text);
-  }
 }

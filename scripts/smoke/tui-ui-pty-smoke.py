@@ -40,16 +40,22 @@ class TerminalModel:
         self.autowrap = True
         self.pending_wrap = False
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.pending_escape = ""
         self.scrollback: list[list[str]] = []
         self.screen = [[" "] * cols for _ in range(rows)]
 
     def feed(self, data: bytes) -> None:
-        text = self.decoder.decode(data)
+        text = self.pending_escape + self.decoder.decode(data)
+        self.pending_escape = ""
         index = 0
         while index < len(text):
             char = text[index]
             if char == "\x1b":
-                index = self._consume_escape(text, index)
+                next_index = self._consume_escape(text, index)
+                if next_index == index:
+                    self.pending_escape = text[index:]
+                    break
+                index = next_index
                 continue
             if char == "\r":
                 self.col = 0
@@ -96,7 +102,7 @@ class TerminalModel:
 
     def _consume_escape(self, text: str, index: int) -> int:
         if index + 1 >= len(text):
-            return index + 1
+            return index
         marker = text[index + 1]
         if marker != "[":
             return min(len(text), index + 2)
@@ -105,7 +111,7 @@ class TerminalModel:
         while end < len(text) and not ("@" <= text[end] <= "~"):
             end += 1
         if end >= len(text):
-            return len(text)
+            return index
 
         params = text[index + 2:end].lstrip("?")
         parts = [int(part) if part.isdigit() else 0 for part in params.split(";") if part != ""]
@@ -361,6 +367,12 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_default_exec_stream()
             elif "config repaired probe" in last_user:
                 self.write_text_stream(["config-repaired-answer"], delay=0.35)
+            elif last_user == "narrow status probe":
+                self.write_chunk({"content": "narrow-status-active "})
+                time.sleep(1.1)
+                self.write_text_stream(["narrow-status-complete"], delay=0.01)
+            elif last_user == "escape interrupt test":
+                self.write_text_stream(["escape-turn-started ", "escape-turn-finished"], delay=1.0)
             elif "修正目标" in last_user:
                 self.write_text_stream(["revision-final-response "], delay=0.05)
             elif last_user == "long session reasoning-only probe":
@@ -710,6 +722,45 @@ def main() -> int:
         os.write(master, b"\x15")
         expect_prompt_frame("after mode cycle")
 
+        model.resize(rows=16, cols=42)
+        set_window_size(slave, rows=16, cols=42)
+        os.killpg(process.pid, signal.SIGWINCH)
+        expect_prompt_frame("at 42 columns")
+        head = "prefix-" * 15 + "LEFT"
+        tail = "RIGHT" + " following-text" * 5
+        os.write(master, b"\x1b[200~" + (head + tail).encode("ascii") + b"\x1b[201~")
+        expect_prompt_frame("with a long narrow draft")
+        os.write(master, b"\x1b[D" * len(tail))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            narrow = sync_screen()
+            if any("LEFT" in line and "RIGHT" in line and "…" in line for line in narrow.splitlines()):
+                break
+        else:
+            raise AssertionError(f"TUI hid the right side of a narrow draft:\n{narrow}")
+
+        narrow_start = len(b"".join(output))
+        os.write(master, b"\x15narrow status probe\r")
+        wait_for(master, output, "narrow-status-active", timeout=8, start_offset=narrow_start)
+        narrow = sync_screen()
+        if not any(line.startswith("MODE BUILD") and "Working" in line for line in narrow.splitlines()):
+            raise AssertionError(f"TUI hid the running state at 42 columns:\n{narrow}")
+        spinner_frames = set()
+        animation_deadline = time.monotonic() + 0.6
+        while time.monotonic() < animation_deadline:
+            for line in sync_screen().splitlines():
+                if "Working" in line and "Esc to interrupt" in line and line[:1] in "⠋⠙⠹⠸⠼⠴⠦⠧":
+                    spinner_frames.add(line[0])
+        if len(spinner_frames) < 2:
+            raise AssertionError(f"TUI running indicator did not animate: {spinner_frames}")
+        print("RUNNING_SPINNER_ANIMATION_OK", flush=True)
+        wait_for(master, output, "narrow-status-complete", timeout=8, start_offset=narrow_start)
+        model.resize(rows=24, cols=100)
+        set_window_size(slave, rows=24, cols=100)
+        os.killpg(process.pid, signal.SIGWINCH)
+        expect_prompt_frame("after restoring wide layout")
+        wait_for_retained("narrow-status-complete", "TUI lost finalized text after widening")
+
         os.write(master, "开源小？事收到".encode("utf-8"))
         wait_for(master, output, "开源小？事收到", timeout=5)
         os.write(master, b"\x7f")
@@ -774,8 +825,12 @@ def main() -> int:
         # v0.2 renders a bounded resume summary instead of replaying all legacy
         # transcript rows into the live viewport. The restored model context is
         # authoritative; the composer must remain usable after projection.
-        visible = sync_screen()
-        if "Restored 60 model-context messages / 60 transcript messages" not in visible:
+        restore_deadline = time.monotonic() + 5.0
+        while time.monotonic() < restore_deadline:
+            visible = sync_screen()
+            if "Restored 60 model-context messages / 60 transcript messages" in visible:
+                break
+        else:
             raise AssertionError(f"TUI did not retain the bounded resume summary:\n{visible}")
         expect_prompt_frame("after resume long history")
 
@@ -838,7 +893,7 @@ def main() -> int:
         # Escape owns interruption; it must not enter the Ctrl+C exit flow.
         interrupt_start = len(b"".join(output))
         os.write(master, b"escape interrupt test\r")
-        wait_for(master, output, "first-response-part-1", timeout=8, start_offset=interrupt_start)
+        wait_for(master, output, "escape-turn-started", timeout=8, start_offset=interrupt_start)
         os.write(master, b"\x1bX")
         wait_for(master, output, "Interrupted current work.", timeout=8, start_offset=interrupt_start)
         if process.poll() is not None:

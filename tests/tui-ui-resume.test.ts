@@ -46,13 +46,13 @@ describe('resume: replaceTranscript creates an append-only committed prefix', ()
 });
 
 describe('resume: live frame geometry after restore', () => {
-  it('keeps restored history out of the ephemeral frame while preserving prompt and status', () => {
+  it('keeps the latest restored lines reflowable above the prompt and status', () => {
     const state = resumeState(60);
     const frame = renderTuiLiveFrame(state, { width: 100, height: 8 });
     const rows = renderFrameRows(frame);
     const joined = rows.join('\n');
     expect(joined).not.toContain('restored-000');
-    expect(joined).not.toContain('restored-059');
+    expect(joined).toContain('restored-059');
     expect(joined).toContain('MODE BUILD');
     expect(joined).toContain('┌');
     expect(joined).toContain('└');

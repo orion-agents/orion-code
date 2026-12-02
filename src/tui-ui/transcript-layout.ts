@@ -51,18 +51,26 @@ export function layoutTranscriptEntry(
   if (entry.budgetStop) {
     rows = layoutLiteralRole(entry.content, width, '⏸ ', theme.warning, theme.warning);
   } else if (entry.role === 'assistant' && entry.title === 'reasoning') {
-    const preview = sanitizeInlineText(entry.content.slice(0, 512));
-    if (!preview || preview === 'Model reasoning started') return [];
-    const label = `· Thinking  ${preview}`;
-    const clipped = entry.content.length > 512 || stringWidth(label) > width;
-    rows = [
-      [
-        {
-          text: clipped ? `${truncateText(label, width - 1)}…` : label,
-          style: theme.toolMeta,
-        },
-      ],
-    ];
+    const content = sanitizeTerminalText(entry.content, 2).trim();
+    if (!content || content === 'Model reasoning started') return [];
+    const label = '· Thinking';
+    if (entry.finalized === false) {
+      const preview = `${label}  ${sanitizeInlineText(content.slice(0, 512))}`;
+      const clipped = content.length > 512 || stringWidth(preview) > width;
+      rows = [
+        [
+          {
+            text: clipped ? `${truncateText(preview, width - 1)}…` : preview,
+            style: theme.toolMeta,
+          },
+        ],
+      ];
+    } else {
+      rows = [
+        [{ text: label, style: theme.toolMeta }],
+        ...layoutLiteralRole(content, width, '  ', theme.toolMeta, theme.toolMeta),
+      ];
+    }
   } else if (isToolEntry(entry)) {
     rows = layoutToolEntry(entry, width, theme, options.toolOutputMode ?? 'adaptive');
   } else {

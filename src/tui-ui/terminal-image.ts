@@ -42,18 +42,38 @@ function startupLines(options: TuiStartupBannerOptions): string[] {
   const version = sanitizeBannerField(options.version);
   const model = sanitizeBannerField(options.model);
   const cwd = sanitizeBannerField(shortenHomePath(options.cwd));
+  const mascot = shouldRenderTuiMascot(options) && options.terminalWidth >= 54;
+  const textWidth = Math.max(1, options.terminalWidth - (mascot ? 8 : 1));
   const details = [
     'ORION CODE | 猎户座',
     `v${version}  model ${model}`,
     `project ${cwd}`,
-    '/ commands   @ files   ? shortcuts   Ctrl+O tools',
-    'Enter steer · Tab queue while working · Ctrl+C twice exits',
+    ...packBannerHints(['/ commands', '@ files', '? shortcuts', 'Ctrl+O tools'], '   ', textWidth),
+    ...packBannerHints(
+      ['Enter steer', 'Tab queue while working', 'Ctrl+C twice exits'],
+      ' · ',
+      textWidth
+    ),
   ];
-  if (!shouldRenderTuiMascot(options) || options.terminalWidth < 54) {
-    return details;
-  }
+  if (!mascot) return details;
   const sprite = pixelHunterSprite('ready');
   return details.map((line, index) => `${sprite[index] ?? '     '}  ${line}`);
+}
+
+function packBannerHints(hints: readonly string[], separator: string, width: number): string[] {
+  const lines: string[] = [];
+  let line = '';
+  for (const hint of hints) {
+    const next = line ? `${line}${separator}${hint}` : hint;
+    if (line && stringWidth(next) > width) {
+      lines.push(line);
+      line = hint;
+    } else {
+      line = next;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
 }
 
 function sanitizeBannerField(value: string): string {

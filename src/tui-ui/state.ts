@@ -326,7 +326,7 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
           ...entry,
           ...action.patch,
           finalized: true,
-          revision: entry.revision + (action.patch ? 1 : 0),
+          revision: entry.revision + 1,
         }),
       });
     }

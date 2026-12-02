@@ -10,8 +10,8 @@ import type { PixelHunterPose } from './pixel-mascot';
 export interface TuiChromeSegment {
   id: TuiStatusItem;
   label: string;
+  compactLabel?: string;
   priority: number;
-  critical?: boolean;
   tone?: 'mode-build' | 'mode-plan' | 'mode-auto' | 'mode-goal' | 'warning' | 'muted';
 }
 
@@ -83,7 +83,6 @@ export function createTuiChromeViewModel(
     id: 'mode',
     label: modeLabel,
     priority: Number.MAX_SAFE_INTEGER,
-    critical: true,
     tone: goalMode ? 'mode-goal' : baseTone,
   });
   if (state.goal) {
@@ -105,14 +104,15 @@ export function createTuiChromeViewModel(
     const actions = state.goal.stopReason
       ? ` ${(state.goal.stopReason.match(/\/goal\s+(?:resume|clear)\b/giu) ?? []).join(' ')}`
       : '';
+    const progressLabel = `${usage.trim()}${actions} goal:${state.goal.status}${progress}`;
     all.set('goal', {
       id: 'goal',
       // Usage is the durable progress signal operators need most. Keep it at
       // the left edge so objective/plan text can be clipped on narrow frames
       // without hiding how much this Goal has consumed.
-      label: `${usage.trim()}${actions} goal:${state.goal.status}${progress}${objective}${plan}${audit}${next}`,
+      label: `${progressLabel}${objective}${plan}${audit}${next}`,
+      compactLabel: progressLabel,
       priority: 115,
-      critical: true,
     });
   }
   const snapshot = state.statusState.snapshot;
@@ -126,25 +126,23 @@ export function createTuiChromeViewModel(
       id: 'model',
       label: modelStatus,
       priority: 105,
-      critical: true,
     });
   }
   if (state.effort) {
     const value = 'effective' in state.effort ? (state.effort.effective ?? 'auto') : 'off';
     all.set('effort', { id: 'effort', label: `EFFORT ${value}`, priority: 35 });
   }
-  const context = [
-    contextUsageStatusText(snapshot?.context),
-    backgroundCompactStatusText(snapshot?.backgroundCompact),
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const contextMeter = contextUsageStatusText(snapshot?.context);
+  const background = backgroundCompactStatusText(snapshot?.backgroundCompact);
+  const context = [contextMeter, background].filter(Boolean).join(' ');
   if (context) {
     all.set('context', {
       id: 'context',
       label: context.toUpperCase(),
-      priority: 100,
-      critical: true,
+      compactLabel: (background || contextMeter.split(' ')[0])
+        .replace(/ history$/u, '')
+        .toUpperCase(),
+      priority: background ? 130 : 107,
     });
   }
   if (state.followupQueue.items.length > 0) {
@@ -153,7 +151,6 @@ export function createTuiChromeViewModel(
       label: `QUEUE ${state.followupQueue.items.length}/${state.followupQueue.limit}`,
       // Show the queue receipt before a long Goal label can fill the row.
       priority: 125,
-      critical: true,
     });
   }
   const active = state.statusState.activeTools + state.statusState.activeSubtasks;
@@ -164,25 +161,28 @@ export function createTuiChromeViewModel(
         state.statusMessage.startsWith(`Goal ${state.goal.status}:`)))
   );
   const researchStatus = state.research ? researchProjectionLabel(state.research) : '';
-  const activityParts = [
-    researchStatus,
+  const working = active > 0 ? `Tools ${active}` : state.processing ? 'Working' : '';
+  const attention = errored ? 'Error' : waiting ? 'Approval' : working;
+  const message =
     !statusDuplicatesGoal && !state.statusMessage.startsWith(modelStatus ?? '\0') && !researchStatus
       ? state.statusMessage
-      : '',
-    active > 0 ? `ACTIVE ${active}` : '',
-  ].filter(Boolean);
+      : '';
+  const activityParts = [attention, researchStatus, message].filter(Boolean);
   if (activityParts.length > 0) {
     const lifecycleDecision =
       state.statusMessage.startsWith('Goal complete:') ||
       /^Goal (?:evidence|audit) (?:passed|failed)/u.test(state.statusMessage);
+    const compactDecision = /^Goal (?:(?:evidence|audit) (?:passed|failed)|complete)/u.exec(
+      state.statusMessage
+    )?.[0];
     all.set('activity', {
       id: 'activity',
       label: activityParts.join(' · '),
+      compactLabel: compactDecision ?? (attention || undefined),
       // Evidence/audit decisions are state transitions, not decorative activity.
       // Keep them visible ahead of the model and Goal summary so operators and
       // PTY automation can observe the transition before the next tool prompt.
-      priority: lifecycleDecision ? 120 : 70,
-      critical: lifecycleDecision,
+      priority: errored || waiting ? 140 : lifecycleDecision ? 120 : working ? 110 : 70,
     });
   }
 

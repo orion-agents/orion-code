@@ -53,6 +53,18 @@ describe('TUI startup banner', () => {
     expect(widest).toBeLessThanOrEqual(20);
   });
 
+  it('wraps complete shortcut hints onto separate lines at 42 columns', () => {
+    const banner = renderTuiStartupBanner({
+      ...baseOptions,
+      terminalWidth: 42,
+      suppressColor: true,
+    });
+    expect(banner).toContain('? shortcuts\n\rCtrl+O tools');
+    expect(banner).toContain('Ctrl+C twice exits');
+    expect(banner).toContain('Tab queue while working');
+    expect(banner).not.toContain('…');
+  });
+
   it.each([24, 30, 40, 60, 80, 120, 154])(
     'keeps the NO_COLOR fallback within %i columns without escape or image protocols',
     terminalWidth => {
