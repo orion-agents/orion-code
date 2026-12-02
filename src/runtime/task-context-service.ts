@@ -108,7 +108,10 @@ export interface TaskContextService {
   updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined;
   progressState(): HarnessProgressState;
   recordProgress(baseline: HarnessProgressState): void;
-  auditCompletion(enforceTaskTodos?: boolean): TaskContextCompletionDecisionV1;
+  auditCompletion(
+    enforceTaskTodos?: boolean,
+    requireEveryCriterion?: boolean
+  ): TaskContextCompletionDecisionV1;
   completionBlockedMessage(result: CompletionGateResult): Message;
   toolBlockedResult(result: DriftCheckResult): string;
   linkEvidence(criterionId: string, evidenceRef: string): boolean;
@@ -232,8 +235,13 @@ class HarnessKernelTaskContextService implements TaskContextService {
     this.mutate(() => this.kernel.recordProgress(baseline));
   }
 
-  auditCompletion(enforceTaskTodos = false): TaskContextCompletionDecisionV1 {
-    const result = this.mutate(() => this.kernel.beforeComplete(enforceTaskTodos));
+  auditCompletion(
+    enforceTaskTodos = false,
+    requireEveryCriterion = false
+  ): TaskContextCompletionDecisionV1 {
+    const result = this.mutate(() =>
+      this.kernel.beforeComplete(enforceTaskTodos, requireEveryCriterion)
+    );
     return immutableClone({
       ...result,
       version: 1 as const,

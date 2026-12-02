@@ -97,6 +97,7 @@ export interface ToolResultObservation {
   readonly error?: string;
   readonly summary?: string;
   readonly verification?: LocalVerificationReceipt;
+  readonly toolReceiptDigest?: string;
 }
 
 export interface PlanStep {
@@ -335,6 +336,7 @@ export type VerificationKind =
   | 'git'
   | 'ci'
   | 'release'
+  | 'file'
   | 'generic';
 
 export interface CompletionCriterionResult {

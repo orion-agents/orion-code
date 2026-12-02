@@ -134,7 +134,11 @@ export class ContextLedger {
     });
   }
 
-  recordToolResult(params: ToolResultObservation, requireLocalReceipt = false): ContextLedgerEntry {
+  recordToolResult(
+    params: ToolResultObservation,
+    requireLocalReceipt = false,
+    taskContractId?: string
+  ): ContextLedgerEntry {
     const parsed = parseToolPayload(params.result);
     const receipt = params.verification;
     const command = receipt?.command ?? commandFromArgs(params.args);
@@ -186,7 +190,8 @@ export class ContextLedger {
         recordedAt: Date.now(),
         freshness: 'current_run',
         verificationKind,
-        ...(receipt ? { toolReceiptDigest: receipt.toolReceiptDigest } : {}),
+        toolReceiptDigest: receipt?.toolReceiptDigest ?? params.toolReceiptDigest,
+        taskContractId,
         success: evidenceSuccess,
         resultTrust: parsed.structured ? 'structured' : 'opaque',
         error: params.error || parsed.error,

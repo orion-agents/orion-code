@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import type { LLMResponse, Message } from '../services/llm';
 import type { TodoItem } from '../framework/tool-state';
+import { parseToolResultEnvelope } from '../framework/tool-serializer';
 import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
@@ -25,10 +26,13 @@ import {
 import { createTurnSummary, type CreateTurnSummaryInput } from './turn-summary';
 import {
   isTrustedEvidence,
+  latestArtifactWrite,
   matchesRequestedCheck,
+  requestedFileArtifact,
   requestedLocalChecks,
   requiredVerificationKinds,
   verificationKindForEntry,
+  workspaceArtifactPath,
 } from './verification';
 import type {
   CompletionGateResult,
@@ -382,8 +386,13 @@ export class HarnessKernel {
 
   recordToolResult(params: ToolResultObservation): void {
     if (this.config.enabled === false) return;
-    const entry = this.ledger.recordToolResult(params, this.requireLocalVerificationReceipt);
+    const entry = this.ledger.recordToolResult(
+      params,
+      this.requireLocalVerificationReceipt,
+      this.contract?.id
+    );
     this.autoLinkVerificationEvidence(entry);
+    this.autoLinkArtifactReadback(entry, params);
     this.refreshCapsule();
     this.touch();
   }
@@ -427,12 +436,25 @@ export class HarnessKernel {
     return delta;
   }
 
-  beforeComplete(enforceTaskTodos = false): CompletionGateResult {
+  beforeComplete(enforceTaskTodos = false, requireEveryCriterion = false): CompletionGateResult {
     const result = evaluateCompletionGate({
       contract: this.contract,
       ledger: this.ledger.getEntries(),
       requireLocalReceipt: this.requireLocalVerificationReceipt,
+      requireEveryCriterion,
     });
+    if (requireEveryCriterion && this.contract?.criteria) {
+      const statuses = new Map(
+        result.criterionResults?.map(criterion => [criterion.criterionId, criterion.status])
+      );
+      this.contract = {
+        ...this.contract,
+        criteria: this.contract.criteria.map(criterion => ({
+          ...criterion,
+          status: statuses.get(criterion.id) ?? criterion.status,
+        })),
+      };
+    }
     if (enforceTaskTodos) {
       const checklist = this.missingExecutionChecklist();
       if (checklist) result.missing.push(checklist);
@@ -468,7 +490,7 @@ export class HarnessKernel {
     // Block completion until evidence is provided. Track consecutive blocks
     // so callers can detect a stalled loop, but never silently pass the gate
     // without evidence.
-    if (!result.canComplete && mode === 'block') {
+    if (!result.canComplete && (mode === 'block' || requireEveryCriterion)) {
       this.completionBlockCount++;
       this.touch();
       return result;
@@ -656,6 +678,40 @@ export class HarnessKernel {
     }
   }
 
+  private autoLinkArtifactReadback(
+    entry: ReturnType<ContextLedger['recordToolResult']>,
+    input: ToolResultObservation
+  ): void {
+    const contract = this.contract;
+    const metadata = entry.metadata;
+    if (
+      !contract?.criteria ||
+      !metadata ||
+      input.name !== 'read_file' ||
+      !input.toolReceiptDigest ||
+      !isTrustedEvidence(entry) ||
+      typeof metadata.path !== 'string'
+    )
+      return;
+    const cwd = contract.allowedScope.cwd;
+    const path = workspaceArtifactPath(cwd, metadata.path);
+    if (!path) return;
+    const output = parseToolResultEnvelope(input.result).output;
+    for (const criterion of contract.criteria) {
+      const artifact = requestedFileArtifact(criterion.statement);
+      if (!artifact || workspaceArtifactPath(cwd, artifact.path) !== path) continue;
+      const write = latestArtifactWrite(this.ledger.getEntries(), contract.id, cwd, artifact.path);
+      if (!write) continue;
+      metadata.artifactMatches = {
+        ...(metadata.artifactMatches as Record<string, boolean> | undefined),
+        [criterion.id]:
+          metadata.success === true && (!artifact.contains || output.includes(artifact.contains)),
+      };
+      this.updateCriterionEvidence(criterion.id, write.id);
+      this.updateCriterionEvidence(criterion.id, entry.id);
+    }
+  }
+
   private updateCriterionEvidence(criterionId: string, evidenceRef: string): void {
     if (!this.contract?.criteria) return;
     const nextCriteria = this.contract.criteria.map(item => {
@@ -671,6 +727,7 @@ export class HarnessKernel {
         },
         ledger: this.ledger.getEntries(),
         requireLocalReceipt: this.requireLocalVerificationReceipt,
+        requireEveryCriterion: !!requestedFileArtifact(item.statement),
       }).criterionResults?.[0];
       return {
         ...item,

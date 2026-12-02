@@ -779,6 +779,97 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
+  test.each([false, true])(
+    'requires a Goal artifact write and readback (with tools: %s)',
+    async withTools => {
+      const session = createSession(projectPath, 'model-test');
+      const usage = { promptTokens: 10, completionTokens: 5 };
+      const answer = {
+        content: 'I have completed the requested work.',
+        model: 'model-test',
+        usage,
+      };
+      const toolCall = (name: string, args: Record<string, unknown>): LLMResponse => ({
+        content: '',
+        model: 'model-test',
+        usage,
+        toolCalls: [
+          {
+            id: name,
+            type: 'function',
+            function: { name, arguments: JSON.stringify(args) },
+          },
+        ],
+      });
+      const llm = createFakeLlm(
+        withTools
+          ? [
+              toolCall('write_file', { path: 'proof.txt', content: 'TARGET_COMPLETE\n' }),
+              toolCall('read_file', { path: './proof.txt' }),
+              answer,
+            ]
+          : [answer]
+      );
+      const fixture = createProductFixture(llm);
+      fixture.config.agentLoop = { continuation: 'manual' };
+      const core = createFirstPartyCoreToolProviderV1({
+        context: {
+          cwd: projectPath,
+          config: { name: fixture.config.name, mode: fixture.config.mode },
+        },
+      });
+      const options = { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true };
+      const runtime = createProductOrionRuntimeV1(options, session.id);
+      await runtime.start();
+      const status = withTools ? 'completed' : 'paused';
+      try {
+        await runtime.controlGoal({
+          action: 'create',
+          objective: 'Create proof.txt containing TARGET_COMPLETE.',
+        });
+        await runtime.thread.waitForIdle();
+        const turn = Object.values(runtime.thread.getProjection().turns).find(
+          item => item.mode === 'goal'
+        );
+        expect(turn?.commit).toBeDefined();
+        const receipt = parseTurnCommitV1(turn!.commit!.receipt);
+        expect(JSON.parse(receipt.goalState!)).toMatchObject({ status });
+        const state = JSON.parse(
+          receipt.taskContext
+        ) as import('../src/harness/types').HarnessState;
+        expect(state.contract?.criteria).toEqual([
+          expect.objectContaining({
+            status: withTools ? 'passed' : 'pending',
+            evidenceRefs: withTools ? [expect.any(String), expect.any(String)] : [],
+          }),
+        ]);
+        if (withTools) {
+          expect(readFileSync(join(projectPath, 'proof.txt'), 'utf8')).toBe('TARGET_COMPLETE\n');
+          expect(receipt.toolReceiptDigests).toHaveLength(2);
+          expect(JSON.parse(receipt.stopDecision!).evidenceRefs).toEqual(
+            state.contract?.criteria?.[0].evidenceRefs
+          );
+        } else {
+          expect(existsSync(join(projectPath, 'proof.txt'))).toBe(false);
+          expect(receipt.toolReceiptDigests).toHaveLength(0);
+          expect(receipt.history).not.toContain(answer.content);
+        }
+      } finally {
+        await runtime.close('artifact proof checked');
+      }
+
+      const requestCount = llm.chatStream.mock.calls.length;
+      const reopened = createProductOrionRuntimeV1(options, session.id);
+      await reopened.start();
+      try {
+        expect(reopened.graph.goal.state?.status).toBe(status);
+        expect(llm.chatStream).toHaveBeenCalledTimes(requestCount);
+      } finally {
+        await reopened.close('artifact proof restored');
+      }
+    }
+  );
+
   test('continues a verified budget checkpoint through the real product loop and pauses a read-only checkpoint', async () => {
     writeFileSync(
       join(projectPath, 'package.json'),

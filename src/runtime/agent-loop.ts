@@ -221,7 +221,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         taskContextCompletion = decision;
       },
       context.mode === 'plan',
-      executionChecklist
+      executionChecklist,
+      context.mode === 'goal'
     );
     try {
       for await (const event of query({
@@ -263,7 +264,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         streamCallbacks,
         holdAssistantUntilCompletionCheck: () =>
           context.mode !== 'plan' &&
-          (this.options.taskContext.requiresVerification() ||
+          (context.mode === 'goal' ||
+            this.options.taskContext.requiresVerification() ||
             (executionChecklist &&
               (this.options.taskContext.hasTaskTodos() ||
                 !!this.options.taskContext.missingExecutionChecklist()))),
@@ -479,6 +481,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       result: serializeToolResult(invoked.result),
       ...(permissionDecision ? { permissionDecision } : {}),
       ...(verification ? { verification } : {}),
+      ...(receipt.terminalPhase === 'execute' ? { toolReceiptDigest: receipt.digest } : {}),
     };
   }
 }
@@ -666,7 +669,8 @@ function createQueryTaskContextAdapter(
   taskContext: TaskContextService,
   onCompletion: (decision: TaskContextCompletionDecisionV1) => void,
   planningPhase: boolean,
-  enforceTaskTodos: boolean
+  enforceTaskTodos: boolean,
+  requireEveryCriterion: boolean
 ): QueryTaskContext {
   return {
     updateCapabilityProfile: input =>
@@ -689,7 +693,7 @@ function createQueryTaskContextAdapter(
       if (input.name !== 'todo_write') taskContext.observeToolResult(input);
     },
     beforeComplete: () => {
-      const decision = taskContext.auditCompletion(enforceTaskTodos);
+      const decision = taskContext.auditCompletion(enforceTaskTodos, requireEveryCriterion);
       onCompletion(decision);
       // PLAN completes a planning phase, not the parent implementation task.
       // Persist the unmodified audit for the PlanReceipt, while allowing the

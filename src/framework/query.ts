@@ -1942,6 +1942,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           error: executed.error,
           summary: executed.summary,
           verification: executed.verification,
+          toolReceiptDigest: executed.toolReceiptDigest,
         });
         if (
           progress &&

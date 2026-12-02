@@ -173,7 +173,7 @@ export class GoalLifecycleServiceV2 {
         'Goal budget reached. The saved budget cannot be reset by resume; inspect the receipts, then clear and explicitly create a new Goal with an appropriate budget.',
         resourceSnapshot
       );
-    } else if (observation.taskContextCompletion?.canComplete === true) {
+    } else if (hasVerifiedGoalCompletion(observation.taskContextCompletion)) {
       status = 'completed';
       decision = createStopDecision({
         scope: 'goal',
@@ -185,7 +185,13 @@ export class GoalLifecycleServiceV2 {
           source: 'task-context',
           detail: ref,
         })),
-        evidenceRefs: [...observation.taskContextCompletion.evidence],
+        evidenceRefs: [
+          ...new Set(
+            observation.taskContextCompletion.criterionResults!.flatMap(
+              criterion => criterion.evidenceRefs
+            )
+          ),
+        ],
         criterionStates: observation.taskContextCompletion.criterionResults?.map(result => ({
           id: result.criterionId,
           status: result.status,
@@ -325,6 +331,22 @@ export class GoalLifecycleServiceV2 {
     });
     return this.state;
   }
+}
+
+function hasVerifiedGoalCompletion(
+  completion: TaskContextCompletionDecisionV1 | undefined
+): completion is TaskContextCompletionDecisionV1 {
+  const criteria = completion?.criterionResults;
+  return (
+    completion?.canComplete === true &&
+    completion.missing.length === 0 &&
+    !!criteria?.length &&
+    criteria.every(
+      criterion =>
+        criterion.status === 'waived' ||
+        (criterion.status === 'passed' && criterion.evidenceRefs.length > 0)
+    )
+  );
 }
 
 export function assertGoalLifecycleStateV2(state: GoalLifecycleStateV2): void {
