@@ -206,6 +206,23 @@ describe('Context Harness', () => {
     });
   });
 
+  test('keeps a referred single file out of the multi-file checklist gate', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
+    harness.updateContractFromUserInput('Read the hidden fixture and report its identifier.');
+    harness.updateContractFromUserInput(
+      'Fix normalizeName in normalize.mjs. Read and edit that file only, then run npm test.'
+    );
+    expect(harness.toJSON()).toMatchObject({
+      taskChecklistRequired: false,
+      taskChecklistTargets: ['normalize.mjs'],
+    });
+    harness.updateContractFromUserInput('Update a.ts and b.ts, then run npm test.');
+    expect(harness.toJSON()).toMatchObject({
+      taskChecklistRequired: true,
+      taskChecklistTargets: ['a.ts', 'b.ts'],
+    });
+  });
+
   test('requires every explicit checklist target but excludes read-only reference paths', () => {
     const harness = createContextHarness({
       cwd: '/repo',

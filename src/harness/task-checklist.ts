@@ -10,6 +10,8 @@ const fileExtension = /\.[a-z][a-z0-9]{0,7}$/iu;
 const referenceClause =
   /\s+(?:to (?:match|follow|use)|based on|according to|using|after reading|as (?:in|described in))\s+|(?:，|\s)*(?:参考|参照|依据|基于|对照|按照)/iu;
 const checkInstruction = /^(?:(?:verify|validate|check|review)\b|验收|验证|核对|检查|审阅)/iu;
+const sameFileScope =
+  /^(?:(?:edit|modify|change|update)\s+(?:only\s+)?(?:this|that|the same)\s+file(?:\s+only)?|(?:只)?(?:修改|编辑|更新)(?:这个|该|同一)文件)[.,，。]?$/iu;
 
 export const TASK_CHECKLIST_REQUIRED =
   'Create an execution checklist with todo_write before changing the workspace. Include distinct implementation and verification steps. You can inspect files first.';
@@ -46,10 +48,14 @@ export function requestedWorkspaceChanges(instruction: string): {
 } {
   const actions = modificationClauses(instruction);
   const paths = pathsInActions(actions);
+  // A scope reminder like "edit that file only" refers to the one named
+  // target and does not introduce a second implementation step.
+  const distinctActions =
+    paths.length === 1 ? actions.filter(action => !sameFileScope.test(action)) : actions;
   return {
     paths,
     checklistRequired:
-      actions.length > 1 ||
+      distinctActions.length > 1 ||
       paths.length > 1 ||
       actions.some(action => multipleChanges.test(action)),
   };
