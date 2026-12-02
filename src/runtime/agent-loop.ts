@@ -107,6 +107,7 @@ export interface AgentLoopOptionsV1 {
   readonly streamCallbacks?: StreamCallbacks;
   readonly loopBudget?: Partial<LoopBudget>;
   readonly allowBudgetRecovery?: boolean;
+  readonly enableTaskTodos?: boolean;
   /** Publish the latest model-context pressure without giving UI code loop ownership. */
   readonly onContextUsage?: QueryParams['onContextUsage'];
   readonly onStepCaptured?: (snapshot: StepSnapshotV1) => void | Promise<void>;
@@ -207,7 +208,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       decision => {
         taskContextCompletion = decision;
       },
-      context.mode === 'plan'
+      context.mode === 'plan',
+      this.options.enableTaskTodos === true && (context.mode === 'build' || context.mode === 'auto')
     );
     try {
       for await (const event of query({
@@ -574,14 +576,16 @@ function createSnapshotToolFacade(descriptor: ToolBindingDescriptorV1): OrionCod
 function createQueryTaskContextAdapter(
   taskContext: TaskContextService,
   onCompletion: (decision: TaskContextCompletionDecisionV1) => void,
-  planningPhase = false
+  planningPhase: boolean,
+  enforceTaskTodos: boolean
 ): QueryTaskContext {
   return {
     updateCapabilityProfile: input =>
       structuredClone(taskContext.observeCapability(input)) as unknown as ReturnType<
         QueryTaskContext['updateCapabilityProfile']
       >,
-    assembleMessages: (messages, options) => taskContext.assembleMessages(messages, options),
+    assembleMessages: (messages, options) =>
+      taskContext.assembleMessages(messages, { ...options, includeTaskTodos: enforceTaskTodos }),
     getCapsule: () => {
       const capsule = taskContext.getCapsule();
       return capsule
@@ -592,9 +596,11 @@ function createQueryTaskContextAdapter(
     recordAssistantResponse: response => taskContext.observeAssistantResponse(response),
     beforeToolUse: input => structuredClone(taskContext.checkToolUse(input)),
     asToolBlockedResult: result => taskContext.toolBlockedResult(result),
-    recordToolResult: input => taskContext.observeToolResult(input),
+    recordToolResult: input => {
+      if (input.name !== 'todo_write') taskContext.observeToolResult(input);
+    },
     beforeComplete: () => {
-      const decision = taskContext.auditCompletion();
+      const decision = taskContext.auditCompletion(enforceTaskTodos);
       onCompletion(decision);
       // PLAN completes a planning phase, not the parent implementation task.
       // Persist the unmodified audit for the PlanReceipt, while allowing the

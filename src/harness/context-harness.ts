@@ -69,6 +69,7 @@ export class HarnessKernel {
   private capsule?: ContextCapsule;
   private completionBlockCount: number;
   private taskEpoch: number;
+  private taskTodos: NonNullable<HarnessState['taskTodos']>;
   private rootObjective?: string;
   private activeInstruction?: string;
   private intentHistory: IntentUpdate[];
@@ -96,6 +97,7 @@ export class HarnessKernel {
     this.capsule = state.capsule;
     this.completionBlockCount = state.completionBlockCount ?? 0;
     this.taskEpoch = state.taskEpoch ?? 1;
+    this.taskTodos = state.taskTodos ?? [];
     this.rootObjective = state.rootObjective;
     this.activeInstruction = state.activeInstruction;
     this.intentHistory = state.intentHistory ?? [];
@@ -122,6 +124,7 @@ export class HarnessKernel {
     this.contract = this.contract
       ? updateTaskContract(this.contract, input, this.cwd, intent)
       : createTaskContract(input, this.cwd);
+    if (intent.taskEpoch !== this.taskEpoch) this.taskTodos = [];
     this.taskEpoch = intent.taskEpoch;
     if (intent.rootObjectiveChanged || !this.rootObjective) {
       this.rootObjective = this.contract.objective;
@@ -141,6 +144,11 @@ export class HarnessKernel {
 
   classifyIntent(input: string): IntentUpdate {
     return classifyIntent(input, this.toJSON());
+  }
+
+  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): void {
+    this.taskTodos = todos.map(todo => ({ ...todo }));
+    this.touch();
   }
 
   updateCapabilityProfile(input: CapabilityProfileInput): HarnessState['capabilityProfile'] {
@@ -279,11 +287,17 @@ export class HarnessKernel {
     return summary;
   }
 
-  beforeComplete(): CompletionGateResult {
+  beforeComplete(enforceTaskTodos = false): CompletionGateResult {
     const result = evaluateCompletionGate({
       contract: this.contract,
       ledger: this.ledger.getEntries(),
     });
+    if (enforceTaskTodos) {
+      for (const todo of this.taskTodos) {
+        if (todo.status !== 'completed') result.missing.push(`Unfinished todo: ${todo.content}`);
+      }
+      if (result.missing.length > 0) result.canComplete = false;
+    }
     const progressDelta = this.progressController.observe({
       contract: this.contract,
       ledger: this.ledger.getEntries(),
@@ -443,6 +457,7 @@ export class HarnessKernel {
       capsule: this.capsule,
       completionBlockCount: this.completionBlockCount,
       taskEpoch: this.taskEpoch,
+      ...(this.taskTodos.length ? { taskTodos: this.taskTodos } : {}),
       rootObjective: this.rootObjective,
       activeInstruction: this.activeInstruction,
       intentHistory: this.intentHistory,

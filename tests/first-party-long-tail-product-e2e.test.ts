@@ -98,6 +98,7 @@ describe('first-party long-tail production composition', () => {
       'grep',
       'list_files',
       'read_file',
+      'todo_write',
       'write_file',
     ]);
     const command = Object.values(runtime.thread.getProjection().items).find(

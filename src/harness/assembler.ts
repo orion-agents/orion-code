@@ -13,6 +13,7 @@ import type {
 export interface PromptAssemblyOptions {
   input?: string;
   tools?: Array<{ name: string; description?: string }>;
+  includeTaskTodos?: boolean;
 }
 
 export interface HarnessContextBuildResult {
@@ -161,6 +162,13 @@ export function buildHarnessContext(
   pushList(coreLines, 'Non-goals', state.nonGoals ?? contract?.prohibitions, 8);
   pushList(coreLines, 'Open questions', state.openQuestions, 6);
   pushList(coreLines, 'Success criteria', contract?.successCriteria, 6);
+
+  if (options.includeTaskTodos && state.taskTodos?.length) {
+    coreLines.push('Current task checklist:');
+    for (const todo of state.taskTodos) {
+      coreLines.push(`- [${todo.status}] ${compact(todo.content, 120)}`);
+    }
+  }
 
   if (state.capsule) {
     const verification = state.capsule.verification;

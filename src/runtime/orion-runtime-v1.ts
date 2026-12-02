@@ -10,7 +10,8 @@ import {
   serializeAgentLoopOutcome,
   type AgentLoopTurnCommitV1,
 } from './agent-loop';
-import type { BuiltinToolCatalogV1 } from './builtin-tool-provider';
+import { createBuiltinToolCatalogV1, type BuiltinToolCatalogV1 } from './builtin-tool-provider';
+import { createTodoWriteTool } from '../tools/todo';
 import { BatchReadExecutionServiceV1 } from './batch-read-service';
 import type { CapabilityReceiptV1, CapabilityToolCandidateV1 } from './capabilities';
 import {
@@ -217,6 +218,7 @@ export interface OrionExplicitCompactInputV1 {
 export interface OrionRuntimeV1Options {
   /** The caller owns provider configuration; the runtime owns model invocation routing. */
   readonly modelExecutor: LLMService;
+  readonly enableTaskTodos?: boolean;
   /** Already-normalized first-party tools. No global TOOLS collection is consulted. */
   readonly toolCatalog: BuiltinToolCatalogV1;
   readonly toolContext: ToolContext;
@@ -805,10 +807,19 @@ export class OrionRuntimeV1 {
         },
       });
 
+      const todoCatalog = this.options.enableTaskTodos
+        ? createBuiltinToolCatalogV1(
+            [createTodoWriteTool(todos => taskContext.updateTaskTodos(todos))],
+            { context: this.options.toolContext }
+          )
+        : undefined;
       const basePolicy = new FirstPartyToolPolicyServiceV1(
         this.options.toolCatalog,
         this.options.toolContext
       );
+      const todoPolicy = todoCatalog
+        ? new FirstPartyToolPolicyServiceV1(todoCatalog, this.options.toolContext)
+        : undefined;
       const subagentTurns = new Map<string, OrionSubagentTurnCapabilityV1>();
       const subagentTurnFlights = new Map<
         string,
@@ -820,6 +831,7 @@ export class OrionRuntimeV1 {
       const policy: ToolPolicyServiceV1 & RuntimeServicePort = Object.freeze({
         serviceId: 'turn-routed-first-party-tool-policy-v1',
         decide: (input: Parameters<ToolPolicyServiceV1['decide']>[0]) => {
+          if (todoPolicy && input.descriptor.name === 'todo_write') return todoPolicy.decide(input);
           if (input.descriptor.name === 'subtask') {
             const turnPolicy = subagentPolicies.get(input.snapshot.turnId);
             if (!turnPolicy) {
@@ -926,7 +938,10 @@ export class OrionRuntimeV1 {
             })
           );
           const subagentTurn = await resolveSubagentTurn(input, configured.compiler.authority);
-          const dynamic = mergeDynamicTools(configured.dynamicTools, subagentTurn?.catalog);
+          const dynamic = mergeDynamicTools(
+            mergeDynamicTools(configured.dynamicTools, subagentTurn?.catalog),
+            input.mode === 'build' || input.mode === 'auto' ? todoCatalog : undefined
+          );
           const registry = new Map(this.options.toolCatalog.bindings);
           for (const [bindingId, binding] of dynamic?.bindings ?? []) {
             if (registry.has(bindingId)) {
@@ -974,6 +989,7 @@ export class OrionRuntimeV1 {
         taskContext,
         steps: stepFactory,
         gateway,
+        enableTaskTodos: this.options.enableTaskTodos,
         loadBaseMessages: context =>
           loadRuntimeBaseMessages(
             compactPersistence,
@@ -1233,29 +1249,25 @@ export function createOrionRuntimeV1(options: OrionRuntimeV1Options): OrionRunti
 
 function mergeDynamicTools(
   configured: OrionCapabilityStepConfigurationV1['dynamicTools'],
-  subagentCatalog: BuiltinToolCatalogV1 | undefined
+  additionalCatalog: BuiltinToolCatalogV1 | undefined
 ): OrionCapabilityStepConfigurationV1['dynamicTools'] {
-  if (!subagentCatalog) return configured;
+  if (!additionalCatalog) return configured;
   const candidates = [...(configured?.candidates ?? [])];
   const bindings = new Map(configured?.bindings ?? []);
   const candidateNames = new Set(candidates.map(candidate => candidate.descriptor.name));
   const candidateBindingIds = new Set(candidates.map(candidate => candidate.bindingId));
-  for (const candidate of subagentCatalog.candidates) {
+  for (const candidate of additionalCatalog.candidates) {
     if (candidateNames.has(candidate.descriptor.name)) {
-      invalidConfiguration(
-        `Turn subagent tool collides with dynamic tool ${candidate.descriptor.name}.`
-      );
+      invalidConfiguration(`Duplicate dynamic tool ${candidate.descriptor.name}.`);
     }
     if (candidateBindingIds.has(candidate.bindingId) || bindings.has(candidate.bindingId)) {
-      invalidConfiguration(
-        `Turn subagent binding collides with dynamic binding ${candidate.bindingId}.`
-      );
+      invalidConfiguration(`Duplicate dynamic binding ${candidate.bindingId}.`);
     }
     candidates.push(candidate);
     candidateNames.add(candidate.descriptor.name);
     candidateBindingIds.add(candidate.bindingId);
   }
-  for (const [bindingId, binding] of subagentCatalog.bindings) {
+  for (const [bindingId, binding] of additionalCatalog.bindings) {
     if (bindings.has(bindingId)) {
       invalidConfiguration(`Turn subagent binding collides with dynamic binding ${bindingId}.`);
     }

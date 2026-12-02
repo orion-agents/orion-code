@@ -52,7 +52,10 @@ Each todo must have:
 - Remove tasks that are no longer relevant
 - Only mark completed when FULLY accomplished`;
 
-export function createTodoTools(state: ToolStateStore): OrionCodeTool[] {
+const MAX_TODOS = 8;
+const MAX_TODO_TEXT = 120;
+
+export function createTodoWriteTool(save: (todos: TodoItem[]) => void): OrionCodeTool {
   const todoWriteTool: OrionCodeTool = buildTool({
     name: 'todo_write',
     description: `Update the todo list for the current session.
@@ -62,9 +65,18 @@ ${TODO_PROMPT}`,
       type: 'object',
       properties: {
         todos: {
-          type: 'string',
-          description:
-            'JSON array or array of todos: [{"content":"Task","status":"pending|in_progress|completed","activeForm":"Doing task"}]',
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_TODOS,
+          items: {
+            type: 'object',
+            properties: {
+              content: { type: 'string', description: 'Concise step in imperative form.' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+              activeForm: { type: 'string', description: 'Step in present continuous form.' },
+            },
+            required: ['content', 'status', 'activeForm'],
+          },
         },
       },
       required: ['todos'],
@@ -82,20 +94,27 @@ ${TODO_PROMPT}`,
         }
       }
 
-      if (!Array.isArray(todos)) {
-        return { success: false, output: '', error: 'todos must be an array' };
+      if (!Array.isArray(todos) || todos.length === 0 || todos.length > MAX_TODOS) {
+        return { success: false, output: '', error: `Provide 1 to ${MAX_TODOS} todos.` };
       }
 
+      const normalized: TodoItem[] = [];
       for (const todo of todos) {
-        if (!todo.content || typeof todo.content !== 'string') {
-          return { success: false, output: '', error: 'Each todo must have a content string' };
-        }
-        if (!todo.activeForm || typeof todo.activeForm !== 'string') {
-          return { success: false, output: '', error: 'Each todo must have an activeForm string' };
+        if (!todo || !isValidTodoText(todo.content) || !isValidTodoText(todo.activeForm)) {
+          return {
+            success: false,
+            output: '',
+            error: `Each todo needs non-empty content and activeForm strings of up to ${MAX_TODO_TEXT} characters.`,
+          };
         }
         if (!['pending', 'in_progress', 'completed'].includes(todo.status)) {
           return { success: false, output: '', error: `Invalid status: ${todo.status}` };
         }
+        normalized.push({
+          content: todo.content.replace(/\s+/gu, ' ').trim(),
+          activeForm: todo.activeForm.replace(/\s+/gu, ' ').trim(),
+          status: todo.status,
+        });
       }
 
       const inProgressCount = todos.filter(t => t.status === 'in_progress').length;
@@ -107,30 +126,13 @@ ${TODO_PROMPT}`,
         };
       }
 
-      state.set({ todos });
-
-      const lines: string[] = [];
-      lines.push('Todo list updated:');
-      lines.push('');
-
-      for (let i = 0; i < todos.length; i++) {
-        const todo = todos[i];
-        const icon =
-          todo.status === 'completed' ? '✅' : todo.status === 'in_progress' ? '⏳' : '⬚';
-        lines.push(`${i + 1}. [${icon}] ${todo.content}`);
-        if (todo.status === 'in_progress') {
-          lines.push(`   → ${todo.activeForm}`);
-        }
-      }
-
-      lines.push('');
-      lines.push(
-        `Summary: ${todos.length} tasks, ${todos.filter(t => t.status === 'completed').length} completed, ${inProgressCount} in progress`
-      );
-
+      save(normalized);
+      const completed = normalized.filter(todo => todo.status === 'completed').length;
+      const current = normalized.find(todo => todo.status === 'in_progress');
       return {
         success: true,
-        output: lines.join('\n'),
+        output: formatTodosForDisplay(normalized),
+        summary: `${completed}/${normalized.length} complete${current ? ` · ${current.activeForm}` : ''}`,
       };
     },
     isReadOnly: () => false,
@@ -148,7 +150,15 @@ ${TODO_PROMPT}`,
       }
     },
   });
-  return [todoWriteTool];
+  return todoWriteTool;
+}
+
+function isValidTodoText(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_TODO_TEXT && value.trim().length > 0;
+}
+
+export function createTodoTools(state: ToolStateStore): OrionCodeTool[] {
+  return [createTodoWriteTool(todos => state.set({ todos }))];
 }
 
 /** Get current todos (for UI display) */

@@ -1,3 +1,5 @@
+import type { TodoItem } from '../framework/tool-state';
+
 export type LedgerEntryType =
   | 'user_requirement'
   | 'decision'
@@ -238,6 +240,7 @@ export interface HarnessState {
   capsule?: ContextCapsule;
   completionBlockCount?: number;
   taskEpoch?: number;
+  taskTodos?: TodoItem[];
   rootObjective?: string;
   activeInstruction?: string;
   intentHistory?: IntentUpdate[];

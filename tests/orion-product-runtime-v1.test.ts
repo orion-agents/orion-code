@@ -1031,7 +1031,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       (call[2] as Array<{ function: { name: string } }>).map(tool => tool.function.name).sort()
     );
     expect(visibleToolSets[0]).toEqual(visibleToolSets[1]);
-    expect(visibleToolSets[0]).toEqual(visibleToolSets[2]);
+    expect(visibleToolSets[2]).toEqual([...visibleToolSets[0], 'todo_write'].sort());
     expect(visibleToolSets[0]).toEqual([
       'edit_file',
       'exec_command',

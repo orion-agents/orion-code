@@ -1,9 +1,10 @@
 import { randomUUID } from 'crypto';
 import { existsSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 
 import type { OrionCodeTool, ToolContext } from '../src/framework/tool';
+import type { TodoItem } from '../src/framework/tool-state';
 import { LLMService } from '../src/services/llm';
 import { createBuiltinToolCatalogV1 } from '../src/runtime/builtin-tool-provider';
 import {
@@ -13,6 +14,7 @@ import {
   type OrionRuntimeV1Options,
 } from '../src/runtime/orion-runtime-v1';
 import type { McpConnectionV1, McpConnectorV1, McpServerDescriptorV1 } from '../src/runtime/mcp';
+import { parseTurnCommitV1 } from '../src/runtime/turn-commit';
 import {
   createAuthoritySnapshotV1,
   createExecutionPolicySnapshotV1,
@@ -241,7 +243,128 @@ describe('OrionRuntimeV1 production composition root', () => {
     expect(closeTurn).toHaveBeenCalledTimes(1);
     expect(closeTurn).toHaveBeenCalledWith('parent_turn_settled');
   });
+
+  test('gates BUILD completion on a persisted checklist, then restores it for AUTO', async () => {
+    const todos: TodoItem[] = [
+      {
+        content: 'Inspect the implementation',
+        activeForm: 'Inspecting the implementation',
+        status: 'in_progress',
+      },
+      { content: 'Check the result', activeForm: 'Checking the result', status: 'pending' },
+    ];
+    const firstLlm = createLoopLlm([
+      todoUpdate('record-plan', todos),
+      { content: 'Finished.', model: 'model-test' },
+      { content: 'Finished again.', model: 'model-test' },
+    ]);
+    const first = createFixture(roots, runtimes, undefined, {
+      modelExecutor: firstLlm,
+      enableTaskTodos: true,
+    });
+    await first.runtime.start();
+    const started = first.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Inspect the implementation and check the result.', mode: 'build' },
+    });
+    if (started.status !== 'started') throw new Error('Expected a BUILD turn.');
+    await first.runtime.thread.waitForIdle();
+
+    const firstCalls = jest.mocked(firstLlm.chatStream).mock.calls;
+    expect(JSON.stringify(firstCalls[0])).toContain('todo_write');
+    expect(JSON.stringify(firstCalls[1][0])).toContain('Current task checklist');
+    expect(JSON.stringify(firstCalls[2][0])).toContain('Unfinished todo: Check the result');
+    const committed = first.runtime.graph.eventStore.loadProjection().turns[started.turnId].commit;
+    if (!committed) throw new Error('Expected a durable BUILD turn receipt.');
+    const receipt = parseTurnCommitV1(committed.receipt);
+    expect(receipt.taskContext).toContain('Check the result');
+    expect(JSON.parse(receipt.outcome ?? '{}')).toMatchObject({ finishReason: 'completion_gate' });
+    expect(first.runtime.graph.taskContext.exportState().ledger).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ source: { kind: 'tool', ref: 'todo_write' } }),
+      ])
+    );
+    await first.runtime.close('test_restart');
+
+    const autoLlm = createLoopLlm([
+      {
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id: 'read',
+            type: 'function',
+            function: { name: 'read_file', arguments: JSON.stringify({ path: 'README.md' }) },
+          },
+        ],
+      },
+      todoUpdate(
+        'finish-plan',
+        todos.map(todo => ({ ...todo, status: 'completed' }))
+      ),
+      { content: 'Inspected README.md and checked the result.', model: 'model-test' },
+    ]);
+    const reopened = createFixture(
+      roots,
+      runtimes,
+      {
+        root: dirname(first.eventRoot),
+        eventRoot: first.eventRoot,
+        threadId: first.threadId,
+      },
+      { modelExecutor: autoLlm, enableTaskTodos: true }
+    );
+    await reopened.runtime.start();
+    expect(reopened.runtime.graph.taskContext.exportState().taskTodos).toEqual(todos);
+    const continued = reopened.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Continue.', mode: 'auto' },
+    });
+    if (continued.status !== 'started') throw new Error('Expected an AUTO turn.');
+    await reopened.runtime.thread.waitForIdle();
+    expect(JSON.stringify(jest.mocked(autoLlm.chatStream).mock.calls[0][0])).toContain(
+      '[pending] Check the result'
+    );
+    expect(
+      reopened.runtime.graph.taskContext
+        .exportState()
+        .taskTodos?.every(todo => todo.status === 'completed')
+    ).toBe(true);
+    expect(reopened.runtime.graph.taskContext.auditCompletion(true).canComplete).toBe(true);
+  });
+
+  test('keeps execution checklist writes out of PLAN mode', async () => {
+    const llm = createLoopLlm([
+      { content: 'Read the relevant files, then plan the change.', model: 'model-test' },
+    ]);
+    const fixture = createFixture(roots, runtimes, undefined, {
+      modelExecutor: llm,
+      enableTaskTodos: true,
+    });
+    await fixture.runtime.start();
+    fixture.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Plan the requested change.', mode: 'plan' },
+    });
+    await fixture.runtime.thread.waitForIdle();
+    expect(llm.chatStream).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(jest.mocked(llm.chatStream).mock.calls[0])).not.toContain('todo_write');
+  });
 });
+
+function todoUpdate(id: string, todos: TodoItem[]): import('../src/services/llm').LLMResponse {
+  return {
+    content: '',
+    model: 'model-test',
+    toolCalls: [
+      {
+        id,
+        type: 'function',
+        function: { name: 'todo_write', arguments: JSON.stringify({ todos }) },
+      },
+    ],
+  };
+}
 
 function createFixture(
   roots: string[],

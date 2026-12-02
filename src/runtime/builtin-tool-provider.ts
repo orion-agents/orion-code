@@ -37,6 +37,7 @@ const CORE = new Set([
   'list_files',
   'read_file',
   'subtask',
+  'todo_write',
   'write_file',
 ]);
 

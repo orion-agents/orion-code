@@ -102,7 +102,8 @@ export interface TaskContextService {
   checkToolUse(input: TaskContextToolInput): DeepReadonly<DriftCheckResult>;
   observeToolResult(input: TaskContextToolResultInput): void;
   observeTurn(input: TaskContextTurnInput): DeepReadonly<TurnSummary> | undefined;
-  auditCompletion(): TaskContextCompletionDecisionV1;
+  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): void;
+  auditCompletion(enforceTaskTodos?: boolean): TaskContextCompletionDecisionV1;
   completionBlockedMessage(result: CompletionGateResult): Message;
   toolBlockedResult(result: DriftCheckResult): string;
   linkEvidence(criterionId: string, evidenceRef: string): boolean;
@@ -193,8 +194,12 @@ class HarnessKernelTaskContextService implements TaskContextService {
     return result ? immutableClone(result) : undefined;
   }
 
-  auditCompletion(): TaskContextCompletionDecisionV1 {
-    const result = this.mutate(() => this.kernel.beforeComplete());
+  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): void {
+    this.mutate(() => this.kernel.updateTaskTodos(todos));
+  }
+
+  auditCompletion(enforceTaskTodos = false): TaskContextCompletionDecisionV1 {
+    const result = this.mutate(() => this.kernel.beforeComplete(enforceTaskTodos));
     return immutableClone({
       ...result,
       version: 1 as const,

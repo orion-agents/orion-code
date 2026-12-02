@@ -107,6 +107,7 @@ export function upgradeHarnessState(
     capsule,
     completionBlockCount: state?.completionBlockCount ?? 0,
     taskEpoch,
+    ...(state?.taskTodos ? { taskTodos: state.taskTodos } : {}),
     rootObjective,
     activeInstruction,
     intentHistory: state?.intentHistory ?? [],
