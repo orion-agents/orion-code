@@ -29,6 +29,7 @@ import { CompactCoordinator } from '../src/services/compact/coordinator';
 import { assertToolCallGroups } from '../src/services/compact/tool-call-groups';
 import { createGoal } from '../src/services/goal-storage';
 import type { LLMResponse, LLMService, Message } from '../src/services/llm';
+import { toLLMProviderError } from '../src/services/provider-diagnostics';
 import {
   appendSessionMessage,
   appendSessionMessages,
@@ -776,6 +777,52 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       expect(turns[0]).toMatchObject({ status: 'failed', commit: { terminal: 'failed' } });
     } finally {
       await runtime.close('empty Goal regression checked');
+    }
+  });
+
+  test('keeps an authentication failure resumable without starting work on reopen', async () => {
+    const session = createSession(projectPath, 'model-test');
+    const llm = createFakeLlm([]);
+    llm.chatStream.mockRejectedValue(
+      toLLMProviderError(Object.assign(new Error('fixture authorization error'), { status: 401 }))
+    );
+    const fixture = createProductFixture(llm);
+    const runtime = createProductOrionRuntimeV1(fixture, session.id);
+    const paused = {
+      status: 'paused',
+      lastStopDecision: {
+        status: 'failed',
+        disposition: 'pause_scope',
+        reason: { code: 'provider_auth_failed' },
+      },
+    };
+    await runtime.start();
+    try {
+      await runtime.controlGoal({ action: 'create', objective: 'Verify by running npm test.' });
+      await runtime.thread.waitForIdle();
+      expect(runtime.graph.goal.state).toMatchObject(paused);
+      expect(llm.chatStream).toHaveBeenCalledTimes(1);
+      const turns = Object.values(runtime.thread.getProjection().turns).filter(
+        turn => turn.mode === 'goal'
+      );
+      expect(turns).toHaveLength(1);
+      expect(turns[0]).toMatchObject({ status: 'failed', commit: { terminal: 'failed' } });
+    } finally {
+      await runtime.close('provider failure recorded');
+    }
+
+    const reopened = createProductOrionRuntimeV1(fixture, session.id);
+    await reopened.start();
+    try {
+      await reopened.thread.waitForIdle();
+      expect(reopened.graph.goal.state).toMatchObject(paused);
+      expect(llm.chatStream).toHaveBeenCalledTimes(1);
+      await reopened.controlGoal({ action: 'resume' });
+      await reopened.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(reopened.graph.goal.state).toMatchObject(paused);
+    } finally {
+      await reopened.close('explicit provider retry verified');
     }
   });
 

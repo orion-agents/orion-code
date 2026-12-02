@@ -417,12 +417,11 @@ export class GoalRuntimeCoordinatorV2 {
     const failed = turn.queryComplete.stats?.finishReason === 'failed';
     const aborted = turn.queryComplete.stats?.finishReason === 'cancelled';
     const providerFailure = isProviderFailureDecision(requestDecision);
-    // A provider stream cancelled by explicit user control commonly has no
-    // terminal usage frame. That is an expected abort boundary, not corrupted
-    // accounting. Every non-cancelled Goal turn still fails closed when usage
-    // is absent, so autonomous work cannot continue on unknown cost.
+    // A cancellation or a typed provider failure can stop before usage arrives.
+    // Those terminal outcomes pause and require an explicit resume. A regular
+    // response without usage still blocks autonomous continuation.
     const accountingFailure =
-      usage || aborted
+      usage || aborted || (failed && providerFailure)
         ? undefined
         : 'Goal usage accounting is unavailable; autonomous continuation is stopped fail-closed.';
     const runtimeFailure =
