@@ -9,7 +9,9 @@
  */
 
 import OpenAI from 'openai';
-import type { ProviderConfig } from './model-registry';
+import type { EffortPreference } from './effort';
+import type { LLMModelRoute, LLMService } from './llm';
+import type { ModelRegistry, ProviderConfig, ResolvedModelProfile } from './model-registry';
 
 // ============================================================================
 // Pool
@@ -46,6 +48,42 @@ export class ModelClientPool {
 
     this.clients.set(provider.id, { provider, client, createdAt: Date.now() });
     return client;
+  }
+
+  /** Bind the selected profile and usable fallback as a single model selection. */
+  bindModel(
+    llm: LLMService,
+    registry: ModelRegistry,
+    profile: ResolvedModelProfile,
+    preference: EffortPreference
+  ): void {
+    const provider = registry.providers.get(profile.provider);
+    if (!provider) throw new Error(`Provider "${profile.provider}" not found.`);
+    const fallback = registry.fallbackProfile;
+    const fallbackProvider = fallback && registry.providers.get(fallback.provider);
+    llm.setModelRoutes(
+      this.route(profile, provider),
+      fallback?.enabled !== false &&
+        fallback?.id !== profile.id &&
+        fallbackProvider &&
+        fallback &&
+        resolveProviderCredential(fallbackProvider.apiKey).apiKey
+        ? this.route(fallback, fallbackProvider)
+        : undefined,
+      preference
+    );
+  }
+
+  private route(profile: ResolvedModelProfile, provider: ProviderConfig): LLMModelRoute {
+    return {
+      model: profile.model,
+      providerKey: provider.id,
+      client: this.getClient(provider),
+      contextWindow: profile.resolvedContextWindow,
+      maxOutputTokens: profile.resolvedMaxOutputTokens,
+      protocol: provider.protocol,
+      reasoningCapability: profile.reasoningCapability,
+    };
   }
 
   /** Invalidate and recreate a provider's client (e.g. after key rotation). */

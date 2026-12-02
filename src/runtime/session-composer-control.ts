@@ -543,6 +543,7 @@ export class SessionComposerControlServiceV1 {
         usedTokens: afterTokens,
         source: 'estimated',
         outputReserveTokens: request.to.resolvedMaxOutputTokens,
+        contextWindow: request.to.resolvedContextWindow,
       }),
       contextWindow: request.to.resolvedContextWindow,
       safeInputBudget: request.safeInputBudget,

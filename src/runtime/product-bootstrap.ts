@@ -206,6 +206,14 @@ export async function createProductUiRuntime(
 
       modelCoordinator = new ModelCoordinator();
       if (config.modelRegistry && config.modelClientPool) {
+        if (initialProfile) {
+          config.modelClientPool.bindModel(
+            llm,
+            config.modelRegistry,
+            initialProfile,
+            initialEffort.requested
+          );
+        }
         modelCoordinator.bind(config.modelRegistry, config.modelClientPool);
         modelCoordinator.initModel(initialProfile?.id ?? config.model);
       }
@@ -239,25 +247,15 @@ export async function createProductUiRuntime(
     ): void => {
       const selector = session?.model ?? defaultModelSelector;
       const profile = profileFor(selector);
-      const provider = profile ? config.modelRegistry?.providers.get(profile.provider) : undefined;
       const effort = resolvedEffortOverride ?? resolveRuntimeEffort(session);
 
       if (profile) {
         modelCoordinator?.initModel(profile.id);
-        if (provider && config.modelClientPool) {
-          llm?.setProviderClient(config.modelClientPool.getClient(provider));
+        if (llm && config.modelClientPool && config.modelRegistry) {
+          config.modelClientPool.bindModel(llm, config.modelRegistry, profile, effort.requested);
         }
-        llm?.setModel(profile.model);
       } else {
         llm?.setModel(selector);
-      }
-      if (provider) {
-        llm?.setEffortContext({
-          preference: effort.requested,
-          protocol: provider.protocol,
-          capability: profile?.reasoningCapability,
-          fallbackCapability: config.modelRegistry?.fallbackProfile?.reasoningCapability,
-        });
       }
       store.setState({ currentModel: profile?.id ?? selector });
       store.setEffort(effort.requested, effort);

@@ -243,7 +243,14 @@ export class PrintEventSink implements UiEventSink {
       entries,
       toolEvents: [...this.toolEvents],
       statuses: [...this.statuses],
-      errors: [...this.errors],
+      errors: [
+        ...new Set([
+          ...this.errors,
+          ...entries
+            .filter(entry => entry.role === 'error' && entry.content)
+            .map(entry => entry.content),
+        ]),
+      ],
       goalEvents: [...this.goalEvents],
       researchEvents: [...this.researchEvents],
       budgetStops: entries.flatMap(entry => (entry.budgetStop ? [entry.budgetStop] : [])),
@@ -292,7 +299,6 @@ export class PrintEventSink implements UiEventSink {
     this.printedContent.set(entry.id, entry.content);
 
     if (entry.role === 'error') {
-      this.errors.push(entry.content);
       stderrLine(entry.content);
       return;
     }

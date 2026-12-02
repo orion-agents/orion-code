@@ -11,6 +11,7 @@
 import { EventEmitter } from 'events';
 import type { ModelRegistry, ResolvedModelProfile } from '../services/model-registry';
 import type { ModelClientPool } from '../services/model-client-pool';
+import { resolveContextBudget } from '../services/model-context';
 
 // ============================================================================
 // Types
@@ -332,9 +333,9 @@ export class ModelCoordinator extends EventEmitter {
 }
 
 export function resolveProfileSafeInputBudget(profile: ResolvedModelProfile): number {
-  const reserveCeiling = Math.max(1, Math.floor(profile.resolvedContextWindow * 0.5));
-  const reservedOutput = Math.min(profile.resolvedMaxOutputTokens, reserveCeiling);
-  const safetyMargin = Math.max(1024, Math.ceil(profile.resolvedContextWindow * 0.02));
-  const budget = profile.resolvedContextWindow - reservedOutput - safetyMargin;
-  return budget > 0 ? budget : Math.max(1, Math.floor(profile.resolvedContextWindow * 0.6));
+  return resolveContextBudget(
+    profile.model,
+    profile.resolvedMaxOutputTokens,
+    profile.resolvedContextWindow
+  ).safeInputBudget;
 }

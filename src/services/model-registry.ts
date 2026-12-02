@@ -223,6 +223,12 @@ export function resolveModelProfile(
     resolvedMaxOutputTokens = DEFAULT_MAX_OUTPUT;
     outputSource = 'default';
   }
+  if (outputSource !== 'config') {
+    resolvedMaxOutputTokens = Math.min(
+      resolvedMaxOutputTokens,
+      Math.max(1, Math.floor(resolvedContextWindow / 2))
+    );
+  }
 
   const fingerprint = computeFingerprint(
     profile,
@@ -387,18 +393,14 @@ export function buildRegistry(config: ModelRegistryConfig): RegistryValidationRe
         message: 'Must be a positive integer.',
       });
     }
-    if (
-      m.maxOutputTokens !== undefined &&
-      m.contextWindow !== undefined &&
-      m.maxOutputTokens >= m.contextWindow
-    ) {
+    const resolved = resolveModelProfile(m, provider);
+    if (m.maxOutputTokens !== undefined && m.maxOutputTokens >= resolved.resolvedContextWindow) {
       errors.push({
         path: `models.${m.id}.maxOutputTokens`,
-        message: 'maxOutputTokens must be less than contextWindow.',
+        message: 'maxOutputTokens must be less than the resolved contextWindow.',
       });
     }
 
-    const resolved = resolveModelProfile(m, provider);
     profiles.set(m.id, resolved);
 
     // Build alias index

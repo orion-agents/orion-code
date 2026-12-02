@@ -62,10 +62,30 @@ export interface LLMConfig {
   reasoningCapability?: ReasoningCapability;
   fallbackReasoningCapability?: ReasoningCapability;
   effortPreference?: EffortPreference;
+  maxOutputTokens?: number;
+  contextWindow?: number;
   // 以下参数由 Agent 智能控制，不暴露给用户:
   // maxTokens:    代码 8192 / 分析 4096 / 简短 512
   // temperature:  代码 0.1 / 分析 0.3 / 创意 0.7
   // maxRetries:   指数退避，自动调整
+}
+
+export interface LLMModelRoute {
+  model: string;
+  providerKey: string;
+  client: OpenAI;
+  contextWindow: number;
+  maxOutputTokens: number;
+  protocol: ProviderProtocol;
+  reasoningCapability?: ReasoningCapability;
+}
+
+interface RequestModelRoute {
+  model: string;
+  providerKey: string;
+  client: OpenAI;
+  maxOutputTokens: number;
+  effort: ProviderEffortSnapshot;
 }
 
 /** 重试配置 */
@@ -93,7 +113,10 @@ export interface LLMRequestDiagnostics {
   fallbackTriggered: boolean;
   fallbackFromModel?: string;
   fallbackToModel?: string;
+  fallbackFromProvider?: string;
+  fallbackToProvider?: string;
   finalModel: string;
+  finalProvider?: string;
   usingFallback: boolean;
   recoveryCount: number;
   unknownBilledAttemptCount: number;
@@ -536,6 +559,9 @@ interface WireChatCompletion {
 
 export class LLMService {
   private client: OpenAI;
+  private providerKey = 'default';
+  private contextWindow?: number;
+  private fallbackRoute?: LLMModelRoute;
   private compactTransportRevision = 0;
   private config: {
     model: string;
@@ -571,10 +597,11 @@ export class LLMService {
     });
 
     // Agent 内部控制参数，不由用户配置
+    this.contextWindow = config.contextWindow;
     this.config = {
       model: config.model,
       fallbackModel: config.fallbackModel ?? '',
-      maxTokens: DEFAULT_MAX_TOKENS,
+      maxTokens: config.maxOutputTokens ?? DEFAULT_MAX_TOKENS,
       temperature: DEFAULT_TEMPERATURE,
       timeout: config.timeout ?? 60000,
       maxRetries: DEFAULT_MAX_RETRIES,
@@ -664,7 +691,8 @@ export class LLMService {
     throwIfAborted(options?.abortSignal);
     const requestDiagnostics = this.createRequestDiagnostics();
     this.lastRequestDiagnostics = requestDiagnostics;
-    const effortSnapshot = this.createEffortRequestSnapshot();
+    const modelSnapshot = this.createModelRequestSnapshot();
+    let effort = modelSnapshot.primary.effort;
     // v0.2.25: Use resilience coordinator when available.
     let response: WireChatCompletion;
     try {
@@ -673,24 +701,27 @@ export class LLMService {
           {
             logicalRequestId: `chat-${Date.now()}`,
             operation: 'root_chat',
-            providerKey: 'default',
-            requestedModel: this.config.model,
-            fallbackModel: this.config.fallbackModel || undefined,
+            providerKey: modelSnapshot.primary.providerKey,
+            requestedModel: modelSnapshot.primary.model,
+            fallbackModel: modelSnapshot.fallback?.model,
+            fallbackProviderKey: modelSnapshot.fallback?.providerKey,
             abortSignal: options?.abortSignal,
           },
-          async (attempt, signal, model = this.config.model) => {
+          async (attempt, signal, model = modelSnapshot.primary.model, _reporter, providerKey) => {
             throwIfAborted(signal);
             await this.assertProviderRequestAllowed('chat', attempt, messages, model);
+            const route = this.requestRoute(modelSnapshot, model, providerKey);
+            effort = route.effort;
             const params: Record<string, unknown> = {
               model,
               messages: this.toOpenAIMessages(messages),
-              max_tokens: this.config.maxTokens,
+              max_tokens: route.maxOutputTokens,
               temperature: this.config.temperature,
-              ...buildProviderEffortParams(this.effortSnapshotForModel(effortSnapshot, model)),
+              ...buildProviderEffortParams(effort),
             };
             if (tools && tools.length > 0) params.tools = tools as ChatCompletionTool[];
             return {
-              response: await this.client.chat.completions.create(
+              response: await route.client.chat.completions.create(
                 params as unknown as ChatCompletionCreateParams,
                 signal ? ({ signal } as RequestOptions) : undefined
               ),
@@ -706,9 +737,7 @@ export class LLMService {
           messages: this.toOpenAIMessages(messages),
           max_tokens: this.config.maxTokens,
           temperature: this.config.temperature,
-          ...buildProviderEffortParams(
-            this.effortSnapshotForModel(effortSnapshot, this.config.model)
-          ),
+          ...buildProviderEffortParams(effort),
         };
         if (tools && tools.length > 0) params.tools = tools as ChatCompletionTool[];
         const signal = options?.abortSignal;
@@ -749,14 +778,11 @@ export class LLMService {
       (toolCalls && toolCalls.length > 0 ? 'tool_calls' : undefined);
 
     const usage = response.usage
-      ? this.annotateEffortUsage(
-          extractLLMUsage(response.usage, response, response.id),
-          this.effortSnapshotForModel(effortSnapshot, response.model ?? this.config.model)
-        )
+      ? this.annotateEffortUsage(extractLLMUsage(response.usage, response, response.id), effort)
       : undefined;
 
     requestDiagnostics.finalModel = response.model ?? this.config.model;
-    requestDiagnostics.usingFallback = this.usingFallback;
+    requestDiagnostics.usingFallback ||= this.usingFallback;
     this.lastRequestDiagnostics = {
       ...requestDiagnostics,
       retryErrorTypes: [...requestDiagnostics.retryErrorTypes],
@@ -788,7 +814,7 @@ export class LLMService {
     const onThinkingText = typeof callbacks === 'object' ? callbacks?.onThinkingText : undefined;
     const requestDiagnostics = this.createRequestDiagnostics();
     this.lastRequestDiagnostics = requestDiagnostics;
-    const effortSnapshot = this.createEffortRequestSnapshot();
+    const modelSnapshot = this.createModelRequestSnapshot();
     let visibleStreamText = '';
 
     const emitStreamText = (
@@ -862,28 +888,31 @@ export class LLMService {
           {
             logicalRequestId: `stream-${Date.now()}`,
             operation: 'root_chat_stream',
-            providerKey: 'default',
-            requestedModel: this.config.model,
-            fallbackModel: this.config.fallbackModel || undefined,
+            providerKey: modelSnapshot.primary.providerKey,
+            requestedModel: modelSnapshot.primary.model,
+            fallbackModel: modelSnapshot.fallback?.model,
+            fallbackProviderKey: modelSnapshot.fallback?.providerKey,
             abortSignal: options?.abortSignal,
           },
           async (
             attempt: number,
             signal?: AbortSignal,
-            model = this.config.model,
-            reporter?: ProviderAttemptReporter
+            model = modelSnapshot.primary.model,
+            reporter?: ProviderAttemptReporter,
+            providerKey?: string
           ) => {
             throwIfAborted(signal);
             await this.assertProviderRequestAllowed('chat_stream', attempt, messages, model);
+            const route = this.requestRoute(modelSnapshot, model, providerKey);
 
             const params: Record<string, unknown> = {
               model,
               messages: this.toOpenAIMessages(messages),
-              max_tokens: this.config.maxTokens,
+              max_tokens: route.maxOutputTokens,
               temperature: this.config.temperature,
               stream: true,
               stream_options: { include_usage: true },
-              ...buildProviderEffortParams(this.effortSnapshotForModel(effortSnapshot, model)),
+              ...buildProviderEffortParams(route.effort),
             };
 
             if (tools && tools.length > 0) {
@@ -893,7 +922,7 @@ export class LLMService {
             onThinking?.();
 
             const requestOptions = signal ? { signal } : undefined;
-            const stream = (await this.client.chat.completions.create(
+            const stream = (await route.client.chat.completions.create(
               params as unknown as ChatCompletionCreateParams,
               requestOptions as RequestOptions
             )) as unknown as AsyncIterable<WireStreamChunk>;
@@ -983,7 +1012,7 @@ export class LLMService {
               if (chunk.usage) {
                 usage = this.annotateEffortUsage(
                   extractLLMUsage(chunk.usage, chunk, chunk.id ?? providerRequestId),
-                  this.effortSnapshotForModel(effortSnapshot, usedModel)
+                  route.effort
                 );
               }
 
@@ -1048,7 +1077,6 @@ export class LLMService {
         this.applyResilienceDiagnostics(requestDiagnostics, streamResult.diagnostics);
         this.consecutive529Errors = 0;
         requestDiagnostics.finalModel = response.model;
-        requestDiagnostics.usingFallback = this.usingFallback;
         this.lastRequestDiagnostics = {
           ...requestDiagnostics,
           retryErrorTypes: [...requestDiagnostics.retryErrorTypes],
@@ -1061,17 +1089,19 @@ export class LLMService {
         const response = await withRetry(async attempt => {
           throwIfAborted(options?.abortSignal);
           await this.assertProviderRequestAllowed('chat_stream', attempt, messages);
+          const route =
+            this.usingFallback && modelSnapshot.fallback
+              ? modelSnapshot.fallback
+              : this.requestRoute(modelSnapshot, this.config.model);
 
           const params: Record<string, unknown> = {
             model: this.config.model,
             messages: this.toOpenAIMessages(messages),
-            max_tokens: this.config.maxTokens,
+            max_tokens: route.maxOutputTokens,
             temperature: this.config.temperature,
             stream: true,
             stream_options: { include_usage: true },
-            ...buildProviderEffortParams(
-              this.effortSnapshotForModel(effortSnapshot, this.config.model)
-            ),
+            ...buildProviderEffortParams(route.effort),
           };
 
           if (tools && tools.length > 0) {
@@ -1081,7 +1111,7 @@ export class LLMService {
           onThinking?.();
 
           const requestOptions = options?.abortSignal ? { signal: options.abortSignal } : undefined;
-          const stream = (await this.client.chat.completions.create(
+          const stream = (await route.client.chat.completions.create(
             params as unknown as ChatCompletionCreateParams,
             requestOptions as RequestOptions
           )) as unknown as AsyncIterable<WireStreamChunk>;
@@ -1171,7 +1201,7 @@ export class LLMService {
             if (chunk.usage) {
               usage = this.annotateEffortUsage(
                 extractLLMUsage(chunk.usage, chunk, chunk.id ?? providerRequestId),
-                this.effortSnapshotForModel(effortSnapshot, usedModel)
+                route.effort
               );
             }
 
@@ -1251,7 +1281,9 @@ export class LLMService {
       }
       if (isAbortError(error)) throw error;
       if (error instanceof ProviderRequestPreflightError) throw error;
-      throw toLLMProviderError(error);
+      throw toLLMProviderError(
+        error instanceof ProviderRetryExhaustedError ? (error.originalError ?? error) : error
+      );
     }
   }
 
@@ -1348,11 +1380,44 @@ export class LLMService {
     this.lastRequestDiagnostics = this.createRequestDiagnostics();
   }
 
+  /** Apply a resolved registry profile and its fallback for the next logical request. */
+  setModelRoutes(
+    primary: LLMModelRoute,
+    fallback: LLMModelRoute | undefined,
+    preference: EffortPreference
+  ): void {
+    this.setEffortContext({
+      preference,
+      protocol: primary.protocol,
+      capability: primary.reasoningCapability,
+      fallbackCapability: fallback?.reasoningCapability,
+    });
+    if (
+      primary.client !== this.client ||
+      primary.model !== this.config.model ||
+      primary.contextWindow !== this.contextWindow ||
+      primary.maxOutputTokens !== this.config.maxTokens
+    ) {
+      this.compactTransportRevision++;
+    }
+    this.client = primary.client;
+    this.providerKey = primary.providerKey;
+    this.contextWindow = primary.contextWindow;
+    this.config.model = primary.model;
+    this.config.maxTokens = primary.maxOutputTokens;
+    this.config.fallbackModel = fallback?.model ?? '';
+    this.fallbackRoute = fallback;
+    this.resetToPrimary();
+    this.lastRequestDiagnostics = this.createRequestDiagnostics();
+  }
+
   /** Capture the current model and auth transport for one opportunistic summary.
    * This path has its own timing, no model retry or fallback, and no turn budget. */
   captureCompactSummaryTransport(gate: ProviderRequestGate): CompactSummaryTransport {
     const client = this.client;
     const model = this.config.model;
+    const maxTokens = Math.min(this.config.maxTokens, 768);
+    const providerKey = this.providerKey;
     const revision = this.compactTransportRevision;
     return {
       revision,
@@ -1363,12 +1428,11 @@ export class LLMService {
           if (revision !== this.compactTransportRevision || model !== this.config.model) {
             throw new Error('Compact summary provider changed.');
           }
-          // Root requests currently use the same provider key.
-          const lease = gate.tryAcquireSpeculative('default');
+          const lease = gate.tryAcquireSpeculative(providerKey);
           if (!lease) throw new Error('No idle provider slot for compact summary.');
           try {
             const response = (await client.chat.completions.create(
-              { model, messages: this.toOpenAIMessages(messages), max_tokens: 768 },
+              { model, messages: this.toOpenAIMessages(messages), max_tokens: maxTokens },
               { signal, timeout: 8_000, maxRetries: 0 }
             )) as unknown as WireChatCompletion;
             signal?.throwIfAborted();
@@ -1440,6 +1504,10 @@ export class LLMService {
     return this.config.maxTokens;
   }
 
+  getContextWindow(): number | undefined {
+    return this.contextWindow;
+  }
+
   /**
    * 获取当前配置摘要
    */
@@ -1456,11 +1524,9 @@ export class LLMService {
 
   // ---- Internal ----
 
-  private createEffortRequestSnapshot(): {
-    primaryModel: string;
-    fallbackModel?: string;
-    primary: ProviderEffortSnapshot;
-    fallback: ProviderEffortSnapshot;
+  private createModelRequestSnapshot(): {
+    primary: RequestModelRoute;
+    fallback?: RequestModelRoute;
   } {
     const preference = this.effortContext.preference;
     const primaryCapability = this.effortContext.capability
@@ -1475,29 +1541,44 @@ export class LLMService {
           supportedLevels: [...this.effortContext.fallbackCapability.supportedLevels],
         }
       : undefined;
-    return {
-      primaryModel: this.config.model,
-      ...(this.config.fallbackModel ? { fallbackModel: this.config.fallbackModel } : {}),
-      primary: {
+    const primary = {
+      model: this.config.model,
+      providerKey: this.providerKey,
+      client: this.client,
+      maxOutputTokens: this.config.maxTokens,
+      effort: {
         protocol: this.effortContext.protocol,
         capability: primaryCapability,
         resolved: resolveEffort({ session: preference, capability: primaryCapability }),
       },
+    };
+    if (!this.config.fallbackModel) return { primary };
+    return {
+      primary,
       fallback: {
-        protocol: this.effortContext.protocol,
-        capability: fallbackCapability,
-        resolved: resolveEffort({ session: preference, capability: fallbackCapability }),
+        model: this.config.fallbackModel,
+        providerKey: this.fallbackRoute?.providerKey ?? this.providerKey,
+        client: this.fallbackRoute?.client ?? this.client,
+        maxOutputTokens: this.fallbackRoute?.maxOutputTokens ?? this.config.maxTokens,
+        effort: {
+          protocol: this.fallbackRoute?.protocol ?? this.effortContext.protocol,
+          capability: fallbackCapability,
+          resolved: resolveEffort({ session: preference, capability: fallbackCapability }),
+        },
       },
     };
   }
 
-  private effortSnapshotForModel(
-    snapshot: ReturnType<LLMService['createEffortRequestSnapshot']>,
-    model: string
-  ): ProviderEffortSnapshot {
-    return snapshot.fallbackModel && model === snapshot.fallbackModel
-      ? snapshot.fallback
-      : snapshot.primary;
+  private requestRoute(
+    snapshot: ReturnType<LLMService['createModelRequestSnapshot']>,
+    model: string,
+    providerKey = snapshot.primary.providerKey
+  ): RequestModelRoute {
+    const { primary, fallback } = snapshot;
+    return fallback?.model === model &&
+      (model !== primary.model || providerKey !== primary.providerKey)
+      ? fallback
+      : primary;
   }
 
   private annotateEffortUsage(usage: LLMUsage, snapshot: ProviderEffortSnapshot): LLMUsage {
@@ -1548,16 +1629,28 @@ export class LLMService {
       target.lastRetryStatus = lastRetriedAttempt.status;
     }
 
+    const primary = diagnostics.attempts[0];
+    const fallback =
+      diagnostics.fallbackCount > 0
+        ? diagnostics.attempts.find(
+            attempt =>
+              attempt.model !== primary?.model || attempt.providerKey !== primary?.providerKey
+          )
+        : undefined;
     if (diagnostics.fallbackCount > 0) {
       target.fallbackTriggered = true;
       target.fallbackFromModel = diagnostics.requestedModel;
-      if (diagnostics.finalModel && diagnostics.finalModel !== diagnostics.requestedModel) {
-        target.fallbackToModel = diagnostics.finalModel;
-        this.usingFallback = true;
-      }
+      target.fallbackToModel = fallback?.model;
+      target.fallbackFromProvider = primary?.providerKey;
+      target.fallbackToProvider = fallback?.providerKey;
     }
 
     target.finalModel = diagnostics.finalModel ?? target.finalModel;
+    target.finalProvider = diagnostics.attempts.at(-1)?.providerKey;
+    this.usingFallback =
+      Boolean(fallback) ||
+      (diagnostics.fallbackCount > 0 &&
+        Boolean(diagnostics.finalModel && diagnostics.finalModel !== diagnostics.requestedModel));
     target.usingFallback = this.usingFallback;
   }
 

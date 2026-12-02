@@ -517,13 +517,11 @@ function summarizeProviderConfig(ctx: DoctorContext): DoctorCheck {
   // retired top-level apiKey/apiBaseUrl fields, so custom providers show their
   // real endpoint instead of "unknown / default endpoint".
   const registry = ctx.config.modelRegistry;
-  const activeModel = ctx.llm?.getModel() ?? ctx.config.model;
+  const selector = ctx.store.getSnapshot().currentModel;
+  const activeModel = ctx.llm?.getModel() ?? selector;
   const profile =
-    registry?.defaultProfile?.id === activeModel
-      ? registry.defaultProfile
-      : registry?.enabledProfiles.find(
-          item => item.id === activeModel || item.model === activeModel
-        );
+    registry?.profiles.get(selector) ??
+    registry?.enabledProfiles.find(item => item.id === activeModel || item.model === activeModel);
   const provider = profile ? registry?.providers.get(profile.provider) : undefined;
   const credential = resolveProviderCredential(provider?.apiKey ?? ctx.config.apiKey);
   const diagnostic = diagnoseProviderConfig({
@@ -532,6 +530,15 @@ function summarizeProviderConfig(ctx: DoctorContext): DoctorCheck {
     fallbackModel: ctx.config.fallbackModel,
     model: activeModel,
     provider: profile?.provider ?? provider?.id,
+    ...(profile
+      ? {
+          effectiveLimits: {
+            contextWindow: profile.resolvedContextWindow,
+            maxOutputTokens: profile.resolvedMaxOutputTokens,
+            source: `${profile.contextSource}/${profile.outputSource}`,
+          },
+        }
+      : {}),
   });
 
   return {

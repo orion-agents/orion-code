@@ -17,6 +17,7 @@ import type {
   Tool,
 } from '../services/llm';
 import { ProviderRequestPreflightError } from '../services/llm';
+import { LLMProviderError, formatProviderErrorMessage } from '../services/provider-diagnostics';
 import type { ProviderErrorType } from '../services/provider-diagnostics';
 import type { OrionCodeTool, ToolContext } from './tool';
 import type { CostTracker } from '../core/cost-tracker';
@@ -183,6 +184,7 @@ export interface LoopStats {
   budgetCompactPending?: true;
   loopBudgetBaseLlmRequests?: number;
   missingAssistantOutput?: 'empty_output' | 'no_visible_output';
+  providerStop?: { code: string; message: string };
   loopBudgetSource?: LoopBudgetSource;
   loopBudgetRequestPolicy?: RequestBudgetPolicy;
   adaptiveStop?: 'no_progress_after_recovery' | 'request_safety_limit';
@@ -297,6 +299,7 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
   const budgetWithoutProgress =
     finishReason === 'budget_exceeded' && stats.budgetExhaustedWithoutProgress;
   const missingOutput = finishReason === 'failed' ? stats.missingAssistantOutput : undefined;
+  const providerStop = finishReason === 'failed' ? stats.providerStop : undefined;
   const status: StopDecisionStatus =
     finishReason === 'completed'
       ? 'completed'
@@ -308,6 +311,7 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
             ? 'blocked'
             : 'stopped';
   const reasonCode =
+    providerStop?.code ??
     missingOutput ??
     (finishReason === 'budget_exceeded' ? stats.adaptiveStop : undefined) ??
     (budgetWithoutProgress
@@ -329,7 +333,8 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
     finishReason === 'budget_exceeded' ||
     finishReason === 'completion_gate' ||
     finishReason === 'blocked' ||
-    missingOutput !== undefined;
+    missingOutput !== undefined ||
+    providerStop !== undefined;
   const evidence = [] as StopDecision['evidence'];
   if (finishReason === 'budget_exceeded') {
     evidence.push({
@@ -345,6 +350,9 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
       detail: 'The provider returned successfully without visible final assistant text.',
     });
   }
+  if (providerStop) {
+    evidence.push({ kind: 'provider', source: 'query', detail: providerStop.message });
+  }
   if (stats.lastToolName) {
     evidence.push({
       kind: 'tool_boundary',
@@ -354,6 +362,9 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
   }
 
   const nextActions: StopDecision['nextActions'] = [];
+  if (providerStop) {
+    nextActions.push({ kind: 'resume', label: 'Continue after resolving the provider stop.' });
+  }
   if (missingOutput) {
     if (stats.toolCalls > 0) {
       nextActions.push({
@@ -390,13 +401,15 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
     disposition: resumable ? 'resume_allowed' : 'finish_scope',
     reason: {
       code: reasonCode,
-      message: missingOutput
-        ? missingAssistantOutputMessage(stats.toolCalls)
-        : budgetWithoutProgress
-          ? (stats.adaptiveStop && stats.budgetExceededReason) || REQUEST_BUDGET_WITHOUT_PROGRESS
-          : finishReason === 'budget_exceeded'
-            ? budgetStopReason(stats)
-            : `Request finished with ${finishReason}`,
+      message:
+        providerStop?.message ??
+        (missingOutput
+          ? missingAssistantOutputMessage(stats.toolCalls)
+          : budgetWithoutProgress
+            ? (stats.adaptiveStop && stats.budgetExceededReason) || REQUEST_BUDGET_WITHOUT_PROGRESS
+            : finishReason === 'budget_exceeded'
+              ? budgetStopReason(stats)
+              : `Request finished with ${finishReason}`),
     },
     evidence,
     nextActions,
@@ -1087,7 +1100,7 @@ export interface AutoCompactNotice {
 }
 
 function publishContextUsage(
-  params: Pick<QueryParams, 'onContextUsage'>,
+  params: Pick<QueryParams, 'onContextUsage' | 'llm'>,
   autoCompact: AutoCompact,
   modelId: string,
   usedTokens: number,
@@ -1099,6 +1112,7 @@ function publishContextUsage(
     usedTokens,
     source,
     outputReserveTokens: stats.outputReserveTokens,
+    contextWindow: params.llm.getContextWindow?.(),
     warningThreshold: stats.preCompactThreshold,
     autoCompactThreshold: stats.threshold,
     autoCompactEnabled: stats.enabled,
@@ -1684,6 +1698,27 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         );
         return;
       }
+      if (error instanceof LLMProviderError) {
+        stats.providerStop = {
+          code: `provider_${error.diagnostic.type}`,
+          message: formatProviderErrorMessage({
+            ...error.diagnostic,
+            code: undefined,
+          }),
+        };
+        yield attachCompactCommit(
+          {
+            type: 'complete',
+            content: stats.providerStop.message,
+            model: llm.getModel(),
+            stats: cloneLoopStats(stats, 'failed'),
+          },
+          pendingCompact,
+          messages,
+          aggregateUsage
+        );
+        return;
+      }
       throw new QueryLoopError(error, cloneLoopStats(stats, 'failed'), aggregateUsage);
     }
 
@@ -1713,6 +1748,36 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     }
 
     const visibleContent = hasVisibleAssistantText(response.content) ? response.content : '';
+    if (response.finishReason === 'length' || response.finishReason === 'content_filter') {
+      if (visibleContent) {
+        appendMessage({ role: 'assistant', content: visibleContent });
+        if (holdAssistant) streamCallbacks?.onChunk?.(visibleContent);
+        yield { type: 'message', role: 'assistant', content: visibleContent };
+      }
+      stats.providerStop =
+        response.finishReason === 'length'
+          ? {
+              code: 'provider_output_limit',
+              message:
+                'The provider reached its output token limit. Continue with a narrower request.',
+            }
+          : {
+              code: 'provider_content_filter',
+              message: 'The provider stopped generation at its content filter.',
+            };
+      yield attachCompactCommit(
+        {
+          type: 'complete',
+          content: stats.providerStop.message,
+          model: response.model || llm.getModel(),
+          stats: cloneLoopStats(stats, 'failed'),
+        },
+        pendingCompact,
+        messages,
+        aggregateUsage
+      );
+      return;
+    }
 
     // Handle tool calls
     if (response.toolCalls && response.toolCalls.length > 0) {

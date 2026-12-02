@@ -11,7 +11,7 @@ import { buildMemoryPromptContext } from '../memory/prompt-context';
 import type { HarnessState } from '../harness';
 import { buildReferencedFilesPrompt } from '../services/file-context';
 import { loadGoal } from '../services/goal-storage';
-import { LLMService, type LLMConfig, type Message } from '../services/llm';
+import { LLMService, type Message } from '../services/llm';
 import {
   loadSessionHarnessState,
   readSessionMessages,
@@ -136,6 +136,7 @@ export function createProductOrionRuntimeV1(
         readonly skillCatalog: SkillCatalogV1;
         readonly loadedSkills: readonly LoadedSkillDefinitionV1[];
         readonly explicitSkillIds: readonly string[];
+        readonly model: ReturnType<typeof resolveProductModel>;
       }
     | undefined;
   let openedStorage = activation
@@ -153,16 +154,7 @@ export function createProductOrionRuntimeV1(
   const existingProjection = openedStorage.store.loadProjection();
   const hasDurableTurnCommit = Object.values(existingProjection.turns).some(turn => turn.commit);
 
-  const selectedModel = options.store.getSnapshot().currentModel;
-  const profile = options.config.modelRegistry
-    ? (lookupProfile(options.config.modelRegistry, selectedModel) ??
-      options.config.modelRegistry.defaultProfile)
-    : undefined;
-  const provider = profile
-    ? options.config.modelRegistry?.providers.get(profile.provider)
-    : undefined;
-  const modelId = profile?.model ?? options.llm.getModel();
-  const contextWindow = profile?.contextWindow ?? 128_000;
+  const initialModel = resolveProductModel(options);
   // Legacy sidecars are migration seeds only. Once a TurnCommit exists, its
   // TaskContext and Goal state are the sole durable authority on restart.
   const taskState = hasDurableTurnCommit
@@ -179,13 +171,7 @@ export function createProductOrionRuntimeV1(
     sandboxBackend: 'configured-first-party',
     timeoutMs: 120_000,
   });
-  const subagents = createProductSubagentCompositionV1(options, {
-    modelId,
-    providerId: profile?.provider ?? 'configured-provider',
-    protocol: provider?.protocol ?? 'openai-compatible',
-    providerProtocol: provider?.protocol,
-    contextWindow,
-  });
+  const subagents = createProductSubagentCompositionV1(options);
 
   const runtime = createOrionRuntimeV1({
     modelExecutor: options.llm,
@@ -203,7 +189,7 @@ export function createProductOrionRuntimeV1(
     projectPath: options.cwd,
     taskContext: {
       cwd: options.cwd,
-      modelId,
+      modelId: initialModel.modelId,
       ...(taskState ? { state: taskState } : {}),
     },
     ...(goalSeed ? { goal: goalSeed } : {}),
@@ -230,10 +216,7 @@ export function createProductOrionRuntimeV1(
       return capabilityConfiguration({
         options,
         input,
-        modelId,
-        contextWindow,
-        providerId: profile?.provider ?? 'configured-provider',
-        protocol: provider?.protocol ?? 'openai-compatible',
+        ...promptState.model,
         executionPolicy,
         skillCatalog: promptState.skillCatalog,
         loadedSkills: promptState.loadedSkills,
@@ -243,6 +226,7 @@ export function createProductOrionRuntimeV1(
       });
     },
     loadBaseMessages: async (store, context, prompts, composition) => {
+      const model = resolveProductModel(options);
       const assembled = await buildProductMessages(
         options,
         sessionId,
@@ -251,7 +235,7 @@ export function createProductOrionRuntimeV1(
         composition,
         context.input,
         context.mode,
-        contextWindow
+        model.contextWindow
       );
       promptState = {
         turnId: context.turnId,
@@ -261,6 +245,7 @@ export function createProductOrionRuntimeV1(
         skillCatalog: assembled.skillCatalog,
         loadedSkills: assembled.loadedSkills,
         explicitSkillIds: assembled.explicitSkillIds,
+        model,
       };
       return assembled.messages;
     },
@@ -404,23 +389,27 @@ function synchronizeSessionThreadReadModel(
   }
 }
 
+function resolveProductModel(options: ProductOrionRuntimeOptionsV1) {
+  const registry = options.config.modelRegistry;
+  const selector = options.store.getSnapshot().currentModel;
+  const profile = registry ? (lookupProfile(registry, selector) ?? registry.defaultProfile) : null;
+  const provider = profile ? registry?.providers.get(profile.provider) : undefined;
+  return {
+    profile,
+    selector,
+    modelId: profile?.model ?? options.llm.getModel(),
+    providerId: provider?.id ?? 'configured-provider',
+    protocol: provider?.protocol ?? 'openai-compatible',
+    providerProtocol: provider?.protocol,
+    contextWindow: profile?.resolvedContextWindow ?? options.llm.getContextWindow?.() ?? 128_000,
+  };
+}
+
 function createProductSubagentCompositionV1(
-  options: ProductOrionRuntimeOptionsV1,
-  model: {
-    readonly modelId: string;
-    readonly providerId: string;
-    readonly protocol: string;
-    readonly providerProtocol?: LLMConfig['providerProtocol'];
-    readonly contextWindow: number;
-  }
+  options: ProductOrionRuntimeOptionsV1
 ): OrionSubagentCompositionV1 | undefined {
   const config = clampSubagentConfig(options.config.subagents ?? DEFAULT_SUBAGENT_CONFIG);
-  const selectedProfileId = options.store.getSnapshot().currentModel;
-  const selectedProfile = options.config.modelRegistry
-    ? lookupProfile(options.config.modelRegistry, selectedProfileId)
-    : null;
-  const rootLlmConfig = deriveRootLlmConfig(options.config, selectedProfileId);
-  if (config.mode === 'off' || !rootLlmConfig.apiKey) return undefined;
+  if (config.mode === 'off') return undefined;
 
   const allowedNames = new Set<string>(READ_ONLY_INVESTIGATION_TOOLS);
   const childTools = options.toolCatalog.entries
@@ -462,6 +451,9 @@ function createProductSubagentCompositionV1(
       input: OrionSubagentTurnFactoryInputV1
     ): Promise<OrionSubagentTurnCapabilityV1 | null> => {
       if (input.abortSignal.aborted) return null;
+      const model = resolveProductModel(options);
+      const rootLlmConfig = deriveRootLlmConfig(options.config, model.selector);
+      if (!rootLlmConfig.apiKey) return null;
       const parentForkSource = new ParentThreadStepForkSourceV1({
         store: input.store,
         flush: input.flush,
@@ -482,12 +474,7 @@ function createProductSubagentCompositionV1(
           createModelExecutor: childInput => {
             const executor = options.createSubagentModelExecutor
               ? options.createSubagentModelExecutor(childInput)
-              : createProductChildModelExecutor(
-                  options,
-                  rootLlmConfig,
-                  model.providerProtocol,
-                  selectedProfile?.reasoningCapability
-                );
+              : createProductChildModelExecutor(options, rootLlmConfig, model);
             if (executor === options.llm || issuedModels.has(executor)) {
               throw new Error(
                 'Subagent model factory must return a distinct LLMService for every child request.'
@@ -601,15 +588,18 @@ function createProductSubagentRolePolicies(
 function createProductChildModelExecutor(
   options: ProductOrionRuntimeOptionsV1,
   rootConfig: Parameters<typeof createChildLlmConfig>[0],
-  providerProtocol: LLMConfig['providerProtocol'] | undefined,
-  reasoningCapability: LLMConfig['reasoningCapability'] | undefined
+  model: ReturnType<typeof resolveProductModel>
 ): LLMService {
   const executor = new LLMService({
     ...createChildLlmConfig(rootConfig),
-    providerProtocol,
-    reasoningCapability,
-    fallbackReasoningCapability: options.config.modelRegistry?.fallbackProfile?.reasoningCapability,
+    providerProtocol: model.providerProtocol,
+    reasoningCapability: model.profile?.reasoningCapability,
+    fallbackReasoningCapability: rootConfig.fallbackModel
+      ? options.config.modelRegistry?.fallbackProfile?.reasoningCapability
+      : undefined,
     effortPreference: options.config.defaultEffort,
+    maxOutputTokens: model.profile?.resolvedMaxOutputTokens,
+    contextWindow: model.profile?.resolvedContextWindow,
   });
   executor.resilience = options.llm.resilience;
   return executor;

@@ -32,6 +32,7 @@ export interface ProviderConfigInput {
   model: string;
   /** v0.4 registry provider id; overrides the built-in model table lookup. */
   provider?: string;
+  effectiveLimits?: { contextWindow: number; maxOutputTokens: number; source: string };
 }
 
 export class LLMProviderError extends Error {
@@ -389,10 +390,10 @@ export function diagnoseProviderConfig(input: ProviderConfigInput): ProviderConf
     detail: [
       `model=${model}`,
       `provider=${provider}`,
-      `modelSource=${modelContext.source}`,
+      `modelSource=${input.effectiveLimits?.source ?? modelContext.source}`,
       `matchedModel=${modelContext.matchedId}`,
-      `contextWindow=${modelContext.contextWindow}`,
-      `maxOutputTokens=${modelContext.maxOutputTokens ?? '(unknown)'}`,
+      `contextWindow=${input.effectiveLimits?.contextWindow ?? modelContext.contextWindow}`,
+      `maxOutputTokens=${input.effectiveLimits?.maxOutputTokens ?? modelContext.maxOutputTokens ?? '(unknown)'}`,
       ...endpoint.detail,
       `apiKey=${input.apiKey ? 'configured' : 'missing'}`,
       `fallbackModel=${input.fallbackModel || '(none)'}`,

@@ -67,8 +67,11 @@ export class CompactCoordinator {
         abortSignal,
         safeInputBudget:
           budget?.safeInputBudget ??
-          resolveContextBudget(this.config.modelId, this.config.outputReserveTokens)
-            .safeInputBudget,
+          resolveContextBudget(
+            this.config.modelId,
+            this.config.outputReserveTokens,
+            this.config.llm?.getContextWindow?.()
+          ).safeInputBudget,
         targetRatio: budget
           ? budget.targetTokens / budget.safeInputBudget
           : (this.config.targetRatio ?? DEFAULT_COMPACT_TARGET_RATIO),

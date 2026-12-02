@@ -494,7 +494,11 @@ async function showHarness(ctx: CommandContext, args: string = ''): Promise<Comm
     );
     console.log(`    Armed       ${compactStats.preCompactArmed ? SUCCESS('yes') : DIM('no')}`);
     console.log(`    Last mode   ${DIM(compactStats.lastCompactMode ?? 'none')}`);
-    const budget = resolveContextBudget(compactStats.modelId, ctx.llm?.getMaxTokens?.());
+    const budget = resolveContextBudget(
+      compactStats.modelId,
+      ctx.llm?.getMaxTokens?.(),
+      ctx.llm?.getContextWindow?.()
+    );
     console.log(
       `    Reserve     ${DIM(`${budget.reservedOutputTokens} output + ${budget.safetyMarginTokens} safety tokens`)}`
     );
