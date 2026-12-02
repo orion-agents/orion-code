@@ -195,7 +195,7 @@ export class ContextLedger {
         success: evidenceSuccess,
         resultTrust: parsed.structured ? 'structured' : 'opaque',
         error: params.error || parsed.error,
-        changedFile: evidenceSuccess && /write|edit|patch/i.test(params.name) ? path : undefined,
+        changedFile: evidenceSuccess ? params.changedFile : undefined,
       },
     });
   }

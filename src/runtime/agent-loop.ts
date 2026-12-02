@@ -12,6 +12,7 @@ import {
   type QueryTaskContext,
 } from '../framework/query';
 import { hasVisibleAssistantText } from '../utils/terminal-text';
+import { workspaceArtifactPath } from '../harness/verification';
 import { createLoopBudgetStopView } from './ui-view-model';
 import type { OrionCodeTool, ToolContext } from '../framework/tool';
 import { serializeToolResult } from '../framework/tool-serializer';
@@ -469,11 +470,22 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     });
     const receipt = invoked.receipt;
     const verification = projectLocalVerificationReceipt(receipt, args, toolContext.cwd);
+    const reportedWritePath = receipt.result.metadata?.workspaceWritePath;
+    const changedFile =
+      receipt.success &&
+      receipt.terminalPhase === 'execute' &&
+      (receipt.toolName === 'write_file' || receipt.toolName === 'edit_file') &&
+      typeof reportedWritePath === 'string'
+        ? workspaceArtifactPath(toolContext.cwd, reportedWritePath)
+        : undefined;
     if (activeTodo && receipt.terminalPhase === 'execute' && (receipt.success || verification)) {
       this.options.taskContext.recordTaskTodoReceipt(activeTodo, {
         digest: receipt.digest,
         passed: receipt.success,
         kind: isLocalVerificationKind(verification?.kind) ? verification.kind : undefined,
+        changedFile,
+        command: verification?.command,
+        cwd: verification?.cwd,
       });
     }
     const permissionDecision = projectPermissionDecision(invoked.receipt);
@@ -482,6 +494,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       ...(permissionDecision ? { permissionDecision } : {}),
       ...(verification ? { verification } : {}),
       ...(receipt.terminalPhase === 'execute' ? { toolReceiptDigest: receipt.digest } : {}),
+      ...(changedFile ? { changedFile } : {}),
     };
   }
 }

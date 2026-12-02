@@ -9,7 +9,7 @@ import type {
   PromptAssemblyStats,
   PromptSectionManifestEntry,
 } from './types';
-import { isExecutionChecklist, TASK_CHECKLIST_REQUIRED } from './task-checklist';
+import { executionChecklistIssue } from './task-checklist';
 
 export interface PromptAssemblyOptions {
   input?: string;
@@ -166,8 +166,13 @@ export function buildHarnessContext(
 
   if (options.includeTaskTodos) {
     const todos = state.taskTodos ?? [];
-    if (state.taskChecklistRequired && !isExecutionChecklist(todos)) {
-      coreLines.push(TASK_CHECKLIST_REQUIRED);
+    if (state.taskChecklistRequired) {
+      const issue = executionChecklistIssue(
+        todos,
+        state.taskChecklistTargets ?? [],
+        contract?.allowedScope.cwd ?? process.cwd()
+      );
+      if (issue) coreLines.push(issue);
     }
     if (todos.length) {
       coreLines.push('Current task checklist:');

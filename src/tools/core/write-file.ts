@@ -4,7 +4,13 @@ import { dirname } from 'path';
 import { buildTool, type ToolResult } from '../../framework/tool';
 import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
 import { errorMessage } from '../../utils/errors';
-import { isWithinWorkspace, normalizeToolPath, safePath } from './common';
+import {
+  isWithinWorkspace,
+  normalizeToolPath,
+  safePath,
+  safeReadFileSync,
+  safeStatSync,
+} from './common';
 
 const descriptor = coreToolDescriptorV1('write_file');
 
@@ -51,11 +57,18 @@ async function writeFileSync_(path: string, content: string, cwd?: string): Prom
         error: `Refusing to write outside the workspace: ${normalizedPath}`,
       };
     }
+    const previous = safeStatSync(resolved);
+    const bytes = Buffer.byteLength(content, 'utf8');
+    const previousText =
+      previous && previous.size === bytes && previous.isFile() ? safeReadFileSync(resolved) : null;
+    const changed =
+      !previous || previous.size !== bytes || (previousText !== null && previousText !== content);
     mkdirSync(dirname(resolved), { recursive: true });
     writeFileSync(resolved, content, 'utf-8');
     return {
       success: true,
       output: `Wrote ${content.split('\n').length} lines to ${normalizedPath}`,
+      ...(changed ? { metadata: { workspaceWritePath: normalizedPath } } : {}),
     };
   } catch (err) {
     return { success: false, output: '', error: errorMessage(err) };

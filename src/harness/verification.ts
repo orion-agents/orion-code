@@ -64,13 +64,12 @@ export function latestArtifactWrite(
     const entry = ledger[index];
     const metadata = entry.metadata;
     if (
-      metadata?.toolName === 'write_file' &&
+      (metadata?.toolName === 'write_file' || metadata?.toolName === 'edit_file') &&
       metadata.taskContractId === contractId &&
       typeof metadata.toolReceiptDigest === 'string' &&
       metadata.success === true &&
       isTrustedEvidence(entry) &&
-      typeof metadata.path === 'string' &&
-      workspaceArtifactPath(cwd, metadata.path) === target
+      metadata.changedFile === target
     )
       return entry;
   }

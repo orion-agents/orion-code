@@ -18,7 +18,7 @@ const TODO_PROMPT = `Use this tool to create and manage a structured task list f
 
 ## When to Use This Tool
 
-If the task context requires a checklist, create it before changing the workspace. Include a step that starts with an implementation action and a separate verification step.
+If the task context requires a checklist, create it before changing the workspace. Name the exact target paths in the implementation steps and include a separate verification step.
 
 1. Complex multi-step tasks - When a task requires 3 or more distinct steps
 2. Non-trivial tasks - Tasks that require careful planning or multiple operations

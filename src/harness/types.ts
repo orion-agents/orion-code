@@ -98,6 +98,7 @@ export interface ToolResultObservation {
   readonly summary?: string;
   readonly verification?: LocalVerificationReceipt;
   readonly toolReceiptDigest?: string;
+  readonly changedFile?: string;
 }
 
 export interface PlanStep {
@@ -253,6 +254,9 @@ export interface TaskTodoObservation {
   readonly digest: string;
   readonly passed: boolean;
   readonly kind?: LocalVerificationKind;
+  readonly changedFile?: string;
+  readonly command?: string;
+  readonly cwd?: string;
 }
 
 export interface TaskTodoItem extends TodoItem {
@@ -262,7 +266,9 @@ export interface TaskTodoItem extends TodoItem {
 export type TaskTodoReceipt = [
   stepId: string,
   toolReceiptDigest: string,
-  verification?: { kind: LocalVerificationKind; passed: boolean },
+  evidence?:
+    | { kind: LocalVerificationKind; passed: boolean; command?: string; cwd?: string }
+    | { changedFile: string },
 ];
 
 export interface HarnessState {
@@ -273,6 +279,7 @@ export interface HarnessState {
   completionBlockCount?: number;
   taskEpoch?: number;
   taskChecklistRequired?: boolean;
+  taskChecklistTargets?: string[];
   taskTodos?: (TodoItem & { id?: string })[];
   taskTodoReceipts?: TaskTodoReceipt[];
   rootObjective?: string;

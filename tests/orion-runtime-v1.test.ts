@@ -16,6 +16,7 @@ import {
 import type { McpConnectionV1, McpConnectorV1, McpServerDescriptorV1 } from '../src/runtime/mcp';
 import { parseTurnCommitV1 } from '../src/runtime/turn-commit';
 import { coreTool as execCommandTool } from '../src/tools/core/exec-command';
+import { coreTool as editFileTool } from '../src/tools/core/edit-file';
 import { coreTool as writeFileTool } from '../src/tools/core/write-file';
 import {
   createAuthoritySnapshotV1,
@@ -550,6 +551,7 @@ describe('OrionRuntimeV1 production composition root', () => {
       readFileTool(),
       execCommandTool,
       writeFileTool,
+      editFileTool,
     ]);
     const work: TodoItem = {
       content: 'Modify a.ts and b.ts',
@@ -572,6 +574,17 @@ describe('OrionRuntimeV1 production composition root', () => {
       todoUpdate('incomplete-plan', [work]),
       execFixture('early-shell-write', 'printf blocked > early-shell.txt'),
       { ...recordPlan, toolCalls: [...recordPlan.toolCalls!, ...writeA.toolCalls!] },
+      readFixture('read-target', 'b.ts'),
+      toolFixture('preview-target', 'edit_file', {
+        path: 'b.ts',
+        old_string: 'before',
+        new_string: 'preview only',
+        preview: true,
+      }),
+      todoUpdate('attempt-before-real-write', [
+        { ...work, status: 'completed' },
+        { ...check, status: 'in_progress' },
+      ]),
       toolFixture('write-b', 'write_file', { path: 'b.ts', content: 'export const b = 2;\n' }),
       todoUpdate('advance-plan', [
         { ...work, status: 'completed' },
@@ -588,9 +601,10 @@ describe('OrionRuntimeV1 production composition root', () => {
       toolCatalog,
       modelExecutor: llm,
       enableTaskTodos: true,
-      resolveCapabilityConfiguration: () => capabilityConfiguration(root, true),
+      resolveCapabilityConfiguration: () => capabilityConfiguration(root, true, 5),
     });
     writeFileSync(join(root, 'original.txt'), 'INSPECTION_SUCCEEDED\n');
+    writeFileSync(join(root, 'b.ts'), 'before\n');
     await fixture.runtime.start();
     const turn = fixture.runtime.thread.dispatch({
       type: 'turn.start',
@@ -603,6 +617,7 @@ describe('OrionRuntimeV1 production composition root', () => {
     for (const call of [calls[2], calls[4]]) {
       expect(JSON.stringify(call[0].at(-1))).toContain('before changing the workspace');
     }
+    expect(JSON.stringify(calls[8][0].at(-1))).toContain('verified file changes for: b.ts');
     expect(existsSync(join(root, 'early.ts'))).toBe(false);
     expect(existsSync(join(root, 'early-shell.txt'))).toBe(false);
     expect(readFileSync(join(root, 'a.ts'), 'utf8')).toBe('export const a = 1;\n');
@@ -613,6 +628,23 @@ describe('OrionRuntimeV1 production composition root', () => {
       { ...work, status: 'completed' },
       { ...check, status: 'completed' },
     ]);
+    expect(
+      state.ledger
+        .filter(entry => entry.metadata?.changedFile)
+        .map(entry => entry.metadata!.changedFile)
+    ).toEqual(['a.ts', 'b.ts']);
+    expect(
+      state.ledger.find(entry => entry.metadata?.toolName === 'edit_file')?.metadata
+    ).toMatchObject({
+      success: true,
+      path: 'b.ts',
+      changedFile: undefined,
+    });
+    expect(
+      state.taskTodoReceipts
+        ?.filter(([id]) => id === state.taskTodos![0].id)
+        .map(([, , effect]) => effect)
+    ).toEqual([{ changedFile: 'a.ts' }, { changedFile: 'b.ts' }]);
     const commit = parseTurnCommitV1(
       fixture.runtime.graph.eventStore.loadProjection().turns[turn.turnId].commit!.receipt
     );
@@ -775,7 +807,8 @@ function createLoopLlm(
 
 function capabilityConfiguration(
   root: string,
-  allowShell = false
+  allowShell = false,
+  maxDirectTools = 4
 ): OrionCapabilityStepConfigurationV1 {
   const executionPolicy = createExecutionPolicySnapshotV1({
     policyId: 'policy-test',
@@ -810,7 +843,7 @@ function capabilityConfiguration(
         network: allowShell ? 'write' : 'deny',
       }),
       budgets: {
-        maxDirectTools: 4,
+        maxDirectTools,
         maxToolSchemaBytes: 8_000,
         maxDeferredTools: 4,
         maxExpansionTools: 1,

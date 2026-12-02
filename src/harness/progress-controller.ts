@@ -63,11 +63,7 @@ function buildSnapshot(params: {
       )
       .map(entry => entry.id)
   );
-  const changedFiles = unique(
-    params.ledger.map(
-      entry => metadataString(entry, 'changedFile') ?? metadataString(entry, 'path')
-    )
-  );
+  const changedFiles = unique(params.ledger.map(entry => metadataString(entry, 'changedFile')));
   const decisions = unique(
     params.ledger.filter(entry => entry.type === 'decision').map(entry => entry.content)
   ).slice(-20);

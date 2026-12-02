@@ -231,7 +231,7 @@ export function updateTaskContract(
   const normalizedPrevious = normalizeTaskContract(previous);
   const next = createTaskContract(input, cwd);
   if (intent?.kind === 'new_task') {
-    return next;
+    return { ...next, taskEpoch: intent.taskEpoch };
   }
 
   const nextSuccessCriteria = next.successCriteria.filter(item => !isObjectiveFallback(item));

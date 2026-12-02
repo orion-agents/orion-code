@@ -1943,13 +1943,15 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           summary: executed.summary,
           verification: executed.verification,
           toolReceiptDigest: executed.toolReceiptDigest,
+          changedFile: executed.changedFile,
         });
         if (
           progress &&
           prepared.tool &&
           executed.resultTrust === 'structured' &&
           executed.success &&
-          tc.function.name !== 'batch_read'
+          tc.function.name !== 'batch_read' &&
+          (!executed.toolReceiptDigest || !prepared.tool.isFileEdit?.(args) || executed.changedFile)
         ) {
           progress.observe(
             {
