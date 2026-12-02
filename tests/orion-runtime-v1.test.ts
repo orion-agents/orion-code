@@ -430,8 +430,8 @@ describe('OrionRuntimeV1 production composition root', () => {
     const stepId = failedState.taskTodos![0].id;
     expect(stepId).toEqual(expect.any(String));
     expect(failedState.taskTodoReceipts).toEqual([
-      [stepId, expect.any(String), { kind: 'build', passed: true }],
-      [stepId, expect.any(String), { kind: 'test', passed: false }],
+      [stepId, expect.any(String), { kind: 'build', passed: true, workspaceRevision: 0 }],
+      [stepId, expect.any(String), { kind: 'test', passed: false, workspaceRevision: 0 }],
     ]);
     const firstCommit = parseTurnCommitV1(
       first.runtime.graph.eventStore.loadProjection().turns[started.turnId].commit!.receipt
@@ -474,7 +474,7 @@ describe('OrionRuntimeV1 production composition root', () => {
     ]);
     expect(resumedState.taskTodoReceipts).toEqual([
       failedState.taskTodoReceipts![0],
-      [stepId, expect.any(String), { kind: 'test', passed: true }],
+      [stepId, expect.any(String), { kind: 'test', passed: true, workspaceRevision: 0 }],
     ]);
     const resumeCommit = parseTurnCommitV1(
       resumed.runtime.graph.eventStore.loadProjection().turns[continued.turnId].commit!.receipt
