@@ -1,6 +1,7 @@
 import type { Message } from '../services/llm';
 import type { DriftCheckResult } from '../harness/types';
 import type { OrionCodeTool, PermissionResult } from './tool';
+import type { LocalVerificationReceipt } from './verification-command';
 import {
   externalAssertionMatchesInvocation,
   isToolExternalAssertion,
@@ -46,6 +47,7 @@ export interface ToolPermissionDecision {
 export interface ToolExecutorOutcome {
   readonly result: string;
   readonly permissionDecision?: ToolPermissionDecision;
+  readonly verification?: LocalVerificationReceipt;
 }
 
 export type AuthoritativeToolExecutor = (
@@ -80,6 +82,7 @@ export interface ExecutedToolCall {
   readonly strategyResult: 'success' | 'failed';
   readonly strategyError?: string;
   readonly permissionDecision?: ToolPermissionDecision;
+  readonly verification?: LocalVerificationReceipt;
 }
 
 export interface PrepareToolCallsOptions {
@@ -240,9 +243,11 @@ async function executePreparedTool(
     options.abortSignal,
     { callId: prepared.tc.id, index: prepared.index }
   );
-  return typeof outcome === 'string'
-    ? parseExecution(prepared, outcome, startedAt)
-    : parseExecution(prepared, outcome.result, startedAt, outcome.permissionDecision);
+  if (typeof outcome === 'string') return parseExecution(prepared, outcome, startedAt);
+  return {
+    ...parseExecution(prepared, outcome.result, startedAt, outcome.permissionDecision),
+    verification: outcome.verification,
+  };
 }
 
 function parseExecution(
@@ -274,7 +279,10 @@ function parseExecution(
 
 function parseToolResult(
   result: string
-): Omit<ExecutedToolCall, 'prepared' | 'result' | 'duration' | 'permissionDecision'> {
+): Omit<
+  ExecutedToolCall,
+  'prepared' | 'result' | 'duration' | 'permissionDecision' | 'verification'
+> {
   try {
     const parsed = JSON.parse(result) as unknown;
     if (

@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { existsSync, mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
@@ -15,6 +15,8 @@ import {
 } from '../src/runtime/orion-runtime-v1';
 import type { McpConnectionV1, McpConnectorV1, McpServerDescriptorV1 } from '../src/runtime/mcp';
 import { parseTurnCommitV1 } from '../src/runtime/turn-commit';
+import { coreTool as execCommandTool } from '../src/tools/core/exec-command';
+import { coreTool as writeFileTool } from '../src/tools/core/write-file';
 import {
   createAuthoritySnapshotV1,
   createExecutionPolicySnapshotV1,
@@ -297,6 +299,9 @@ describe('OrionRuntimeV1 production composition root', () => {
         expect.objectContaining({ source: { kind: 'tool', ref: 'todo_write' } }),
       ])
     );
+    const storedTodos = first.runtime.graph.taskContext.exportState().taskTodos!;
+    expect(storedTodos).toMatchObject(todos);
+    expect(new Set(storedTodos.map(todo => todo.id)).size).toBe(2);
     await first.runtime.close('test_restart');
 
     const autoLlm = createLoopLlm([
@@ -323,7 +328,7 @@ describe('OrionRuntimeV1 production composition root', () => {
       { modelExecutor: autoLlm, enableTaskTodos: true }
     );
     await reopened.runtime.start();
-    expect(reopened.runtime.graph.taskContext.exportState().taskTodos).toEqual(todos);
+    expect(reopened.runtime.graph.taskContext.exportState().taskTodos).toEqual(storedTodos);
     const continued = reopened.runtime.thread.dispatch({
       type: 'turn.start',
       data: { input: 'Continue.', mode: 'auto' },
@@ -340,7 +345,7 @@ describe('OrionRuntimeV1 production composition root', () => {
     ).toBe(true);
     expect(reopened.runtime.graph.taskContext.auditCompletion(true).canComplete).toBe(true);
     const stepReceipts = reopened.runtime.graph.taskContext.exportState().taskTodoReceipts;
-    expect(stepReceipts?.map(([step]) => step)).toEqual(todos.map(todo => todo.content));
+    expect(stepReceipts?.map(([step]) => step)).toEqual(storedTodos.map(todo => todo.id));
     const durableToolReceipts = parseTurnCommitV1(
       reopened.runtime.graph.eventStore.loadProjection().turns[continued.turnId].commit!.receipt
     ).toolReceiptDigests;
@@ -361,13 +366,286 @@ describe('OrionRuntimeV1 production composition root', () => {
     await fixture.runtime.start();
     fixture.runtime.thread.dispatch({
       type: 'turn.start',
-      data: { input: 'Plan the requested change.', mode: 'plan' },
+      data: { input: 'Update a.ts and b.ts.', mode: 'plan' },
     });
     await fixture.runtime.thread.waitForIdle();
     expect(llm.chatStream).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(jest.mocked(llm.chatStream).mock.calls[0])).not.toContain('todo_write');
+    expect(fixture.runtime.graph.taskContext.exportState().taskChecklistRequired).toBe(true);
   });
+
+  test('requires matching checks after the latest failure and restores their receipts', async () => {
+    const todo: TodoItem = {
+      content: 'Run tests',
+      activeForm: 'Running tests and building the fixture',
+      status: 'in_progress',
+    };
+    const completion = [{ ...todo, status: 'completed' as const }];
+    const toolCatalog = createBuiltinToolCatalogV1([readFileTool(), execCommandTool]);
+    const root = mkdtempSync(join(tmpdir(), 'orion-runtime-v1-'));
+    roots.push(root);
+    const storage = { root, eventRoot: join(root, 'events'), threadId: randomUUID() };
+    const options = {
+      toolCatalog,
+      enableTaskTodos: true,
+      resolveCapabilityConfiguration: () => capabilityConfiguration(root, true),
+    };
+    const firstLlm = createLoopLlm([
+      todoUpdate('plan', [{ ...todo, verification: ['build'] }]),
+      readFixture('read', 'package.json'),
+      execFixture('build', 'npm run build'),
+      todoUpdate('wrong-check', completion),
+      execFixture('passed', 'npm test -- pass'),
+      execFixture('failed', 'npm test -- fail'),
+      todoUpdate('stale-pass', completion),
+      { content: 'Premature answer.', model: 'model-test' },
+    ]);
+    const first = createFixture(roots, runtimes, storage, {
+      ...options,
+      modelExecutor: firstLlm,
+    });
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({ scripts: { test: 'node check.cjs', build: 'node check.cjs pass' } })
+    );
+    writeFileSync(
+      join(root, 'check.cjs'),
+      "process.exitCode = process.argv[2] === 'pass' ? 0 : 1;"
+    );
+    await first.runtime.start();
+    const started = first.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Check the scratch workspace.', mode: 'build' },
+    });
+    if (started.status !== 'started') throw new Error('Expected a BUILD turn.');
+    await first.runtime.thread.waitForIdle();
+    const firstCalls = jest.mocked(firstLlm.chatStream).mock.calls;
+    expect(JSON.stringify(firstCalls[3][0].at(-1))).toContain('node check.cjs pass');
+    expect(JSON.stringify(firstCalls[4][0])).toContain('required checks pass: test');
+    expect(JSON.stringify(firstCalls[6][0].at(-1))).toContain('Command exited with code 1');
+    expect(JSON.stringify(firstCalls[7][0])).toContain('required checks pass: test');
+    const failedState = first.runtime.graph.taskContext.exportState();
+    expect(failedState.taskTodos).toMatchObject([{ ...todo, verification: ['test', 'build'] }]);
+    const stepId = failedState.taskTodos![0].id;
+    expect(stepId).toEqual(expect.any(String));
+    expect(failedState.taskTodoReceipts).toEqual([
+      [stepId, expect.any(String), { kind: 'build', passed: true }],
+      [stepId, expect.any(String), { kind: 'test', passed: false }],
+    ]);
+    const firstCommit = parseTurnCommitV1(
+      first.runtime.graph.eventStore.loadProjection().turns[started.turnId].commit!.receipt
+    );
+    expect(firstCommit.history).not.toContain('Premature answer.');
+    expect(firstCommit.toolReceiptDigests).toEqual(
+      expect.arrayContaining(failedState.taskTodoReceipts!.map(([, digest]) => digest))
+    );
+    await first.runtime.close('test_restart');
+
+    const resumedLlm = createLoopLlm([
+      execFixture('echo', 'echo "npm test"'),
+      todoUpdate('echo-credit', completion),
+      execFixture('masked-failure', 'npm test -- fail || true'),
+      todoUpdate('masked-credit', completion),
+      execFixture('retry', 'npm test -- pass'),
+      todoUpdate('checked', completion),
+      { content: 'Checks passed.', model: 'model-test' },
+    ]);
+    const resumed = createFixture(roots, runtimes, storage, {
+      ...options,
+      modelExecutor: resumedLlm,
+    });
+    await resumed.runtime.start();
+    expect(resumed.runtime.graph.taskContext.exportState().taskTodoReceipts).toEqual(
+      failedState.taskTodoReceipts
+    );
+    const continued = resumed.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Continue.', mode: 'auto' },
+    });
+    if (continued.status !== 'started') throw new Error('Expected an AUTO turn.');
+    await resumed.runtime.thread.waitForIdle();
+    const resumedCalls = jest.mocked(resumedLlm.chatStream).mock.calls;
+    expect(JSON.stringify(resumedCalls[2][0].at(-1))).toContain('required checks pass: test');
+    expect(JSON.stringify(resumedCalls[4][0].at(-1))).toContain('required checks pass: test');
+    const resumedState = resumed.runtime.graph.taskContext.exportState();
+    expect(resumedState.taskTodos).toEqual([
+      { ...completion[0], id: stepId, verification: ['test', 'build'] },
+    ]);
+    expect(resumedState.taskTodoReceipts).toEqual([
+      failedState.taskTodoReceipts![0],
+      [stepId, expect.any(String), { kind: 'test', passed: true }],
+    ]);
+    const resumeCommit = parseTurnCommitV1(
+      resumed.runtime.graph.eventStore.loadProjection().turns[continued.turnId].commit!.receipt
+    );
+    expect(resumeCommit.toolReceiptDigests).toContain(resumedState.taskTodoReceipts![1][1]);
+    expect(resumeCommit.history).toContain('Checks passed.');
+    expect(resumed.runtime.graph.taskContext.auditCompletion(true).canComplete).toBe(true);
+  }, 20_000);
+
+  test('requires a scoped gateway receipt to finish an explicit verification without a checklist', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'orion-runtime-v1-'));
+    roots.push(root);
+    const storage = { root, eventRoot: join(root, 'events'), threadId: randomUUID() };
+    const toolCatalog = createBuiltinToolCatalogV1([execCommandTool]);
+    const verifiedCommand = 'npm test -- expected';
+    const llm = createLoopLlm([
+      execFixture('echo', 'echo "npm test -- expected"'),
+      { content: 'EARLY_VERIFICATION_CLAIM', model: 'model-test' },
+      execFixture('wrong-workspace', verifiedCommand),
+      execFixture('wrong-scope', 'npm test -- other', 'pkgs/target'),
+      execFixture('masked', verifiedCommand + ' || true', 'pkgs/target'),
+      execFixture('valid-check', verifiedCommand, 'pkgs/target'),
+      { content: 'CONFIRMED_VERIFICATION', model: 'model-test' },
+    ]);
+    const fixture = createFixture(roots, runtimes, storage, {
+      toolCatalog,
+      enableTaskTodos: true,
+      modelExecutor: llm,
+      resolveCapabilityConfiguration: () => capabilityConfiguration(root, true),
+    });
+    mkdirSync(join(root, 'pkgs/target'), { recursive: true });
+    const testPackage = JSON.stringify({ scripts: { test: 'node -e "process.exit(0)"' } });
+    writeFileSync(join(root, 'package.json'), testPackage);
+    writeFileSync(join(root, 'pkgs/target/package.json'), testPackage);
+    await fixture.runtime.start();
+    const turn = fixture.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: {
+        input: '在 `pkgs/target` 中运行 `npm test -- expected`，确保测试通过。',
+        mode: 'build',
+      },
+    });
+    if (turn.status !== 'started') throw new Error('Expected a BUILD turn.');
+    await fixture.runtime.thread.waitForIdle();
+    const projection = fixture.runtime.graph.eventStore.loadProjection();
+    const commit = parseTurnCommitV1(projection.turns[turn.turnId].commit!.receipt);
+    const { contract, taskTodos, ledger } = fixture.runtime.graph.taskContext.exportState();
+    expect(taskTodos).toBeUndefined();
+    expect(commit.history).toContain('CONFIRMED_VERIFICATION');
+    expect(commit.history).not.toContain('EARLY_VERIFICATION_CLAIM');
+    expect(
+      Object.values(projection.items).some(item =>
+        item.content?.includes('EARLY_VERIFICATION_CLAIM')
+      )
+    ).toBe(false);
+    const refs = contract?.criteria?.[0].evidenceRefs;
+    expect(refs).toHaveLength(1);
+    const proof = ledger.find(entry => entry.id === refs?.[0]);
+    expect(proof?.metadata).toMatchObject({
+      command: verifiedCommand,
+      cwd: join(root, 'pkgs/target'),
+      verificationKind: 'test',
+      success: true,
+    });
+    expect(commit.toolReceiptDigests).toContain(proof?.metadata?.toolReceiptDigest);
+    expect(fixture.runtime.graph.taskContext.auditCompletion().canComplete).toBe(true);
+  }, 20_000);
+
+  test('admits inspection and requires a complete checklist before real workspace writes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'orion-runtime-v1-'));
+    roots.push(root);
+    const storage = { root, eventRoot: join(root, 'events'), threadId: randomUUID() };
+    const toolCatalog = createBuiltinToolCatalogV1([
+      readFileTool(),
+      execCommandTool,
+      writeFileTool,
+    ]);
+    const work: TodoItem = {
+      content: 'Modify a.ts and b.ts',
+      activeForm: 'Updating both files',
+      status: 'in_progress',
+    };
+    const check: TodoItem = {
+      content: 'Verify updated files',
+      activeForm: 'Inspecting both files',
+      status: 'pending',
+    };
+    const recordPlan = todoUpdate('complete-plan', [work, check]);
+    const writeA = toolFixture('write-a', 'write_file', {
+      path: 'a.ts',
+      content: 'export const a = 1;\n',
+    });
+    const llm = createLoopLlm([
+      execFixture('inspect', 'cat original.txt'),
+      toolFixture('early-write', 'write_file', { path: 'early.ts', content: 'premature' }),
+      todoUpdate('incomplete-plan', [work]),
+      execFixture('early-shell-write', 'printf blocked > early-shell.txt'),
+      { ...recordPlan, toolCalls: [...recordPlan.toolCalls!, ...writeA.toolCalls!] },
+      toolFixture('write-b', 'write_file', { path: 'b.ts', content: 'export const b = 2;\n' }),
+      todoUpdate('advance-plan', [
+        { ...work, status: 'completed' },
+        { ...check, status: 'in_progress' },
+      ]),
+      execFixture('verify', 'cat a.ts b.ts'),
+      todoUpdate('finish-plan', [
+        { ...work, status: 'completed' },
+        { ...check, status: 'completed' },
+      ]),
+      { content: 'BOTH_FILES_UPDATED', model: 'model-test' },
+    ]);
+    const fixture = createFixture(roots, runtimes, storage, {
+      toolCatalog,
+      modelExecutor: llm,
+      enableTaskTodos: true,
+      resolveCapabilityConfiguration: () => capabilityConfiguration(root, true),
+    });
+    writeFileSync(join(root, 'original.txt'), 'INSPECTION_SUCCEEDED\n');
+    await fixture.runtime.start();
+    const turn = fixture.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: '修改a.ts和b.ts。', mode: 'auto' },
+    });
+    if (turn.status !== 'started') throw new Error('Expected an AUTO turn.');
+    await fixture.runtime.thread.waitForIdle();
+    const calls = jest.mocked(llm.chatStream).mock.calls;
+    expect(JSON.stringify(calls[1][0].at(-1))).toContain('INSPECTION_SUCCEEDED');
+    for (const call of [calls[2], calls[4]]) {
+      expect(JSON.stringify(call[0].at(-1))).toContain('before changing the workspace');
+    }
+    expect(existsSync(join(root, 'early.ts'))).toBe(false);
+    expect(existsSync(join(root, 'early-shell.txt'))).toBe(false);
+    expect(readFileSync(join(root, 'a.ts'), 'utf8')).toBe('export const a = 1;\n');
+    expect(readFileSync(join(root, 'b.ts'), 'utf8')).toBe('export const b = 2;\n');
+    const state = fixture.runtime.graph.taskContext.exportState();
+    expect(state.taskChecklistRequired).toBe(true);
+    expect(state.taskTodos).toMatchObject([
+      { ...work, status: 'completed' },
+      { ...check, status: 'completed' },
+    ]);
+    const commit = parseTurnCommitV1(
+      fixture.runtime.graph.eventStore.loadProjection().turns[turn.turnId].commit!.receipt
+    );
+    expect(commit.history).toContain('BOTH_FILES_UPDATED');
+    expect(fixture.runtime.graph.taskContext.auditCompletion(true).canComplete).toBe(true);
+  }, 20_000);
 });
+
+function execFixture(
+  id: string,
+  command: string,
+  cwd?: string
+): import('../src/services/llm').LLMResponse {
+  return toolFixture(id, 'exec_command', { command, cwd });
+}
+
+function toolFixture(
+  id: string,
+  name: string,
+  args: Record<string, unknown>
+): import('../src/services/llm').LLMResponse {
+  return {
+    content: '',
+    model: 'model-test',
+    toolCalls: [
+      {
+        id,
+        type: 'function',
+        function: { name, arguments: JSON.stringify(args) },
+      },
+    ],
+  };
+}
 
 function readFixture(id: string, path: string): import('../src/services/llm').LLMResponse {
   return {
@@ -495,11 +773,14 @@ function createLoopLlm(
   } as unknown as LLMService;
 }
 
-function capabilityConfiguration(root: string): OrionCapabilityStepConfigurationV1 {
+function capabilityConfiguration(
+  root: string,
+  allowShell = false
+): OrionCapabilityStepConfigurationV1 {
   const executionPolicy = createExecutionPolicySnapshotV1({
     policyId: 'policy-test',
     approvalMode: 'never',
-    sandboxRequired: true,
+    sandboxRequired: !allowShell,
     sandboxBackend: 'test',
     timeoutMs: 5_000,
   });
@@ -526,7 +807,7 @@ function capabilityConfiguration(root: string): OrionCapabilityStepConfiguration
         projectRoot: root,
         confirmation: 'allow',
         filesystem: 'workspace',
-        network: 'deny',
+        network: allowShell ? 'write' : 'deny',
       }),
       budgets: {
         maxDirectTools: 4,

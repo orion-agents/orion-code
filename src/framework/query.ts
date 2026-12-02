@@ -1849,6 +1849,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           success: executed.success,
           error: executed.error,
           summary: executed.summary,
+          verification: executed.verification,
         });
         if (
           progress &&

@@ -10,6 +10,8 @@ import { normalizeTaskContract } from './contract';
 import {
   criterionHasAuthorizedWaiver,
   isTrustedEvidence,
+  matchesRequestedCheck,
+  requestedLocalChecks,
   requiredVerificationKinds,
   verificationKindForEntry,
 } from './verification';
@@ -281,7 +283,7 @@ function driftResult(mode: 'warn' | 'block', violation: DriftViolation): DriftCh
   };
 }
 
-function hasExplicitVerificationNeed(contract: TaskContract | undefined): boolean {
+export function hasExplicitVerificationNeed(contract: TaskContract | undefined): boolean {
   if (!contract) return false;
   const lines = [...contract.requirements, ...contract.successCriteria];
 
@@ -367,13 +369,16 @@ export function checkToolDrift(params: {
 export function evaluateCompletionGate(params: {
   contract?: TaskContract;
   ledger: ContextLedgerEntry[];
+  requireLocalReceipt?: boolean;
 }): CompletionGateResult {
   const evidence: string[] = [];
   const missing: string[] = [];
   const byEvidenceRef = new Map<string, ContextLedgerEntry>();
-  for (const entry of params.ledger) {
+  const position = new Map<string, number>();
+  for (const [index, entry] of params.ledger.entries()) {
     byEvidenceRef.set(entry.id, entry);
     byEvidenceRef.set(`ledger:${entry.id}`, entry);
+    position.set(entry.id, index);
   }
 
   const contract = params.contract ? normalizeTaskContract(params.contract) : undefined;
@@ -399,19 +404,38 @@ export function evaluateCompletionGate(params: {
       };
     }
 
-    const trusted = linked.filter(item => isTrustedEvidence(item.entry));
-    const passedKinds = new Set(
-      trusted
-        .filter(item => item.entry.metadata?.success === true)
-        .map(item => verificationKindForEntry(item.entry))
-    );
-    const failedKinds = requiredKinds.filter(kind =>
-      trusted.some(
-        item =>
-          item.entry.metadata?.success === false && verificationKindForEntry(item.entry) === kind
-      )
-    );
-    const missingKinds = requiredKinds.filter(kind => !passedKinds.has(kind));
+    const trusted = linked
+      .map(item => item.entry)
+      .filter(isTrustedEvidence)
+      .sort((left, right) => position.get(right.id)! - position.get(left.id)!);
+    const checks = requestedLocalChecks(criterion.statement);
+    const failedKinds: typeof requiredKinds = [];
+    const missingKinds: typeof requiredKinds = [];
+    for (const kind of requiredKinds) {
+      const candidates = trusted.filter(
+        entry =>
+          verificationKindForEntry(entry, params.requireLocalReceipt) === kind &&
+          (kind !== 'generic' ||
+            !params.requireLocalReceipt ||
+            (entry.type === 'verification' &&
+              typeof entry.metadata?.toolReceiptDigest === 'string'))
+      );
+      const expected = checks.filter(check => check.kind === kind);
+      const latest = expected.length
+        ? expected.map(check =>
+            candidates.find(entry =>
+              matchesRequestedCheck(entry, check, contract!.allowedScope.cwd)
+            )
+          )
+        : [candidates[0]];
+      if (latest.some(entry => entry?.metadata?.success !== true)) missingKinds.push(kind);
+      if (latest.some(entry => entry?.metadata?.success === false)) failedKinds.push(kind);
+      for (const entry of latest) {
+        if (entry?.metadata?.success === true && !evidence.includes(entry.content)) {
+          evidence.push(entry.content);
+        }
+      }
+    }
     const status = !applicable
       ? (criterion.status ?? 'pending')
       : missingKinds.length === 0
@@ -419,12 +443,6 @@ export function evaluateCompletionGate(params: {
         : failedKinds.length > 0
           ? 'failed'
           : 'pending';
-
-    for (const item of trusted) {
-      if (item.entry.metadata?.success === true && !evidence.includes(item.entry.content)) {
-        evidence.push(item.entry.content);
-      }
-    }
 
     return {
       criterionId: criterion.id,

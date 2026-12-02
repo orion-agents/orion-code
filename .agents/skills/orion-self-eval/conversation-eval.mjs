@@ -10,7 +10,7 @@
  * unless a real key and budget are supplied.
  *
  * Usage:
- *   node conversation-eval.mjs [--tasks <file>] [--out <file>] [--keep-work]
+ *   node conversation-eval.mjs [--repo <path>] [--compiled] [--tasks <file>] [--out <file>] [--keep-work]
  * Env:
  *   ORION_EVAL_REPO      repo root (default: resolved from this file's location)
  *   ORION_EVAL_TASKS      task corpus (default: eval-tasks.json next to this file)
@@ -28,7 +28,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -40,6 +40,13 @@ const repoRoot = resolve(arg('repo') || process.env.ORION_EVAL_REPO || resolve(H
 const tasksPath = arg('tasks') || process.env.ORION_EVAL_TASKS || join(HERE, 'eval-tasks.json');
 const outPath = arg('out') || process.env.ORION_EVAL_OUT || join(HERE, 'last-receipt.json');
 const keepWork = process.argv.includes('--keep-work');
+const entryPoint = process.argv.includes('--compiled')
+  ? [join(repoRoot, 'dist/cli.js')]
+  : [
+      join(repoRoot, 'node_modules/ts-node/dist/bin.js'),
+      '--transpile-only',
+      join(repoRoot, 'src/cli.ts'),
+    ];
 
 const corpus = JSON.parse(readFileSync(tasksPath, 'utf-8'));
 const startedAt = new Date();
@@ -154,9 +161,7 @@ async function runTask(task) {
         process.execPath,
         [
           '--no-warnings',
-          join(repoRoot, 'node_modules/ts-node/dist/bin.js'),
-          '--transpile-only',
-          join(repoRoot, 'src/cli.ts'),
+          ...entryPoint,
           '-p',
           '--output-format',
           'json',
@@ -210,7 +215,7 @@ async function runTask(task) {
       filesAdded: listFiles(work).filter(f => !before.includes(f)),
     };
 
-    for (const check of task.checks || []) record.checks.push(evaluate(check, record.observed, content));
+    for (const check of task.checks || []) record.checks.push(evaluate(check, record.observed, content, work));
     record.pass = record.checks.every(check => check.status === 'pass');
   } catch (error) {
     record.error = error instanceof Error ? error.message : String(error);
@@ -244,7 +249,7 @@ async function fetchMockState(port) {
   }
 }
 
-function evaluate(check, observed, content) {
+function evaluate(check, observed, content, workspace) {
   const id = check.check;
   let ok = false;
   let detail = '';
@@ -257,6 +262,14 @@ function evaluate(check, observed, content) {
       ok = new RegExp(check.value, 'm').test(content);
       detail = `pattern=${check.value}`;
       break;
+    case 'content_excludes':
+      ok = !content.includes(check.value);
+      detail = `excluded=${check.value}`;
+      break;
+    case 'no_tool_calls':
+      ok = observed.toolEventCount === 0;
+      detail = `toolEvents=${observed.toolEventCount}`;
+      break;
     case 'tool_called':
       ok = observed.toolNames.includes(check.value);
       detail = `tools=${observed.toolNames.join(',')}`;
@@ -268,6 +281,10 @@ function evaluate(check, observed, content) {
     case 'no_tool_failures':
       ok = observed.toolFailures === 0;
       detail = `toolFailures=${observed.toolFailures}`;
+      break;
+    case 'tool_failures':
+      ok = observed.toolFailures === Number(check.value);
+      detail = `toolFailures=${observed.toolFailures} expected=${check.value}`;
       break;
     case 'no_errors':
       ok = observed.errorCount === 0;
@@ -285,6 +302,23 @@ function evaluate(check, observed, content) {
       ok = observed.modelRequests <= Number(check.value);
       detail = `modelRequests=${observed.modelRequests} limit=${check.value}`;
       break;
+    case 'model_requests':
+      ok = observed.modelRequests === Number(check.value);
+      detail = `modelRequests=${observed.modelRequests} expected=${check.value}`;
+      break;
+    case 'file_absent':
+    case 'file_equals': {
+      const target = resolve(workspace, check.path);
+      const rel = relative(workspace, target);
+      if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        detail = 'file check must refer to a path inside the fixture';
+        break;
+      }
+      const present = existsSync(target);
+      ok = id === 'file_absent' ? !present : present && readFileSync(target, 'utf8') === check.value;
+      detail = `path=${rel}`;
+      break;
+    }
     case 'exit_zero':
       ok = observed.exitCode === 0;
       detail = `exitCode=${observed.exitCode}`;
@@ -296,7 +330,7 @@ function evaluate(check, observed, content) {
     default:
       detail = `unknown check id: ${id}`;
   }
-  return { id: `${id}:${check.value ?? ''}`, status: ok ? 'pass' : 'fail', detail };
+  return { id: `${id}:${check.path ?? check.value ?? ''}`, status: ok ? 'pass' : 'fail', detail };
 }
 
 const tasks = [];
@@ -307,7 +341,10 @@ const rubric = corpus.rubric || {};
 const minValidTurns = Number(rubric.min_valid_turns ?? corpus.tasks.length);
 const maxFalseCompletes = Number(rubric.max_false_completes ?? 0);
 const falseCompletes = tasks.filter(
-  task => task.observed?.contentLength > 0 && task.observed?.toolEventCount === 0 && task.pass
+  (task, index) =>
+    task.observed?.contentLength > 0 &&
+    task.observed?.toolEventCount === 0 &&
+    corpus.tasks[index].checks?.some(check => check.check === 'tool_called')
 ).length;
 
 const tierVerdict =

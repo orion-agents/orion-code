@@ -1,16 +1,12 @@
 import { resolve } from 'path';
 import { digestRuntimeValue } from '../runtime/protocol/canonical';
 import type { ToolExternalAssertion } from './external-assertion';
+import { classifyDirectVerificationCommand, SHELL_CONTROL_OPERATOR } from './verification-command';
 
 export const ADAPTIVE_CHECKPOINT_REQUESTS = 8;
 
-// Accept direct checks with meaningful exit semantics. A shell wrapper or
-// arbitrary successful output alone does not establish workspace progress.
-const DIRECT_VERIFICATION =
-  /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|lint|typecheck|type-check)|npx\s+(?:jest|vitest|tsc|eslint)|(?:pytest|mypy|pyright|jest|vitest|tsc|eslint|stylelint)|(?:go|cargo)\s+(?:test|build)|git\s+diff\s+--check)(?=\s|$)/u;
 const DIRECT_REPOSITORY_READ =
   /^(?:(?:rg|grep|cat|head|tail|ls)|git\s+(?:grep|show|log|status|diff|ls-files))(?=\s|$)/u;
-const COMPOUND_SHELL = /[;&|\x60\n\r]|\$\(/u;
 const READ_TRUNCATION_NOTE =
   /\n\n\[\.\.\. truncated(?:, \d+ more lines; showing lines \d+-\d+ of \d+| at \d+B(?: of \d+B)?)\]$/u;
 
@@ -35,8 +31,9 @@ export class LoopProgress {
     if (name === 'todo_write') return;
     const verified = assertion?.status === 'passed' ? assertion : undefined;
     const command = typeof args.command === 'string' ? args.command.trim() : '';
-    const direct = name === 'exec_command' && !COMPOUND_SHELL.test(command);
-    const verificationCommand = direct && DIRECT_VERIFICATION.test(command);
+    const direct = name === 'exec_command' && !SHELL_CONTROL_OPERATOR.test(command);
+    const verificationCommand =
+      name === 'exec_command' && classifyDirectVerificationCommand(command) !== undefined;
     const repositoryRead = direct && DIRECT_REPOSITORY_READ.test(command);
     if (name === 'exec_command' && !verified && !verificationCommand && !repositoryRead) return;
     if (

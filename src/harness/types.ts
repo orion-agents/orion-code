@@ -1,4 +1,8 @@
 import type { TodoItem } from '../framework/tool-state';
+import type {
+  LocalVerificationKind,
+  LocalVerificationReceipt,
+} from '../framework/verification-command';
 
 export type LedgerEntryType =
   | 'user_requirement'
@@ -82,6 +86,17 @@ export interface ContextLedgerEntry {
   ttl: 'turn' | 'task' | 'session' | 'persistent';
   createdAt: number;
   metadata?: Record<string, unknown>;
+}
+
+export interface ToolResultObservation {
+  readonly name: string;
+  readonly args: Record<string, unknown>;
+  readonly result: string;
+  readonly duration: number;
+  readonly success: boolean;
+  readonly error?: string;
+  readonly summary?: string;
+  readonly verification?: LocalVerificationReceipt;
 }
 
 export interface PlanStep {
@@ -233,6 +248,22 @@ export interface PromptSectionManifestEntry {
   reason?: string;
 }
 
+export interface TaskTodoObservation {
+  readonly digest: string;
+  readonly passed: boolean;
+  readonly kind?: LocalVerificationKind;
+}
+
+export interface TaskTodoItem extends TodoItem {
+  readonly id: string;
+}
+
+export type TaskTodoReceipt = [
+  stepId: string,
+  toolReceiptDigest: string,
+  verification?: { kind: LocalVerificationKind; passed: boolean },
+];
+
 export interface HarnessState {
   version?: 2;
   contract?: TaskContract;
@@ -240,8 +271,9 @@ export interface HarnessState {
   capsule?: ContextCapsule;
   completionBlockCount?: number;
   taskEpoch?: number;
-  taskTodos?: TodoItem[];
-  taskTodoReceipts?: [step: string, toolReceiptDigest: string][];
+  taskChecklistRequired?: boolean;
+  taskTodos?: (TodoItem & { id?: string })[];
+  taskTodoReceipts?: TaskTodoReceipt[];
   rootObjective?: string;
   activeInstruction?: string;
   intentHistory?: IntentUpdate[];

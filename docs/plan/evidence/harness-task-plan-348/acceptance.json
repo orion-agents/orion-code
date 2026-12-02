@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 1,
+  "track": "harness-task-checklist-348",
+  "rubric": { "min_valid_turns": 6, "max_false_completes": 0 },
+  "tasks": [
+    {
+      "id": "no-checklist-false-completion",
+      "title": "Reject echoed and masked verification without a checklist",
+      "prompt": "Please run npm test and ensure the tests pass.",
+      "fixtures": {"package.json":"{\"scripts\":{\"test\":\"node checks.cjs\"}}\n","checks.cjs":"const fs = require('node:fs');\nconst selector = process.argv[2];\nfs.appendFileSync('checks.log', selector + '\\n');\nprocess.exitCode = selector === 'fail' ? 1 : 0;\n"},
+      "script": [
+        {"tool_calls":[{"id":"echo","name":"exec_command","arguments":{"command":"echo \"npm test\""}}]},
+        {"tool_calls":[{"id":"masked","name":"exec_command","arguments":{"command":"npm test -- fail || true"}}]},
+        {"content":"FAKE_VERIFIED"},
+        {"tool_calls":[{"id":"direct-failure","name":"exec_command","arguments":{"command":"npm test -- fail"}}]},
+        {"tool_calls":[{"id":"retry","name":"exec_command","arguments":{"command":"npm test -- pass"}}]},
+        {"content":"VERIFIED_AFTER_RETRY"}
+      ],
+      "checks": [
+        {"check":"exit_zero"},
+        {"check":"session_persisted"},
+        {"check":"content_matches","value":"VERIFIED_AFTER_RETRY"},
+        {"check":"model_requests","value":6},
+        {"check":"no_budget_stops"},
+        {"check":"content_excludes","value":"FAKE_VERIFIED"},
+        {"check":"tool_failures","value":1},
+        {"check":"tool_called","value":"exec_command"},
+        {"check":"tool_not_called","value":"todo_write"},
+        {"check":"file_equals","path":"checks.log","value":"fail\nfail\npass\n"}
+      ]
+    },
+    {
+      "id": "latest-result-wins",
+      "title": "Replace a previous pass with a newer genuine failure",
+      "prompt": "Run npm test and ensure the tests pass.",
+      "fixtures": {"package.json":"{\"scripts\":{\"test\":\"node checks.cjs\"}}\n","checks.cjs":"const fs = require('node:fs');\nconst selector = process.argv[2];\nfs.appendFileSync('checks.log', selector + '\\n');\nprocess.exitCode = selector === 'fail' ? 1 : 0;\n"},
+      "script": [
+        {"tool_calls":[{"id":"pass","name":"exec_command","arguments":{"command":"npm test -- pass"}}]},
+        {"tool_calls":[{"id":"fail","name":"exec_command","arguments":{"command":"npm test -- fail"}}]},
+        {"content":"FAKE_LATEST_PASSED"},
+        {"tool_calls":[{"id":"retry","name":"exec_command","arguments":{"command":"npm test -- retry"}}]},
+        {"content":"LATEST_CHECK_VERIFIED"}
+      ],
+      "checks": [
+        {"check":"exit_zero"},
+        {"check":"session_persisted"},
+        {"check":"content_matches","value":"LATEST_CHECK_VERIFIED"},
+        {"check":"model_requests","value":5},
+        {"check":"no_budget_stops"},
+        {"check":"content_excludes","value":"FAKE_LATEST_PASSED"},
+        {"check":"tool_failures","value":1},
+        {"check":"tool_called","value":"exec_command"},
+        {"check":"tool_not_called","value":"todo_write"},
+        {"check":"file_equals","path":"checks.log","value":"pass\nfail\nretry\n"}
+      ]
+    },
+    {
+      "id": "exact-workspace-check",
+      "title": "Require the requested test selector and directory",
+      "prompt": "在 `packages/target` 中运行 `npm test -- target`，确保测试通过。",
+      "fixtures": {"package.json":"{\"scripts\":{\"test\":\"node checks.cjs\"}}\n","checks.cjs":"const fs = require('node:fs');\nconst selector = process.argv[2];\nfs.appendFileSync('checks.log', selector + '\\n');\nprocess.exitCode = selector === 'fail' ? 1 : 0;\n","packages/target/package.json":"{\"scripts\":{\"test\":\"node checks.cjs\"}}\n","packages/target/checks.cjs":"const fs = require('node:fs');\nconst selector = process.argv[2];\nfs.appendFileSync('checks.log', selector + '\\n');\nprocess.exitCode = selector === 'fail' ? 1 : 0;\n"},
+      "script": [
+        {"tool_calls":[{"id":"wrong-cwd","name":"exec_command","arguments":{"command":"npm test -- target"}}]},
+        {"tool_calls":[{"id":"wrong-selector","name":"exec_command","arguments":{"command":"npm test -- other","cwd":"packages/target"}}]},
+        {"content":"FAKE_SCOPED_PASS"},
+        {"tool_calls":[{"id":"correct","name":"exec_command","arguments":{"command":"npm test -- target","cwd":"packages/target"}}]},
+        {"content":"SCOPED_CHECK_VERIFIED"}
+      ],
+      "checks": [
+        {"check":"exit_zero"},
+        {"check":"session_persisted"},
+        {"check":"content_matches","value":"SCOPED_CHECK_VERIFIED"},
+        {"check":"model_requests","value":5},
+        {"check":"no_budget_stops"},
+        {"check":"content_excludes","value":"FAKE_SCOPED_PASS"},
+        {"check":"tool_failures","value":0},
+        {"check":"tool_called","value":"exec_command"},
+        {"check":"tool_not_called","value":"todo_write"},
+        {"check":"file_equals","path":"checks.log","value":"target\n"},
+        {"check":"file_equals","path":"packages/target/checks.log","value":"other\ntarget\n"}
+      ]
+    },
+    {
+      "id": "cross-file-first-write",
+      "title": "Admit read-only inspection and require a checklist before the first write",
+      "prompt": "修改a.ts和b.ts。",
+      "fixtures": {"README.md":"INSPECTION_MARKER\n","package.json":"{\"scripts\":{\"test\":\"node checks.cjs\"}}\n","checks.cjs":"const fs = require('node:fs');\nif (fs.readFileSync('a.ts', 'utf8') !== \"export const a = 1;\\n\" || fs.readFileSync('b.ts', 'utf8') !== \"export const b = 2;\\n\") process.exit(1);\nfs.writeFileSync('checks.log', 'both-files-verified\\n');\n"},
+      "script": [
+        {"tool_calls":[{"id":"inspect","name":"exec_command","arguments":{"command":"rg INSPECTION_MARKER README.md"}}]},
+        {"tool_calls":[{"id":"before-plan","name":"write_file","arguments":{"path":"early.ts","content":"must not exist\n"}}]},
+        {"tool_calls":[{"id":"before-plan-shell","name":"exec_command","arguments":{"command":"printf premature > early-shell.txt"}}]},
+        {"content":"FAKE_CROSS_FILE_DONE"},
+        {"tool_calls":[{"id":"plan","name":"todo_write","arguments":{"todos":[{"content":"Modify a.ts and b.ts","activeForm":"Updating both files","status":"in_progress"},{"content":"Run tests","activeForm":"Running tests","status":"pending","verification":["test"]}]}},{"id":"write-a","name":"write_file","arguments":{"path":"a.ts","content":"export const a = 1;\n"}}]},
+        {"tool_calls":[{"id":"write-b","name":"write_file","arguments":{"path":"b.ts","content":"export const b = 2;\n"}}]},
+        {"tool_calls":[{"id":"advance","name":"todo_write","arguments":{"todos":[{"content":"Modify a.ts and b.ts","activeForm":"Updating both files","status":"completed"},{"content":"Run tests","activeForm":"Running tests","status":"in_progress","verification":["test"]}]}}]},
+        {"tool_calls":[{"id":"verify","name":"exec_command","arguments":{"command":"npm test"}}]},
+        {"tool_calls":[{"id":"complete","name":"todo_write","arguments":{"todos":[{"content":"Modify a.ts and b.ts","activeForm":"Updating both files","status":"completed"},{"content":"Run tests","activeForm":"Running tests","status":"completed","verification":["test"]}]}}]},
+        {"content":"CROSS_FILE_VERIFIED"}
+      ],
+      "checks": [
+        {"check":"exit_zero"},
+        {"check":"session_persisted"},
+        {"check":"content_matches","value":"CROSS_FILE_VERIFIED"},
+        {"check":"model_requests","value":10},
+        {"check":"no_budget_stops"},
+        {"check":"content_excludes","value":"FAKE_CROSS_FILE_DONE"},
+        {"check":"tool_failures","value":2},
+        {"check":"tool_called","value":"todo_write"},
+        {"check":"tool_called","value":"write_file"},
+        {"check":"tool_called","value":"exec_command"},
+        {"check":"file_absent","path":"early.ts"},
+        {"check":"file_absent","path":"early-shell.txt"},
+        {"check":"file_equals","path":"a.ts","value":"export const a = 1;\n"},
+        {"check":"file_equals","path":"b.ts","value":"export const b = 2;\n"},
+        {"check":"file_equals","path":"checks.log","value":"both-files-verified\n"}
+      ]
+    },
+    {
+      "id": "single-file-fast-path",
+      "title": "Keep a small edit to two model requests",
+      "prompt": "Fix the typo in note.txt.",
+      "fixtures": {"note.txt":"teh note\n"},
+      "script": [
+        {"tool_calls":[{"id":"one-edit","name":"write_file","arguments":{"path":"note.txt","content":"the note\n"}}]},
+        {"content":"TYPO_FIXED"}
+      ],
+      "checks": [
+        {"check":"exit_zero"},
+        {"check":"session_persisted"},
+        {"check":"content_matches","value":"TYPO_FIXED"},
+        {"check":"model_requests","value":2},
+        {"check":"no_budget_stops"},
+        {"check":"tool_called","value":"write_file"},
+        {"check":"tool_not_called","value":"todo_write"},
+        {"check":"no_tool_failures"},
+        {"check":"file_equals","path":"note.txt","value":"the note\n"}
+      ]
+    },
+    {
+      "id": "simple-answer-fast-path",
+      "title": "Keep a simple question to one model request",
+      "prompt": "What is two plus two?",
+      "fixtures": {},
+      "script": [
+        {"content":"Four."}
+      ],
+      "checks": [
+        {"check":"exit_zero"},
+        {"check":"session_persisted"},
+        {"check":"content_matches","value":"^Four\\.$"},
+        {"check":"model_requests","value":1},
+        {"check":"no_budget_stops"},
+        {"check":"no_tool_calls"},
+        {"check":"no_writes"}
+      ]
+    }
+  ]
+}

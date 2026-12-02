@@ -107,6 +107,9 @@ export function upgradeHarnessState(
     capsule,
     completionBlockCount: state?.completionBlockCount ?? 0,
     taskEpoch,
+    ...(state?.taskChecklistRequired !== undefined
+      ? { taskChecklistRequired: state.taskChecklistRequired }
+      : {}),
     ...(state?.taskTodos ? { taskTodos: state.taskTodos } : {}),
     ...(state?.taskTodoReceipts ? { taskTodoReceipts: state.taskTodoReceipts } : {}),
     rootObjective,

@@ -10,6 +10,8 @@ import type {
   HarnessState,
   IntentUpdate,
   TaskContract,
+  TaskTodoObservation,
+  ToolResultObservation,
   TurnSummary,
 } from '../harness/types';
 import type { LLMResponse, Message } from '../services/llm';
@@ -28,6 +30,7 @@ export interface TaskContextServiceOptions {
   readonly state?: HarnessState;
   readonly config?: HarnessConfig;
   readonly revision?: number;
+  readonly requireLocalVerificationReceipt?: boolean;
 }
 
 export interface TaskContextToolInput {
@@ -35,13 +38,7 @@ export interface TaskContextToolInput {
   readonly args: Record<string, unknown>;
 }
 
-export interface TaskContextToolResultInput extends TaskContextToolInput {
-  readonly result: string;
-  readonly duration: number;
-  readonly success: boolean;
-  readonly error?: string;
-  readonly summary?: string;
-}
+export type TaskContextToolResultInput = ToolResultObservation;
 
 export interface TaskContextAppliedSkill {
   readonly name: string;
@@ -104,7 +101,9 @@ export interface TaskContextService {
   observeTurn(input: TaskContextTurnInput): DeepReadonly<TurnSummary> | undefined;
   activeTaskTodo(): string | undefined;
   hasTaskTodos(): boolean;
-  recordTaskTodoReceipt(step: string, digest: string): void;
+  missingExecutionChecklist(): string | undefined;
+  requiresVerification(): boolean;
+  recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void;
   updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined;
   auditCompletion(enforceTaskTodos?: boolean): TaskContextCompletionDecisionV1;
   completionBlockedMessage(result: CompletionGateResult): Message;
@@ -150,6 +149,7 @@ class HarnessKernelTaskContextService implements TaskContextService {
       modelId: options.modelId,
       state: options.state ? structuredClone(options.state) : undefined,
       config: { completionGate: 'block', ...options.config },
+      requireLocalVerificationReceipt: options.requireLocalVerificationReceipt,
     });
   }
 
@@ -205,8 +205,16 @@ class HarnessKernelTaskContextService implements TaskContextService {
     return this.kernel.hasTaskTodos();
   }
 
-  recordTaskTodoReceipt(step: string, digest: string): void {
-    this.mutate(() => this.kernel.recordTaskTodoReceipt(step, digest));
+  missingExecutionChecklist(): string | undefined {
+    return this.kernel.missingExecutionChecklist();
+  }
+
+  requiresVerification(): boolean {
+    return this.kernel.requiresVerification();
+  }
+
+  recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void {
+    this.mutate(() => this.kernel.recordTaskTodoReceipt(step, observation));
   }
 
   updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined {

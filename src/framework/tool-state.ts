@@ -5,10 +5,13 @@
  * PLAN is owned by the durable runtime and is deliberately absent here.
  */
 
+import type { LocalVerificationKind } from './verification-command';
+
 export interface TodoItem {
   content: string;
   status: 'pending' | 'in_progress' | 'completed';
   activeForm: string;
+  verification?: LocalVerificationKind[];
 }
 
 export interface ToolState {

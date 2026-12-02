@@ -8,6 +8,7 @@
 
 import { buildTool, type OrionCodeTool } from '../framework/tool';
 import type { TodoItem, ToolStateStore } from '../framework/tool-state';
+import { LOCAL_VERIFICATION_KINDS } from '../framework/verification-command';
 
 // ============================================================================
 // TodoWrite Tool
@@ -16,6 +17,8 @@ import type { TodoItem, ToolStateStore } from '../framework/tool-state';
 const TODO_PROMPT = `Use this tool to create and manage a structured task list for your current coding session. This helps you track progress, organize complex tasks, and demonstrate thoroughness to the user.
 
 ## When to Use This Tool
+
+If the task context requires a checklist, create it before changing the workspace. Include a step that starts with an implementation action and a separate verification step.
 
 1. Complex multi-step tasks - When a task requires 3 or more distinct steps
 2. Non-trivial tasks - Tasks that require careful planning or multiple operations
@@ -44,12 +47,15 @@ Each todo must have:
 - activeForm: Present continuous form ("Running tests")
 - status: pending | in_progress | completed
 
+For verification steps, also include verification with the required check kinds (${LOCAL_VERIFICATION_KINDS.join(', ')}).
+
 ## Rules
 
 - Keep at most ONE task in_progress at a time
 - Mark tasks complete IMMEDIATELY after finishing
 - Keep the descriptions of existing steps stable. Add new steps as needed.
-- Only mark a step completed after running its work and checks while it is in progress.`;
+- Only mark a step completed after running its work and checks while it is in progress.
+- Run each verification command directly with exec_command and use its cwd argument for the project directory. If a check fails, retry that check successfully before completing the step.`;
 
 const MAX_TODOS = 8;
 const MAX_TODO_TEXT = 120;
@@ -73,6 +79,13 @@ ${TODO_PROMPT}`,
               content: { type: 'string', description: 'Concise step in imperative form.' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
               activeForm: { type: 'string', description: 'Step in present continuous form.' },
+              verification: {
+                type: 'array',
+                description: 'Check kinds that must pass before completing this step.',
+                minItems: 1,
+                maxItems: LOCAL_VERIFICATION_KINDS.length,
+                items: { type: 'string', enum: [...LOCAL_VERIFICATION_KINDS] },
+              },
             },
             required: ['content', 'status', 'activeForm'],
           },
@@ -109,10 +122,25 @@ ${TODO_PROMPT}`,
         if (!['pending', 'in_progress', 'completed'].includes(todo.status)) {
           return { success: false, output: '', error: `Invalid status: ${todo.status}` };
         }
+        const verification = todo.verification;
+        if (
+          verification !== undefined &&
+          (!Array.isArray(verification) ||
+            verification.length < 1 ||
+            verification.length > LOCAL_VERIFICATION_KINDS.length ||
+            verification.some(kind => !LOCAL_VERIFICATION_KINDS.includes(kind)))
+        ) {
+          return {
+            success: false,
+            output: '',
+            error: `verification must contain check kinds from ${LOCAL_VERIFICATION_KINDS.join(', ')}.`,
+          };
+        }
         normalized.push({
           content: todo.content.replace(/\s+/gu, ' ').trim(),
           activeForm: todo.activeForm.replace(/\s+/gu, ' ').trim(),
           status: todo.status,
+          ...(verification ? { verification: [...new Set(verification)] } : {}),
         });
       }
 

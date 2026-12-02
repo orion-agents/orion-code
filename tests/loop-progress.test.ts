@@ -1,6 +1,30 @@
 import { LoopProgress } from '../src/framework/loop-progress';
+import { classifyDirectVerificationCommand } from '../src/framework/verification-command';
 
 describe('request-scoped loop evidence', () => {
+  it('classifies check commands and ignores check discovery or failure-masking commands', () => {
+    expect(classifyDirectVerificationCommand('python3 -m pytest tests/')).toBe('test');
+    expect(classifyDirectVerificationCommand('npm run build')).toBe('build');
+    expect(classifyDirectVerificationCommand('npx eslint src/')).toBe('lint');
+    expect(classifyDirectVerificationCommand('npx tsc --noEmit')).toBe('typecheck');
+    expect(classifyDirectVerificationCommand('git diff --cached --check')).toBe('diff');
+    expect(classifyDirectVerificationCommand("test -f 'output file.txt'")).toBe('generic');
+    const insufficient = [
+      'echo "npm test"',
+      'npm test || true',
+      'npm test &',
+      'test -f output.txt || true',
+      'npm test -- --passWithNoTests',
+      'pytest --collect-only',
+      'npx jest --listTests',
+      'npx tsc -v',
+      'vitest list',
+    ];
+    expect(insufficient.map(classifyDirectVerificationCommand)).toEqual(
+      insufficient.map(() => undefined)
+    );
+  });
+
   it('ignores generic successful shell churn and commands that mask verification failure', () => {
     const progress = new LoopProgress('/repo');
     for (let request = 1; request <= 16; request++) {

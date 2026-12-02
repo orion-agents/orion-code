@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { resolve } from 'path';
 
 import {
   query,
@@ -14,8 +15,14 @@ import { hasVisibleAssistantText } from '../utils/terminal-text';
 import { createLoopBudgetStopView } from './ui-view-model';
 import type { OrionCodeTool, ToolContext } from '../framework/tool';
 import { serializeToolResult } from '../framework/tool-serializer';
+import {
+  classifyDirectVerificationCommand,
+  isLocalVerificationKind,
+  type LocalVerificationReceipt,
+} from '../framework/verification-command';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
+import { isReadOnlyCommand } from '../tools/bash_security';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import { createThreadCompactCandidateDraftV1 } from './thread-compact-persistence';
 import type { TaskContextCompletionDecisionV1, TaskContextService } from './task-context-service';
@@ -253,7 +260,11 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         abortSignal: context.abortSignal,
         streamCallbacks,
         holdAssistantUntilCompletionCheck: () =>
-          executionChecklist && this.options.taskContext.hasTaskTodos(),
+          context.mode !== 'plan' &&
+          (this.options.taskContext.requiresVerification() ||
+            (executionChecklist &&
+              (this.options.taskContext.hasTaskTodos() ||
+                !!this.options.taskContext.missingExecutionChecklist()))),
         harness,
         input: context.input,
         toolContext: {
@@ -413,6 +424,15 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     metadata?: ToolExecutionMetadata
   ): Promise<ToolExecutorOutcome> {
     if (!metadata) throw new Error('ToolGateway execution requires provider call identity');
+    const executionChecklist =
+      this.options.enableTaskTodos === true &&
+      (context.mode === 'build' || context.mode === 'auto');
+    const unmetChecklist =
+      executionChecklist && this.options.taskContext.missingExecutionChecklist();
+    const prerequisiteFailure =
+      unmetChecklist && mayChangeWorkspace(snapshot.toolRouter.resolveDescriptor(name), args)
+        ? unmetChecklist
+        : undefined;
     const invocationId = deterministicRuntimeId([
       context.threadId,
       context.turnId,
@@ -425,10 +445,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       config: { name: 'orion-code', mode: context.mode },
     };
     const activeTodo =
-      this.options.enableTaskTodos &&
-      (context.mode === 'build' || context.mode === 'auto') &&
-      name !== 'todo_write' &&
-      this.options.taskContext.activeTaskTodo();
+      executionChecklist && name !== 'todo_write' && this.options.taskContext.activeTaskTodo();
     const invoked = await this.options.gateway.invoke({
       invocationId,
       snapshot,
@@ -436,22 +453,58 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       args,
       context: toolContext,
       abortSignal,
+      prerequisiteFailure,
     });
     const receipt = invoked.receipt;
-    if (
-      activeTodo &&
-      receipt.success &&
-      receipt.terminalPhase === 'execute' &&
-      receipt.terminal === 'completed'
-    ) {
-      this.options.taskContext.recordTaskTodoReceipt(activeTodo, receipt.digest);
+    const verification = projectLocalVerificationReceipt(receipt, args, toolContext.cwd);
+    if (activeTodo && receipt.terminalPhase === 'execute' && (receipt.success || verification)) {
+      this.options.taskContext.recordTaskTodoReceipt(activeTodo, {
+        digest: receipt.digest,
+        passed: receipt.success,
+        kind: isLocalVerificationKind(verification?.kind) ? verification.kind : undefined,
+      });
     }
     const permissionDecision = projectPermissionDecision(invoked.receipt);
     return {
       result: serializeToolResult(invoked.result),
       ...(permissionDecision ? { permissionDecision } : {}),
+      ...(verification ? { verification } : {}),
     };
   }
+}
+
+function mayChangeWorkspace(
+  descriptor: ToolBindingDescriptorV1 | undefined,
+  args: Record<string, unknown>
+): boolean {
+  if (descriptor?.risk.effect !== 'workspace_write') return false;
+  if (descriptor.name === 'edit_file' && args.preview === true) return false;
+  if (descriptor.name === 'exec_command' && typeof args.command === 'string') {
+    return !isReadOnlyCommand(args.command);
+  }
+  return true;
+}
+
+function projectLocalVerificationReceipt(
+  receipt: Awaited<ReturnType<ToolGateway['invoke']>>['receipt'],
+  args: Record<string, unknown>,
+  cwd: string
+): LocalVerificationReceipt | undefined {
+  if (
+    receipt.terminalPhase !== 'execute' ||
+    receipt.toolName !== 'exec_command' ||
+    typeof args.command !== 'string'
+  )
+    return undefined;
+  const kind = classifyDirectVerificationCommand(args.command);
+  if (!kind) return undefined;
+  return {
+    kind,
+    toolReceiptDigest: receipt.digest,
+    command: args.command,
+    cwd: resolve(cwd, typeof args.cwd === 'string' ? args.cwd : '.'),
+    passed: receipt.success,
+  };
 }
 
 function projectPermissionDecision(

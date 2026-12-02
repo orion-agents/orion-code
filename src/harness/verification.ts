@@ -1,3 +1,10 @@
+import { resolve } from 'path';
+import {
+  classifyDirectVerificationCommand,
+  isLocalVerificationKind,
+  SHELL_CONTROL_OPERATOR,
+  type VerificationCommandKind,
+} from '../framework/verification-command';
 import type { ContextLedgerEntry, TaskCriterion, VerificationKind } from './types';
 
 const KIND_ORDER: VerificationKind[] = [
@@ -18,38 +25,17 @@ function uniqueKinds(kinds: VerificationKind[]): VerificationKind[] {
 }
 
 export function classifyVerificationCommand(command: string | undefined): VerificationKind {
-  if (!command?.trim()) return 'generic';
-  const normalized = command.toLowerCase();
-  if (
-    /\b(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|jest|vitest|pytest|go\s+test|cargo\s+test)\b/u.test(
-      normalized
-    )
-  ) {
-    return 'test';
-  }
-  if (
-    /\b(?:eslint|stylelint|npm\s+run\s+lint|pnpm\s+(?:run\s+)?lint|yarn\s+lint)\b/u.test(normalized)
-  ) {
-    return 'lint';
-  }
-  if (/\b(?:tsc|typecheck|type-check|mypy|pyright)\b/u.test(normalized)) {
-    return 'typecheck';
-  }
-  if (
-    /\b(?:npm\s+run\s+build|pnpm\s+(?:run\s+)?build|yarn\s+build|cargo\s+build|go\s+build)\b/u.test(
-      normalized
-    )
-  ) {
-    return 'build';
-  }
-  if (/\b(?:git\s+diff\s+--check|diff\s+--check)\b/u.test(normalized)) return 'diff';
-  if (/\b(?:github|gh\s+(?:run|workflow|pr)|circleci|buildkite|jenkins)\b/u.test(normalized)) {
-    return 'ci';
-  }
-  if (/\b(?:npm\s+publish|github\s+release|gh\s+release|release|publish|tag)\b/u.test(normalized)) {
+  const normalized = command?.trim();
+  if (!normalized || SHELL_CONTROL_OPERATOR.test(normalized)) return 'generic';
+  const local = classifyDirectVerificationCommand(normalized);
+  if (local) return local;
+  if (/^(?:npm\s+publish|gh\s+release|git\s+tag)(?=\s|$)/u.test(normalized)) {
     return 'release';
   }
-  if (/\bgit\s+(?:status|commit|push|fetch|pull|merge|rebase|tag|rev-parse)\b/u.test(normalized)) {
+  if (/^(?:gh\s+(?:run|workflow|pr)|circleci|buildkite|jenkins)(?=\s|$)/u.test(normalized)) {
+    return 'ci';
+  }
+  if (/^git\s+(?:status|commit|push|fetch|pull|merge|rebase|rev-parse)(?=\s|$)/u.test(normalized)) {
     return 'git';
   }
   return 'generic';
@@ -78,9 +64,11 @@ export function requiredVerificationKinds(statement: string): VerificationKind[]
     );
   if (!englishAction && !chineseAction) return [];
 
-  const kinds: VerificationKind[] = [];
+  const checks = requestedLocalChecks(statement);
+  const prose = normalized.replace(/\x60[^\x60]+\x60/gu, '');
+  const kinds: VerificationKind[] = checks.map(check => check.kind);
   if (
-    /\b(?:tests?|jest|vitest|pytest)\b/u.test(normalized) ||
+    /\b(?:tests?|jest|vitest|pytest)\b/u.test(prose) ||
     /(?:测试|用例).{0,20}(?:通过|运行|执行|成功)/u.test(statement) ||
     /(?:运行|执行|通过).{0,20}(?:测试|用例)/u.test(statement)
   ) {
@@ -141,13 +129,65 @@ export function requiredVerificationKinds(statement: string): VerificationKind[]
   return uniqueKinds(kinds);
 }
 
-export function verificationKindForEntry(entry: ContextLedgerEntry): VerificationKind {
-  const stored = entry.metadata?.verificationKind;
-  if (typeof stored === 'string' && KIND_ORDER.includes(stored as VerificationKind)) {
-    return stored as VerificationKind;
+interface RequestedCheck {
+  readonly kind: VerificationCommandKind;
+  readonly command: string;
+  readonly cwd?: string;
+}
+
+/** Quoted commands preserve user-specified test selectors and workspace scope. */
+export function requestedLocalChecks(statement: string): RequestedCheck[] {
+  const checks: RequestedCheck[] = [];
+  for (const match of statement.matchAll(/\x60([^\x60\r\n]+)\x60/gu)) {
+    const [span, literal] = match;
+    const command = literal.trim();
+    const kind = classifyDirectVerificationCommand(command);
+    if (!kind) continue;
+    const index = match.index ?? 0;
+    const before = statement.slice(0, index);
+    const after = statement.slice(index + span.length);
+    const trailing = after.match(/^\s*(?:(?:in|inside|under)\s+|在\s*)\x60([^\x60\r\n]+)\x60/iu);
+    const leading = before.match(
+      /(?:\b(?:in|inside|under)\s+|在\s*)\x60([^\x60\r\n]+)\x60\s*(?:中|内|下)?\s*[,，]?\s*(?:run|execute|运行|执行)\s*$/iu
+    );
+    const cwd = (trailing?.[1] ?? leading?.[1])?.trim();
+    checks.push({ kind, command, cwd });
   }
-  const command = typeof entry.metadata?.command === 'string' ? entry.metadata.command : undefined;
-  return classifyVerificationCommand(command);
+  return checks;
+}
+
+export function matchesRequestedCheck(
+  entry: ContextLedgerEntry,
+  check: RequestedCheck,
+  workspace: string
+): boolean {
+  const { command, cwd } = entry.metadata ?? {};
+  return (
+    typeof command === 'string' &&
+    command.trim() === check.command &&
+    (!check.cwd ||
+      resolve(workspace, typeof cwd === 'string' ? cwd : '.') === resolve(workspace, check.cwd))
+  );
+}
+
+export function verificationKindForEntry(
+  entry: ContextLedgerEntry,
+  requireLocalReceipt = false
+): VerificationKind {
+  const stored = entry.metadata?.verificationKind;
+  if (stored === 'generic') return stored;
+  const command = entry.metadata?.command;
+  const kind =
+    typeof command === 'string'
+      ? classifyVerificationCommand(command)
+      : typeof stored === 'string' && KIND_ORDER.includes(stored as VerificationKind)
+        ? (stored as VerificationKind)
+        : 'generic';
+  return requireLocalReceipt &&
+    isLocalVerificationKind(kind) &&
+    typeof entry.metadata?.toolReceiptDigest !== 'string'
+    ? 'generic'
+    : kind;
 }
 
 export function isTrustedEvidence(entry: ContextLedgerEntry): boolean {

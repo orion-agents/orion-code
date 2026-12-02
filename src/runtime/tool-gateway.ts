@@ -20,6 +20,8 @@ export interface ToolInvocationV1 {
   readonly args: Readonly<Record<string, unknown>>;
   readonly context: ToolContext;
   readonly abortSignal?: AbortSignal;
+  /** Workflow prerequisites are recoverable tool failures, independent of approval. */
+  readonly prerequisiteFailure?: string;
 }
 
 export interface ToolPolicyDecisionV1 {
@@ -252,6 +254,13 @@ export class ToolGateway {
         terminal: 'failed',
         terminalPhase: 'capability',
         result: failure(`Tool is not direct in this StepSnapshot: ${invocation.toolName}`),
+      });
+    }
+    if (invocation.prerequisiteFailure) {
+      return this.commitTerminal(invocation, intent, {
+        terminal: 'failed',
+        terminalPhase: 'policy',
+        result: failure(invocation.prerequisiteFailure),
       });
     }
 
@@ -494,6 +503,9 @@ function computeRequestDigest(invocation: ToolInvocationV1): string {
     toolName: invocation.toolName,
     snapshotDigest: invocation.snapshot.digest,
     argsDigest: digestRuntimeValue(invocation.args),
+    ...(invocation.prerequisiteFailure
+      ? { prerequisiteFailure: invocation.prerequisiteFailure }
+      : {}),
   });
 }
 

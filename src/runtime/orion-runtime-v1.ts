@@ -773,9 +773,10 @@ export class OrionRuntimeV1 {
       const compactRunner = new ThreadCompactMaintenanceRunnerV1(eventStore, this.options.compact);
       const compactRecovery = await compactRunner.recoverOrphans();
       const restored = restoreLatestTurnCommit(eventStore);
-      const taskContext = createTaskContextService(
-        mergeTaskContextOptions(this.options.taskContext, restored)
-      );
+      const taskContext = createTaskContextService({
+        ...mergeTaskContextOptions(this.options.taskContext, restored),
+        requireLocalVerificationReceipt: true,
+      });
       const goal = new GoalRuntimeCoordinatorV2({
         ...this.options.goalPolicy,
         ...(this.options.goal ? { definition: this.options.goal } : {}),

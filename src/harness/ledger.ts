@@ -1,5 +1,14 @@
 import { randomUUID } from 'crypto';
-import type { ContextLedgerEntry, LedgerEntryType, LedgerSource } from './types';
+import {
+  classifyDirectVerificationCommand,
+  isLocalVerificationKind,
+} from '../framework/verification-command';
+import type {
+  ContextLedgerEntry,
+  LedgerEntryType,
+  LedgerSource,
+  ToolResultObservation,
+} from './types';
 import { classifyVerificationCommand } from './verification';
 
 export interface AddLedgerEntryInput {
@@ -125,25 +134,28 @@ export class ContextLedger {
     });
   }
 
-  recordToolResult(params: {
-    name: string;
-    args: Record<string, unknown>;
-    result: string;
-    duration: number;
-    success: boolean;
-    error?: string;
-    summary?: string;
-  }): ContextLedgerEntry {
+  recordToolResult(params: ToolResultObservation, requireLocalReceipt = false): ContextLedgerEntry {
     const parsed = parseToolPayload(params.result);
-    const command = commandFromArgs(params.args);
+    const receipt = params.verification;
+    const command = receipt?.command ?? commandFromArgs(params.args);
     const path = pathFromArgs(params.args);
-    const cwd = cwdFromArgs(params.args);
+    const cwd = receipt?.cwd ?? cwdFromArgs(params.args);
     // Use summary when available to reduce evidence size
     const output = params.summary || parsed.error || params.error || parsed.output || params.result;
-    const verificationKind = classifyVerificationCommand(command);
-    const isVerification = verificationKind !== 'generic';
+    const shell = params.name === 'exec_command' || params.name === 'bash';
+    const classified = shell ? classifyVerificationCommand(command) : 'generic';
+    const verificationKind =
+      receipt?.kind ??
+      (requireLocalReceipt && isLocalVerificationKind(classified) ? 'generic' : classified);
+    const isVerification =
+      verificationKind !== 'generic' ||
+      !!receipt ||
+      (!requireLocalReceipt &&
+        shell &&
+        !!command &&
+        classifyDirectVerificationCommand(command) === 'generic');
     const evidenceSuccess = parsed.structured
-      ? parsed.success === true && params.success === true
+      ? parsed.success === true && params.success === true && (receipt?.passed ?? true)
       : undefined;
     const type: LedgerEntryType = isVerification ? 'verification' : 'tool_result';
     const content = [
@@ -161,7 +173,7 @@ export class ContextLedger {
       type,
       content,
       source: { kind: isVerification ? 'test' : 'tool', ref: params.name },
-      importance: evidenceSuccess ? (isVerification ? 5 : 3) : evidenceSuccess === false ? 4 : 3,
+      importance: isVerification ? 5 : evidenceSuccess === false ? 4 : 3,
       ttl: isVerification ? 'task' : 'turn',
       metadata: {
         toolName: params.name,
@@ -174,6 +186,7 @@ export class ContextLedger {
         recordedAt: Date.now(),
         freshness: 'current_run',
         verificationKind,
+        ...(receipt ? { toolReceiptDigest: receipt.toolReceiptDigest } : {}),
         success: evidenceSuccess,
         resultTrust: parsed.structured ? 'structured' : 'opaque',
         error: params.error || parsed.error,
