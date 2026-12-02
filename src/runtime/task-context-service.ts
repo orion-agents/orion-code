@@ -7,6 +7,7 @@ import type {
   ContextCapsule,
   DriftCheckResult,
   HarnessConfig,
+  HarnessProgressState,
   HarnessState,
   IntentUpdate,
   TaskContract,
@@ -105,6 +106,8 @@ export interface TaskContextService {
   requiresVerification(): boolean;
   recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void;
   updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined;
+  progressState(): HarnessProgressState;
+  recordProgress(baseline: HarnessProgressState): void;
   auditCompletion(enforceTaskTodos?: boolean): TaskContextCompletionDecisionV1;
   completionBlockedMessage(result: CompletionGateResult): Message;
   toolBlockedResult(result: DriftCheckResult): string;
@@ -219,6 +222,14 @@ class HarnessKernelTaskContextService implements TaskContextService {
 
   updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined {
     return this.mutate(() => this.kernel.updateTaskTodos(todos));
+  }
+
+  progressState(): HarnessProgressState {
+    return this.kernel.progressState();
+  }
+
+  recordProgress(baseline: HarnessProgressState): void {
+    this.mutate(() => this.kernel.recordProgress(baseline));
   }
 
   auditCompletion(enforceTaskTodos = false): TaskContextCompletionDecisionV1 {

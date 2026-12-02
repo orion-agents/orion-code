@@ -1035,6 +1035,8 @@ export interface QueryParams {
   maxModelVisibleToolResultBytes?: number;
   /** Per-user-turn budget guardrails for model requests, tools, and model-visible tool output. */
   loopBudget?: Partial<LoopBudget>;
+  /** Remaining reported tokens for an active Goal at turn admission. */
+  remainingGoalTokens?: number;
   /** Allow same-turn compact recovery for root BUILD/AUTO work. */
   allowBudgetRecovery?: boolean;
   /** Runtime observer for current context pressure. Renderers consume Store state instead. */
@@ -1293,6 +1295,18 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     params.maxModelVisibleToolResultBytes ?? DEFAULT_MAX_MODEL_VISIBLE_TOOL_RESULT_BYTES
   );
   const fragmentedReadOnlyTools = new Set(BATCH_READ_ALLOWED_TOOLS);
+  function goalTokenBudgetStop(): Extract<QueryEvent, { type: 'complete' }> | undefined {
+    if (params.remainingGoalTokens === undefined) return undefined;
+    const usage = aggregateUsage ?? { promptTokens: 0, completionTokens: 0 };
+    const used = usage.promptTokens + usage.completionTokens;
+    if (used < params.remainingGoalTokens) return undefined;
+    return attachCompactCommit(
+      budgetExceededEvent(llm, stats, 'Goal token allowance reached'),
+      pendingCompact,
+      messages,
+      usage
+    );
+  }
   function requestBudgetStop(): Extract<QueryEvent, { type: 'complete' }> {
     return attachCompactCommit(
       budgetExceededEvent(
@@ -1318,6 +1332,12 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         messages,
         aggregateUsage
       );
+      return;
+    }
+
+    const goalBudgetBeforeRequest = goalTokenBudgetStop();
+    if (goalBudgetBeforeRequest) {
+      yield goalBudgetBeforeRequest;
       return;
     }
 
@@ -1776,6 +1796,13 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         messages,
         aggregateUsage
       );
+      return;
+    }
+
+    const goalBudgetAfterRequest = goalTokenBudgetStop();
+    if (goalBudgetAfterRequest) {
+      // The crossing response is billable, but its proposed tools were never admitted.
+      yield goalBudgetAfterRequest;
       return;
     }
 

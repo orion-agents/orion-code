@@ -105,25 +105,28 @@ export class ProgressController {
     this.state = state?.schemaVersion === 1 ? structuredClone(state) : { schemaVersion: 1 };
   }
 
-  observe(params: {
-    contract?: TaskContract;
-    ledger: ContextLedgerEntry[];
-    diagnostics?: string[];
-    now?: number;
-  }): ProgressDelta {
+  observe(
+    params: {
+      contract?: TaskContract;
+      ledger: ContextLedgerEntry[];
+      diagnostics?: string[];
+      now?: number;
+    },
+    baseline = this.state
+  ): ProgressDelta {
     const snapshot = buildSnapshot({
       contract: params.contract,
       ledger: params.ledger,
       diagnostics: params.diagnostics ?? [],
     });
-    const previous = this.state.snapshot;
+    const previous = baseline.snapshot;
     const previousStates = new Map(previous?.criterionStates.map(item => [item.id, item.status]));
     const criterionChanges = snapshot.criterionStates
       .filter(item => previousStates?.get(item.id) !== item.status)
       .map(item => ({ id: item.id, from: previousStates?.get(item.id), to: item.status }));
     const repeatedSignatureCount =
       previous?.fingerprint === snapshot.fingerprint
-        ? (this.state.lastDelta?.repeatedSignatureCount ?? 0) + 1
+        ? (baseline.lastDelta?.repeatedSignatureCount ?? 0) + 1
         : 0;
     const delta: ProgressDelta = {
       schemaVersion: 1,

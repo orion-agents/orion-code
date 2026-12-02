@@ -1008,6 +1008,12 @@ export class OrionRuntimeV1 {
             ? loopOptions.resolveLoopBudget(activeTurnContext, goal)
             : loopOptions?.loopBudget;
         },
+        get remainingGoalTokens() {
+          const state = goal.state;
+          return state?.status === 'active'
+            ? Math.max(0, state.budget.maxTokens - state.tokensUsed)
+            : undefined;
+        },
         allowBudgetRecovery: true,
         onContextUsage: this.options.loop?.onContextUsage,
         compactCoordinator: this.options.loop?.compactCoordinator,

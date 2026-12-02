@@ -37,8 +37,10 @@ import type {
   DriftCheckResult,
   EvidenceRecord,
   HarnessConfig,
+  HarnessProgressState,
   HarnessState,
   IntentUpdate,
+  ProgressDelta,
   PromptAssemblyStats,
   TaskTodoObservation,
   TaskTodoItem,
@@ -412,6 +414,19 @@ export class HarnessKernel {
     return summary;
   }
 
+  progressState(): HarnessProgressState {
+    return this.progressController.toJSON();
+  }
+
+  recordProgress(baseline?: HarnessProgressState): ProgressDelta {
+    const delta = this.progressController.observe(
+      { contract: this.contract, ledger: this.ledger.getEntries(), diagnostics: this.diagnostics },
+      baseline
+    );
+    this.touch();
+    return delta;
+  }
+
   beforeComplete(enforceTaskTodos = false): CompletionGateResult {
     const result = evaluateCompletionGate({
       contract: this.contract,
@@ -426,14 +441,9 @@ export class HarnessKernel {
       }
       if (result.missing.length > 0) result.canComplete = false;
     }
-    const progressDelta = this.progressController.observe({
-      contract: this.contract,
-      ledger: this.ledger.getEntries(),
-      diagnostics: this.diagnostics,
-    });
+    const progressDelta = this.recordProgress();
     result.progressDelta = progressDelta;
     result.stopDecision = this.stopController.decideCompletion(result, progressDelta);
-    this.touch();
 
     const mode =
       this.config.completionGate === true

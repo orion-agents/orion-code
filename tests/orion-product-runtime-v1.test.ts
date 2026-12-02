@@ -905,6 +905,125 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
+  test('stops an active Goal before executing tools proposed by the token-crossing response', async () => {
+    const session = createSession(projectPath, 'model-test');
+    const usage = { promptTokens: 20, completionTokens: 5 };
+    const responses: LLMResponse[] = ['first.txt', 'over-budget.txt'].map((path, index) => ({
+      content: '',
+      model: 'model-test',
+      usage,
+      toolCalls: [
+        {
+          id: `goal-budget-read-${index}`,
+          type: 'function',
+          function: { name: 'read_file', arguments: JSON.stringify({ path }) },
+        },
+      ],
+    }));
+    const llm = createFakeLlm([
+      ...responses,
+      { content: 'Finished inspecting files.', model: 'model-test', usage },
+    ]);
+    const read = jest.fn(async (args: Record<string, unknown>) => ({
+      success: true,
+      output: String(args.path),
+    }));
+    const fixture = createProductFixture(llm, readFileTool(read));
+    fixture.config.agentLoop = { goalBudget: { maxTokens: 40 } };
+    const runtime = createProductOrionRuntimeV1(fixture, session.id);
+    await runtime.start();
+    try {
+      await runtime.controlGoal({ action: 'create', objective: 'Inspect both fixture files.' });
+      await runtime.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read.mock.calls[0][0]).toMatchObject({ path: 'first.txt' });
+      const turn = Object.values(runtime.thread.getProjection().turns).find(
+        item => item.mode === 'goal'
+      );
+      const commit = parseTurnCommitV1(turn!.commit!.receipt);
+      expect(commit.toolReceiptDigests).toHaveLength(1);
+      expect(
+        JSON.parse(commit.history).filter((message: Message) => message.role === 'tool')
+      ).toHaveLength(1);
+      expect(commit.history).not.toContain('goal-budget-read-1');
+      expect(JSON.parse(commit.goalState!)).toMatchObject({ status: 'paused', tokensUsed: 50 });
+      expect(JSON.parse(commit.stopDecision!)).toMatchObject({
+        reason: { code: 'goal_budget' },
+        resources: { tokens: { used: 50, limit: 40 } },
+      });
+    } finally {
+      await runtime.close('Goal token ceiling verified');
+    }
+    const restarted = createProductOrionRuntimeV1(fixture, session.id);
+    await restarted.start();
+    try {
+      expect(restarted.graph.goal.state).toMatchObject({ status: 'paused', tokensUsed: 50 });
+      await expect(restarted.controlGoal({ action: 'resume' })).resolves.toMatchObject({
+        accepted: false,
+        scheduleContinuation: false,
+      });
+      await restarted.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      await restarted.close('Goal token ceiling restart verified');
+    }
+  });
+
+  test('commits Goal progress from the whole turn when the next request is over budget', async () => {
+    const session = createSession(projectPath, 'model-test');
+    const usage = { promptTokens: 10, completionTokens: 2 };
+    const paths = ['first.txt', 'second.txt'];
+    const toolCalls = paths.map((path, index) => ({
+      type: 'function' as const,
+      id: `goal-progress-write-${index}`,
+      function: { name: 'write_file', arguments: JSON.stringify({ path, content: 'changed' }) },
+    }));
+    const llm = createFakeLlm([
+      { content: 'Finished.', model: 'model-test', usage },
+      { content: '', model: 'model-test', toolCalls, usage },
+    ]);
+    const fixture = createProductFixture(llm);
+    fixture.config.agentLoop = { budget: { maxLlmRequestsPerUserTurn: 2 } };
+    const core = createFirstPartyCoreToolProviderV1({
+      context: {
+        cwd: projectPath,
+        config: { name: fixture.config.name, mode: fixture.config.mode },
+      },
+    });
+    const runtime = createProductOrionRuntimeV1(
+      { ...fixture, toolCatalog: core.catalog },
+      session.id
+    );
+    await runtime.start();
+    try {
+      await runtime.controlGoal({
+        action: 'create',
+        objective: 'Run `npm test` and ensure it passes.',
+      });
+      await runtime.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      for (const path of paths)
+        expect(readFileSync(join(projectPath, path), 'utf8')).toBe('changed');
+      const turn = Object.values(runtime.thread.getProjection().turns).find(
+        item => item.mode === 'goal'
+      );
+      const commit = parseTurnCommitV1(turn!.commit!.receipt);
+      expect(commit.toolReceiptDigests).toHaveLength(2);
+      const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+      expect(state.progressState?.snapshot?.changedFiles).toEqual(paths);
+      expect(state.progressState?.lastDelta).toMatchObject({
+        changed: true,
+        newChangedFiles: paths,
+      });
+      expect(state.completionBlockCount).toBe(1);
+      expect(runtime.graph.goal.state).toMatchObject({ status: 'paused', noProgressCount: 0 });
+    } finally {
+      await runtime.close('Goal budget progress verified');
+    }
+  });
+
   test('commits PLAN with full tools and executes only after exact durable review approval', async () => {
     const session = createLegacySession('plan lifecycle context');
     const config: OrionCodeCLIConfig = {

@@ -113,6 +113,7 @@ export interface AgentLoopOptionsV1 {
   ) => ToolContext;
   readonly streamCallbacks?: StreamCallbacks;
   readonly loopBudget?: Partial<LoopBudget>;
+  readonly remainingGoalTokens?: QueryParams['remainingGoalTokens'];
   readonly allowBudgetRecovery?: boolean;
   readonly enableTaskTodos?: boolean;
   /** Publish the latest model-context pressure without giving UI code loop ownership. */
@@ -135,6 +136,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
   constructor(private readonly options: AgentLoopOptionsV1) {}
 
   async run(context: ThreadTurnExecutionContextV1): Promise<ThreadTurnOutcomeV1> {
+    const progressAtAdmission = this.options.taskContext.progressState();
     this.options.taskContext.observeUserInput(context.input);
     const messages = (await this.options.loadBaseMessages(context)).map(message => ({
       ...message,
@@ -272,6 +274,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
           config: { name: 'orion-code', mode: context.mode },
         },
         loopBudget: this.options.loopBudget,
+        remainingGoalTokens: this.options.remainingGoalTokens,
         allowBudgetRecovery:
           this.options.allowBudgetRecovery === true &&
           (context.mode === 'build' || context.mode === 'auto'),
@@ -353,6 +356,13 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       return context.abortSignal.aborted
         ? { status: 'interrupted', reason: abortReason(context.abortSignal) }
         : { status: 'failed', error: 'AgentLoop ended without a terminal Query event' };
+    }
+
+    if (completeEvent.stats?.finishReason === 'budget_exceeded') {
+      // A completion gate may have run before the last tools, or not at all.
+      // Record progress for the whole turn without running another completion audit.
+      this.options.taskContext.recordProgress(progressAtAdmission);
+      taskContextCompletion = undefined;
     }
 
     const commitContent = {
