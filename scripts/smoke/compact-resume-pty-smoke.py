@@ -11,11 +11,9 @@ import importlib.util
 import io
 import json
 import os
-import re
 from pathlib import Path
 import signal
 import tempfile
-import termios
 import threading
 import time
 
@@ -26,6 +24,8 @@ spec = importlib.util.spec_from_file_location("orion_goal_pty_helpers", SCRIPT.w
 assert spec and spec.loader
 helpers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
+send = helpers.send
+owned_draft_visible = helpers.owned_draft_visible
 
 HISTORY_PROBE = "compact history seed"
 QUEUED_INPUT = "Reply with the recovered marker."
@@ -104,35 +104,6 @@ def handler_for(scenario):
 
     return Handler
 
-
-
-def owned_draft_visible(plain, value):
-    """Only the last owned composer row may acknowledge the current draft."""
-    rows = re.findall(r"│ › ([^\r\n]*)", plain)
-    return bool(rows) and value[-48:] in rows[-1]
-
-
-def send(output, value, key=b"\r"):
-    # The startup banner precedes raw mode/input ownership. A kernel echo or an
-    # older intermediate frame is not an acknowledgement of an editable draft.
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        output.drain(0.01)
-        flags = termios.tcgetattr(output.fd)[3]
-        plain = output.plain()
-        if not flags & (termios.ICANON | termios.ECHO) and any(mode in plain for mode in ("BUILD", "PLAN", "AUTO")) and "│ › " in plain:
-            break
-    else:
-        raise AssertionError("TUI did not acquire editable raw composer ownership")
-    mark = output.mark()
-    os.write(output.fd, value.encode())
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        output.drain(0.01)
-        if owned_draft_visible(output.plain(mark), value):
-            os.write(output.fd, key)
-            return
-    raise AssertionError(f"Current owned composer never acknowledged {value!r}: {output.plain(mark)[-1500:]}")
 
 
 def committed_records(config):
@@ -297,13 +268,7 @@ def main():
 
             scenario.set_phase("hold")
             send(output, "/goal Read lifecycle-fixture.txt and run npm test to verify its marker. npm test must pass.")
-            # The renderer can buffer an unfinished assistant draft. Synchronize
-            # the pause with the provider's active stream, then check the durable Goal.
-            deadline = time.monotonic() + 25
-            while not scenario.hold_started.is_set() and time.monotonic() < deadline:
-                output.drain(0.05)
-            if not scenario.hold_started.is_set():
-                raise AssertionError(f"Goal did not start its provider request:\n{output.plain()[-1800:]}")
+            output.wait_for_provider(scenario.hold_started, timeout=25)
             send(output, "/goal pause")
             output.wait("Goal paused.", timeout=20)
             before = wait_goal(config, "paused", output)
