@@ -69,18 +69,21 @@ def handler_for(scenario):
         def respond(self, messages):
             latest_user = next((m for m in reversed(messages) if m.get("role") == "user"), {})
             content = latest_user.get("content") or ""
-            if isinstance(content, str) and content.startswith(HISTORY_PROBE):
+            phase = scenario.get_phase()
+            # Later Goal continuations still carry the preceding user message.
+            # Only respond to these probes in the phase that submitted them.
+            if phase == "seed_history" and isinstance(content, str) and content.startswith(HISTORY_PROBE):
                 self.finish_text(f"COMPACT_HISTORY_SEEDED_{content.rsplit(' ', 1)[-1]}")
                 return
-            if content == QUEUED_INPUT:
+            if phase == "queued_recovery" and content == QUEUED_INPUT:
                 with scenario.lock:
                     scenario.queued_requests += 1
                 self.finish_text(QUEUED_REPLY)
                 return
-            if scenario.get_phase() == "compact":
+            if phase == "compact":
                 self.finish_text(SUMMARY)
                 return
-            if scenario.get_phase() == "finish_read":
+            if phase == "finish_read":
                 tool = helpers.last_tool_name(messages)
                 if tool == "read_file":
                     content = str(messages[-1].get("content", ""))
@@ -261,7 +264,7 @@ def main():
     scenario.compact_requested = threading.Event()
     scenario.release_compact = threading.Event()
     scenario.queued_requests = 0
-    scenario.set_phase("hold")
+    scenario.set_phase("seed_history")
     server = helpers.ThreadingHTTPServer(("127.0.0.1", 0), handler_for(scenario))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host, port = server.server_address
@@ -294,7 +297,13 @@ def main():
 
             scenario.set_phase("hold")
             send(output, "/goal Read lifecycle-fixture.txt and run npm test to verify its marker. npm test must pass.")
-            output.wait("READY_FOR_COMPACT", timeout=25)
+            # The renderer can buffer an unfinished assistant draft. Synchronize
+            # the pause with the provider's active stream, then check the durable Goal.
+            deadline = time.monotonic() + 25
+            while not scenario.hold_started.is_set() and time.monotonic() < deadline:
+                output.drain(0.05)
+            if not scenario.hold_started.is_set():
+                raise AssertionError(f"Goal did not start its provider request:\n{output.plain()[-1800:]}")
             send(output, "/goal pause")
             output.wait("Goal paused.", timeout=20)
             before = wait_goal(config, "paused", output)
