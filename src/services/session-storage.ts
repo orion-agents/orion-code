@@ -111,6 +111,8 @@ export interface SessionMeta {
   projectKey?: string;
   /** Original working directory used when the session started */
   cwd?: string;
+  /** Origin of externally driven sessions. Legacy and interactive sessions omit it. */
+  source?: 'acp';
   /** 使用的模型 */
   model: string;
   /** 开始时间 (timestamp ms) */
@@ -1594,7 +1596,7 @@ function computeSessionHistorySizeBytes(session: Pick<SessionMeta, 'id' | 'proje
 export function createSession(
   projectPath: string,
   model: string,
-  options?: { readonly gitBranch?: string }
+  options?: { readonly gitBranch?: string; readonly source?: SessionMeta['source'] }
 ): SessionMeta {
   ensureConfigDir();
   const canonicalProjectPath = resolveProjectPath(projectPath);
@@ -1605,6 +1607,7 @@ export function createSession(
     projectPath: canonicalProjectPath,
     projectKey: encodeProjectPath(canonicalProjectPath),
     cwd: resolve(projectPath),
+    ...(options?.source ? { source: options.source } : {}),
     model,
     startTime: now,
     createdAt: new Date(now).toISOString(),

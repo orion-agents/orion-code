@@ -1,0 +1,191 @@
+import type { AgentContext, SessionUpdate, StopReason, ToolKind } from '@agentclientprotocol/sdk';
+import type { FirstPartyApprovalRequestV1 } from '../runtime/first-party-tool-services';
+import type {
+  RuntimeToolFinishedEvent,
+  RuntimeToolStartedEvent,
+  TranscriptAppendEntry,
+  UiEventSink,
+} from '../runtime/ui-events';
+import { redactTraceText } from '../services/redaction';
+
+const ALLOW_ONCE = 'allow-once';
+
+function toolKind(name: string): ToolKind {
+  switch (name) {
+    case 'exec_command':
+      return 'execute';
+    case 'read_file':
+    case 'list_files':
+      return 'read';
+    case 'write_file':
+    case 'edit_file':
+      return 'edit';
+    case 'glob':
+    case 'grep':
+    case 'web_search':
+      return 'search';
+    case 'web_fetch':
+      return 'fetch';
+    default:
+      return 'other';
+  }
+}
+
+function toolTitle(name: string, command?: string): string {
+  return redactTraceText(command ? name + ': ' + command : name).slice(0, 1024);
+}
+
+/** ACP's append-only text and tool updates over the shared Thread UI projection. */
+export class AcpSessionUpdates implements UiEventSink {
+  private readonly messages = new Map<string, { role: 'user' | 'assistant'; sent: string }>();
+  private readonly tools = new Set<string>();
+  private pending = Promise.resolve();
+  private messageSequence = 0;
+  private replaying = false;
+  budgetStop?: StopReason;
+
+  constructor(
+    private readonly sessionId: string,
+    private readonly client: AgentContext,
+    private readonly onWriteFailure: () => void
+  ) {}
+
+  setReplaying(replaying: boolean): void {
+    this.replaying = replaying;
+  }
+
+  async flush(): Promise<void> {
+    await this.pending;
+  }
+
+  append(entry: TranscriptAppendEntry): string {
+    const id = 'message-' + ++this.messageSequence;
+    if (!this.replaying && entry.budgetStop) {
+      this.budgetStop =
+        entry.budgetStop.kind === 'llm_request_limit' ? 'max_turn_requests' : 'refusal';
+    }
+    if (
+      (entry.role === 'assistant' && entry.title !== 'reasoning') ||
+      (entry.role === 'user' && this.replaying)
+    ) {
+      this.messages.set(id, { role: entry.role, sent: '' });
+      this.update(id, entry);
+    }
+    return id;
+  }
+
+  update(id: string, patch: Partial<TranscriptAppendEntry>): void {
+    const message = this.messages.get(id);
+    const text = patch.content;
+    // The v1 chunks used here can append but cannot rewrite already sent text.
+    if (!message || !text || patch.errorLayer || !text.startsWith(message.sent)) return;
+    const delta = text.slice(message.sent.length);
+    if (!delta) return;
+    message.sent = text;
+    this.send({
+      sessionUpdate: message.role === 'user' ? 'user_message_chunk' : 'agent_message_chunk',
+      messageId: id,
+      content: { type: 'text', text: delta },
+    });
+  }
+
+  finalize(id: string, patch?: Partial<TranscriptAppendEntry>): void {
+    if (patch) this.update(id, patch);
+    this.remove(id);
+  }
+
+  remove(id: string): void {
+    this.messages.delete(id);
+  }
+
+  replaceTranscript(): void {
+    this.clearTranscript();
+  }
+
+  clearTranscript(): void {
+    this.messages.clear();
+  }
+
+  setStatus(): void {}
+
+  showSessionPicker(): void {}
+
+  showEditPreview(): void {}
+
+  setProcessing(): void {}
+
+  toolStarted(event: RuntimeToolStartedEvent): void {
+    this.beginTool(event.callId, event.name, event.command);
+  }
+
+  toolFinished(event: RuntimeToolFinishedEvent): void {
+    this.tools.delete(event.callId);
+    const text = redactTraceText(event.error || event.summary || '').slice(0, 2048);
+    this.send({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: event.callId,
+      status: event.success ? 'completed' : 'failed',
+      ...(text ? { content: [{ type: 'content', content: { type: 'text', text } }] } : {}),
+    });
+  }
+
+  async confirm(request: FirstPartyApprovalRequestV1): Promise<boolean> {
+    const { invocationId, abortSignal } = request;
+    if (!invocationId || abortSignal?.aborted) return false;
+
+    const command = typeof request.args.command === 'string' ? request.args.command : undefined;
+    this.beginTool(invocationId, request.name, command);
+    try {
+      await this.flush();
+      if (abortSignal?.aborted) return false;
+      const { outcome } = await this.client.request(
+        'session/request_permission',
+        {
+          sessionId: this.sessionId,
+          toolCall: {
+            toolCallId: invocationId,
+            title: toolTitle(request.name, command),
+            kind: toolKind(request.name),
+            status: 'pending',
+          },
+          options: [
+            { optionId: ALLOW_ONCE, name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+        { cancellationSignal: abortSignal, stopWaitingOnCancel: true }
+      );
+      const approved =
+        !abortSignal?.aborted && outcome.outcome === 'selected' && outcome.optionId === ALLOW_ONCE;
+      if (approved) {
+        this.send({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: invocationId,
+          status: 'in_progress',
+        });
+      }
+      return approved;
+    } catch {
+      return false;
+    }
+  }
+
+  private beginTool(callId: string, name: string, command: string | undefined): void {
+    if (this.tools.has(callId)) return;
+    this.tools.add(callId);
+    this.send({
+      sessionUpdate: 'tool_call',
+      toolCallId: callId,
+      title: toolTitle(name, command),
+      kind: toolKind(name),
+      status: 'pending',
+    });
+  }
+
+  private send(update: SessionUpdate): void {
+    this.pending = this.pending.then(() =>
+      this.client.notify('session/update', { sessionId: this.sessionId, update })
+    );
+    void this.pending.catch(this.onWriteFailure);
+  }
+}

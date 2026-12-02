@@ -22,6 +22,12 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.3] — UNRELEASED
+
+- Serve ACP v1 over stdio with `orion acp`, using the shared Runtime for coding tasks.
+- Stream answers and tool states, cancel active prompts, and restore ACP sessions across process restarts.
+- Accept session-scoped stdio MCP servers from ACP clients.
+
 ## [0.4.1] — UNRELEASED
 
 - Improve TUI Markdown spacing, compact table layout, and narrow-terminal code wrapping.

@@ -39,6 +39,28 @@ orion doctor
 `orion commit` 是只读提交计划，不是执行本地提交。阶段完成不隐含授权 push、发布或删除。
 模型切换、权限、工具和会话帮助以安装版本内 `/help` 为准。
 
+## ACP 接入
+
+在 ACP 客户端中将 Agent 启动命令配置为 `orion`，参数设为 `["acp"]`。如果客户端进程的 PATH
+没有 Orion，填写 `orion` 的绝对路径。Agent 复用现有 `orion.yaml` 和环境变量；独立 profile 仍可用
+`ORION_CODE_CONFIG_DIR` 指定。
+
+```json
+{
+  "command": "orion",
+  "args": ["acp"]
+}
+```
+
+- 客户端发起 `initialize`，用 `session/new` 指定绝对工作目录。之后用 `session/prompt` 发送文本或
+  资源链接，从 `session/update` 接收流式回复及工具状态。stdout 用于 ACP 帧，诊断写 stderr。
+- `session/cancel` 停止当前回合。进程退出后，通过原 profile、工作目录和 Session ID 调用
+  `session/load` 回放并继续。一个 Session 同时由一个 ACP 连接持有。
+- ACP 支持会话级 stdio MCP。客户端可以提供绝对可执行路径、参数和环境变量。
+  在 prompt 中写明服务器名可触发现有按需加载。文件和命令仍通过 Orion 的 Runtime 执行。
+
+启动方式遵循 [ACP v1 stdio 规范](https://agentclientprotocol.com/protocol/v1/transports)。
+
 ## Goal 续跑与检查点
 
 只有明确创建的 Goal 可以自动续跑；普通对话不会自动升级为 Goal。新建 Goal 默认总预算为

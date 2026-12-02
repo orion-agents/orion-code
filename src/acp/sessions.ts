@@ -1,0 +1,359 @@
+import {
+  RequestError,
+  type AgentContext,
+  type ContentBlock,
+  type NewSessionRequest,
+  type PromptResponse,
+} from '@agentclientprotocol/sdk';
+import { realpath, stat } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+
+import { CONFIG_FILE_NAME } from '../product/identity';
+import { getConfigDir } from '../product/paths';
+import type { AgentRuntimeRunnerV1 } from '../runtime/agent-runtime-runner';
+import { FirstPartyMcpAdapterError, type FirstPartyMcpServerConfigV1 } from '../runtime/mcp';
+import { createProductUiRuntime } from '../runtime/product-bootstrap';
+import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
+import type { OrionCodeUiRuntime } from '../runtime/ui-events';
+import { acquireFileLockSync, FileLockBusyError } from '../services/file-lock';
+import { redactTraceText } from '../services/redaction';
+import { loadSessionMeta, resolveProjectPath, resumeSession } from '../services/session-storage';
+import { AcpSessionUpdates } from './session-updates';
+
+const SESSION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+function diagnostic(error: unknown): string {
+  return redactTraceText(error instanceof Error ? error.message : String(error)).slice(0, 512);
+}
+
+async function workspaceDirectory(cwd: string): Promise<string> {
+  if (isAbsolute(cwd)) {
+    try {
+      const directory = await realpath(cwd);
+      if ((await stat(directory)).isDirectory()) return directory;
+    } catch {
+      // Keep system paths and platform-specific errors out of the protocol.
+    }
+  }
+  throw RequestError.invalidParams(undefined, 'cwd must be an existing absolute directory');
+}
+
+function sessionMcpServers(
+  servers: NewSessionRequest['mcpServers'],
+  cwd: string
+): Readonly<Record<string, FirstPartyMcpServerConfigV1>> {
+  const configs = new Map<string, FirstPartyMcpServerConfigV1>();
+  for (const server of servers) {
+    if (!('command' in server) || typeof server.command !== 'string') {
+      throw RequestError.invalidParams(undefined, 'Only MCP stdio servers are supported');
+    }
+
+    const name = server.name.trim();
+    if (!name || configs.has(name)) {
+      throw RequestError.invalidParams(undefined, 'MCP server names must be nonempty and unique');
+    }
+    if (!isAbsolute(server.command) || server.command.includes('\0')) {
+      throw RequestError.invalidParams(undefined, 'MCP commands must be absolute executable paths');
+    }
+    if (server.args.some(value => value.includes('\0'))) {
+      throw RequestError.invalidParams(undefined, 'Malformed MCP command arguments');
+    }
+
+    const env = new Map<string, string>();
+    for (const variable of server.env) {
+      if (
+        !variable.name ||
+        /[=\0]/.test(variable.name) ||
+        variable.value.includes('\0') ||
+        env.has(variable.name)
+      ) {
+        throw RequestError.invalidParams(undefined, 'Malformed or duplicate MCP environment name');
+      }
+      env.set(variable.name, variable.value);
+    }
+    configs.set(name, {
+      type: 'stdio',
+      command: server.command,
+      args: server.args,
+      env: Object.fromEntries(env),
+      cwd,
+    });
+  }
+  return Object.fromEntries(configs);
+}
+
+function promptText(blocks: readonly ContentBlock[]): string {
+  const parts: string[] = [];
+  for (const block of blocks) {
+    switch (block.type) {
+      case 'text':
+        parts.push(block.text);
+        break;
+      case 'resource_link':
+        parts.push(
+          '[ACP resource link] ' +
+            JSON.stringify({
+              uri: block.uri,
+              name: block.name,
+              description: block.description,
+              mimeType: block.mimeType,
+            })
+        );
+        break;
+      default:
+        throw RequestError.invalidParams(
+          undefined,
+          'Supported prompt blocks are text and resource_link'
+        );
+    }
+  }
+  const text = parts.join('\n\n').trim();
+  if (!text) throw RequestError.invalidParams(undefined, 'Prompt is empty');
+  return text;
+}
+
+interface ActiveTurn {
+  readonly abort: AbortController;
+  id?: string;
+  terminal?: 'completed' | 'interrupted' | 'failed';
+  error?: string;
+}
+
+class AcpSession {
+  private readonly updates: AcpSessionUpdates;
+  private readonly runner: AgentRuntimeRunnerV1;
+  private active?: ActiveTurn;
+
+  constructor(
+    readonly id: string,
+    private readonly runtime: OrionCodeUiRuntime,
+    createRunner: NonNullable<OrionCodeUiRuntime['createAgentRunner']>,
+    client: AgentContext,
+    private readonly releaseLease: () => void
+  ) {
+    this.updates = new AcpSessionUpdates(id, client, () => this.cancel());
+    this.runner = createRunner(this.updates, {
+      approvalHandler: request => this.updates.confirm(request),
+      replayHistoryOnRestore: true,
+    });
+  }
+
+  async restore(): Promise<void> {
+    if (!this.runner.restoreSession) throw new Error('Session restore is unavailable');
+    this.updates.setReplaying(true);
+    try {
+      await this.runner.restoreSession();
+      await this.updates.flush();
+    } finally {
+      this.updates.setReplaying(false);
+    }
+  }
+
+  observe(events: readonly RuntimeEventEnvelopeV1[]): void {
+    const turn = this.active;
+    if (!turn) return;
+    for (const { turnId, payload } of events) {
+      if (payload.type === 'turn.started' && !turn.id) turn.id = turnId;
+      if (turn.id !== turnId) continue;
+      switch (payload.type) {
+        case 'turn.completed':
+          turn.terminal = 'completed';
+          break;
+        case 'turn.interrupted':
+          turn.terminal = 'interrupted';
+          turn.error = payload.data.reason;
+          break;
+        case 'turn.failed':
+          turn.terminal = 'failed';
+          turn.error = payload.data.error;
+          break;
+      }
+    }
+  }
+
+  async prompt(
+    blocks: readonly ContentBlock[],
+    requestSignal: AbortSignal
+  ): Promise<PromptResponse> {
+    if (this.active) {
+      throw RequestError.invalidRequest(
+        { sessionId: this.id },
+        'This session has an active prompt'
+      );
+    }
+
+    const input = promptText(blocks);
+    const turn: ActiveTurn = { abort: new AbortController() };
+    this.active = turn;
+    const signal = AbortSignal.any([requestSignal, turn.abort.signal]);
+    this.updates.budgetStop = undefined;
+    try {
+      try {
+        await this.runner.runInput(input, { abortSignal: signal });
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+      await this.updates.flush();
+      if (turn.terminal === 'completed') {
+        return { stopReason: this.updates.budgetStop ?? 'end_turn' };
+      }
+      if (signal.aborted && (turn.terminal === 'interrupted' || !turn.id)) {
+        return { stopReason: 'cancelled' };
+      }
+      throw new Error(turn.error ?? 'The Runtime did not commit a terminal result');
+    } catch (error) {
+      throw RequestError.internalError(undefined, diagnostic(error));
+    } finally {
+      this.active = undefined;
+    }
+  }
+
+  cancel(): void {
+    this.active?.abort.abort(new Error('ACP prompt cancelled'));
+  }
+
+  shutdown(): Promise<void> {
+    this.cancel();
+    return this.runtime.shutdown().finally(this.releaseLease);
+  }
+}
+
+/** Owns the product runtimes opened by a single ACP connection. */
+export class AcpSessions {
+  private readonly sessions = new Map<string, AcpSession>();
+  private readonly opening = new Set<Promise<AcpSession>>();
+  private readonly loading = new Set<string>();
+  private closing = false;
+
+  async open(
+    params: NewSessionRequest,
+    client: AgentContext,
+    signal: AbortSignal,
+    sessionId?: string
+  ): Promise<AcpSession> {
+    if (this.closing || signal.aborted) throw RequestError.requestCancelled();
+    if (params.additionalDirectories?.length || params.systemPrompt != null) {
+      throw RequestError.invalidParams(
+        undefined,
+        'Additional roots and custom system prompts are unsupported'
+      );
+    }
+    if (sessionId !== undefined) {
+      if (this.loading.has(sessionId) || this.sessions.has(sessionId)) {
+        throw RequestError.invalidRequest({ sessionId }, 'This session is already open or loading');
+      }
+      if (!SESSION_UUID.test(sessionId)) throw RequestError.sessionNotFound(sessionId);
+      this.loading.add(sessionId);
+    }
+    const operation = this.create(params, client, signal, sessionId);
+    this.opening.add(operation);
+    try {
+      const session = await operation;
+      this.sessions.set(session.id, session);
+      return session;
+    } finally {
+      this.opening.delete(operation);
+      if (sessionId !== undefined) this.loading.delete(sessionId);
+    }
+  }
+
+  get(id: string): AcpSession {
+    const session = this.sessions.get(id);
+    if (!session || this.closing) throw RequestError.sessionNotFound(id);
+    return session;
+  }
+
+  cancel(id: string): void {
+    this.sessions.get(id)?.cancel();
+  }
+
+  async shutdown(): Promise<void> {
+    this.closing = true;
+    for (const session of this.sessions.values()) session.cancel();
+    await Promise.allSettled(this.opening);
+    const closed = await Promise.allSettled(
+      Array.from(this.sessions.values(), session => session.shutdown())
+    );
+    this.sessions.clear();
+    for (const result of closed) {
+      if (result.status === 'rejected') throw result.reason;
+    }
+  }
+
+  private async create(
+    params: NewSessionRequest,
+    client: AgentContext,
+    signal: AbortSignal,
+    sessionId?: string
+  ): Promise<AcpSession> {
+    let runtime: OrionCodeUiRuntime | undefined;
+    let session: AcpSession | undefined;
+    let releaseLease: (() => void) | undefined;
+    try {
+      const cwd = await workspaceDirectory(params.cwd);
+      const saved = sessionId !== undefined ? loadSessionMeta(sessionId) : undefined;
+      if (
+        sessionId !== undefined &&
+        (saved?.source !== 'acp' ||
+          saved.cwd !== cwd ||
+          saved.projectPath !== resolveProjectPath(cwd))
+      ) {
+        throw RequestError.sessionNotFound(sessionId);
+      }
+      if (signal.aborted || this.closing) throw RequestError.requestCancelled();
+      if (saved) releaseLease = this.acquireLease(saved.id);
+      runtime = await createProductUiRuntime({
+        cwd,
+        sessionSource: 'acp',
+        sessionMcpServers: sessionMcpServers(params.mcpServers, cwd),
+        shutdownReason: 'ACP disconnected',
+        onActiveSessionRuntime: active =>
+          active.thread.observeCommittedEvents(events => session?.observe(events)),
+      });
+      if (!runtime.isConfigured || !runtime.createAgentRunner) {
+        throw RequestError.authRequired(undefined, `Configure a model in ${CONFIG_FILE_NAME}`);
+      }
+      if (signal.aborted || this.closing) throw RequestError.requestCancelled();
+      if (saved) runtime.setSession(saved);
+      const id = runtime.ensureSession().id;
+      releaseLease ??= this.acquireLease(id);
+      session = new AcpSession(id, runtime, runtime.createAgentRunner, client, releaseLease);
+      if (saved) {
+        await session.restore();
+        if (signal.aborted || this.closing) throw RequestError.requestCancelled();
+        resumeSession(id);
+      }
+      return session;
+    } catch (error) {
+      try {
+        // A rejected load has not activated durable Session metadata.
+        if (sessionId !== undefined) runtime?.setSession(null);
+        await runtime?.shutdown();
+      } finally {
+        releaseLease?.();
+      }
+      if (error instanceof RequestError) throw error;
+      if (
+        error instanceof FirstPartyMcpAdapterError &&
+        error.code === 'ORION_MCP_DUPLICATE_SERVER'
+      ) {
+        throw RequestError.invalidParams(undefined, diagnostic(error));
+      }
+      throw RequestError.internalError(undefined, diagnostic(error));
+    }
+  }
+
+  private acquireLease(id: string): () => void {
+    try {
+      return acquireFileLockSync(join(getConfigDir(), `.acp-session-${id}`), { waitMs: 0 });
+    } catch (error) {
+      if (error instanceof FileLockBusyError) {
+        throw RequestError.invalidRequest(
+          { sessionId: id },
+          'This session is active in another ACP process'
+        );
+      }
+      throw error;
+    }
+  }
+}
