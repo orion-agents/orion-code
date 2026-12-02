@@ -6,6 +6,7 @@
  * completed review that found nothing (v0.3.27 plan §4.1).
  */
 import type { CodeReviewResultV1 } from './contract';
+import { sanitizeTerminalText } from '../../utils/terminal-text';
 
 const PRIORITY_ORDER = ['P0', 'P1', 'P2', 'P3'] as const;
 
@@ -34,7 +35,7 @@ function formatScope(result: CodeReviewResultV1): string {
  *  snapshot fileKeys to human paths when the caller still holds the manifest. */
 export function formatReviewReport(
   result: CodeReviewResultV1,
-  fileLabels?: ReadonlyMap<string, string>
+  fileLabels?: ReadonlyMap<string, string | { readonly old: string; readonly new: string }>
 ): string {
   const lines: string[] = [];
   lines.push(`Code review ${result.reviewId} — ${formatScope(result)}`);
@@ -61,10 +62,14 @@ export function formatReviewReport(
       for (const finding of group) {
         lines.push('');
         lines.push(`[${priority}] ${finding.title}`);
+        const label = fileLabels?.get(finding.fileKey);
+        const path = typeof label === 'string' ? label : label?.[finding.side];
+        const location = sanitizeTerminalText(path ?? finding.fileKey.slice(0, 12)).replace(
+          /\n/g,
+          ' '
+        );
         lines.push(
-          `  Location: ${fileLabels?.get(finding.fileKey) ?? finding.fileKey.slice(0, 12)} ${
-            finding.side
-          }:${finding.startLine}-${finding.endLine}`
+          `  Location: ${location} ${finding.side}:${finding.startLine}-${finding.endLine}`
         );
         lines.push(`  Trigger: ${finding.trigger}`);
         lines.push(`  Impact: ${finding.impact}`);

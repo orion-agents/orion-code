@@ -114,6 +114,7 @@ async function handleReview(ctx: CommandContext, args: string): Promise<CommandR
     };
   }
   const llm = ctx.llm;
+  const fileLabels = new Map<string, { readonly old: string; readonly new: string }>();
   const outcome = await runCodeReview({
     cwd: ctx.cwd,
     selector: parsed.selector,
@@ -138,6 +139,11 @@ async function handleReview(ctx: CommandContext, args: string): Promise<CommandR
       threadId: ctx.sessionId ?? 'pending-session',
       turnId: String(ctx.turnId ?? 'ad-hoc'),
     },
+    onSnapshotCaptured(snapshot) {
+      for (const file of snapshot.files) {
+        fileLabels.set(file.fileKey, { old: file.oldPath ?? file.path, new: file.path });
+      }
+    },
     ...(ctx.abortSignal ? { abortSignal: ctx.abortSignal } : {}),
   });
 
@@ -158,7 +164,7 @@ async function handleReview(ctx: CommandContext, args: string): Promise<CommandR
     }
     return { success: false, error: `Review output could not be parsed: ${failure.message}` };
   }
-  return { success: true, output: formatReviewReport(outcome.result) };
+  return { success: true, output: formatReviewReport(outcome.result, fileLabels) };
 }
 
 export { handlePlan, handleDiff, handleCommitPlan, continueAsSlashChat, handleReview };

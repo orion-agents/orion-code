@@ -3,7 +3,8 @@
  * typed selectors, refuse unrecognized input with usage text (never falling
  * back to ordinary chat), and require a configured model.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -56,5 +57,56 @@ describe('v0.3.28 — /review command wiring', () => {
     expect(reviewCommand?.risk).toBe('read-only');
     expect(reviewCommand?.execution).toBe('builtin');
     expect(reviewCommand?.category).toBe('workflow');
+  });
+
+  test('labels an anchored rename finding with the path on its own side', async () => {
+    const ctx = trackedContext();
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: ctx.cwd });
+    git('init', '-q', '-b', 'main');
+    const lines = ['first', 'original', 'third', 'fourth', 'fifth', 'sixth', 'seventh', ''];
+    writeFileSync(join(ctx.cwd, 'before.txt'), lines.join('\n'));
+    git('add', 'before.txt');
+    git(
+      '-c',
+      'user.name=Orion Test',
+      '-c',
+      'user.email=test@example.invalid',
+      'commit',
+      '-qm',
+      'base'
+    );
+    git('mv', 'before.txt', 'after.txt');
+    lines[1] = 'updated';
+    writeFileSync(join(ctx.cwd, 'after.txt'), lines.join('\n'));
+    git('add', 'after.txt');
+    const llm = {
+      chat: jest.fn(async (messages: Array<{ content: string }>) => {
+        const fileKey = messages[1].content.match(/^  ([0-9a-f]+) after\.txt /m)?.[1];
+        expect(fileKey).toBeDefined();
+        return {
+          model: 'fixture',
+          content: JSON.stringify({
+            findings: ['old', 'new'].map((side, index) => ({
+              findingId: `1111111${index}`,
+              priority: 'P1',
+              title: `Finding on the ${side} side`,
+              trigger: 'trigger',
+              impact: 'impact',
+              evidence: 'line two',
+              fileKey,
+              side,
+              startLine: 2,
+              endLine: 2,
+            })),
+          }),
+        };
+      }),
+    } as unknown as CommandContext['llm'];
+
+    const result = await reviewCommand!.execute({ ...ctx, llm }, 'all');
+
+    expect(result.success).toBe(true);
+    expect(result.output).toContain('Location: before.txt old:2-2');
+    expect(result.output).toContain('Location: after.txt new:2-2');
   });
 });
