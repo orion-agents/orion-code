@@ -29,11 +29,16 @@ function toolActivity(
 }
 
 describe('tui transcript layout', () => {
-  it('keeps reasoning visually distinct and bounds it to one safe row at narrow widths', () => {
-    const reasoning = layoutTranscriptEntry(
-      { role: 'assistant', title: 'reasoning', content: '\x1b[31m检查配置\n'.repeat(100) },
-      { width: 32 }
-    ).filter(row => rowText(row).trim());
+  it('shows a one-row preview while reasoning streams and the full wrapped block after finalization', () => {
+    const entry = {
+      role: 'assistant' as const,
+      title: 'reasoning',
+      content: '\x1b[31m检查配置和构建状态\n'.repeat(30) + '摘要末尾',
+    };
+    const reasoning = layoutTranscriptEntry({ ...entry, finalized: false }, { width: 32 }).filter(
+      row => rowText(row).trim()
+    );
+    const finalized = layoutTranscriptEntry({ ...entry, finalized: true }, { width: 24 });
     const answer = layoutTranscriptEntry(
       { role: 'assistant', content: '**Final answer**' },
       { width: 32 }
@@ -42,6 +47,10 @@ describe('tui transcript layout', () => {
     expect(rowText(reasoning[0])).toMatch(/^· Thinking.*…$/u);
     expect(rowText(reasoning[0])).not.toContain('\x1b');
     expect(stringWidth(rowText(reasoning[0]))).toBeLessThanOrEqual(32);
+    expect(rowText(finalized[0])).toBe('· Thinking');
+    expect(allText(finalized)).toContain('摘要末尾');
+    expect(allText(finalized)).not.toContain('\x1b');
+    expect(finalized.every(row => stringWidth(rowText(row)) <= 24)).toBe(true);
     expect(allText(answer)).toBe('• Final answer');
     expect(allText(answer)).not.toContain('Thinking');
   });

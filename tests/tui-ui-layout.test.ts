@@ -116,6 +116,7 @@ describe('tui-ui layout', () => {
       { type: 'setStatus', message: 'A verbose activity update\nmust stay inside its row' },
     ]);
     const rows = renderFrameRows(renderTuiUiFrame(state, { width: 42, height: 8 }));
+    expect(rows[3]).toContain('⠋ Working · Esc to interrupt');
     expect(rows[4]).toContain('MODE BUILD │ Working │ CTX=6%');
     expect(rows[4]).toContain('model=');
     expect(rows[4]).toContain('…');
@@ -940,31 +941,18 @@ describe('tui-ui layout', () => {
     expect(rows[4]).toContain('MODE BUILD');
   });
 
-  it('renderTuiLiveFrame excludes committed transcript entries', () => {
-    // User entries are auto-finalized; assistant entries need explicit finalization.
+  it('keeps finalized history in the live frame until queued for scrollback', () => {
     const state = reduce([
-      { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'old committed' } },
+      { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'queued entry' } },
+      { type: 'appendTranscript', entry: { id: 'u2', role: 'user', content: 'recent entry' } },
     ]);
-
-    // Append a second finalized entry and manually advance committableTranscriptCount
-    // to simulate what runner.tryCommit does after dispatch.
-    const state2 = {
-      ...tuiUiReducer(state, {
-        type: 'appendTranscript',
-        entry: { id: 'u2', role: 'user', content: 'more committed' },
-      }),
-      // Both user entries are auto-finalized. Make them committable.
-      committableTranscriptCount: 2,
-    };
-
-    const frame = renderTuiLiveFrame(state2, { width: 40, height: 18 });
+    const frame = renderTuiLiveFrame(
+      { ...state, queuedTranscriptCount: 1 },
+      { width: 40, height: 18 }
+    );
     const rows = renderFrameRows(frame).join('\n');
-
-    // With committableTranscriptCount=2, no entries are in the live region.
-    // Only status + prompt should be visible.
-    expect(rows).not.toContain('old committed');
-    expect(rows).not.toContain('more committed');
-    // Status row still present
+    expect(rows).not.toContain('queued entry');
+    expect(rows).toContain('recent entry');
     expect(rows).toContain('MODE BUILD');
   });
 });

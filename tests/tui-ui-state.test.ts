@@ -68,7 +68,7 @@ describe('tui-ui state', () => {
     expect(liveTuiTranscriptEntries(state)).toEqual([]);
     expect(pendingCommitRecords(state).map(entry => [entry.id, entry.revision])).toEqual([
       ['u1', 1],
-      ['a1', 2],
+      ['a1', 3],
     ]);
   });
 

@@ -49,9 +49,8 @@ export interface TuiLayoutOptions extends TuiTranscriptLayoutOptions {
 /**
  * Options for the live-region-only layout (renderTuiLiveFrame).
  * This function produces a frame for the inline surface's live region only,
- * containing: live transcript entries, timeline (if any), overlay, status, and
- * prompt. Committed (static) transcript entries are handled by surface.commit()
- * separately and are NOT included in this frame.
+ * containing the reflowable transcript tail, timeline, overlay, status, and
+ * prompt. Entries queued for native scrollback are rendered separately.
  */
 export interface TuiLiveLayoutOptions extends TuiTranscriptLayoutOptions {
   width: number;
@@ -64,6 +63,7 @@ const MIN_HEIGHT = 8;
 const PROMPT_BORDER_ROWS = 2;
 const MAX_TIMELINE_ROWS = 6;
 const STATUS_ROWS = 1;
+const ACTIVITY_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'] as const;
 
 export interface TuiLayoutBudget {
   promptLineCount: number;
@@ -71,6 +71,7 @@ export interface TuiLayoutBudget {
   promptRows: number;
   /** Rows consumed by the timeline strip (0 when there is no activity). */
   timelineRows: number;
+  activityRows: number;
   /** Rows available for the (live) transcript region at the top. */
   transcriptRows: number;
 }
@@ -84,20 +85,18 @@ export interface TuiLayoutBudget {
  * scrollable history region. For a single-line prompt with no activity this
  * collapses to the original fixed layout (prompt = 3 rows at the bottom).
  */
-function computeBudget(
-  height: number,
-  promptValue: string,
-  timelineCount: number
-): TuiLayoutBudget {
-  const totalPromptLines = Math.max(1, promptValue.split('\n').length);
-  const maxPromptLines = Math.max(1, height - PROMPT_BORDER_ROWS - STATUS_ROWS);
+function computeBudget(height: number, state: TuiUiState): TuiLayoutBudget {
+  const activityRows = state.processing ? 1 : 0;
+  const timelineCount = countTimelineEntries(state);
+  const totalPromptLines = Math.max(1, state.prompt.value.split('\n').length);
+  const maxPromptLines = Math.max(1, height - PROMPT_BORDER_ROWS - STATUS_ROWS - activityRows);
   const promptLineCount = Math.min(totalPromptLines, maxPromptLines);
   const promptRows = PROMPT_BORDER_ROWS + promptLineCount;
-  const maxTimelineRows = Math.max(0, height - promptRows - STATUS_ROWS);
+  const maxTimelineRows = Math.max(0, height - promptRows - STATUS_ROWS - activityRows);
   const timelineRows =
     timelineCount > 0 ? Math.min(MAX_TIMELINE_ROWS, timelineCount, maxTimelineRows) : 0;
-  const transcriptRows = Math.max(0, height - promptRows - STATUS_ROWS - timelineRows);
-  return { promptLineCount, promptRows, timelineRows, transcriptRows };
+  const transcriptRows = maxTimelineRows - timelineRows;
+  return { promptLineCount, promptRows, timelineRows, activityRows, transcriptRows };
 }
 
 function countTimelineEntries(state: TuiUiState): number {
@@ -135,16 +134,11 @@ export function measureTuiLiveFrameHeight(
   const safeMaxHeight = Math.max(MIN_HEIGHT, Math.floor(maxHeight));
   if (state.overlay) return safeMaxHeight;
 
-  const promptLines = Math.min(
-    Math.max(1, state.prompt.value.split('\n').length),
-    Math.max(1, safeMaxHeight - PROMPT_BORDER_ROWS - STATUS_ROWS)
-  );
-  const promptRows = PROMPT_BORDER_ROWS + promptLines;
-  const timelineRows = Math.min(MAX_TIMELINE_ROWS, countTimelineEntries(state));
-  const fixedRows = promptRows + STATUS_ROWS + timelineRows;
-  const transcriptRows = liveTuiTranscriptRecords(state).flatMap(entry =>
-    layoutRecord(entry, transcriptWidth, options)
-  ).length;
+  const budget = computeBudget(safeMaxHeight, state);
+  const fixedRows = safeMaxHeight - budget.transcriptRows;
+  const transcriptRows = state.transcript
+    .slice(state.queuedTranscriptCount)
+    .reduce((count, entry) => count + layoutRecord(entry, transcriptWidth, options).length, 0);
 
   return Math.min(safeMaxHeight, Math.max(MIN_HEIGHT, fixedRows + transcriptRows));
 }
@@ -154,7 +148,7 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
   const height = Math.max(MIN_HEIGHT, Math.floor(options.height));
   const frame = createTuiFrame(width, height);
 
-  const budget = computeBudget(height, state.prompt.value, countTimelineEntries(state));
+  const budget = computeBudget(height, state);
   // Honour an explicit cap on the transcript region (used by a test to pin a
   // small tail); otherwise the whole transcript region is used.
   const transcriptRows = Math.max(
@@ -163,7 +157,8 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
   );
   const promptTop = height - budget.promptRows;
   const statusRow = promptTop - 1;
-  const timelineTop = statusRow - budget.timelineRows;
+  const activityRow = statusRow - budget.activityRows;
+  const timelineTop = activityRow - budget.timelineRows;
 
   renderTranscript(frame, state, 0, transcriptRows, options);
   if (budget.timelineRows > 0)
@@ -171,7 +166,8 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
   renderStatus(frame, state, statusRow, options);
   renderPrompt(frame, state, promptTop, width, budget.promptLineCount, options.theme);
   // Overlay covers the region above status (transcript + timeline).
-  renderOverlay(frame, state, statusRow);
+  renderOverlay(frame, state, activityRow);
+  if (budget.activityRows) renderActivity(frame, state, activityRow, options);
 
   return frame;
 }
@@ -179,10 +175,8 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
 /**
  * Render the live-region frame for InlineTerminalSurface.
  *
- * This frame contains ONLY the ephemeral content that sits at the bottom of
- * the terminal: live (uncommitted) transcript entries, timeline (if any),
- * overlay (if active), status bar, and prompt. Committed transcript entries are
- * written to scrollback by surface.commit() and are NOT included in this frame.
+ * This frame owns the reflowable transcript tail, timeline, overlay, status,
+ * and prompt. Older entries leave this frame once queued for native scrollback.
  *
  * The frame height should be sized to fill the terminal viewport's bottom band
  * (see InlineTerminalSurface.getLiveBandRows); the dynamic budget allocates the
@@ -193,17 +187,19 @@ export function renderTuiLiveFrame(state: TuiUiState, options: TuiLiveLayoutOpti
   const height = Math.max(MIN_HEIGHT, Math.floor(options.height));
   const frame = createTuiFrame(width, height);
 
-  const budget = computeBudget(height, state.prompt.value, countTimelineEntries(state));
+  const budget = computeBudget(height, state);
   const promptTop = height - budget.promptRows;
   const statusRow = promptTop - 1;
-  const timelineTop = statusRow - budget.timelineRows;
+  const activityRow = statusRow - budget.activityRows;
+  const timelineTop = activityRow - budget.timelineRows;
 
   renderLiveTranscript(frame, state, 0, budget.transcriptRows, options);
   if (budget.timelineRows > 0)
     renderTimeline(frame, state, timelineTop, budget.timelineRows, options.theme);
   renderStatus(frame, state, statusRow, options);
   renderPrompt(frame, state, promptTop, width, budget.promptLineCount, options.theme);
-  renderOverlay(frame, state, statusRow);
+  renderOverlay(frame, state, activityRow);
+  if (budget.activityRows) renderActivity(frame, state, activityRow, options);
 
   return frame;
 }
@@ -217,9 +213,9 @@ function renderLiveTranscript(
   options: TuiTranscriptLayoutOptions
 ): void {
   const width = resolveTranscriptWidth(frame.width, options.transcriptWidth);
-  const rows = liveTuiTranscriptRecords(state).flatMap(entry =>
-    layoutRecord(entry, width, options)
-  );
+  const rows = state.transcript
+    .slice(state.queuedTranscriptCount)
+    .flatMap(entry => layoutRecord(entry, width, options));
   const visible = rows.slice(Math.max(0, rows.length - maxRows));
 
   visible.forEach((row, index) => {
@@ -322,10 +318,32 @@ function renderStatus(
     write(text, segmentStyle(segment, theme, state));
   }
 
-  if (options.mascot !== false && frame.width >= 48) {
+  if (!state.processing && options.mascot !== false && frame.width >= 48) {
     const badge = `${separator}${pixelHunterBadge(chrome.pose, options.animationFrame)}`;
     if (column + stringWidth(badge) <= frame.width) write(badge, theme.mascot);
   }
+}
+
+function renderActivity(
+  frame: TuiFrame,
+  state: TuiUiState,
+  row: number,
+  options: TuiTranscriptLayoutOptions
+): void {
+  const theme = options.theme ?? DEFAULT_THEME;
+  if (state.overlay?.type === 'permission') {
+    writeFrameText(frame, row, 0, '◇ Waiting for approval', theme.warning);
+    return;
+  }
+  const spinner = ACTIVITY_SPINNER[(options.animationFrame ?? 0) % ACTIVITY_SPINNER.length];
+  const phase =
+    state.statusState.activeTools > 0
+      ? 'Running tools'
+      : state.statusState.activeSubtasks > 0
+        ? 'Running agents'
+        : 'Working';
+  const label = `${spinner} ${phase} · Esc to interrupt`;
+  writeFrameText(frame, row, 0, truncateCells(label, frame.width), theme.activityRunning);
 }
 
 function singleLine(value: string): string {

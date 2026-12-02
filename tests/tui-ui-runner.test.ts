@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { TuiRunner } from '../src/tui-ui/runner';
 import { InlineTerminalSurface, MemoryOutput } from '../src/tui-ui/inline-surface';
 import { TranscriptInspectorSurface } from '../src/tui-ui/transcript-inspector-surface';
+import { TerminalModelOutput, TerminalStateModel } from './terminal-state-model';
 import { renderStyledFrameRow, type TuiFrame } from '../src/tui-core/frame';
 import { styleKey, type StyledRow } from '../src/tui-core/style';
 import {
@@ -248,35 +249,43 @@ describe('tui-ui runner', () => {
     expect(onExit).toHaveBeenCalledTimes(1);
   });
 
-  it('animates at no more than four frames per second and stops repainting when idle', () => {
-    jest.useFakeTimers();
-    try {
-      const { output } = createOutput();
-      const runner = new TuiRunner({
-        output,
-        width: 60,
-        height: 10,
-        mascot: true,
-        motion: 'full',
-      });
-      const baseline = runner.counters.paintCount;
+  it.each(['full', 'reduced', undefined] as const)(
+    'animates with motion=%s independently of the mascot and stops when idle',
+    motion => {
+      jest.useFakeTimers();
+      try {
+        const { output } = createOutput();
+        const runner = new TuiRunner({
+          output,
+          width: 60,
+          height: 10,
+          mascot: false,
+          motion,
+        });
+        const baseline = runner.counters.paintCount;
 
-      runner.events.setProcessing(true);
-      jest.advanceTimersByTime(1000);
-      const activePaints = runner.counters.paintCount - baseline;
-      expect(activePaints).toBeGreaterThan(0);
-      expect(activePaints).toBeLessThanOrEqual(5);
+        runner.events.setProcessing(true);
+        runner.getScheduler().flush();
+        expect(runner.getVisibleRows().join('\n')).toContain('⠋ Working');
+        jest.advanceTimersByTime(motion === 'reduced' ? 550 : 300);
+        expect(runner.getVisibleRows().join('\n')).toContain('⠙ Working');
+        jest.advanceTimersByTime(motion === 'reduced' ? 450 : 700);
+        const activePaints = runner.counters.paintCount - baseline;
+        expect(activePaints).toBeGreaterThan(0);
+        expect(activePaints).toBeLessThanOrEqual(5);
 
-      runner.events.setProcessing(false);
-      jest.runOnlyPendingTimers();
-      const idlePaints = runner.counters.paintCount;
-      jest.advanceTimersByTime(2000);
-      expect(runner.counters.paintCount).toBe(idlePaints);
-      runner.stop();
-    } finally {
-      jest.useRealTimers();
+        runner.events.setProcessing(false);
+        jest.runOnlyPendingTimers();
+        const idlePaints = runner.counters.paintCount;
+        jest.advanceTimersByTime(2000);
+        expect(runner.counters.paintCount).toBe(idlePaints);
+        expect(runner.getVisibleRows().join('\n')).not.toContain('Working');
+        runner.stop();
+      } finally {
+        jest.useRealTimers();
+      }
     }
-  });
+  );
 
   it('honors a conflict-free semantic keymap override', () => {
     const { output } = createOutput();
@@ -1401,6 +1410,53 @@ describe('tui-ui runner', () => {
     await surface.unmount();
   });
 
+  it('invalidates a streamed reasoning preview on finalization without a content patch', async () => {
+    const out = new MemoryOutput();
+    const surface = new InlineTerminalSurface({ output: out });
+    await surface.mount(80, 24);
+    const runner = new TuiRunner({ output: out, width: 80, height: 24, surface });
+    const content =
+      'Check the configuration and test results before answering. '.repeat(12) + 'REASONING-END';
+    const id = runner.events.append({ role: 'assistant', title: 'reasoning', content, live: true });
+    runner.getScheduler().flush();
+    await surface.whenIdle();
+    expect(runner.getVisibleRows().join('\n')).not.toContain('REASONING-END');
+    out.chunks = [];
+    runner.events.finalize(id);
+    runner.getScheduler().flush();
+    await surface.whenIdle();
+    expect(out.text()).toContain('REASONING-END');
+    runner.stop();
+    await surface.unmount();
+  });
+
+  it('rebuilds retained finalized text after shrinking and widening without another input', async () => {
+    const terminal = new TerminalStateModel(80, 24);
+    const output = new TerminalModelOutput(terminal);
+    const surface = new InlineTerminalSurface({ output });
+    await surface.mount(80, 24);
+    const runner = new TuiRunner({ output, width: 80, height: 24, surface });
+    const content = 'REFLOW-START ' + 'conversation text '.repeat(6) + 'REFLOW-END';
+    const id = runner.events.append({ role: 'assistant', content, live: true });
+    runner.events.finalize(id);
+    runner.getScheduler().flush();
+    await surface.whenIdle();
+    for (const width of [42, 80]) {
+      terminal.resize(width, 24);
+      runner.resize(width, 24);
+      await surface.whenIdle();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await surface.whenIdle();
+      const visible = terminal.visibleRows().join('\n');
+      expect(visible).toContain('REFLOW-START');
+      expect(visible).toContain('REFLOW-END');
+      expect((visible.match(/┌/gu) ?? []).length).toBe(1);
+      expect((visible.match(/└/gu) ?? []).length).toBe(1);
+    }
+    runner.stop();
+    await surface.unmount();
+  });
+
   it('defers finalized commits until resize uses the final width', async () => {
     const out = new MemoryOutput();
     const surface = new InlineTerminalSurface({ output: out });
@@ -1408,7 +1464,7 @@ describe('tui-ui runner', () => {
     const commit = jest.spyOn(surface, 'commit');
     const { output } = createOutput();
     const runner = new TuiRunner({ output, width: 40, height: 14, surface });
-    const content = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    const content = 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(5);
 
     runner.beginResize(20);
     runner.events.append({ role: 'user', content });
@@ -1426,6 +1482,11 @@ describe('tui-ui runner', () => {
       .map(span => span.text)
       .join('');
     expect(batchText.replace(/\s/gu, '')).toContain(content);
+    expect(
+      commit.mock.calls[0][0].entries[0].rows.every(
+        row => stringWidth(row.map(span => span.text).join('')) <= 19
+      )
+    ).toBe(true);
 
     await surface.unmount();
   });
@@ -1449,7 +1510,7 @@ describe('tui-ui runner', () => {
     expect(liveFrame?.rows[0].some(cell => cell.char === 'T' && cell.style.bold)).toBe(true);
 
     runner.events.finalize(id);
-    await surface.whenIdle();
+    await runner.flushTranscriptCommits();
 
     const batch = commit.mock.calls.at(-1)?.[0];
     const committedRows = batch?.entries[0]?.rows ?? [];
@@ -1484,7 +1545,7 @@ describe('tui-ui runner', () => {
     expect(liveFrame).not.toBeNull();
 
     runner.events.finalize(id);
-    await surface.whenIdle();
+    await runner.flushTranscriptCommits();
 
     const committedRows = commit.mock.calls.at(-1)?.[0].entries[0].rows ?? [];
     expect(committedRows.length).toBeGreaterThan(1);
@@ -1507,7 +1568,7 @@ describe('tui-ui runner', () => {
       const runner = new TuiRunner({ output, width: 40, height: 12, surface });
 
       runner.events.append({ role: 'user', content: '你好 question' });
-      await surface.whenIdle();
+      await runner.flushTranscriptCommits();
 
       expect(out.text()).toMatch(/\x1b\[[0-9;]*48;2;43;52;68m/);
       expect(out.text()).not.toContain('48;2;218;221;226');
