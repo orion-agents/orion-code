@@ -10,7 +10,8 @@ import {
   getProjectSessionsDir,
   getMcpConfigPath,
 } from './config-dir';
-import { isConfigured, type OrionCodeCLIConfig } from './config';
+import { getConfigErrors, type OrionCodeCLIConfig } from './config';
+import { resolveProviderCredential } from './model-client-pool';
 import { createFirstPartyMcpAdapterV1, loadFirstPartyMcpConfigurationV1 } from '../runtime/mcp';
 import { loadProjectInstructionFiles } from './project-instructions';
 import { refreshProjectInstructions } from './prompt-context';
@@ -524,8 +525,9 @@ function summarizeProviderConfig(ctx: DoctorContext): DoctorCheck {
           item => item.id === activeModel || item.model === activeModel
         );
   const provider = profile ? registry?.providers.get(profile.provider) : undefined;
+  const credential = resolveProviderCredential(provider?.apiKey ?? ctx.config.apiKey);
   const diagnostic = diagnoseProviderConfig({
-    apiKey: ctx.config.apiKey || provider?.apiKey,
+    apiKey: credential.apiKey,
     baseUrl: ctx.config.apiBaseUrl || provider?.baseUrl,
     fallbackModel: ctx.config.fallbackModel,
     model: activeModel,
@@ -537,7 +539,7 @@ function summarizeProviderConfig(ctx: DoctorContext): DoctorCheck {
     status: diagnostic.status,
     label: 'Provider Config',
     summary: diagnostic.summary,
-    detail: diagnostic.detail.join('\n'),
+    detail: [...diagnostic.detail, ...(credential.error ? [credential.error] : [])].join('\n'),
   };
 }
 
@@ -588,20 +590,19 @@ export function collectDoctorReport(ctx: DoctorContext): DoctorReport {
   const tools = snapshot.tools;
   const staticTools = tools.filter(tool => !tool.name.startsWith('mcp__')).length;
   const mcpTools = tools.length - staticTools;
+  const configError = getConfigErrors(ctx.config)[0];
 
   const checks: DoctorCheck[] = [
     {
       id: 'config',
-      status: isConfigured(ctx.config) ? 'ok' : 'fail',
+      status: configError ? 'fail' : 'ok',
       label: 'Config',
-      summary: isConfigured(ctx.config)
-        ? `API key present, model ${ctx.config.model}`
-        : 'Missing API key',
+      summary: configError ?? `API key present, model ${ctx.config.model}`,
       detail: `config=${getGlobalConfigPath()}\nbaseUrl=${redactProviderSecrets(ctx.config.apiBaseUrl || '(default OpenAI-compatible endpoint)')}`,
     },
     {
       id: 'llm',
-      status: ctx.llm && isConfigured(ctx.config) ? 'ok' : 'fail',
+      status: ctx.llm && !configError ? 'ok' : 'fail',
       label: 'LLM',
       summary: ctx.llm ? `Initialized ${ctx.llm.getModel()}` : 'LLM service is not initialized',
     },

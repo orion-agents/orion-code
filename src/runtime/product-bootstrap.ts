@@ -14,6 +14,7 @@ import { LLMService } from '../services/llm';
 import { resolveProfileEffort, type ResolvedEffort } from '../services/effort';
 import { discoverModelContexts } from '../services/model-context';
 import { lookupProfile, type ResolvedModelProfile } from '../services/model-registry';
+import { resolveProviderCredential } from '../services/model-client-pool';
 import { loadProjectInstructions } from '../services/project-instructions';
 import {
   SettingsCoordinatorError,
@@ -186,19 +187,13 @@ export async function createProductUiRuntime(
 
     let llm: LLMService | null = null;
     let modelCoordinator: ModelCoordinator | undefined;
-    const configured = config.modelRegistry
-      ? config.modelRegistry.defaultProfile !== null
-      : isConfigured(config);
+    const configured = isConfigured(config);
     if (configured) {
       const defaultProvider = initialProfile
         ? config.modelRegistry?.providers.get(initialProfile.provider)
         : null;
       llm = new LLMService({
-        apiKey: defaultProvider
-          ? defaultProvider.apiKey.startsWith('$')
-            ? (process.env[defaultProvider.apiKey.slice(1)] ?? '')
-            : defaultProvider.apiKey
-          : config.apiKey,
+        apiKey: resolveProviderCredential(defaultProvider?.apiKey ?? config.apiKey).apiKey,
         baseUrl: defaultProvider?.baseUrl ?? config.apiBaseUrl,
         model: initialProfile?.model ?? config.model,
         fallbackModel: config.modelRegistry?.fallbackProfile?.model ?? config.fallbackModel,

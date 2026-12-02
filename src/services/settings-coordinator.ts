@@ -3,6 +3,7 @@
 import { createHash } from 'crypto';
 import { spawn } from 'child_process';
 import type { EffortPreference } from './effort';
+import { resolveProviderCredential } from './model-client-pool';
 import {
   SettingsDocumentRepository,
   SettingsDocumentRepositoryError,
@@ -450,26 +451,20 @@ export class SettingsCoordinatorV1 {
     for (const provider of providers) {
       if (!isRecord(provider) || typeof provider.id !== 'string') continue;
       const apiKey = typeof provider.apiKey === 'string' ? provider.apiKey : '';
-      if (apiKey.startsWith('$')) {
-        const environmentName = apiKey.slice(1);
-        result.push(
-          Object.freeze({
-            providerId: provider.id,
-            state: environmentName && process.env[environmentName] ? 'ready' : 'missing',
-            source: 'environment',
-            writable: false,
-          })
-        );
-      } else {
-        result.push(
-          Object.freeze({
-            providerId: provider.id,
-            state: apiKey ? 'ready' : 'missing',
-            source: apiKey ? 'legacy' : 'none',
-            writable: false,
-          })
-        );
-      }
+      const credential = resolveProviderCredential(apiKey);
+      result.push(
+        Object.freeze({
+          providerId: provider.id,
+          state: credential.apiKey ? 'ready' : 'missing',
+          source:
+            credential.source === 'environment'
+              ? 'environment'
+              : credential.apiKey
+                ? 'legacy'
+                : 'none',
+          writable: false,
+        })
+      );
     }
     return Object.freeze(result);
   }

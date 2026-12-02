@@ -11,6 +11,7 @@ import type { OrionCodeTool } from '../../framework/tool';
 import type { LLMConfig } from '../../services/llm';
 import type { OrionCodeCLIConfig } from '../../services/config';
 import { lookupProfile } from '../../services/model-registry';
+import { resolveProviderCredential } from '../../services/model-client-pool';
 import type { ProviderResilienceCoordinator } from '../../services/provider-resilience';
 import type { ProviderRequestPreflight } from '../../services/llm';
 import type { ProviderRequestGate } from '../../services/provider-resilience/request-gate';
@@ -158,11 +159,8 @@ export function deriveRootLlmConfig(
     : undefined;
   const provider = profile ? registry?.providers.get(profile.provider) : undefined;
   if (profile && provider) {
-    const apiKey = provider.apiKey.startsWith('$')
-      ? (process.env[provider.apiKey.slice(1)] ?? '')
-      : provider.apiKey;
     return {
-      apiKey,
+      apiKey: resolveProviderCredential(provider.apiKey).apiKey,
       baseUrl: provider.baseUrl,
       model: profile.model,
       fallbackModel:
