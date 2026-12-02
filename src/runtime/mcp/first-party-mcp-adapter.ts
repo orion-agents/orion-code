@@ -100,6 +100,8 @@ export interface FirstPartyMcpAdapterV1 {
 
 export interface CreateFirstPartyMcpAdapterOptionsV1 {
   readonly config: FirstPartyMcpConfigurationV1;
+  /** Session-supplied server values are literal and never expand the host environment. */
+  readonly sessionServers?: Readonly<Record<string, FirstPartyMcpServerConfigV1>>;
   readonly baseDirectory?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly stdioFactory?: FirstPartyMcpStdioFactoryV1;
@@ -154,21 +156,31 @@ export function createFirstPartyMcpAdapterV1(
   const baseDirectory = resolve(options.baseDirectory ?? process.cwd());
   const servers = selectServerEnvelope(options.config);
   const registry = new Map<string, NormalizedServerConfig>();
+  const configuredIds = new Set(Object.keys(servers).map(id => id.trim()));
 
-  for (const [rawId, rawConfig] of Object.entries(servers).sort(([left], [right]) =>
-    left.localeCompare(right)
-  )) {
-    const serverId = requiredText(rawId, 'MCP server id');
-    if (registry.has(serverId)) {
-      throw new FirstPartyMcpAdapterError(
-        'ORION_MCP_DUPLICATE_SERVER',
-        `MCP server ids collide after normalization: ${serverId}`
+  function registerServers(
+    configs: Readonly<Record<string, FirstPartyMcpServerConfigV1>>,
+    literal: boolean
+  ): void {
+    for (const [rawId, rawConfig] of Object.entries(configs).sort(([left], [right]) =>
+      left.localeCompare(right)
+    )) {
+      const serverId = requiredText(rawId, 'MCP server id');
+      if (registry.has(serverId) || (literal && configuredIds.has(serverId))) {
+        throw new FirstPartyMcpAdapterError(
+          'ORION_MCP_DUPLICATE_SERVER',
+          `MCP server ids collide after normalization: ${serverId}`
+        );
+      }
+      if (!isEnabled(rawConfig)) continue;
+      registry.set(
+        serverId,
+        normalizeServer(serverId, rawConfig, baseDirectory, environment, literal)
       );
     }
-    if (!isEnabled(rawConfig)) continue;
-    const normalized = normalizeServer(serverId, rawConfig, baseDirectory, environment);
-    registry.set(serverId, normalized);
   }
+  registerServers(servers, false);
+  if (options.sessionServers) registerServers(options.sessionServers, true);
 
   const stdioFactory =
     options.stdioFactory ??
@@ -522,8 +534,12 @@ function normalizeServer(
   serverId: string,
   config: FirstPartyMcpServerConfigV1,
   baseDirectory: string,
-  environment: NodeJS.ProcessEnv
+  environment: NodeJS.ProcessEnv,
+  literal: boolean
 ): NormalizedServerConfig {
+  const valueFor = (value: string): string => (literal ? value : expandText(value, environment));
+  const optionalValueFor = (value: string | undefined): string | undefined =>
+    literal ? value : optionalExpandedText(value, environment);
   const transport = config.type ?? 'stdio';
   if (!isTransport(transport)) {
     throw new FirstPartyMcpAdapterError(
@@ -531,28 +547,25 @@ function normalizeServer(
       `MCP server ${serverId} has an invalid transport.`
     );
   }
-  const command = optionalExpandedText(config.command, environment);
+  const command = optionalValueFor(config.command);
   if (transport === 'stdio' && !command) {
     throw new FirstPartyMcpAdapterError(
       'ORION_MCP_MISSING_COMMAND',
       `MCP stdio server ${serverId} requires a command.`
     );
   }
-  const args = Object.freeze((config.args ?? []).map(value => expandText(value, environment)));
+  const args = Object.freeze((config.args ?? []).map(valueFor));
   const env = freezeRecord(
     Object.fromEntries(
-      Object.entries(config.env ?? {}).map(([key, value]) => [key, expandText(value, environment)])
+      Object.entries(config.env ?? {}).map(([key, value]) => [key, valueFor(value)])
     )
   );
-  const cwdValue = optionalExpandedText(config.cwd, environment);
+  const cwdValue = optionalValueFor(config.cwd);
   const cwd = cwdValue ? resolve(baseDirectory, cwdValue) : undefined;
-  const url = optionalExpandedText(config.url, environment);
+  const url = optionalValueFor(config.url);
   const headers = freezeRecord(
     Object.fromEntries(
-      Object.entries(config.headers ?? {}).map(([key, value]) => [
-        key,
-        expandText(value, environment),
-      ])
+      Object.entries(config.headers ?? {}).map(([key, value]) => [key, valueFor(value)])
     )
   );
   const digestInput = {
@@ -593,7 +606,7 @@ export function buildFirstPartyMcpChildEnvironmentV1(
   configured: Readonly<Record<string, string>> = {},
   parent: NodeJS.ProcessEnv = process.env
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
+  const env: NodeJS.ProcessEnv = Object.create(null);
   for (const [key, value] of Object.entries(parent)) {
     if (value === undefined) continue;
     if (SAFE_CHILD_ENV_KEYS.has(key) || key.startsWith('LC_')) env[key] = value;

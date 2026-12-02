@@ -2,7 +2,7 @@
 
 Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
-> v0.4.1 is a CLI/TUI output improvement candidate.
+> v0.4.3 is an ACP v1 integration candidate.
 > Web Workbench and desktop product surfaces are retired. Configuration is `orion.yaml`;
 > old-version data compatibility and migration are not part of this release.
 > A version number or local installation is not proof of release qualification or npm publication.
@@ -14,6 +14,7 @@ Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
 - Explore and change local repositories through a shared Agent Runtime and ToolGateway.
 - Use the default TUI for input, streaming activity, approvals and review.
+- Drive Orion from an [ACP v1 client](docs/cli-guide.md#acp-接入) with `orion acp`.
 - Save sessions, plans and Goals; recover data created by this version after restart.
 - Load Model, Skills and MCP capabilities on demand; inspect configuration with `orion doctor`.
 - Distinguish execution stopping from evidence-backed completion.
@@ -29,7 +30,7 @@ The exact package qualification floors are 22.12.0 / 24.0.0 / 26.0.0.
 Install a local candidate from the exact tested tarball, substituting its actual path:
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.1.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.4.3.tgz
 orion --version
 orion doctor
 ```
@@ -37,7 +38,7 @@ orion doctor
 Only after npm publication has been separately verified, use the pinned registry install:
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.1
+npm install -g @orion-agents/orion-code@0.4.3
 ```
 
 From a checkout of the candidate branch:
@@ -107,7 +108,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.4.1
+npm run release:check -- --expected-version 0.4.3
 ```
 
 Qualification binds one exact tarball's SHA-256 and source identity to installed CLI, TUI, terminal,

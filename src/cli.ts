@@ -30,6 +30,7 @@ function showCliHelp(): void {
   console.log(ACCENT('Usage:'));
   console.log('  orion             Start the default TUI renderer');
   console.log('  orion doctor      Run local diagnostics and exit');
+  console.log('  orion acp         Serve an Agent Client Protocol v1 client over stdio');
   console.log('  orion rsi         Propose, evaluate, and review local Skill improvements');
   console.log('  orion diff        Summarize current git workspace changes');
   console.log('  orion commit      Create a read-only commit plan and suggested message');
@@ -160,6 +161,11 @@ async function main(): Promise<void> {
   if (args.includes('--version') || args.includes('-v')) {
     console.log(`orion v${VERSION}`);
     process.exit(0);
+  }
+  if (args[0] === 'acp' && args.length === 1) {
+    const { runAcpStdio } = await import('./acp/stdio');
+    await runAcpStdio();
+    return;
   }
 
   const options = parseCliOptions(args);

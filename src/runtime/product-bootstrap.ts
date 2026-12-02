@@ -30,7 +30,11 @@ import {
 import { appendUsageRecord } from '../services/usage-state';
 import { PACKAGE_VERSION } from '../product/version';
 import { createProductionFirstPartyToolUniverseV1 } from './first-party-tool-universe';
-import { createFirstPartyMcpAdapterV1, loadFirstPartyMcpConfigurationV1 } from './mcp';
+import {
+  createFirstPartyMcpAdapterV1,
+  loadFirstPartyMcpConfigurationV1,
+  type FirstPartyMcpServerConfigV1,
+} from './mcp';
 import { ModelCoordinator } from './model-coordinator';
 import { SessionComposerControlServiceV1 } from './session-composer-control';
 import { OrionSessionRunnerV1 } from './orion-session-runner';
@@ -49,6 +53,7 @@ export interface CreateWorkspaceRuntimeKernelOptionsV1 {
   readonly cwd: string;
   readonly toolNames?: readonly string[];
   readonly uiRenderer?: UIRenderer;
+  readonly sessionMcpServers?: Readonly<Record<string, FirstPartyMcpServerConfigV1>>;
   readonly onSettingsInvalidated?: (event: SettingsInvalidationV1) => void;
 }
 
@@ -79,6 +84,7 @@ export function createWorkspaceRuntimeKernelV1(
   const kernelMcpAdapter = createFirstPartyMcpAdapterV1({
     config: loadFirstPartyMcpConfigurationV1(),
     baseDirectory: canonicalCwd,
+    sessionServers: options.sessionMcpServers,
   });
   return new WorkspaceRuntimeKernelV1({
     cwd: canonicalCwd,
@@ -93,6 +99,8 @@ export function createWorkspaceRuntimeKernelV1(
 export interface ProductUiRuntimeBootstrapOptions {
   readonly cwd: string;
   readonly uiRenderer?: UIRenderer;
+  readonly sessionSource?: SessionMeta['source'];
+  readonly sessionMcpServers?: Readonly<Record<string, FirstPartyMcpServerConfigV1>>;
   /** Renderer-specific shutdown label used in durable diagnostics. */
   readonly shutdownReason?: string;
   readonly onActiveSessionRuntime?: (
@@ -125,6 +133,7 @@ export async function createProductUiRuntime(
     workspaceRuntimeKernel = createWorkspaceRuntimeKernelV1({
       cwd: canonicalCwd,
       uiRenderer: options.uiRenderer,
+      sessionMcpServers: options.sessionMcpServers,
       onSettingsInvalidated: options.onSettingsInvalidated,
     });
   } else if (workspaceRuntimeKernel.cwd !== canonicalCwd) {
@@ -284,7 +293,11 @@ export async function createProductUiRuntime(
         defaultModelSelector =
           settingsCoordinator?.describe().sections.defaults.model.effectiveValue ??
           defaultModelSelector;
-        const created = createSession(cwd, defaultModelSelector);
+        const created = createSession(
+          cwd,
+          defaultModelSelector,
+          options.sessionSource ? { source: options.sessionSource } : undefined
+        );
         incrementSessionCount();
         setSession(created);
         return created;

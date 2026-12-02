@@ -20,6 +20,19 @@ const DEFAULT_RETRY_MS = 10;
 const DEFAULT_STALE_MS = 30_000;
 const RECOVERY_SUFFIX = '.recovery';
 
+export class FileLockBusyError extends Error {
+  constructor(lockPath: string) {
+    super(`Timed out waiting for file lock ${lockPath}`);
+    this.name = 'FileLockBusyError';
+  }
+}
+
+interface FileLockOptions {
+  waitMs?: number;
+  retryMs?: number;
+  staleMs?: number;
+}
+
 interface LockOwner {
   token: string;
   pid: number;
@@ -207,7 +220,7 @@ function acquirePrimitiveLock(
     if (owner) return owner;
 
     if (recoverStaleLock(lockPath, options.staleMs, { quarantineUnreadable: true })) continue;
-    if (Date.now() >= deadline) throw new Error(`Timed out waiting for file lock ${lockPath}`);
+    if (Date.now() >= deadline) throw new FileLockBusyError(lockPath);
     sleepSync(options.retryMs);
   }
 }
@@ -258,7 +271,7 @@ function acquireLock(
       });
     }
     if (owner) return owner;
-    if (Date.now() >= deadline) throw new Error(`Timed out waiting for file lock ${lockPath}`);
+    if (Date.now() >= deadline) throw new FileLockBusyError(lockPath);
     sleepSync(options.retryMs);
   }
 }
@@ -294,10 +307,36 @@ function canonicalLockTarget(targetPath: string): string {
  */
 const reentrantHolds = new Map<string, { depth: number }>();
 
+/** Exclusive owner handle for a lifecycle that spans asynchronous work. */
+export function acquireFileLockSync(
+  rawTargetPath: string,
+  options: FileLockOptions = {}
+): () => void {
+  return acquireCanonicalFileLock(canonicalLockTarget(rawTargetPath), options);
+}
+
+function acquireCanonicalFileLock(targetPath: string, options: FileLockOptions): () => void {
+  const lockPath = `${targetPath}.lock`;
+  const owner = acquireLock(lockPath, {
+    waitMs: options.waitMs ?? DEFAULT_WAIT_MS,
+    retryMs: options.retryMs ?? DEFAULT_RETRY_MS,
+    staleMs: options.staleMs ?? DEFAULT_STALE_MS,
+  });
+  // Release is conditional on the exact owner token, even after failures or retries.
+  const release = () => releaseOwnedLock(lockPath, owner, 'file-lock.release');
+  try {
+    assertNotFileSymlink(targetPath);
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 export function withFileLockSync<T>(
   rawTargetPath: string,
   operation: () => T,
-  options: { waitMs?: number; retryMs?: number; staleMs?: number } = {}
+  options: FileLockOptions = {}
 ): T {
   const targetPath = canonicalLockTarget(rawTargetPath);
   const lockPath = `${targetPath}.lock`;
@@ -311,23 +350,12 @@ export function withFileLockSync<T>(
       if (held.depth === 0) reentrantHolds.delete(lockPath);
     }
   }
-  const resolvedOptions = {
-    waitMs: options.waitMs ?? DEFAULT_WAIT_MS,
-    retryMs: options.retryMs ?? DEFAULT_RETRY_MS,
-    staleMs: options.staleMs ?? DEFAULT_STALE_MS,
-  };
-  const owner = acquireLock(lockPath, resolvedOptions);
+  const release = acquireCanonicalFileLock(targetPath, options);
   reentrantHolds.set(lockPath, { depth: 1 });
   try {
-    // The path may have changed while waiting for another process to release.
-    assertNotFileSymlink(targetPath);
     return operation();
   } finally {
     reentrantHolds.delete(lockPath);
-    // The owner token makes release conditional on the exact published lock.
-    // A live owner is never eligible for stale recovery, and stale recovery
-    // serializes its own check/rename path, so release must not contend for the
-    // recovery sentinel with processes that are merely waiting for this lock.
-    releaseOwnedLock(lockPath, owner, 'file-lock.release');
+    release();
   }
 }
