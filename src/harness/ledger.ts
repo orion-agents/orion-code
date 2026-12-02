@@ -80,9 +80,15 @@ function cwdFromArgs(args: Record<string, unknown>): string | undefined {
 export class ContextLedger {
   static readonly MAX_ENTRIES = 200;
   private entries: ContextLedgerEntry[];
+  private workspaceRevisionValue: number;
 
-  constructor(entries: ContextLedgerEntry[] = []) {
+  constructor(entries: ContextLedgerEntry[] = [], workspaceRevision = 0) {
     this.entries = [...entries];
+    this.workspaceRevisionValue = workspaceRevision;
+  }
+
+  get workspaceRevision(): number {
+    return this.workspaceRevisionValue;
   }
 
   add(input: AddLedgerEntryInput): ContextLedgerEntry {
@@ -161,6 +167,8 @@ export class ContextLedger {
     const evidenceSuccess = parsed.structured
       ? parsed.success === true && params.success === true && (receipt?.passed ?? true)
       : undefined;
+    const changedFile = evidenceSuccess ? params.changedFile : undefined;
+    if (changedFile) this.workspaceRevisionValue++;
     const type: LedgerEntryType = isVerification ? 'verification' : 'tool_result';
     const content = [
       parsed.structured
@@ -190,12 +198,13 @@ export class ContextLedger {
         recordedAt: Date.now(),
         freshness: 'current_run',
         verificationKind,
+        ...(isVerification ? { workspaceRevision: this.workspaceRevision } : {}),
         toolReceiptDigest: receipt?.toolReceiptDigest ?? params.toolReceiptDigest,
         taskContractId,
         success: evidenceSuccess,
         resultTrust: parsed.structured ? 'structured' : 'opaque',
         error: params.error || parsed.error,
-        changedFile: evidenceSuccess ? params.changedFile : undefined,
+        changedFile,
       },
     });
   }

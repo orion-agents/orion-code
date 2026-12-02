@@ -1228,6 +1228,102 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
+  test('requires a fresh real npm check after a committed edit and restart', async () => {
+    writeFileSync(
+      join(projectPath, 'package.json'),
+      JSON.stringify({ name: 'fresh-verification-fixture', scripts: { test: 'node verify.cjs' } })
+    );
+    const script = "require('node:assert/strict').equal(2 + 2, 4);\n";
+    writeFileSync(join(projectPath, 'verify.cjs'), script);
+    const session = createSession(projectPath, 'model-test');
+    const toolCall = (id: string, name: string, args: Record<string, unknown>): LLMResponse => ({
+      content: '',
+      model: 'model-test',
+      toolCalls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+    });
+    const terminalReply: LLMResponse = {
+      content: 'The verification is finished.',
+      model: 'model-test',
+    };
+    const llm = createFakeLlm([
+      toolCall('check-before-edit', 'exec_command', { command: 'npm test -- alpha' }),
+      toolCall('edit-after-check', 'write_file', { path: 'verify.cjs', content: script + '\n' }),
+      terminalReply,
+    ]);
+    const fixture = createProductFixture(llm);
+    const core = createFirstPartyCoreToolProviderV1({
+      context: {
+        cwd: projectPath,
+        config: { name: fixture.config.name, mode: fixture.config.mode },
+      },
+    });
+    const runtime = createProductOrionRuntimeV1(
+      { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true },
+      session.id
+    );
+    await runtime.start();
+    try {
+      runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Run `npm test -- alpha` and ensure it passes.', mode: 'build' },
+      });
+      await runtime.thread.waitForIdle();
+      const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
+      const commit = parseTurnCommitV1(turn.commit!.receipt);
+      expect(JSON.parse(commit.outcome!)).toMatchObject({ finishReason: 'completion_gate' });
+      expect(commit.toolReceiptDigests).toHaveLength(2);
+      expect(readFileSync(join(projectPath, 'verify.cjs'), 'utf8')).toBe(script + '\n');
+      const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+      expect(state.workspaceRevision).toBe(1);
+      expect(state.ledger.filter(entry => entry.type === 'verification')).toEqual([
+        expect.objectContaining({
+          metadata: expect.objectContaining({ success: true, workspaceRevision: 0 }),
+        }),
+      ]);
+    } finally {
+      await runtime.close('Edit and stale verification committed');
+    }
+    const resumedLlm = createFakeLlm([
+      toolCall('wrong-selector', 'exec_command', { command: 'npm test -- beta' }),
+      terminalReply,
+      terminalReply,
+      toolCall('matching-selector', 'exec_command', { command: 'npm test -- alpha' }),
+      toolCall('read-after-check', 'read_file', { path: 'verify.cjs' }),
+      terminalReply,
+    ]);
+    const restarted = createProductOrionRuntimeV1(
+      {
+        ...createProductFixture(resumedLlm),
+        toolCatalog: core.catalog,
+        approvalHandler: async () => true,
+      },
+      session.id
+    );
+    await restarted.start();
+    try {
+      const resume = async () => {
+        restarted.thread.dispatch({ type: 'turn.start', data: { input: '继续', mode: 'build' } });
+        await restarted.thread.waitForIdle();
+        const turn = Object.values(restarted.thread.getProjection().turns).at(-1)!;
+        return parseTurnCommitV1(turn.commit!.receipt);
+      };
+      const blocked = await resume();
+      expect(JSON.parse(blocked.outcome!)).toMatchObject({ finishReason: 'completion_gate' });
+      const completed = await resume();
+      expect(JSON.parse(completed.outcome!)).toMatchObject({ finishReason: 'completed' });
+      const state = JSON.parse(
+        completed.taskContext
+      ) as import('../src/harness/types').HarnessState;
+      expect(state.workspaceRevision).toBe(1);
+      expect(state.capsule?.verification.passed).toEqual([
+        expect.stringContaining('npm test -- beta'),
+        expect.stringContaining('npm test -- alpha'),
+      ]);
+    } finally {
+      await restarted.close('Fresh verification and readback verified');
+    }
+  });
+
   test('commits PLAN with full tools and executes only after exact durable review approval', async () => {
     const session = createLegacySession('plan lifecycle context');
     const config: OrionCodeCLIConfig = {

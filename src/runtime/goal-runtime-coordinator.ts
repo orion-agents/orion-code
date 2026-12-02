@@ -1,4 +1,5 @@
 import { createStopDecision, type StopDecision } from '../framework/stop-decision';
+import { isFreshVerification } from '../harness/verification';
 import type { AgentLoopTurnCommitV1 } from './agent-loop';
 import {
   GoalLifecycleServiceV2,
@@ -560,6 +561,7 @@ function checkpointEvidence(
       const metadata = entry.metadata;
       return (
         entry.type === 'verification' &&
+        isFreshVerification(entry, turn.taskContextState.workspaceRevision) &&
         entry.ttl === 'task' &&
         entry.source.kind === 'test' &&
         entry.createdAt >= startedAt &&

@@ -125,7 +125,7 @@ export class HarnessKernel {
     this.requireLocalVerificationReceipt = options.requireLocalVerificationReceipt === true;
     const state = upgradeHarnessState(options.state, { cwd: options.cwd });
     this.contract = state.contract;
-    this.ledger = new ContextLedger(state.ledger);
+    this.ledger = new ContextLedger(state.ledger, state.workspaceRevision);
     this.capsule = state.capsule;
     this.completionBlockCount = state.completionBlockCount ?? 0;
     this.taskEpoch = state.taskEpoch ?? 1;
@@ -268,6 +268,7 @@ export class HarnessKernel {
       evidence = {
         kind,
         passed,
+        workspaceRevision: this.ledger.workspaceRevision,
         ...(requested.length ? { command, cwd: resolve(this.cwd, cwd ?? '.') } : {}),
       };
     } else if (isImplementationTodo(todo)) {
@@ -336,7 +337,12 @@ export class HarnessKernel {
     if (todo.verification?.length) {
       const expected = todoChecks(todo.content);
       const verified = receipts.flatMap(([, , result]) =>
-        result && 'kind' in result && result.passed ? [result] : []
+        result &&
+        'kind' in result &&
+        result.passed &&
+        result.workspaceRevision === this.ledger.workspaceRevision
+          ? [result]
+          : []
       );
       const missing = todo.verification.flatMap(kind => {
         const selectors = expected.filter(check => check.kind === kind);
@@ -471,6 +477,7 @@ export class HarnessKernel {
       this.requireLocalVerificationReceipt,
       this.contract?.id
     );
+    if (entry.metadata?.changedFile) this.invalidateVerificationAfterWrite();
     this.autoLinkVerificationEvidence(entry);
     this.autoLinkArtifactReadback(entry, params);
     this.refreshCapsule();
@@ -520,6 +527,7 @@ export class HarnessKernel {
     const result = evaluateCompletionGate({
       contract: this.contract,
       ledger: this.ledger.getEntries(),
+      workspaceRevision: this.ledger.workspaceRevision,
       requireLocalReceipt: this.requireLocalVerificationReceipt,
       requireEveryCriterion,
     });
@@ -694,6 +702,7 @@ export class HarnessKernel {
       version: 2,
       contract: this.contract,
       ledger: this.ledger.toJSON(),
+      workspaceRevision: this.ledger.workspaceRevision,
       capsule: this.capsule,
       completionBlockCount: this.completionBlockCount,
       taskEpoch: this.taskEpoch,
@@ -724,7 +733,11 @@ export class HarnessKernel {
 
   private refreshCapsule(): void {
     if (!this.contract && this.ledger.getEntries().length === 0) return;
-    this.capsule = createContextCapsule(this.contract, this.ledger.getEntries());
+    this.capsule = createContextCapsule(
+      this.contract,
+      this.ledger.getEntries(),
+      this.ledger.workspaceRevision
+    );
     this.refreshEvidenceIndex();
   }
 
@@ -746,6 +759,25 @@ export class HarnessKernel {
     const configured = Number(this.config.maxRecentTurns ?? DEFAULT_CONFIG.maxRecentTurns);
     if (!Number.isFinite(configured)) return DEFAULT_CONFIG.maxRecentTurns;
     return Math.max(0, Math.min(80, Math.floor(configured)));
+  }
+
+  private invalidateVerificationAfterWrite(): void {
+    if (this.contract?.criteria) {
+      this.contract = {
+        ...this.contract,
+        criteria: this.contract.criteria.map(criterion =>
+          (criterion.status === 'passed' || criterion.status === 'failed') &&
+          requiredVerificationKinds(criterion.statement).length > 0
+            ? { ...criterion, status: 'pending' }
+            : criterion
+        ),
+      };
+    }
+    this.taskTodos = this.taskTodos.map(todo =>
+      todo.status === 'completed' && todo.verification?.length && this.missingTodoEvidence(todo)
+        ? { ...todo, status: 'pending' }
+        : todo
+    );
   }
 
   private autoLinkVerificationEvidence(entry: ReturnType<ContextLedger['recordToolResult']>): void {
@@ -810,6 +842,7 @@ export class HarnessKernel {
           criteria: [{ ...item, evidenceRefs }],
         },
         ledger: this.ledger.getEntries(),
+        workspaceRevision: this.ledger.workspaceRevision,
         requireLocalReceipt: this.requireLocalVerificationReceipt,
         requireEveryCriterion: !!requestedFileArtifact(item.statement),
       }).criterionResults?.[0];

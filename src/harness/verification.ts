@@ -253,6 +253,17 @@ export function isTrustedEvidence(entry: ContextLedgerEntry): boolean {
   );
 }
 
+export function isFreshVerification(
+  entry: ContextLedgerEntry,
+  workspaceRevision?: number
+): boolean {
+  return (
+    workspaceRevision === undefined ||
+    (entry.type !== 'verification' && entry.type !== 'test_result') ||
+    entry.metadata?.workspaceRevision === workspaceRevision
+  );
+}
+
 export function criterionHasAuthorizedWaiver(criterion: TaskCriterion): boolean {
   return !!(
     criterion.status === 'waived' &&

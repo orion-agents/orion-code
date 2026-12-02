@@ -9,6 +9,7 @@ import type {
 import { normalizeTaskContract } from './contract';
 import {
   criterionHasAuthorizedWaiver,
+  isFreshVerification,
   isTrustedEvidence,
   latestArtifactWrite,
   matchesRequestedCheck,
@@ -371,6 +372,7 @@ export function checkToolDrift(params: {
 export function evaluateCompletionGate(params: {
   contract?: TaskContract;
   ledger: ContextLedgerEntry[];
+  workspaceRevision?: number;
   requireLocalReceipt?: boolean;
   requireEveryCriterion?: boolean;
 }): CompletionGateResult {
@@ -395,7 +397,8 @@ export function evaluateCompletionGate(params: {
     const linked = criterion.evidenceRefs
       .map(ref => ({ ref, entry: byEvidenceRef.get(ref) }))
       .filter(
-        (item): item is { ref: string; entry: ContextLedgerEntry } => item.entry !== undefined
+        (item): item is { ref: string; entry: ContextLedgerEntry } =>
+          item.entry !== undefined && isFreshVerification(item.entry, params.workspaceRevision)
       );
 
     if (criterionHasAuthorizedWaiver(criterion)) {

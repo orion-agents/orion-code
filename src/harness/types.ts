@@ -267,7 +267,13 @@ export type TaskTodoReceipt = [
   stepId: string,
   toolReceiptDigest: string,
   evidence?:
-    | { kind: LocalVerificationKind; passed: boolean; command?: string; cwd?: string }
+    | {
+        kind: LocalVerificationKind;
+        passed: boolean;
+        command?: string;
+        cwd?: string;
+        workspaceRevision?: number;
+      }
     | { changedFile: string },
 ];
 
@@ -275,6 +281,8 @@ export interface HarnessState {
   version?: 2;
   contract?: TaskContract;
   ledger: ContextLedgerEntry[];
+  /** Monotonic revision of observed workspace writes, retained independently of the ledger. */
+  workspaceRevision?: number;
   capsule?: ContextCapsule;
   completionBlockCount?: number;
   taskEpoch?: number;
