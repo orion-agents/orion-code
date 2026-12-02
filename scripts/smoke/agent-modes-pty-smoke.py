@@ -762,7 +762,7 @@ def main() -> int:
             process, master, slave = spawn_orion(repo, workspace, config_dir)
 
             wait_for(master, output, "ORION CODE | 猎户座", timeout=25)
-            wait_for(master, output, "MODE BUILD", timeout=25)
+            wait_for(master, output, "BUILD", timeout=25)
 
             # A fresh profile exposes ordinary read, write, and command tools.
             for scenario, source in (
@@ -832,7 +832,7 @@ def main() -> int:
             # prevent the separate BUILD request until the user explicitly
             # approves the exact saved plan.
             os.write(master, b"\x1b[Z")
-            wait_for(master, output, "MODE PLAN", timeout=6)
+            wait_for(master, output, "PLAN", timeout=6)
             plan_complete_start = submit_scenario(master, output, "plan complete fixture")
             wait_for(
                 master,
@@ -883,7 +883,7 @@ def main() -> int:
             wait_for(
                 master,
                 output,
-                "MODE BUILD",
+                "BUILD",
                 timeout=10,
                 start_offset=plan_complete_start,
             )
@@ -923,9 +923,9 @@ def main() -> int:
             # AUTO remains fully authorized after hard policy checks. Cycle from
             # BUILD through PLAN into AUTO using the real terminal sequence.
             os.write(master, b"\x1b[Z")
-            wait_for(master, output, "MODE PLAN", timeout=6)
+            wait_for(master, output, "PLAN", timeout=6)
             os.write(master, b"\x1b[Z")
-            wait_for(master, output, "MODE AUTO", timeout=6)
+            wait_for(master, output, "AUTO", timeout=6)
 
             # Exercise a hard workspace boundary before any successful turn so
             # the assertion cannot be confused with an end-of-turn input race.

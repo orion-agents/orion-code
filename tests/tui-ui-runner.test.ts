@@ -747,7 +747,7 @@ describe('tui-ui runner', () => {
     expect(rows.join('\n')).toContain('┌');
     expect(rows.join('\n')).toContain('└');
     // Status row is still present
-    expect(rows.join('\n')).toContain('MODE BUILD');
+    expect(rows.join('\n')).toContain('BUILD');
   });
 
   it('does not leak paste content past submit', () => {

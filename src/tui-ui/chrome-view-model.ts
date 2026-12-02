@@ -72,7 +72,7 @@ export function createTuiChromeViewModel(
       : state.agentMode.pendingBaseMode.toUpperCase()
     : null;
   const goalMode = Boolean(state.goal);
-  const modeLabel = `MODE ${goalMode ? `GOAL · ${baseModeLabel}` : baseModeLabel}${pendingModeLabel ? ` → ${pendingModeLabel} NEXT` : ''}`;
+  const modeLabel = `${goalMode ? `GOAL · ${baseModeLabel}` : baseModeLabel}${pendingModeLabel ? ` → ${pendingModeLabel} NEXT` : ''}`;
   const baseTone =
     state.agentMode.baseMode === 'plan'
       ? 'mode-plan'
