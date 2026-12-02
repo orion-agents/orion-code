@@ -3,8 +3,7 @@
  *
  * Manage task progress during coding sessions.
  *
- * State is held in the shared tool-state module so the CLI can mirror it
- * into the main Store and render it in the UI.
+ * The caller owns the checklist state. The production runtime saves it in TaskContext.
  */
 
 import { buildTool, type OrionCodeTool } from '../framework/tool';
@@ -47,15 +46,15 @@ Each todo must have:
 
 ## Rules
 
-- Exactly ONE task should be in_progress at any time
+- Keep at most ONE task in_progress at a time
 - Mark tasks complete IMMEDIATELY after finishing
-- Remove tasks that are no longer relevant
-- Only mark completed when FULLY accomplished`;
+- Keep the descriptions of existing steps stable. Add new steps as needed.
+- Only mark a step completed after running its work and checks while it is in progress.`;
 
 const MAX_TODOS = 8;
 const MAX_TODO_TEXT = 120;
 
-export function createTodoWriteTool(save: (todos: TodoItem[]) => void): OrionCodeTool {
+export function createTodoWriteTool(save: (todos: TodoItem[]) => string | void): OrionCodeTool {
   const todoWriteTool: OrionCodeTool = buildTool({
     name: 'todo_write',
     description: `Update the todo list for the current session.
@@ -126,7 +125,8 @@ ${TODO_PROMPT}`,
         };
       }
 
-      save(normalized);
+      const error = save(normalized);
+      if (error) return { success: false, output: '', error };
       const completed = normalized.filter(todo => todo.status === 'completed').length;
       const current = normalized.find(todo => todo.status === 'in_progress');
       return {

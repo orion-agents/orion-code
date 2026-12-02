@@ -102,7 +102,10 @@ export interface TaskContextService {
   checkToolUse(input: TaskContextToolInput): DeepReadonly<DriftCheckResult>;
   observeToolResult(input: TaskContextToolResultInput): void;
   observeTurn(input: TaskContextTurnInput): DeepReadonly<TurnSummary> | undefined;
-  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): void;
+  activeTaskTodo(): string | undefined;
+  hasTaskTodos(): boolean;
+  recordTaskTodoReceipt(step: string, digest: string): void;
+  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined;
   auditCompletion(enforceTaskTodos?: boolean): TaskContextCompletionDecisionV1;
   completionBlockedMessage(result: CompletionGateResult): Message;
   toolBlockedResult(result: DriftCheckResult): string;
@@ -194,8 +197,20 @@ class HarnessKernelTaskContextService implements TaskContextService {
     return result ? immutableClone(result) : undefined;
   }
 
-  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): void {
-    this.mutate(() => this.kernel.updateTaskTodos(todos));
+  activeTaskTodo(): string | undefined {
+    return this.kernel.activeTaskTodo();
+  }
+
+  hasTaskTodos(): boolean {
+    return this.kernel.hasTaskTodos();
+  }
+
+  recordTaskTodoReceipt(step: string, digest: string): void {
+    this.mutate(() => this.kernel.recordTaskTodoReceipt(step, digest));
+  }
+
+  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined {
+    return this.mutate(() => this.kernel.updateTaskTodos(todos));
   }
 
   auditCompletion(enforceTaskTodos = false): TaskContextCompletionDecisionV1 {

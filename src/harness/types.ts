@@ -241,6 +241,7 @@ export interface HarnessState {
   completionBlockCount?: number;
   taskEpoch?: number;
   taskTodos?: TodoItem[];
+  taskTodoReceipts?: [step: string, toolReceiptDigest: string][];
   rootObjective?: string;
   activeInstruction?: string;
   intentHistory?: IntentUpdate[];

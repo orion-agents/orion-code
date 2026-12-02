@@ -255,6 +255,9 @@ describe('OrionRuntimeV1 production composition root', () => {
     ];
     const firstLlm = createLoopLlm([
       todoUpdate('record-plan', todos),
+      readFixture('failed-inspection', 'missing.txt'),
+      todoUpdate('false-completion', [{ ...todos[0], status: 'completed' }, todos[1]]),
+      todoUpdate('drop-open-step', [todos[0]]),
       { content: 'Finished.', model: 'model-test' },
       { content: 'Finished again.', model: 'model-test' },
     ]);
@@ -273,11 +276,21 @@ describe('OrionRuntimeV1 production composition root', () => {
     const firstCalls = jest.mocked(firstLlm.chatStream).mock.calls;
     expect(JSON.stringify(firstCalls[0])).toContain('todo_write');
     expect(JSON.stringify(firstCalls[1][0])).toContain('Current task checklist');
-    expect(JSON.stringify(firstCalls[2][0])).toContain('Unfinished todo: Check the result');
+    expect(JSON.stringify(firstCalls[3][0])).toContain('until a successful tool receipt');
+    expect(JSON.stringify(firstCalls[4][0])).toContain('in the checklist');
+    expect(JSON.stringify(firstCalls[5][0])).toContain('Unfinished todo: Check the result');
     const committed = first.runtime.graph.eventStore.loadProjection().turns[started.turnId].commit;
     if (!committed) throw new Error('Expected a durable BUILD turn receipt.');
     const receipt = parseTurnCommitV1(committed.receipt);
     expect(receipt.taskContext).toContain('Check the result');
+    expect(receipt.history).not.toContain('Finished.');
+    expect(receipt.history).not.toContain('Finished again.');
+    const displayed = Object.values(first.runtime.graph.eventStore.loadProjection().items)
+      .map(item => item.content)
+      .join('\n');
+    expect(displayed).not.toContain('Finished.');
+    expect(displayed).not.toContain('Finished again.');
+    expect(displayed).toContain('Completion gate stopped this turn');
     expect(JSON.parse(receipt.outcome ?? '{}')).toMatchObject({ finishReason: 'completion_gate' });
     expect(first.runtime.graph.taskContext.exportState().ledger).not.toEqual(
       expect.arrayContaining([
@@ -287,17 +300,12 @@ describe('OrionRuntimeV1 production composition root', () => {
     await first.runtime.close('test_restart');
 
     const autoLlm = createLoopLlm([
-      {
-        content: '',
-        model: 'model-test',
-        toolCalls: [
-          {
-            id: 'read',
-            type: 'function',
-            function: { name: 'read_file', arguments: JSON.stringify({ path: 'README.md' }) },
-          },
-        ],
-      },
+      readFixture('read', 'README.md'),
+      todoUpdate('advance-plan', [
+        { ...todos[0], status: 'completed' },
+        { ...todos[1], status: 'in_progress' },
+      ]),
+      readFixture('check', 'result.txt'),
       todoUpdate(
         'finish-plan',
         todos.map(todo => ({ ...todo, status: 'completed' }))
@@ -331,6 +339,15 @@ describe('OrionRuntimeV1 production composition root', () => {
         .taskTodos?.every(todo => todo.status === 'completed')
     ).toBe(true);
     expect(reopened.runtime.graph.taskContext.auditCompletion(true).canComplete).toBe(true);
+    const stepReceipts = reopened.runtime.graph.taskContext.exportState().taskTodoReceipts;
+    expect(stepReceipts?.map(([step]) => step)).toEqual(todos.map(todo => todo.content));
+    const durableToolReceipts = parseTurnCommitV1(
+      reopened.runtime.graph.eventStore.loadProjection().turns[continued.turnId].commit!.receipt
+    ).toolReceiptDigests;
+    expect(new Set(stepReceipts?.map(([, digest]) => digest)).size).toBe(2);
+    expect(durableToolReceipts).toEqual(
+      expect.arrayContaining(stepReceipts?.map(([, digest]) => digest) ?? [])
+    );
   });
 
   test('keeps execution checklist writes out of PLAN mode', async () => {
@@ -351,6 +368,20 @@ describe('OrionRuntimeV1 production composition root', () => {
     expect(JSON.stringify(jest.mocked(llm.chatStream).mock.calls[0])).not.toContain('todo_write');
   });
 });
+
+function readFixture(id: string, path: string): import('../src/services/llm').LLMResponse {
+  return {
+    content: '',
+    model: 'model-test',
+    toolCalls: [
+      {
+        id,
+        type: 'function',
+        function: { name: 'read_file', arguments: JSON.stringify({ path }) },
+      },
+    ],
+  };
+}
 
 function todoUpdate(id: string, todos: TodoItem[]): import('../src/services/llm').LLMResponse {
   return {
@@ -424,7 +455,10 @@ function readFileTool(): OrionCodeTool {
       properties: { path: { type: 'string' } },
       required: ['path'],
     },
-    execute: async args => ({ success: true, output: String(args.path) }),
+    execute: async args =>
+      args.path === 'missing.txt'
+        ? { success: false, output: '', error: 'Fixture file missing.' }
+        : { success: true, output: String(args.path) },
     checkPermissions: () => ({ behavior: 'allow' }),
     isConcurrencySafe: () => true,
     isReadOnly: () => true,
@@ -452,7 +486,11 @@ function createLoopLlm(
 ): LLMService {
   let index = 0;
   return {
-    chatStream: jest.fn(async () => responses[index++] ?? responses.at(-1)!),
+    chatStream: jest.fn(async (_messages, callbacks) => {
+      const response = responses[index++] ?? responses.at(-1)!;
+      if (response.content) callbacks?.onChunk?.(response.content);
+      return response;
+    }),
     getModel: jest.fn(() => 'model-test'),
   } as unknown as LLMService;
 }

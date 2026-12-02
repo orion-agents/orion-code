@@ -203,13 +203,16 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       },
     };
 
+    const executionChecklist =
+      this.options.enableTaskTodos === true &&
+      (context.mode === 'build' || context.mode === 'auto');
     const harness = createQueryTaskContextAdapter(
       this.options.taskContext,
       decision => {
         taskContextCompletion = decision;
       },
       context.mode === 'plan',
-      this.options.enableTaskTodos === true && (context.mode === 'build' || context.mode === 'auto')
+      executionChecklist
     );
     try {
       for await (const event of query({
@@ -249,6 +252,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         llm: this.options.llm,
         abortSignal: context.abortSignal,
         streamCallbacks,
+        holdAssistantUntilCompletionCheck: () =>
+          executionChecklist && this.options.taskContext.hasTaskTodos(),
         harness,
         input: context.input,
         toolContext: {
@@ -290,6 +295,13 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
             break;
           }
           case 'complete':
+            if (executionChecklist && event.stats?.finishReason === 'completion_gate') {
+              const item = context.startItem({ kind: 'message', role: 'system' });
+              context.completeItem(item, {
+                content: event.content,
+                summary: compactSummary(event.content),
+              });
+            }
             completeEvent = event;
             break;
           case 'prompt_assembly':
@@ -412,6 +424,11 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       cwd: snapshot.environment.cwd,
       config: { name: 'orion-code', mode: context.mode },
     };
+    const activeTodo =
+      this.options.enableTaskTodos &&
+      (context.mode === 'build' || context.mode === 'auto') &&
+      name !== 'todo_write' &&
+      this.options.taskContext.activeTaskTodo();
     const invoked = await this.options.gateway.invoke({
       invocationId,
       snapshot,
@@ -420,6 +437,15 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       context: toolContext,
       abortSignal,
     });
+    const receipt = invoked.receipt;
+    if (
+      activeTodo &&
+      receipt.success &&
+      receipt.terminalPhase === 'execute' &&
+      receipt.terminal === 'completed'
+    ) {
+      this.options.taskContext.recordTaskTodoReceipt(activeTodo, receipt.digest);
+    }
     const permissionDecision = projectPermissionDecision(invoked.receipt);
     return {
       result: serializeToolResult(invoked.result),

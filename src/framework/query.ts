@@ -1004,6 +1004,8 @@ export interface QueryParams {
   abortSignal?: AbortSignal;
   /** Streaming callbacks (onChunk writes to stdout, etc.) */
   streamCallbacks?: StreamCallbacks;
+  /** Stage answer text for checklist-driven work until the completion gate passes. */
+  holdAssistantUntilCompletionCheck?: () => boolean;
   /** Tool execution context */
   toolContext?: ToolContext;
   /** Cost tracker for recording usage */
@@ -1637,12 +1639,14 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
     let response: Awaited<ReturnType<LLMService['chatStream']>>;
     let sawReasoning = false;
+    const holdAssistant = params.holdAssistantUntilCompletionCheck?.() === true;
     try {
       stats.llmRequests++;
       response = await llm.chatStream(
         requestMessages,
         {
           ...streamCallbacks,
+          ...(holdAssistant ? { onChunk: undefined } : {}),
           onThinkingText: text => {
             sawReasoning ||= text.trim().length > 0;
             streamCallbacks?.onThinkingText?.(text);
@@ -1736,6 +1740,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       };
       appendMessage(assistantMsg);
       harness?.recordAssistantResponse({ ...response, content: visibleContent });
+      if (holdAssistant && visibleContent) streamCallbacks?.onChunk?.(visibleContent);
 
       yield {
         type: 'assistant_tool_calls',
@@ -2038,8 +2043,10 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       role: 'assistant',
       content: response.content,
     };
-    appendMessage(assistantMsg);
-    harness?.recordAssistantResponse(response);
+    if (!holdAssistant) {
+      appendMessage(assistantMsg);
+      harness?.recordAssistantResponse(response);
+    }
 
     // No tool calls — done, unless the harness requires one more pass.
     const completionGate = harness?.beforeComplete();
@@ -2071,6 +2078,11 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       continue;
     }
     consecutiveCompletionGateBlocks = 0;
+    if (holdAssistant) {
+      appendMessage(assistantMsg);
+      harness?.recordAssistantResponse(response);
+      streamCallbacks?.onChunk?.(response.content);
+    }
 
     yield { type: 'message', role: 'assistant', content: response.content };
 
