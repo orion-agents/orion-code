@@ -516,7 +516,13 @@ export class HarnessKernel {
 
   recordProgress(baseline?: HarnessProgressState): ProgressDelta {
     const delta = this.progressController.observe(
-      { contract: this.contract, ledger: this.ledger.getEntries(), diagnostics: this.diagnostics },
+      {
+        contract: this.contract,
+        ledger: this.ledger.getEntries(),
+        diagnostics: this.diagnostics,
+        workspaceRevision: this.ledger.workspaceRevision,
+        taskTodos: this.taskTodos,
+      },
       baseline
     );
     this.touch();

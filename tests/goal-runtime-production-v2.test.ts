@@ -5,7 +5,7 @@ import { join } from 'path';
 
 import type { LoopFinishReason, LoopStats, QueryEvent } from '../src/framework/query';
 import { createStopDecision } from '../src/framework/stop-decision';
-import type { HarnessState } from '../src/harness/types';
+import type { HarnessState, ProgressReason } from '../src/harness/types';
 import { createContextCapsule } from '../src/harness/capsule';
 import type { AgentLoopTurnCommitV1 } from '../src/runtime/agent-loop';
 import {
@@ -198,6 +198,27 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
       status: 'paused',
       lastStopDecision: { reason: { code: 'blocked' } },
     });
+  });
+
+  test('does not advance Goal engineering progress on novel reads or model prose', () => {
+    const goal = createCoordinator();
+    const reasons = ['readonly_exploration', 'agent_output'] as const;
+    for (const [index, reason] of reasons.entries()) {
+      const turn = createAgentCommit({
+        turnId: randomUUID(),
+        progress: true,
+        progressReason: reason,
+      });
+      commitAndTerminal(goal, turn, 'completed');
+      expect(goal.state?.noProgressCount).toBe(index + 1);
+    }
+    const edit = createAgentCommit({
+      turnId: randomUUID(),
+      progress: true,
+      progressReason: 'workspace_change',
+    });
+    commitAndTerminal(goal, edit, 'completed');
+    expect(goal.state).toMatchObject({ status: 'active', noProgressCount: 0 });
   });
 
   test('checkpoints a budget boundary only with fresh successful verification and unfinished work', () => {
@@ -570,6 +591,7 @@ function createAgentCommit(input: {
   readonly turnId: string;
   readonly revision?: number;
   readonly progress: boolean;
+  readonly progressReason?: ProgressReason;
   readonly complete?: boolean;
   readonly includeUsage?: boolean;
   readonly finishReason?: LoopFinishReason;
@@ -623,6 +645,7 @@ function createAgentCommit(input: {
       lastDelta: {
         schemaVersion: 1,
         changed: input.progress,
+        reason: input.progressReason,
         criterionChanges: [],
         newEvidenceRefs: [],
         newChangedFiles: input.progress ? [`file-${revision}.ts`] : [],

@@ -90,9 +90,7 @@ export function createContextCapsule(
     verificationEntries.map(entry => metadataString(entry, 'command') || '').filter(Boolean)
   );
   const changedFiles = unique(
-    entries
-      .map(entry => metadataString(entry, 'changedFile') || metadataString(entry, 'path') || '')
-      .filter(Boolean)
+    entries.map(entry => metadataString(entry, 'changedFile') || '').filter(Boolean)
   );
   const completed = entries
     .filter(

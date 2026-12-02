@@ -1224,6 +1224,8 @@ function handleUsage(ctx: CommandContext): CommandResult {
 
   console.log();
   handleLoopStats(ctx);
+  const lastProgress = snapshot.harnessState?.progressState?.lastDelta?.reason;
+  if (lastProgress) console.log(DIM('  Last recorded task progress: ' + lastProgress));
   handleCost(ctx);
   return { success: true };
 }

@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
@@ -205,6 +205,13 @@ export class ContextLedger {
         resultTrust: parsed.structured ? 'structured' : 'opaque',
         error: params.error || parsed.error,
         changedFile,
+        ...(params.readOnly && evidenceSuccess
+          ? {
+              readOnlyOutputHash: createHash('sha256')
+                .update(parsed.output ?? '')
+                .digest('hex'),
+            }
+          : {}),
       },
     });
   }

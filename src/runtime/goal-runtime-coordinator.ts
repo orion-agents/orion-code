@@ -541,11 +541,14 @@ function requestDecisionForGoal(turn: AgentLoopTurnCommitV1): StopDecision | und
 }
 
 function madeProgress(turn: AgentLoopTurnCommitV1): boolean {
-  const completionDelta = turn.taskContextCompletion?.progressDelta;
-  if (completionDelta) return completionDelta.changed;
-  const stateDelta = turn.taskContextState.progressState?.lastDelta;
-  if (stateDelta) return stateDelta.changed;
-  return turn.queryComplete.stats?.lastToolSuccess === true;
+  const delta =
+    turn.taskContextCompletion?.progressDelta ?? turn.taskContextState.progressState?.lastDelta;
+  if (!delta?.reason) return delta?.changed ?? turn.queryComplete.stats?.lastToolSuccess === true;
+  return (
+    delta.reason === 'workspace_change' ||
+    delta.reason === 'verification_change' ||
+    delta.reason === 'explicit_task_state'
+  );
 }
 
 function checkpointEvidence(

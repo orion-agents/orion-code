@@ -360,6 +360,58 @@ describe('v0.1.9 Harness contract compatibility', () => {
     });
   });
 
+  test('classifies reads, prose, writes and distinct verification without confusing them', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'test' });
+    const progress = () => harness.beforeComplete().progressDelta;
+    const observe = (
+      name: string,
+      args: Record<string, unknown>,
+      effect: { readOnly?: boolean; changedFile?: string } = {}
+    ) =>
+      harness.recordToolResult({
+        name,
+        args,
+        ...effect,
+        result: JSON.stringify({ success: true, output: 'observed' }),
+        duration: 1,
+        success: true,
+      });
+    const read = (path: string) => observe('read_file', { path }, { readOnly: true });
+    const write = () => observe('edit_file', { path: 'sample.ts' }, { changedFile: 'sample.ts' });
+    const verify = () => observe('exec_command', { command: 'npm test' });
+    harness.updateContractFromUserInput('Inspect the working tree.');
+    expect(progress()?.reason).toBe('explicit_task_state');
+    read('first.ts');
+    expect(progress()).toMatchObject({
+      changed: true,
+      reason: 'readonly_exploration',
+      newChangedFiles: [],
+      newExploredPaths: ['first.ts'],
+    });
+    read('second.ts');
+    expect(progress()).toMatchObject({
+      reason: 'readonly_exploration',
+      newChangedFiles: [],
+      newExploredPaths: ['second.ts'],
+    });
+    expect(harness.getCapsule()?.changedFiles).toEqual([]);
+    read('second.ts');
+    expect(progress()).toMatchObject({ changed: false, reason: 'no_effect' });
+    harness.recordAssistantResponse({ model: 'test', content: 'I have some ideas.' });
+    expect(progress()).toMatchObject({ changed: true, reason: 'agent_output' });
+    write();
+    expect(progress()).toMatchObject({
+      reason: 'workspace_change',
+      newChangedFiles: ['sample.ts'],
+    });
+    write();
+    expect(progress()).toMatchObject({ reason: 'workspace_change', newChangedFiles: [] });
+    verify();
+    expect(progress()).toMatchObject({ reason: 'verification_change' });
+    verify();
+    expect(progress()).toMatchObject({ changed: false, reason: 'no_effect' });
+  });
+
   test('versions immutable capability profiles only when runtime capability changes', () => {
     const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
     const first = harness.updateCapabilityProfile({

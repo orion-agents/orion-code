@@ -1944,6 +1944,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           verification: executed.verification,
           toolReceiptDigest: executed.toolReceiptDigest,
           changedFile: executed.changedFile,
+          readOnly: prepared.tool?.isReadOnly?.(args) === true,
         });
         if (
           progress &&

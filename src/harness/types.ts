@@ -99,6 +99,7 @@ export interface ToolResultObservation {
   readonly verification?: LocalVerificationReceipt;
   readonly toolReceiptDigest?: string;
   readonly changedFile?: string;
+  readonly readOnly?: boolean;
 }
 
 export interface PlanStep {
@@ -371,6 +372,11 @@ export interface ProgressSnapshot {
   criterionStates: Array<{ id: string; status: TaskCriterionStatus }>;
   evidenceRefs: string[];
   changedFiles: string[];
+  workspaceRevision?: number;
+  verificationObservations?: string[];
+  exploredPaths?: string[];
+  explorationObservations?: string[];
+  todoStateHash?: string;
   decisions: string[];
   blockers: string[];
   diagnostics: string[];
@@ -378,9 +384,18 @@ export interface ProgressSnapshot {
   workspaceStateHash: string;
 }
 
+export type ProgressReason =
+  | 'workspace_change'
+  | 'verification_change'
+  | 'explicit_task_state'
+  | 'readonly_exploration'
+  | 'agent_output'
+  | 'no_effect';
+
 export interface ProgressDelta {
   schemaVersion: 1;
   changed: boolean;
+  reason?: ProgressReason;
   criterionChanges: Array<{
     id: string;
     from?: TaskCriterionStatus;
@@ -388,6 +403,7 @@ export interface ProgressDelta {
   }>;
   newEvidenceRefs: string[];
   newChangedFiles: string[];
+  newExploredPaths?: string[];
   newDecisions: string[];
   newBlockers: string[];
   newDiagnostics: string[];
