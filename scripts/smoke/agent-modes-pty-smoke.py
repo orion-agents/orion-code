@@ -664,14 +664,14 @@ def assert_no_permission_prompt(value: str, label: str) -> None:
         raise AssertionError(f"{label} opened or reported a permission prompt: {matched}\n{value[-3000:]}")
 
 
-def submit_scenario(master: int, output: list[bytes], scenario: str) -> int:
+def submit_scenario(master: int, output: list[bytes], scenario: str, instruction: str | None = None) -> int:
     output.append(read_available(master))
     start = len(b"".join(output))
     # Keep the synthetic user request neutral. A bare prefix such as
     # "build read fixture" is parsed by the production completion gate as an
     # instruction to run a build, which correctly requires verification but is
     # not what this mode/permission smoke is asking the agent to do.
-    prompt = f"perform scenario: {scenario}"
+    prompt = instruction or f"perform scenario: {scenario}"
     os.write(master, prompt.encode("utf-8"))
     wait_for(master, output, prompt, timeout=5, start_offset=start)
     time.sleep(0.15)
@@ -981,7 +981,10 @@ def main() -> int:
                 "auto edit fixture",
                 "auto destructive delete fixture",
             ):
-                segment_start = submit_scenario(master, output, scenario)
+                # The approved plan still exists. Start a distinct task before
+                # exercising writes to this independent target.
+                instruction = "Create auto-created.txt for the auto write fixture." if scenario == "auto write fixture" else None
+                segment_start = submit_scenario(master, output, scenario, instruction)
                 segment = wait_for_successful_scenario(
                     master,
                     output,

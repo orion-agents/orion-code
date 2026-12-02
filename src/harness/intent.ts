@@ -133,7 +133,7 @@ function classifyKind(
 
   const change = requestedWorkspaceChanges(input);
   if (
-    change.checklistRequired &&
+    (change.checklistRequired || change.paths.length > 0) &&
     !isExplicitContinuation(text) &&
     !isVersionScopedRefinement(text)
   ) {
@@ -151,7 +151,7 @@ function classifyKind(
       previousCompleted ||
       (targets.length && targets.every(path => !previousTargets.includes(path)))
     ) {
-      return { kind: 'new_task', confidence: 0.86, reason: 'distinct multi-step workspace change' };
+      return { kind: 'new_task', confidence: 0.86, reason: 'distinct scoped workspace change' };
     }
   }
 

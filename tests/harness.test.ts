@@ -212,15 +212,30 @@ describe('Context Harness', () => {
     harness.updateContractFromUserInput(
       'Fix normalizeName in normalize.mjs. Read and edit that file only, then run npm test.'
     );
-    expect(harness.toJSON()).toMatchObject({
-      taskChecklistRequired: false,
-      taskChecklistTargets: ['normalize.mjs'],
-    });
+    expect(harness.toJSON().taskChecklistRequired).toBeUndefined();
+    expect(harness.toJSON().taskChecklistTargets).toEqual(['normalize.mjs']);
     harness.updateContractFromUserInput('Update a.ts and b.ts, then run npm test.');
     expect(harness.toJSON()).toMatchObject({
       taskChecklistRequired: true,
       taskChecklistTargets: ['a.ts', 'b.ts'],
     });
+  });
+
+  test('starts an unrelated explicit single-file task without inheriting prior check criteria', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
+    harness.updateContractFromUserInput('Update prior.ts and run `npm test -- prior`.');
+    const previous = harness.toJSON();
+    expect(harness.updateContractFromUserInput('Create current.ts for the fixture.')).toMatchObject(
+      {
+        kind: 'new_task',
+        taskEpoch: previous.taskEpoch! + 1,
+      }
+    );
+    const current = harness.toJSON();
+    expect(current.taskChecklistTargets).toEqual(['current.ts']);
+    expect(
+      current.contract?.criteria.map(criterion => criterion.statement).join('\n')
+    ).not.toContain('npm test -- prior');
   });
 
   test('requires every explicit checklist target but excludes read-only reference paths', () => {
