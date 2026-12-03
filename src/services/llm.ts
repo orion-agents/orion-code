@@ -14,6 +14,7 @@ import type {
   ChatCompletionTool,
 } from 'openai/resources/chat/completions';
 import { randomUUID } from 'crypto';
+import { ChatCompletionSseStream } from './chat-completion-sse';
 import { diagnoseProviderError, toLLMProviderError } from './provider-diagnostics';
 import type { ProviderErrorType } from './provider-diagnostics';
 import {
@@ -36,6 +37,7 @@ import {
 } from './effort';
 import type { ProviderProtocol } from './model-registry';
 import type { ProviderRequestGate } from './provider-resilience/request-gate';
+import { ProviderStreamIncompleteError } from './provider-resilience/error-classifier';
 
 type RequestOptions = OpenAI.RequestOptions;
 
@@ -222,7 +224,13 @@ export interface LLMResponse {
   }>;
 }
 
-export type LLMFinishReason = 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'unknown';
+export type LLMFinishReason =
+  | 'stop'
+  | 'length'
+  | 'tool_calls'
+  | 'content_filter'
+  | 'incomplete'
+  | 'unknown';
 
 export function normalizeFinishReason(value: unknown): LLMFinishReason | undefined {
   if (typeof value !== 'string') return undefined;
@@ -311,6 +319,8 @@ function providerErrorTypeForFailureKind(kind?: ProviderFailureKind): ProviderEr
       return 'provider_busy';
     case 'unsupported_effort':
       return 'unsupported_effort';
+    case 'stream_interrupted':
+      return 'stream_interrupted';
     default:
       return 'unknown_provider_error';
   }
@@ -519,9 +529,7 @@ interface WireToolCallDelta {
  * The spec puts incremental output in `choices[].delta`, but several
  * OpenAI-compatible gateways also emit a complete `choices[].message` on the
  * final chunk instead — the SDK's `ChatCompletionChunk` does not model that,
- * which is why this file used to fall back to `any`. Naming the real shape is
- * strictly better: it documents the compatibility quirk and still type-checks
- * the ~20 field accesses in the two stream loops below.
+ * so the shared stream collector models both wire shapes.
  */
 interface WireStreamChunk {
   id?: string;
@@ -567,6 +575,32 @@ function readEndTurn(response: WireChatCompletion | WireStreamChunk): boolean | 
   const choiceEndTurn = response.choices?.[0]?.end_turn;
   if (typeof choiceEndTurn === 'boolean') return choiceEndTurn;
   return typeof response.end_turn === 'boolean' ? response.end_turn : undefined;
+}
+
+function readCompletionTermination(response: WireChatCompletion) {
+  const choice = response.choices?.[0];
+  const raw = rawFinishReason(choice?.finish_reason);
+  return {
+    finishReason:
+      normalizeFinishReason(raw) ??
+      (choice?.message?.tool_calls?.length ? 'tool_calls' : undefined),
+    rawFinishReason: raw,
+    endTurn: readEndTurn(response),
+  } as const;
+}
+
+type StreamToolCall = NonNullable<LLMResponse['toolCalls']>[number];
+
+function normalizeCompleteStreamToolCall(call: StreamToolCall): boolean {
+  if (!call.function.name.trim()) return false;
+  try {
+    const args: unknown = JSON.parse(call.function.arguments.trim() || '{}');
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+    call.function.arguments = JSON.stringify(args);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export class LLMService {
@@ -784,11 +818,6 @@ export class LLMService {
         arguments: tc.function.arguments,
       },
     }));
-    const providerFinishReason = rawFinishReason(choice?.finish_reason);
-    const finishReason =
-      normalizeFinishReason(providerFinishReason) ??
-      (toolCalls && toolCalls.length > 0 ? 'tool_calls' : undefined);
-
     const usage = response.usage
       ? this.annotateEffortUsage(extractLLMUsage(response.usage, response, response.id), effort)
       : undefined;
@@ -806,9 +835,7 @@ export class LLMService {
       content,
       usage,
       model: response.model ?? this.config.model,
-      finishReason,
-      rawFinishReason: providerFinishReason,
-      endTurn: readEndTurn(response),
+      ...readCompletionTermination(response),
       toolCalls,
     };
   }
@@ -852,6 +879,132 @@ export class LLMService {
         onChunk?.(suffix);
       }
       return visibleStreamText;
+    };
+
+    let incompleteAttempt: Pick<LLMResponse, 'model' | 'usage'> | undefined;
+    const readAttempt = async (
+      route: RequestModelRoute,
+      model: string,
+      signal?: AbortSignal,
+      reporter?: ProviderAttemptReporter
+    ) => {
+      const params: Record<string, unknown> = {
+        model,
+        messages: this.toOpenAIMessages(messages),
+        max_tokens: route.maxOutputTokens,
+        temperature: this.config.temperature,
+        stream: true,
+        stream_options: { include_usage: true },
+        ...buildProviderEffortParams(route.effort),
+        ...(tools?.length ? { tools: tools as ChatCompletionTool[] } : {}),
+      };
+      onThinking?.();
+      const stream = (await route.client.chat.completions.create(
+        params as unknown as ChatCompletionCreateParams,
+        { ...(signal ? { signal } : {}), __streamClass: ChatCompletionSseStream }
+      )) as unknown as AsyncIterable<WireStreamChunk>;
+
+      let content = '';
+      let usedModel = model;
+      let usage: LLMUsage | undefined;
+      let providerRequestId: string | undefined;
+      let providerFinishReason: string | undefined;
+      let endTurn: boolean | undefined;
+      const bufferForRecovery = visibleStreamText.length > 0;
+      const toolCallsMap = new Map<number, StreamToolCall>();
+
+      for await (const chunk of stream) {
+        throwIfAborted(signal);
+        const choice = chunk.choices?.[0];
+        const delta = choice?.delta;
+        const message = choice?.message;
+        const text = delta?.content ?? (content ? '' : (message?.content ?? ''));
+        if (text) {
+          content += text;
+          emitStreamText(text, bufferForRecovery, reporter);
+        }
+        if (delta?.reasoning_content) onThinkingText?.(delta.reasoning_content);
+
+        const calls = delta?.tool_calls ?? message?.tool_calls ?? [];
+        if (calls.length > 0) {
+          reporter?.onToolCallDelta();
+          if (process.env.ORION_CODE_DEBUG_TOOLS === 'true') {
+            console.log('[DEBUG] Raw chunk:', JSON.stringify(chunk, null, 2));
+          }
+        }
+        for (const [position, call] of calls.entries()) {
+          const index = call.index ?? position;
+          const previous = toolCallsMap.get(index);
+          // A compatibility gateway can send the final full message after
+          // deltas. Its tool arguments are a snapshot, while deltas append.
+          const fragment = call.function?.arguments;
+          toolCallsMap.set(index, {
+            id: call.id ?? previous?.id ?? 'call_' + index,
+            type: 'function',
+            function: {
+              name: call.function?.name || previous?.function.name || '',
+              arguments:
+                delta?.tool_calls && previous
+                  ? previous.function.arguments + (fragment ?? '')
+                  : (fragment ?? previous?.function.arguments ?? ''),
+            },
+          });
+        }
+
+        if (chunk.usage) {
+          usage = this.annotateEffortUsage(
+            extractLLMUsage(chunk.usage, chunk, chunk.id ?? providerRequestId),
+            route.effort
+          );
+        }
+        providerRequestId = chunk.id ?? providerRequestId;
+        usedModel = chunk.model ?? usedModel;
+        endTurn = readEndTurn(chunk) ?? endTurn;
+        const finish = rawFinishReason(choice?.finish_reason);
+        if (finish) {
+          providerFinishReason = finish;
+          reporter?.onFinishReason(finish);
+        }
+      }
+
+      throwIfAborted(signal);
+      const sawDoneEvent = stream instanceof ChatCompletionSseStream && stream.sawDoneEvent;
+      let finishReason = normalizeFinishReason(providerFinishReason);
+      const toolCalls =
+        finishReason === 'length' || finishReason === 'content_filter'
+          ? []
+          : [...toolCallsMap.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
+      if (
+        (!providerFinishReason && endTurn !== true && !sawDoneEvent) ||
+        !toolCalls.every(normalizeCompleteStreamToolCall)
+      ) {
+        incompleteAttempt = { model: usedModel, usage };
+        throw new ProviderStreamIncompleteError();
+      }
+      if (!providerFinishReason) reporter?.onFinishReason(sawDoneEvent ? '[DONE]' : 'end_turn');
+      finishReason ??= toolCalls.length > 0 ? 'tool_calls' : 'stop';
+      const response: LLMResponse = {
+        content: finalizeStreamText(content, bufferForRecovery),
+        model: usedModel,
+        usage,
+        finishReason,
+        rawFinishReason: providerFinishReason,
+        endTurn,
+        toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      };
+      incompleteAttempt = undefined;
+      if (usage) this.publishUsage(usage, usedModel, 'chat_stream');
+      return {
+        response,
+        usage: usage
+          ? {
+              promptTokens: usage.promptTokens,
+              completionTokens: usage.completionTokens,
+              totalTokens: usage.promptTokens + usage.completionTokens,
+            }
+          : undefined,
+        providerRequestId,
+      };
     };
 
     const retryConfig: RetryConfig = {
@@ -918,173 +1071,7 @@ export class LLMService {
             await this.assertProviderRequestAllowed('chat_stream', attempt, messages, model);
             const route = this.requestRoute(modelSnapshot, model, providerKey);
 
-            const params: Record<string, unknown> = {
-              model,
-              messages: this.toOpenAIMessages(messages),
-              max_tokens: route.maxOutputTokens,
-              temperature: this.config.temperature,
-              stream: true,
-              stream_options: { include_usage: true },
-              ...buildProviderEffortParams(route.effort),
-            };
-
-            if (tools && tools.length > 0) {
-              params.tools = tools as ChatCompletionTool[];
-            }
-
-            onThinking?.();
-
-            const requestOptions = signal ? { signal } : undefined;
-            const stream = (await route.client.chat.completions.create(
-              params as unknown as ChatCompletionCreateParams,
-              requestOptions as RequestOptions
-            )) as unknown as AsyncIterable<WireStreamChunk>;
-
-            let content = '';
-            let usedModel = model;
-            let usage: LLMUsage | undefined;
-            let providerRequestId: string | undefined;
-            let providerFinishReason: string | undefined;
-            let finishReason: LLMFinishReason | undefined;
-            let endTurn: boolean | undefined;
-            const bufferForRecovery = visibleStreamText.length > 0;
-            const toolCallsMap = new Map<
-              number,
-              {
-                id: string;
-                type: 'function';
-                function: { name: string; arguments: string };
-              }
-            >();
-
-            for await (const chunk of stream) {
-              throwIfAborted(signal);
-
-              // Debug: log raw chunk when tool_calls present
-              if (process.env.ORION_CODE_DEBUG_TOOLS === 'true') {
-                const delta = chunk.choices?.[0]?.delta;
-                if (delta?.tool_calls || chunk.choices?.[0]?.message?.tool_calls) {
-                  console.log('[DEBUG] Raw chunk:', JSON.stringify(chunk, null, 2));
-                }
-              }
-
-              const choice = chunk.choices?.[0];
-              const delta = choice?.delta;
-              const msg = choice?.message;
-
-              const text = delta?.content ?? (content ? '' : (msg?.content ?? ''));
-              if (text) {
-                content += text;
-                emitStreamText(text, bufferForRecovery, reporter);
-              }
-
-              const thinkingDelta = delta?.reasoning_content;
-              if (thinkingDelta) {
-                onThinkingText?.(thinkingDelta);
-              }
-
-              if ((delta?.tool_calls?.length ?? 0) > 0 || (msg?.tool_calls?.length ?? 0) > 0) {
-                reporter?.onToolCallDelta();
-              }
-              for (const tc of delta?.tool_calls ?? []) {
-                const idx = tc.index ?? 0;
-                const existing = toolCallsMap.get(idx);
-                if (!existing) {
-                  toolCallsMap.set(idx, {
-                    id: tc.id ?? `call_${idx}`,
-                    type: 'function',
-                    function: {
-                      name: tc.function?.name ?? '',
-                      arguments: tc.function?.arguments ?? '',
-                    },
-                  });
-                } else {
-                  if (tc.id) existing.id = tc.id;
-                  if (tc.function?.name) existing.function.name = tc.function.name;
-                  if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
-                }
-              }
-
-              if (msg?.tool_calls && !delta?.tool_calls) {
-                for (const msgTc of msg.tool_calls) {
-                  const existing = toolCallsMap.get(msgTc.index ?? 0);
-                  if (!existing && msgTc.id) {
-                    toolCallsMap.set(msgTc.index ?? 0, {
-                      id: msgTc.id,
-                      type: 'function',
-                      function: {
-                        name: msgTc.function?.name ?? '',
-                        arguments: msgTc.function?.arguments ?? '',
-                      },
-                    });
-                  } else if (existing && msgTc.function?.arguments) {
-                    existing.function.arguments += msgTc.function.arguments;
-                  }
-                }
-              }
-
-              if (chunk.usage) {
-                usage = this.annotateEffortUsage(
-                  extractLLMUsage(chunk.usage, chunk, chunk.id ?? providerRequestId),
-                  route.effort
-                );
-              }
-
-              if (chunk.id) providerRequestId = chunk.id;
-
-              if (chunk.model) {
-                usedModel = chunk.model;
-              }
-
-              endTurn = readEndTurn(chunk) ?? endTurn;
-              const chunkFinishReason = rawFinishReason(choice?.finish_reason);
-              if (chunkFinishReason) {
-                providerFinishReason = chunkFinishReason;
-                finishReason = normalizeFinishReason(chunkFinishReason);
-                reporter?.onFinishReason(chunkFinishReason);
-              }
-            }
-
-            const toolCalls = Array.from(toolCallsMap.entries())
-              .sort(([a], [b]) => Number(a) - Number(b))
-              .map(([, value]) => value);
-
-            for (const tc of toolCalls) {
-              if (!tc.function.arguments || tc.function.arguments.trim() === '') {
-                tc.function.arguments = '{}';
-              } else {
-                try {
-                  const parsed = JSON.parse(tc.function.arguments);
-                  tc.function.arguments = JSON.stringify(parsed);
-                } catch {
-                  tc.function.arguments = '{}';
-                }
-              }
-            }
-            finishReason ??= toolCalls.length > 0 ? 'tool_calls' : undefined;
-            const finalContent = finalizeStreamText(content, bufferForRecovery);
-
-            if (usage) this.publishUsage(usage, usedModel, 'chat_stream');
-
-            return {
-              response: {
-                content: finalContent,
-                model: usedModel,
-                usage,
-                finishReason,
-                rawFinishReason: providerFinishReason,
-                endTurn,
-                toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-              } as LLMResponse,
-              usage: usage
-                ? {
-                    promptTokens: usage.promptTokens,
-                    completionTokens: usage.completionTokens,
-                    totalTokens: usage.promptTokens + usage.completionTokens,
-                  }
-                : undefined,
-              providerRequestId,
-            };
+            return readAttempt(route, model, signal, reporter);
           }
         );
 
@@ -1110,169 +1097,9 @@ export class LLMService {
               ? modelSnapshot.fallback
               : this.requestRoute(modelSnapshot, this.config.model);
 
-          const params: Record<string, unknown> = {
-            model: this.config.model,
-            messages: this.toOpenAIMessages(messages),
-            max_tokens: route.maxOutputTokens,
-            temperature: this.config.temperature,
-            stream: true,
-            stream_options: { include_usage: true },
-            ...buildProviderEffortParams(route.effort),
-          };
-
-          if (tools && tools.length > 0) {
-            params.tools = tools as ChatCompletionTool[];
-          }
-
-          onThinking?.();
-
-          const requestOptions = options?.abortSignal ? { signal: options.abortSignal } : undefined;
-          const stream = (await route.client.chat.completions.create(
-            params as unknown as ChatCompletionCreateParams,
-            requestOptions as RequestOptions
-          )) as unknown as AsyncIterable<WireStreamChunk>;
-
-          let content = '';
-          let usedModel = this.config.model;
-          let usage: LLMUsage | undefined;
-          let providerRequestId: string | undefined;
-          let providerFinishReason: string | undefined;
-          let finishReason: LLMFinishReason | undefined;
-          let endTurn: boolean | undefined;
-          const bufferForRecovery = visibleStreamText.length > 0;
-          const toolCallsMap = new Map<
-            number,
-            {
-              id: string;
-              type: 'function';
-              function: { name: string; arguments: string };
-            }
-          >();
-
-          for await (const chunk of stream) {
-            throwIfAborted(options?.abortSignal);
-
-            // Debug: log raw chunk when tool_calls present (for diagnosing API compatibility)
-            if (process.env.ORION_CODE_DEBUG_TOOLS === 'true') {
-              const delta = chunk.choices?.[0]?.delta;
-              if (delta?.tool_calls || chunk.choices?.[0]?.message?.tool_calls) {
-                console.log('[DEBUG] Raw chunk:', JSON.stringify(chunk, null, 2));
-              }
-            }
-
-            const choice = chunk.choices?.[0];
-            const delta = choice?.delta;
-            const msg = choice?.message;
-
-            const text = delta?.content ?? (content ? '' : (msg?.content ?? ''));
-            if (text) {
-              content += text;
-              emitStreamText(text, bufferForRecovery);
-            }
-
-            const thinkingDelta = delta?.reasoning_content;
-            if (thinkingDelta) {
-              onThinkingText?.(thinkingDelta);
-            }
-
-            // Handle tool_calls from delta (OpenAI standard streaming format).
-            // A single stream chunk may contain multiple tool call deltas.
-            for (const tc of delta?.tool_calls ?? []) {
-              const idx = tc.index ?? 0;
-              const existing = toolCallsMap.get(idx);
-              if (!existing) {
-                toolCallsMap.set(idx, {
-                  id: tc.id ?? `call_${idx}`,
-                  type: 'function',
-                  function: {
-                    name: tc.function?.name ?? '',
-                    arguments: tc.function?.arguments ?? '',
-                  },
-                });
-              } else {
-                if (tc.id) existing.id = tc.id;
-                if (tc.function?.name) existing.function.name = tc.function.name;
-                if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
-              }
-            }
-
-            // Handle tool_calls from message (some APIs like DashScope may use this format)
-            if (msg?.tool_calls && !delta?.tool_calls) {
-              for (const msgTc of msg.tool_calls) {
-                const existing = toolCallsMap.get(msgTc.index ?? 0);
-                if (!existing && msgTc.id) {
-                  toolCallsMap.set(msgTc.index ?? 0, {
-                    id: msgTc.id,
-                    type: 'function',
-                    function: {
-                      name: msgTc.function?.name ?? '',
-                      arguments: msgTc.function?.arguments ?? '',
-                    },
-                  });
-                } else if (existing && msgTc.function?.arguments) {
-                  existing.function.arguments += msgTc.function.arguments;
-                }
-              }
-            }
-
-            if (chunk.usage) {
-              usage = this.annotateEffortUsage(
-                extractLLMUsage(chunk.usage, chunk, chunk.id ?? providerRequestId),
-                route.effort
-              );
-            }
-
-            if (chunk.id) providerRequestId = chunk.id;
-
-            if (chunk.model) {
-              usedModel = chunk.model;
-            }
-
-            endTurn = readEndTurn(chunk) ?? endTurn;
-            const chunkFinishReason = rawFinishReason(choice?.finish_reason);
-            if (chunkFinishReason) {
-              providerFinishReason = chunkFinishReason;
-              finishReason = normalizeFinishReason(chunkFinishReason);
-            }
-          }
-
-          const toolCalls = Array.from(toolCallsMap.entries())
-            .sort(([a], [b]) => Number(a) - Number(b))
-            .map(([, value]) => value);
-
-          for (const tc of toolCalls) {
-            if (!tc.function.arguments || tc.function.arguments.trim() === '') {
-              tc.function.arguments = '{}';
-            } else {
-              try {
-                const parsed = JSON.parse(tc.function.arguments);
-                tc.function.arguments = JSON.stringify(parsed);
-              } catch {
-                tc.function.arguments = '{}';
-              }
-            }
-          }
-          finishReason ??= toolCalls.length > 0 ? 'tool_calls' : undefined;
-          const finalContent = finalizeStreamText(content, bufferForRecovery);
-
-          if (usage) this.publishUsage(usage, usedModel, 'chat_stream');
-
+          const { response } = await readAttempt(route, this.config.model, options?.abortSignal);
           this.consecutive529Errors = 0;
-          requestDiagnostics.finalModel = usedModel;
-          requestDiagnostics.usingFallback = this.usingFallback;
-          this.lastRequestDiagnostics = {
-            ...requestDiagnostics,
-            retryErrorTypes: [...requestDiagnostics.retryErrorTypes],
-          };
-          return {
-            content: finalContent,
-            model: usedModel,
-            usage,
-            finishReason,
-            rawFinishReason: providerFinishReason,
-            endTurn,
-            toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-          };
+          return response;
         }, retryConfig);
         requestDiagnostics.finalModel = response.model;
         requestDiagnostics.usingFallback = this.usingFallback;
@@ -1286,7 +1113,7 @@ export class LLMService {
       if (error instanceof ProviderRetryExhaustedError) {
         this.applyResilienceDiagnostics(requestDiagnostics, error.diagnostics);
       }
-      requestDiagnostics.finalModel = this.config.model;
+      requestDiagnostics.finalModel = incompleteAttempt?.model ?? this.config.model;
       requestDiagnostics.usingFallback = this.usingFallback;
       this.lastRequestDiagnostics = {
         ...requestDiagnostics,
@@ -1300,9 +1127,16 @@ export class LLMService {
       }
       if (isAbortError(error)) throw error;
       if (error instanceof ProviderRequestPreflightError) throw error;
-      throw toLLMProviderError(
-        error instanceof ProviderRetryExhaustedError ? (error.originalError ?? error) : error
-      );
+      const cause =
+        error instanceof ProviderRetryExhaustedError ? (error.originalError ?? error) : error;
+      // A retry can fail before producing another stream. Keep the incomplete
+      // attempt's visible output even if the last provider error has changed.
+      if (incompleteAttempt) {
+        const { model, usage } = incompleteAttempt;
+        if (usage) this.publishUsage(usage, model, 'chat_stream');
+        return { content: visibleStreamText, model, usage, finishReason: 'incomplete' };
+      }
+      throw toLLMProviderError(cause);
     }
   }
 
@@ -1462,7 +1296,12 @@ export class LLMService {
               ? extractLLMUsage(response.usage, response, response.id)
               : undefined;
             if (usage) this.publishUsage(usage, response.model ?? model, 'compact_summary');
-            return { content: response.choices?.[0]?.message?.content ?? '', model, usage };
+            return {
+              content: response.choices?.[0]?.message?.content ?? '',
+              model,
+              usage,
+              ...readCompletionTermination(response),
+            };
           } finally {
             lease.release();
           }

@@ -330,6 +330,7 @@ describe('AutoCompact', () => {
       chat: jest.fn(async () => ({
         content: 'LLM compact summary',
         model: 'test-model',
+        finishReason: 'stop',
       })),
     };
 
@@ -359,6 +360,34 @@ describe('AutoCompact', () => {
     expect(result.summarySource).toBe('heuristic');
     expect(result.summary).toContain('[REDACTED_SECRET]');
     expect(result.summary).not.toContain('sk-testsecret');
+  });
+
+  test.each([
+    { finishReason: 'length' },
+    { finishReason: 'content_filter' },
+    { finishReason: 'stop', endTurn: false },
+  ])('manual compaction rejects a nonempty but incomplete summary %j', async termination => {
+    const llm = {
+      chat: jest.fn().mockResolvedValue({
+        content: 'CLIPPED_SUMMARY_MUST_NOT_SURVIVE',
+        model: 'test-model',
+        ...termination,
+      }),
+    };
+    const result = await compactMessages(createMessages(8), {
+      maxMessages: 2,
+      compactMode: 'manual',
+      llm,
+    });
+
+    expect(result.summarySource).toBe('heuristic');
+    expect(result.diagnostics).toContainEqual(
+      expect.objectContaining({ code: 'llm_incomplete_response', fallbackUsed: true })
+    );
+    expect(result.summary).not.toContain('CLIPPED_SUMMARY_MUST_NOT_SURVIVE');
+    expect(result.messages.map(message => message.content).join('\n')).not.toContain(
+      'CLIPPED_SUMMARY_MUST_NOT_SURVIVE'
+    );
   });
 
   test('merges an existing context summary with only new history', async () => {

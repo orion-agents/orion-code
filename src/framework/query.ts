@@ -1747,23 +1747,30 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     }
 
     const visibleContent = hasVisibleAssistantText(response.content) ? response.content : '';
-    if (response.finishReason === 'length' || response.finishReason === 'content_filter') {
+    if (
+      response.finishReason === 'length' ||
+      response.finishReason === 'content_filter' ||
+      response.finishReason === 'incomplete'
+    ) {
       if (visibleContent) {
         appendMessage({ role: 'assistant', content: visibleContent });
         if (holdAssistant) streamCallbacks?.onChunk?.(visibleContent);
         yield { type: 'message', role: 'assistant', content: visibleContent };
       }
-      stats.providerStop =
-        response.finishReason === 'length'
-          ? {
-              code: 'provider_output_limit',
-              message:
-                'The provider reached its output token limit. Continue with a narrower request.',
-            }
-          : {
-              code: 'provider_content_filter',
-              message: 'The provider stopped generation at its content filter.',
-            };
+      stats.providerStop = {
+        length: {
+          code: 'provider_output_limit',
+          message: 'The provider reached its output token limit. Continue with a narrower request.',
+        },
+        content_filter: {
+          code: 'provider_content_filter',
+          message: 'The provider stopped generation at its content filter.',
+        },
+        incomplete: {
+          code: 'provider_stream_incomplete',
+          message: 'The provider stream ended with an incomplete response. Retry the request.',
+        },
+      }[response.finishReason];
       yield attachCompactCommit(
         {
           type: 'complete',

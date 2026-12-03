@@ -379,7 +379,7 @@ describe('LLMService', () => {
         yield {
           id: 'request-cost-2',
           model: 'routed-model',
-          choices: [{ delta: { content: 'ok' } }],
+          choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }],
         };
         yield {
           id: 'request-cost-2',
@@ -415,7 +415,7 @@ describe('LLMService', () => {
           model: 'gpt-4o',
         };
         yield {
-          choices: [{ delta: {} }],
+          choices: [{ delta: {}, finish_reason: 'stop' }],
           usage: { prompt_tokens: 5, completion_tokens: 1 },
           model: 'gpt-4o',
         };
@@ -435,9 +435,10 @@ describe('LLMService', () => {
       );
 
       expect(response.content).toBe('ok');
-      expect(create).toHaveBeenCalledWith(expect.objectContaining({ stream: true }), {
-        signal: controller.signal,
-      });
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({ stream: true }),
+        expect.objectContaining({ signal: controller.signal })
+      );
     });
 
     test('stops processing stream chunks after abort', async () => {
@@ -520,62 +521,213 @@ describe('LLMService', () => {
       expect(response.finishReason).toBe('tool_calls');
       expect(response.rawFinishReason).toBe('tool_use');
     });
+
+    test('replaces tool arguments when the final frame contains a complete message snapshot', async () => {
+      const llm = new LLMService({ apiKey: 'test-key', model: 'gpt-4o' });
+      const create = jest.fn(async function* () {
+        yield {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call-0',
+                    function: { name: 'read_file', arguments: '{"path":' },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+        yield {
+          choices: [
+            {
+              message: {
+                tool_calls: [
+                  { id: 'call-0', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } },
+                  { id: 'call-1', function: { name: 'read_file', arguments: '{"path":"b.ts"}' } },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        };
+      });
+      (llm as any).client = { chat: { completions: { create } } };
+
+      const result = await llm.chatStream([{ role: 'user', content: 'Read both files' }]);
+
+      expect(result.finishReason).toBe('tool_calls');
+      expect(result.toolCalls?.map(call => [call.id, call.function.arguments])).toEqual([
+        ['call-0', '{"path":"a.ts"}'],
+        ['call-1', '{"path":"b.ts"}'],
+      ]);
+    });
   });
 
-  describe('provider transient errors', () => {
-    test('recovers a committed stream without replaying visible text', async () => {
+  describe.each(['legacy', 'resilience'] as const)('%s stream termination', route => {
+    function createService(maxAttempts = 1): LLMService {
       const llm = new LLMService({ apiKey: 'test-key', model: 'gpt-4o' });
-      llm.resilience = new ProviderResilienceCoordinator({
-        maxTotalAttempts: 2,
-        baseDelayMs: 0,
-        maxDelayMs: 0,
-        minRateLimitDelayMs: 0,
+      if (route === 'resilience') {
+        llm.resilience = new ProviderResilienceCoordinator({
+          maxTotalAttempts: maxAttempts,
+          baseDelayMs: 0,
+          maxDelayMs: 0,
+        });
+      } else {
+        (llm as any).config.maxRetries = maxAttempts - 1;
+        (llm as any).config.retryBaseDelay = 0;
+      }
+      return llm;
+    }
+
+    test.each([
+      ['{"path":"a.ts"}', null],
+      ['{"path":', 'tool_calls'],
+    ])('rejects calls with arguments %s and finish %s', async (args, finishReason) => {
+      const llm = createService();
+      const create = jest.fn(async function* () {
+        yield {
+          choices: [
+            {
+              delta: {
+                content: 'Visible before EOF',
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call-0',
+                    type: 'function',
+                    function: { name: 'read_file', arguments: args },
+                  },
+                ],
+              },
+              finish_reason: finishReason,
+            },
+          ],
+        };
+        yield { choices: [], usage: { prompt_tokens: 2, completion_tokens: 1 } };
       });
+      (llm as any).client = { chat: { completions: { create } } };
+      const onChunk = jest.fn();
+
+      const result = await llm.chatStream([{ role: 'user', content: 'Inspect' }], onChunk);
+
+      expect(result).toMatchObject({
+        content: 'Visible before EOF',
+        finishReason: 'incomplete',
+        usage: { promptTokens: 2, completionTokens: 1 },
+      });
+      expect(result.toolCalls).toBeUndefined();
+      expect(onChunk.mock.calls).toEqual([['Visible before EOF']]);
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
+    test('retries a usage-only EOF and keeps only the completed attempt', async () => {
+      const llm = createService(2);
       const create = jest
         .fn()
         .mockImplementationOnce(async function* () {
-          yield {
-            id: 'interrupted-request',
-            choices: [{ delta: { content: 'hello world' } }],
-            model: 'gpt-4o',
-          };
-          throw new Error('socket ECONNRESET after data');
+          yield { choices: [], usage: { prompt_tokens: 2, completion_tokens: 0 } };
         })
         .mockImplementationOnce(async function* () {
           yield {
-            id: 'recovery-request',
-            choices: [{ delta: { content: 'hello world recovered' } }],
-            model: 'gpt-4o',
-          };
-          yield {
-            id: 'recovery-request',
-            choices: [{ delta: {}, finish_reason: 'end_turn' }],
-            usage: { prompt_tokens: 5, completion_tokens: 3 },
-            model: 'gpt-4o',
+            choices: [{ delta: { content: 'Recovered' }, finish_reason: 'end_turn' }],
           };
         });
       (llm as any).client = { chat: { completions: { create } } };
-      const visible: string[] = [];
+      const onChunk = jest.fn();
 
-      const response = await llm.chatStream([{ role: 'user', content: 'Recover safely' }], chunk =>
-        visible.push(chunk)
-      );
-
-      expect(create).toHaveBeenCalledTimes(2);
-      expect(visible).toEqual(['hello world', ' recovered']);
-      expect(visible.join('')).toBe('hello world recovered');
-      expect(response).toMatchObject({
-        content: 'hello world recovered',
+      await expect(
+        llm.chatStream([{ role: 'user', content: 'Hello' }], onChunk)
+      ).resolves.toMatchObject({
+        content: 'Recovered',
         finishReason: 'stop',
-        rawFinishReason: 'end_turn',
       });
-      expect(llm.getLastRequestDiagnostics()).toMatchObject({
-        retryCount: 1,
-        recoveryCount: 1,
-        unknownBilledAttemptCount: 1,
-        usageConfidence: 'partial',
-      });
+      expect(onChunk.mock.calls).toEqual([['Recovered']]);
+      expect(create).toHaveBeenCalledTimes(2);
     });
+
+    test('keeps visible text when the recovery request fails before streaming', async () => {
+      const llm = createService(2);
+      const create = jest
+        .fn()
+        .mockImplementationOnce(async function* () {
+          yield { choices: [{ delta: { content: 'Visible before EOF' } }] };
+        })
+        .mockRejectedValueOnce(Object.assign(new Error('Invalid credential'), { status: 401 }));
+      (llm as any).client = { chat: { completions: { create } } };
+      const onChunk = jest.fn();
+
+      await expect(
+        llm.chatStream([{ role: 'user', content: 'Hello' }], onChunk)
+      ).resolves.toMatchObject({
+        content: 'Visible before EOF',
+        finishReason: 'incomplete',
+      });
+      expect(onChunk.mock.calls).toEqual([['Visible before EOF']]);
+      expect(create).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('provider transient errors', () => {
+    test.each(['socket reset', 'missing terminal'])(
+      'recovers a committed stream after %s without replaying visible text',
+      async interruption => {
+        const llm = new LLMService({ apiKey: 'test-key', model: 'gpt-4o' });
+        llm.resilience = new ProviderResilienceCoordinator({
+          maxTotalAttempts: 2,
+          baseDelayMs: 0,
+          maxDelayMs: 0,
+          minRateLimitDelayMs: 0,
+        });
+        const create = jest
+          .fn()
+          .mockImplementationOnce(async function* () {
+            yield {
+              id: 'interrupted-request',
+              choices: [{ delta: { content: 'hello world' } }],
+              model: 'gpt-4o',
+            };
+            if (interruption === 'socket reset') throw new Error('socket ECONNRESET after data');
+          })
+          .mockImplementationOnce(async function* () {
+            yield {
+              id: 'recovery-request',
+              choices: [{ delta: { content: 'hello world recovered' } }],
+              model: 'gpt-4o',
+            };
+            yield {
+              id: 'recovery-request',
+              choices: [{ delta: {}, finish_reason: 'end_turn' }],
+              usage: { prompt_tokens: 5, completion_tokens: 3 },
+              model: 'gpt-4o',
+            };
+          });
+        (llm as any).client = { chat: { completions: { create } } };
+        const visible: string[] = [];
+
+        const response = await llm.chatStream(
+          [{ role: 'user', content: 'Recover safely' }],
+          chunk => visible.push(chunk)
+        );
+
+        expect(create).toHaveBeenCalledTimes(2);
+        expect(visible).toEqual(['hello world', ' recovered']);
+        expect(visible.join('')).toBe('hello world recovered');
+        expect(response).toMatchObject({
+          content: 'hello world recovered',
+          finishReason: 'stop',
+          rawFinishReason: 'end_turn',
+        });
+        expect(llm.getLastRequestDiagnostics()).toMatchObject({
+          retryCount: 1,
+          recoveryCount: 1,
+          unknownBilledAttemptCount: 1,
+          usageConfidence: 'partial',
+        });
+      }
+    );
 
     test('surfaces production resilience retry diagnostics for turn accounting', async () => {
       const llm = new LLMService({ apiKey: 'test-key', model: 'gpt-4o' });
@@ -589,7 +741,7 @@ describe('LLMService', () => {
         .mockRejectedValueOnce(new Error('network error'))
         .mockImplementationOnce(async function* () {
           yield {
-            choices: [{ delta: { content: 'recovered' } }],
+            choices: [{ delta: { content: 'recovered' }, finish_reason: 'stop' }],
             model: 'gpt-4o',
             usage: { prompt_tokens: 3, completion_tokens: 1 },
           };
@@ -743,7 +895,7 @@ describe('LLMService', () => {
         )
         .mockImplementationOnce(async function* () {
           yield {
-            choices: [{ delta: { content: 'ok' } }],
+            choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }],
             model: 'xopglm51',
           };
         });
@@ -773,7 +925,7 @@ describe('LLMService', () => {
         .mockRejectedValueOnce(new Error('API_LIMIT'))
         .mockImplementationOnce(async function* () {
           yield {
-            choices: [{ delta: { content: 'ok' } }],
+            choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }],
             model: 'xopglm51',
           };
         });

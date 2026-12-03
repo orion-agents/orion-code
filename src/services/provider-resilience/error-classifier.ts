@@ -14,6 +14,13 @@ export interface ClassificationResult {
   status?: number;
 }
 
+export class ProviderStreamIncompleteError extends Error {
+  constructor() {
+    super('The provider stream ended with an incomplete response.');
+    this.name = 'ProviderStreamIncompleteError';
+  }
+}
+
 export function classifyProviderError(
   error: unknown,
   semanticDeltaSeen: boolean
@@ -27,6 +34,13 @@ export function classifyProviderError(
   // User abort
   if (isAbortError(error)) {
     return { kind: 'aborted', disposition: 'fail_fast' };
+  }
+
+  if (error instanceof ProviderStreamIncompleteError) {
+    return {
+      kind: 'stream_interrupted',
+      disposition: semanticDeltaSeen ? 'recover_stream' : 'retry_precommit',
+    };
   }
 
   // Extract status and headers

@@ -387,6 +387,39 @@ describe('isolated compact summary transport', () => {
     unsubscribe();
   });
 
+  it('falls back before adopting a background summary ended by the provider token limit', async () => {
+    const gate = new ProviderRequestGate({ maxConcurrent: 2 });
+    const llm = new LLMService({ apiKey: 'synthetic', model: 'gpt-4o' });
+    const create = jest.fn().mockResolvedValue({
+      choices: [
+        { message: { content: 'CLIPPED_BACKGROUND_SUMMARY' }, finish_reason: 'max_tokens' },
+      ],
+    });
+    llm.setProviderClient(mockClient(create));
+    const auto = new AutoCompact({
+      modelId: 'gpt-4o',
+      maxMessages: 6,
+      preCompactThreshold: 0.68,
+      backgroundSummaryTransport: () => llm.captureCompactSummaryTransport(gate),
+    });
+    const seed = history();
+
+    await auto.checkAndCompactOutcome(seed, atPressure(auto, 0.72));
+    await eventLoopStep();
+    expect(auto.getStats().backgroundCompact).toMatchObject({
+      state: 'ready',
+      reason: 'llm_incomplete_response',
+      summaryRoute: 'heuristic',
+    });
+
+    const result = await auto.checkPredictiveCompactOutcome(seed, atPressure(auto, 0.98));
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ status: 'compacted', result: { summarySource: 'heuristic' } });
+    expect(result.messages.map(message => message.content).join('\n')).not.toContain(
+      'CLIPPED_BACKGROUND_SUMMARY'
+    );
+  });
+
   it('preserves a foreground slot and never starts through provider cooldown', async () => {
     const gate = new ProviderRequestGate({ maxConcurrent: 2 });
     const speculative = gate.tryAcquireSpeculative('default');

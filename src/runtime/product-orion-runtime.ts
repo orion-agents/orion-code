@@ -2,7 +2,7 @@ import { join, resolve } from 'path';
 import { realpathSync } from 'fs';
 
 import type { Store } from '../framework/store';
-import type { ToolContext } from '../framework/tool';
+import type { ToolContext, ToolResult } from '../framework/tool';
 import { buildSystemPrompt } from '../framework/prompt';
 import { createStopDecision, type StopDecision } from '../framework/stop-decision';
 import type { OrionCodeCLIConfig } from '../services/config';
@@ -12,6 +12,7 @@ import type { HarnessState } from '../harness';
 import { buildReferencedFilesPrompt } from '../services/file-context';
 import { loadGoal } from '../services/goal-storage';
 import { LLMService, type Message } from '../services/llm';
+import { redactTraceText } from '../services/redaction';
 import {
   loadSessionHarnessState,
   readSessionMessages,
@@ -1409,7 +1410,7 @@ async function resolveMcpToolsForStep(
         ) => {
           try {
             const result = await binding.invoke(args, context.abortSignal);
-            return { success: true, output: renderMcpResult(result) };
+            return projectMcpResult(result);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             return { success: false, output: '', error: message };
@@ -1465,10 +1466,36 @@ function normalizeLookup(value: string): string {
     .trim();
 }
 
+function projectMcpResult(value: unknown): ToolResult {
+  const output = renderMcpResult(value);
+  if (!value || typeof value !== 'object' || !('isError' in value) || value.isError !== true) {
+    return { success: true, output };
+  }
+  const content: readonly unknown[] =
+    'content' in value && Array.isArray(value.content) ? value.content : [];
+  const diagnostic = content.find(
+    (item): item is { type: 'text'; text: string } =>
+      !!item &&
+      typeof item === 'object' &&
+      'type' in item &&
+      item.type === 'text' &&
+      'text' in item &&
+      typeof item.text === 'string' &&
+      !!item.text.trim()
+  );
+  return {
+    success: false,
+    output,
+    error: diagnostic
+      ? redactTraceText(diagnostic.text.trim()).slice(0, 2048)
+      : 'MCP tool reported an error.',
+  };
+}
+
 function renderMcpResult(value: unknown): string {
   if (typeof value === 'string') return value;
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value) ?? String(value);
   } catch {
     return String(value);
   }

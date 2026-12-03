@@ -304,6 +304,7 @@ export interface GeneratedSummary {
 export type SummaryDiagnosticCode =
   | 'llm_request_failed'
   | 'llm_empty_response'
+  | 'llm_incomplete_response'
   | 'llm_chunked_input'
   | 'llm_summary_budget'
   | 'background_summary_reused'
@@ -484,6 +485,20 @@ Summary:`;
       const response = await llm.chat([{ role: 'user', content: prompt }], undefined, {
         abortSignal,
       });
+      if (
+        (response.finishReason !== undefined && response.finishReason !== 'stop') ||
+        response.endTurn === false ||
+        response.toolCalls?.length
+      ) {
+        diagnostics.push({
+          code: 'llm_incomplete_response',
+          message: `Summary model did not complete chunk ${chunkIndex + 1} (${response.finishReason ?? 'non-final response'}).`,
+          fallbackUsed: true,
+          chunkIndex,
+          chunkCount: chunks.length,
+        });
+        break;
+      }
       if (!response.content?.trim()) {
         diagnostics.push({
           code: 'llm_empty_response',
