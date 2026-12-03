@@ -232,8 +232,9 @@ registry、tag、Release 与本地安装状态需要独立核验。
 
 正式版以 `main` 上的 `package.json` 中 `version` 为准。发布 PR 同步更新
 `npm-shrinkwrap.json`、`CHANGELOG.md` 和两份 README 的版本说明及安装命令。
-版本须是高于 npm 当前 `latest` 的新稳定版。当前版本和预发布版本会跳过，
-目标版本已存在但尚未成为 `latest` 时会报错。
+版本须是高于 npm 当前 `latest` 的新稳定版。当前版本和预发布版本会跳过。
+首次上传后会等待 npm Registry 处理。目标版本已经可见但 `latest` 尚未更新时，
+重新运行会验证已有包的完整性并继续等待，避免重复上传。
 
 `main` 的 CI 通过后，`npm-publish.yml` 下载该次 CI 的 `release-package` 和
 `release-receipt`。它核对 `GO`、源提交、版本与 tarball 校验值，再将同一个包发布到
