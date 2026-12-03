@@ -342,6 +342,7 @@ export interface RuntimeGoalSnapshot {
   objective: string;
   status: GoalStatus;
   tokenBudget?: number;
+  timeBudgetMs?: number;
   tokensUsed: number;
   timeUsedMs: number;
   continuationCount: number;

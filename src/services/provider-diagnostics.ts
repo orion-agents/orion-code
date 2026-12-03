@@ -1,4 +1,5 @@
 import { resolveModelContext } from './model-context';
+import { extractRetryAfterMs } from './provider-resilience/error-classifier';
 
 export type ProviderErrorType =
   | 'model_not_found'
@@ -15,6 +16,7 @@ export interface ProviderErrorDiagnostic {
   retryable: boolean;
   status?: number;
   code?: string;
+  retryAt?: string;
   providerMessage: string;
   hint: string;
 }
@@ -218,6 +220,7 @@ export function diagnoseProviderError(error: unknown): ProviderErrorDiagnostic {
   ) {
     type = 'model_not_found';
   } else if (
+    parts.status === 402 ||
     code === '11210' ||
     matchesAny(text, [
       /\bnotenoughcverror\b/,
@@ -292,11 +295,14 @@ export function diagnoseProviderError(error: unknown): ProviderErrorDiagnostic {
     type = 'invalid_endpoint';
   }
 
+  const retryAfter = type === 'quota_or_credit_exhausted' ? extractRetryAfterMs(error) : undefined;
+  const retryAt = retryAfter === undefined ? undefined : new Date(Date.now() + retryAfter);
   return {
     type,
     retryable: retryableFor(type, parts.status, text),
     status: parts.status,
     code: parts.code,
+    ...(retryAt && Number.isFinite(retryAt.getTime()) ? { retryAt: retryAt.toISOString() } : {}),
     providerMessage: parts.message,
     hint: hintFor(type),
   };
@@ -311,7 +317,8 @@ export function toLLMProviderError(error: unknown): Error {
 export function formatProviderErrorMessage(diagnostic: ProviderErrorDiagnostic): string {
   const status = diagnostic.status ? ` status=${diagnostic.status}` : '';
   const code = diagnostic.code ? ` code=${diagnostic.code}` : '';
-  return `LLM provider error [${diagnostic.type}${status}${code}]: ${diagnostic.hint}`;
+  const retry = diagnostic.retryAt ? ` Provider retry time: ${diagnostic.retryAt}.` : '';
+  return `LLM provider error [${diagnostic.type}${status}${code}]: ${diagnostic.hint}${retry}`;
 }
 
 function endpointDiagnostics(baseUrl?: string): {

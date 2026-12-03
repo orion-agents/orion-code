@@ -140,7 +140,7 @@ export interface AgentLoopConfig {
   budget?: AgentLoopBudgetConfig;
   /** Whether an explicitly created Goal may schedule another turn without user input. */
   continuation?: 'agent' | 'manual';
-  /** Total bounds for newly created Goals; persisted Goal budgets survive restart/resume. */
+  /** Optional defaults and authorization ceilings for newly assigned Goal budgets. */
   goalBudget?: { maxTokens?: number; maxElapsedMs?: number };
 }
 

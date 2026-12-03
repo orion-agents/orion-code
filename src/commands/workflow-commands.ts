@@ -13,8 +13,8 @@ import { handleTodos } from './context-tool-command-handlers';
 export const WORKFLOW_COMMANDS: SlashCommand[] = [
   {
     name: 'goal',
-    description: 'Create, inspect, pause, resume, or clear a durable Goal',
-    argumentHint: '[objective | status | pause | resume | clear]',
+    description: 'Create, inspect, resume, or adjust the budget of a durable Goal',
+    argumentHint: '[objective | status | pause | resume | budget | clear]',
     category: 'workflow',
     priority: 3,
     type: 'builtin',

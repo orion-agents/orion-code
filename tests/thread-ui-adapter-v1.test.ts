@@ -491,9 +491,13 @@ describe('ThreadUiAdapterV1', () => {
     expect(live.events).toContainEqual({
       type: 'goal_event',
       event: {
-        type: 'goal_cleared',
-        goalId: active.goalId,
-        reason: 'completion_auto_exit',
+        type: 'goal_updated',
+        goal: expect.objectContaining({
+          goalId: active.goalId,
+          status: 'complete',
+          tokensUsed: completed.tokensUsed,
+        }),
+        reason: 'durable_turn_commit',
       },
     });
 

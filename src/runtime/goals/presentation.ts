@@ -37,7 +37,9 @@ export function formatGoalRuntimeEvent(event: GoalRuntimeEvent): string {
     case 'goal_restored':
       return `Goal restored ${event.goal.status}: ${event.goal.objective}`;
     case 'goal_updated':
-      return `Goal ${event.goal.status}: ${event.goal.objective}`;
+      return event.goal.stopReason && event.goal.status !== 'complete'
+        ? `Goal ${event.goal.status}: ${event.goal.stopReason}`
+        : `Goal ${event.goal.status}: ${event.goal.objective}`;
     case 'goal_completed':
       return `Goal complete: ${event.goal.objective} | ${completionDetails(event)}`;
     case 'goal_audit_failed':

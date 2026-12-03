@@ -172,6 +172,7 @@ export class AgentRuntimeController {
   private readonly goalControlRuns = new Set<Promise<void>>();
   private activeGoalRuntimeTransitions = 0;
   private goalRuntimeActive = false;
+  private goalEventRevision = 0;
   private settingsBoundarySynchronizations = 0;
   private reportedInvalidConfigRevision?: string;
   private stopping = false;
@@ -1271,9 +1272,10 @@ export class AgentRuntimeController {
       return { type: 'command_handled' };
     }
     const startsGoal = goalControl.action === 'create' || goalControl.action === 'resume';
+    const requiresIdle = startsGoal || goalControl.action === 'budget';
     if (
       (this.hasActiveTurn() || this.goalControlRuns.size > 0 || this.goalRuntimeActive) &&
-      startsGoal
+      requiresIdle
     ) {
       const message = `/goal ${goalControl.action} is unavailable while Goal work is running; use /goal pause or /goal clear first.`;
       this.emitStatus(message);
@@ -1291,15 +1293,22 @@ export class AgentRuntimeController {
     const run = Promise.resolve()
       .then(async () => {
         if (interruptedRun) await interruptedRun.catch(() => undefined);
-        if (startsGoal && !(await this.synchronizeSettingsAtLogicalBoundary())) return;
+        if (requiresIdle && !(await this.synchronizeSettingsAtLogicalBoundary())) return;
         this.activeGoalRuntimeTransitions += 1;
+        const goalEventRevision = this.goalEventRevision;
         let result: GoalRuntimeControlResultV2;
         try {
           result = await this.runner.controlGoal!(goalControl);
         } finally {
           this.activeGoalRuntimeTransitions -= 1;
         }
-        this.observeGoalControlResult(result);
+        if (
+          goalEventRevision === this.goalEventRevision &&
+          result.accepted &&
+          result.action !== 'status'
+        ) {
+          this.goalRuntimeActive = result.state?.status === 'active' || result.scheduleContinuation;
+        }
         this.renderGoalControl(result);
         // Pause/clear must remain available while Goal work is active. Reconcile
         // pending runtime-sensitive edits only after that work has stopped.
@@ -1328,16 +1337,12 @@ export class AgentRuntimeController {
     this.emitStatus(summary);
   }
 
-  private observeGoalControlResult(result: GoalRuntimeControlResultV2): void {
-    if (!result.accepted) return;
-    this.goalRuntimeActive =
-      (result.action === 'create' || result.action === 'resume') && result.scheduleContinuation;
-  }
-
   private observeGoalRuntimeEvent(event: GoalRuntimeEvent): void {
     if (event.type === 'goal_updated') {
+      this.goalEventRevision += 1;
       this.goalRuntimeActive = event.goal.status === 'active';
     } else if (event.type === 'goal_cleared' || event.type === 'goal_completed') {
+      this.goalEventRevision += 1;
       this.goalRuntimeActive = false;
     }
   }
@@ -1444,8 +1449,12 @@ function formatGoalRuntimeStatus(result: GoalRuntimeControlResultV2): string {
     state.objective.length > 80 ? `${state.objective.slice(0, 77)}...` : state.objective;
   return [
     result.message,
-    `Goal: [${state.status}] ${objective}`,
-    `Progress: ${state.continuationCount} turns · ${state.tokensUsed}/${state.budget.maxTokens} tokens · ${state.elapsedMs}/${state.budget.maxElapsedMs}ms`,
+    `Goal: [${state.status}] ${objective} (${state.goalId})`,
+    `Progress: ${state.continuationCount} turns · ${state.tokensUsed}/${state.budget.maxTokens ?? 'unlimited'} tokens · ${state.elapsedMs}/${state.budget.maxElapsedMs ?? 'unlimited'} ms`,
+    ...(state.lastStopDecision ? [state.lastStopDecision.reason.message] : []),
+    ...(state.lastStopDecision?.evidenceRefs?.length
+      ? [`Evidence: ${state.lastStopDecision.evidenceRefs.join(', ')}`]
+      : []),
   ].join('\n');
 }
 
@@ -1456,6 +1465,9 @@ function normalizeGoalRuntimeControl(control: GoalRuntimeControlV2): GoalRuntime
       objective: control.objective,
       ...(control.budget ? { budget: control.budget } : {}),
     };
+  }
+  if (control.action === 'budget') {
+    return { action: 'budget', budget: { ...control.budget } };
   }
   return { action: control.action };
 }
