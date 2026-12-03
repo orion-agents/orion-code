@@ -3,6 +3,7 @@ import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
 } from '../framework/verification-command';
+import { isReadOnlyCommand } from '../tools/bash_security';
 import type {
   ContextLedgerEntry,
   LedgerEntryType,
@@ -166,6 +167,9 @@ export class ContextLedger {
     // Use summary when available to reduce evidence size
     const output = params.summary || parsed.error || params.error || parsed.output || params.result;
     const shell = params.name === 'exec_command' || params.name === 'bash';
+    // A production shell descriptor is conservatively write-capable. Its
+    // individual invocation can still be a recognized read for task progress.
+    const readOnly = params.readOnly === true || (shell && !!command && isReadOnlyCommand(command));
     const classified = shell ? classifyVerificationCommand(command) : 'generic';
     const verificationKind =
       receipt?.kind ??
@@ -218,8 +222,8 @@ export class ContextLedger {
         resultTrust: parsed.structured ? 'structured' : 'opaque',
         error: params.error || parsed.error,
         changedFile,
-        ...(params.readOnly ? { readOnly: true } : {}),
-        ...(params.readOnly && evidenceSuccess
+        ...(readOnly ? { readOnly: true } : {}),
+        ...(readOnly && evidenceSuccess
           ? {
               readOnlyOutputHash: createHash('sha256')
                 .update(parsed.output ?? '')

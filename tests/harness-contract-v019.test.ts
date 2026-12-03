@@ -433,14 +433,15 @@ describe('v0.1.9 Harness contract compatibility', () => {
         success,
       });
     const read = (path: string) => tool('read_file', { path }, { readOnly: true });
-    const gitStatus = () => tool('exec_command', { command: 'git status' }, { readOnly: true });
+    const gitStatus = () =>
+      tool('exec_command', { command: 'git status --short' }, { readOnly: false });
     const gitCheck = () =>
       tool('exec_command', { command: 'git diff --check' }, { readOnly: true });
     const write = () => tool('edit_file', { path: 'sample.ts' }, { changedFile: 'sample.ts' });
     const say = (content: string) => harness.recordAssistantResponse({ model: 'test', content });
     const counts = () => harness.progressState().progressCountedByReason;
 
-    tool('exec_command', { command: 'git status --short' }, { readOnly: true }, false);
+    tool('exec_command', { command: 'git status --short' }, { readOnly: false }, false);
     expect(harness.recordProgress().reason).toBe('no_effect');
     read('first.ts');
     read('second.ts');
