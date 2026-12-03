@@ -96,7 +96,12 @@ export function storeArtifact(
 
   const safeToolName = sanitizeArtifactToolName(toolName);
   const id = `${safeToolName}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const artifactDir = path.resolve(getArtifactDir(projectPath));
+  let artifactDir: string;
+  try {
+    artifactDir = path.resolve(getArtifactDir(projectPath));
+  } catch {
+    return null;
+  }
   const artifactPath = path.resolve(artifactDir, `${id}.txt`);
 
   if (!artifactPath.startsWith(`${artifactDir}${path.sep}`)) {
@@ -193,9 +198,14 @@ export function truncateForContext(output: string, maxBytes = 4096): string {
 
   const half = Math.floor(maxBytes / 2);
   const buf = Buffer.from(output, 'utf8');
-  const head = buf.subarray(0, half).toString('utf8');
-  const tail = buf.subarray(buf.length - half).toString('utf8');
-  return `${head}\n\n[... ${byteLen - maxBytes} bytes truncated, ${byteLen}B total — see artifact for full output]\n\n${tail}`;
+  let headEnd = half;
+  let tailStart = buf.length - half;
+  // Keep both cuts on UTF-8 boundaries, inside their respective byte limits.
+  while (headEnd > 0 && (buf[headEnd] & 0xc0) === 0x80) headEnd--;
+  while (tailStart < buf.length && (buf[tailStart] & 0xc0) === 0x80) tailStart++;
+  const head = buf.subarray(0, headEnd).toString('utf8');
+  const tail = buf.subarray(tailStart).toString('utf8');
+  return `${head}\n\n[... ${tailStart - headEnd} bytes truncated, ${byteLen}B total — see artifact for full output]\n\n${tail}`;
 }
 
 /**

@@ -309,6 +309,7 @@ export interface HarnessState {
   taskChecklistRequired?: boolean;
   taskChecklistTargets?: string[];
   goalTaskId?: string;
+  goalVerificationBlocker?: string;
   taskTodos?: (Omit<TaskTodoItem, 'id'> & { id?: string })[];
   taskTodoReceipts?: TaskTodoReceipt[];
   rootObjective?: string;
@@ -381,9 +382,19 @@ export interface CompletionCriterionResult {
   status: TaskCriterionStatus;
   applicable: boolean;
   evidenceRefs: string[];
+  verificationProblems?: VerificationProblem[];
   requiredKinds: VerificationKind[];
   missingKinds: VerificationKind[];
   failedKinds: VerificationKind[];
+}
+
+export interface VerificationProblem {
+  kind: VerificationKind;
+  status: 'failed' | 'stale' | 'missing';
+  command?: string;
+  cwd?: string;
+  exitCode?: number;
+  failureFingerprint?: string;
 }
 
 export interface ProgressSnapshot {

@@ -22,6 +22,14 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.5] — UNRELEASED
+
+- Recover stale checklist entries and keep path-scoped writes and verification separately accountable (#388, #389, #391, #392).
+- Tie staged checks to Git index content, identify the exact failed check, and avoid repeating repair feedback for an unchanged failure (#390, #393, #402).
+- Persist explicit live corrections to a Goal's required verification across turns and process restarts (#401).
+- Fix fuzzy edit placement, retain failed command output, count actual grep matches, preserve bounded batch results, and report MCP tool failures (#394–#398).
+- Detect incomplete provider streams and use deterministic fallback when a context summary is incomplete (#399, #400).
+
 ## [0.4.4] — UNRELEASED
 
 - Invalidate verification after shell or external edits. A matching fresh check is required to complete the task (#372).

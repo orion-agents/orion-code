@@ -805,6 +805,7 @@ function defaultContinuationInput(state: GoalLifecycleStateV2): string {
   return [
     'Continue the active Goal using saved state and receipts.',
     `Objective: ${objective}`,
+    'Use the current TaskContext verification requirements when the user has corrected a check.',
     'Do not claim completion unless the TaskContext completion gate verifies every criterion.',
   ].join('\n');
 }

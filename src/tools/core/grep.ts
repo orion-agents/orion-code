@@ -5,15 +5,25 @@ import { createInterface } from 'readline';
 import { buildTool, type ToolResult } from '../../framework/tool';
 import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
 import { errorMessage } from '../../utils/errors';
-import { isWithinWorkspace, normalizeToolPath, safePath, safeStatSync } from './common';
+import {
+  isWithinWorkspace,
+  normalizeToolPath,
+  safePath,
+  safeStatSync,
+  validateOptionalSafeInteger,
+} from './common';
 
 const descriptor = coreToolDescriptorV1('grep');
+const MAX_MATCHES = 100;
+const MAX_CONTEXT_ROWS = 400;
 
 export const coreTool = buildTool({
   name: descriptor.name,
   aliases: [...descriptor.aliases],
   description: descriptor.description,
   parameters: structuredClone(descriptor.parameters),
+  validateInput: args =>
+    validateOptionalSafeInteger(args, 'grep', 'context', 0, Number.MAX_SAFE_INTEGER),
   execute: async (args, context) => {
     // Ensure pattern is a valid string
     const pattern = args.pattern;
@@ -34,10 +44,46 @@ export const coreTool = buildTool({
   getSummary: (args, result) => {
     const pattern = args.pattern as string;
     if (!result.success) return `🔎 grep /${pattern}/ → error`;
-    const count = result.output.split('\n').filter(l => l && !l.startsWith('--')).length;
-    return `🔎 grep /${pattern}/ → ${count} matches`;
+    const count = result.metadata?.returnedMatches;
+    const lowerBound = result.metadata?.matchCountLowerBound;
+    const summary =
+      typeof count === 'number'
+        ? matchCountSummary(count, typeof lowerBound === 'number' ? lowerBound : undefined)
+        : 'results';
+    return `🔎 grep /${pattern}/ → ${summary}`;
   },
 });
+
+interface ContextWindow {
+  start: number;
+  end: number;
+  firstMatch: number;
+}
+
+function contextWindows(
+  matches: readonly number[],
+  context: number,
+  lineCount: number
+): ContextWindow[] {
+  const windows: ContextWindow[] = [];
+  for (const match of matches) {
+    const start = Math.max(0, match - context);
+    const end = Math.min(lineCount - 1, match + context);
+    const last = windows.at(-1);
+    if (last && start <= last.end + 1) {
+      last.end = end;
+    } else {
+      windows.push({ start, end, firstMatch: match });
+    }
+  }
+  return windows;
+}
+
+function matchCountSummary(count: number, lowerBound?: number): string {
+  return lowerBound === undefined
+    ? `${count} matches`
+    : `${count} of at least ${lowerBound} matches`;
+}
 
 /**
  * Validate a caller-supplied regular expression pattern before compiling it.
@@ -116,7 +162,10 @@ async function grep_(
     const regex = new RegExp(pattern);
     const context = contextLines ?? 0;
     const results: string[] = [];
-    const maxResults = 100;
+    let returnedMatches = 0;
+    let omittedMatches = false;
+    let remainingContext = MAX_CONTEXT_ROWS;
+    let omittedContext = false;
 
     // Get list of files to search
     const files: string[] = [];
@@ -143,6 +192,7 @@ async function grep_(
                 skippedDangling.push(fullPath);
                 continue;
               }
+              if (!isWithinWorkspace(fullPath, workspaceRoot)) continue;
             }
             files.push(fullPath);
           }
@@ -178,8 +228,6 @@ async function grep_(
 
     // Search each file
     for (const file of files) {
-      if (results.length >= maxResults) break;
-
       try {
         // Skip dangling symlinks and unreadable files before creating the stream.
         const fileStat = safeStatSync(file);
@@ -192,7 +240,7 @@ async function grep_(
         });
 
         const lines: string[] = [];
-        const relPath = relative(base, file);
+        const relPath = relative(workspaceRoot, file);
 
         rl.on('line', line => {
           lines.push(line);
@@ -204,25 +252,40 @@ async function grep_(
           rl.on('close', resolve);
         });
 
-        // Search for matches
-        for (let i = 0; i < lines.length && results.length < maxResults; i++) {
-          if (regex.test(lines[i])) {
-            // Format: file:line:content
-            const start = Math.max(0, i - context);
-            const end = Math.min(lines.length - 1, i + context);
+        const matches: number[] = [];
+        let contextEnd = lines.length;
+        for (let index = 0; index < lines.length; index++) {
+          if (!regex.test(lines[index])) continue;
+          if (returnedMatches === MAX_MATCHES) {
+            omittedMatches = true;
+            contextEnd = index;
+            break;
+          }
+          matches.push(index);
+          returnedMatches++;
+        }
 
-            if (context > 0) {
-              results.push(`${relPath}:${i + 1}:`);
-              for (let j = start; j <= end; j++) {
-                const prefix = j === i ? '>' : ' ';
-                results.push(`  ${prefix}${j + 1}: ${lines[j]}`);
+        if (context === 0) {
+          results.push(...matches.map(index => `${relPath}:${index + 1}: ${lines[index]}`));
+        } else {
+          const selected = new Set(matches);
+          for (const window of contextWindows(matches, context, contextEnd)) {
+            results.push(`${relPath}:${window.firstMatch + 1}:`);
+            for (let index = window.start; index <= window.end; index++) {
+              if (!selected.has(index)) {
+                if (remainingContext === 0) {
+                  omittedContext = true;
+                  continue;
+                }
+                remainingContext--;
               }
-              results.push('');
-            } else {
-              results.push(`${relPath}:${i + 1}: ${lines[i]}`);
+              const prefix = selected.has(index) ? '>' : ' ';
+              results.push(`  ${prefix}${index + 1}: ${lines[index]}`);
             }
+            results.push('');
           }
         }
+        if (omittedMatches) break;
       } catch {
         // skip unreadable files
       }
@@ -233,11 +296,25 @@ async function grep_(
         ? `\n⚠️  Skipped ${skippedDangling.length} dangling symlink(s): ${skippedDangling.slice(0, 3).join(', ')}${skippedDangling.length > 3 ? '...' : ''}\n`
         : '';
 
-    if (results.length === 0) {
-      return { success: true, output: 'No matches found' + symlinkWarning };
+    const matchCountLowerBound = omittedMatches ? returnedMatches + 1 : undefined;
+    if (matchCountLowerBound !== undefined) {
+      results.push(
+        `[Showing ${returnedMatches} of at least ${matchCountLowerBound} matching lines. Narrow the search for more results.]`
+      );
     }
-
-    return { success: true, output: results.slice(0, maxResults).join('\n') + symlinkWarning };
+    if (omittedContext) {
+      results.push(`[Context output limited to ${MAX_CONTEXT_ROWS} surrounding lines.]`);
+    }
+    return {
+      success: true,
+      output: (results.length > 0 ? results.join('\n') : 'No matches found') + symlinkWarning,
+      summary: matchCountSummary(returnedMatches, matchCountLowerBound),
+      metadata: {
+        returnedMatches,
+        ...(matchCountLowerBound !== undefined ? { matchCountLowerBound } : {}),
+        ...(omittedContext ? { contextTruncated: true } : {}),
+      },
+    };
   } catch (err) {
     return { success: false, output: '', error: errorMessage(err) };
   }

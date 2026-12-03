@@ -1,5 +1,8 @@
 import { resolveModelContext } from './model-context';
-import { extractRetryAfterMs } from './provider-resilience/error-classifier';
+import {
+  extractRetryAfterMs,
+  ProviderStreamIncompleteError,
+} from './provider-resilience/error-classifier';
 
 export type ProviderErrorType =
   | 'model_not_found'
@@ -8,6 +11,7 @@ export type ProviderErrorType =
   | 'quota_or_credit_exhausted'
   | 'rate_limit'
   | 'provider_busy'
+  | 'stream_interrupted'
   | 'unsupported_effort'
   | 'unknown_provider_error';
 
@@ -154,6 +158,8 @@ function hintFor(type: ProviderErrorType): string {
       return 'Provider rate limit was reached. Wait before retrying, reduce request rate, or switch model/provider.';
     case 'provider_busy':
       return 'Provider is busy or overloaded. Retry later or configure fallbackModel in orion.yaml.';
+    case 'stream_interrupted':
+      return 'The provider stream ended with an incomplete response. Retry or select another provider.';
     case 'unsupported_effort':
       return 'The provider rejected the configured effort override. Use /effort auto or select a supported level; Orion did not retry without the explicit override.';
     case 'unknown_provider_error':
@@ -162,7 +168,8 @@ function hintFor(type: ProviderErrorType): string {
 }
 
 function retryableFor(type: ProviderErrorType, status?: number, message?: string): boolean {
-  if (type === 'rate_limit' || type === 'provider_busy') return true;
+  if (type === 'rate_limit' || type === 'provider_busy' || type === 'stream_interrupted')
+    return true;
   if (
     type === 'auth_failed' ||
     type === 'quota_or_credit_exhausted' ||
@@ -199,7 +206,9 @@ export function diagnoseProviderError(error: unknown): ProviderErrorDiagnostic {
 
   let type: ProviderErrorType = 'unknown_provider_error';
 
-  if (
+  if (error instanceof ProviderStreamIncompleteError) {
+    type = 'stream_interrupted';
+  } else if (
     matchesAny(text, [
       /\breasoning_effort\b.*\b(?:unsupported|invalid|unknown|not supported)\b/,
       /\b(?:unsupported|invalid|unknown)\b.*\breasoning effort\b/,

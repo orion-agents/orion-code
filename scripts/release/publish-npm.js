@@ -7,6 +7,9 @@ const { setTimeout: delay } = require('node:timers/promises');
 const packageName = '@orion-agents/orion-code';
 const registry = 'https://registry.npmjs.org/';
 const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const registryPollIntervalMs = 15_000;
+// npm can acknowledge uploads minutes before the public registry exposes them.
+const registryPollAttempts = 33;
 
 async function readRegistry() {
   const url = new URL(encodeURIComponent(packageName), registry);
@@ -96,6 +99,12 @@ function publishTarball(path) {
   );
 }
 
+function checkRegistryIntegrity(published, integrity, identity) {
+  if (published && published.dist?.integrity !== integrity) {
+    throw new Error(`Registry integrity does not match the approved tarball for ${identity}.`);
+  }
+}
+
 async function publishNpmRelease({
   sourceSha,
   projectDirectory = process.cwd(),
@@ -115,40 +124,55 @@ async function publishNpmRelease({
   if (metadata.name !== name || !stableVersion.test(latest) || !metadata.versions?.[latest]) {
     throw new Error('Unable to confirm the current stable version in the npm registry.');
   }
-  const alreadyPublished = Object.hasOwn(metadata.versions, version);
+  const alreadyPublished = metadata.versions[version];
   if (!isNewerVersion(version, latest)) {
     return alreadyPublished
       ? `Already published ${name}@${version}.`
       : `Skipping ${name}@${version} because latest is ${latest}.`;
   }
-  if (alreadyPublished) {
-    throw new Error(`${name}@${version} already exists in npm while latest is ${latest}.`);
-  }
-
   const { path, integrity } = getApprovedTarball(projectDirectory, version, sourceSha);
   if (getMainSha(projectDirectory) !== sourceSha) {
     return `Skipping ${name}@${version} because main has advanced beyond ${sourceSha}.`;
   }
 
-  publish(path);
-  for (let attempt = 0; attempt < 7; attempt += 1) {
-    if (attempt > 0) await wait(5000);
-    const current = await lookup().catch(error => {
-      if (attempt === 6) throw error;
-      return undefined;
-    });
-    if (!current) continue;
-    const published = current.versions?.[version];
-    if (published && published.dist?.integrity !== integrity) {
-      throw new Error(
-        `Registry integrity does not match the approved tarball for ${name}@${version}.`
-      );
+  const identity = `${name}@${version}`;
+  checkRegistryIntegrity(alreadyPublished, integrity, identity);
+  if (!alreadyPublished) publish(path);
+
+  let lastObservation = metadata;
+  let lastReadError;
+  for (let attempt = 0; attempt < registryPollAttempts; attempt += 1) {
+    if (attempt > 0) await wait(registryPollIntervalMs);
+    let current;
+    try {
+      current = await lookup();
+      lastReadError = undefined;
+    } catch (error) {
+      lastReadError = error;
+      continue;
     }
-    if (published && current['dist-tags']?.latest === version) {
-      return `Published and verified ${name}@${version} as latest from ${sourceSha}.`;
+    lastObservation = current;
+    const published = current.versions?.[version];
+    checkRegistryIntegrity(published, integrity, identity);
+    if (!published) continue;
+
+    const confirmedLatest = current['dist-tags']?.latest;
+    if (confirmedLatest === version) {
+      const action = alreadyPublished ? 'Verified' : 'Published and verified';
+      return `${action} ${identity} as latest from ${sourceSha}.`;
+    }
+    if (stableVersion.test(confirmedLatest) && isNewerVersion(confirmedLatest, version)) {
+      return `Verified ${identity} from ${sourceSha}. Latest advanced to ${confirmedLatest}.`;
     }
   }
-  throw new Error(`The registry did not confirm ${name}@${version} as latest after publishing.`);
+  const visibility = lastObservation.versions?.[version]
+    ? 'version visible'
+    : 'version not yet visible';
+  const lastLatest = lastObservation['dist-tags']?.latest ?? 'unknown';
+  const readFailure = lastReadError ? ` Last registry read failed: ${lastReadError.message}` : '';
+  throw new Error(
+    `Registry verification timed out for ${identity} (${visibility}, latest is ${lastLatest}).${readFailure}`
+  );
 }
 
 async function main() {

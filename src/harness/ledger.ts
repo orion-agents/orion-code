@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'crypto';
+import { redactTraceText } from '../services/redaction';
 import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
@@ -39,15 +40,14 @@ function parseToolPayload(result: string): {
     const parsed = JSON.parse(result) as unknown;
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const record = parsed as Record<string, unknown>;
+      const metadata = record.metadata as Record<string, unknown> | undefined | null;
+      const exitCode = record.exitCode ?? metadata?.exitCode;
       return {
         structured: typeof record.success === 'boolean',
         success: typeof record.success === 'boolean' ? record.success : undefined,
         output: typeof record.output === 'string' ? record.output : undefined,
         error: typeof record.error === 'string' ? record.error : undefined,
-        exitCode:
-          typeof record.exitCode === 'number' && Number.isInteger(record.exitCode)
-            ? record.exitCode
-            : undefined,
+        exitCode: typeof exitCode === 'number' && Number.isInteger(exitCode) ? exitCode : undefined,
         sourceSha: typeof record.sourceSha === 'string' ? record.sourceSha : undefined,
         artifactHash: typeof record.artifactHash === 'string' ? record.artifactHash : undefined,
       };
@@ -56,6 +56,21 @@ function parseToolPayload(result: string): {
     // Plain text tool output remains useful context, but not proof of success.
   }
   return { structured: false, output: result };
+}
+
+function verificationFailureFingerprint(
+  parsed: ReturnType<typeof parseToolPayload>,
+  error?: string
+): string {
+  const diagnostic = redactTraceText(
+    [parsed.error ?? error, parsed.output].filter(Boolean).join('\n')
+  )
+    .replace(/^\s*(?:time|duration|elapsed):\s*\d[^\r\n]*$/gimu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return createHash('sha256')
+    .update(JSON.stringify([parsed.exitCode, diagnostic]))
+    .digest('hex');
 }
 
 function commandFromArgs(args: Record<string, unknown>): string | undefined {
@@ -216,6 +231,9 @@ export class ContextLedger {
         freshness: 'current_run',
         verificationKind,
         ...(isVerification ? { workspaceRevision: this.workspaceRevision } : {}),
+        ...(isVerification && evidenceSuccess === false
+          ? { verificationFailureFingerprint: verificationFailureFingerprint(parsed, params.error) }
+          : {}),
         toolReceiptDigest: receipt?.toolReceiptDigest ?? params.toolReceiptDigest,
         taskContractId,
         success: evidenceSuccess,

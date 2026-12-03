@@ -127,6 +127,10 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 和 Goal 状态。仍处于活动状态的 Goal 在会话空闲时续跑，已排队的用户输入优先。`manual` 在每个
 需要继续的 Goal 回合后暂停，由 `/goal resume` 启动下一回合。
 
+Goal 运行时，可直接发送同类检查的更正，例如「把 `npm test -- alpha` 替换成 `npm test -- beta`」。
+如果同一命令在多个目录都是必需检查，请同时指定原检查的工作区相对目录。更正会随 Goal 保存，
+新检查通过后才满足该项验收。选不出唯一原检查时，Goal 会提示明确指定。
+
 模型选择完成时，TaskContext 核对成功验证及其他验收证据。背景调查和失败后的排查可以继续推进。
 切换策略、等待压缩或单次测试失败产生的状态随回合落盘。Goal 只有在证据满足时才显示 `completed`，
 此时可在 `/goal status` 查看完成证据与累计用量。用 `/usage` 可分别查看文件改动、验证、任务状态、
@@ -228,8 +232,9 @@ registry、tag、Release 与本地安装状态需要独立核验。
 
 正式版以 `main` 上的 `package.json` 中 `version` 为准。发布 PR 同步更新
 `npm-shrinkwrap.json`、`CHANGELOG.md` 和两份 README 的版本说明及安装命令。
-版本须是高于 npm 当前 `latest` 的新稳定版。当前版本和预发布版本会跳过，
-目标版本已存在但尚未成为 `latest` 时会报错。
+版本须是高于 npm 当前 `latest` 的新稳定版。当前版本和预发布版本会跳过。
+首次上传后会等待 npm Registry 处理。目标版本已经可见但 `latest` 尚未更新时，
+重新运行会验证已有包的完整性并继续等待，避免重复上传。
 
 `main` 的 CI 通过后，`npm-publish.yml` 下载该次 CI 的 `release-package` 和
 `release-receipt`。它核对 `GO`、源提交、版本与 tarball 校验值，再将同一个包发布到

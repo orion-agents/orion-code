@@ -59,8 +59,13 @@ export const coreTool = buildTool({
 /**
  * Fuzzy match result
  */
+interface EditMatch {
+  index: number;
+  text: string;
+}
+
 interface FuzzyMatchResult {
-  matches: string[]; // Actual strings found in content
+  matches: EditMatch[];
   strategy: 'whitespace' | 'line';
 }
 
@@ -93,78 +98,63 @@ export interface EditPreviewCandidate {
   isReplaceAll: boolean;
 }
 
-function buildEditCandidates(params: {
-  kind: 'exact' | 'fuzzy';
-  content: string;
-  matches: string[];
-  newString: string;
-  strategy?: string;
-  count?: number;
-}): EditPreviewCandidate[] {
-  const cursorByMatch = new Map<string, number>();
-  return params.matches.slice(0, 20).map((match, index) => {
-    const cursor = cursorByMatch.get(match) ?? 0;
-    const matchIndex = params.content.indexOf(match, cursor);
-    cursorByMatch.set(match, matchIndex >= 0 ? matchIndex + Math.max(match.length, 1) : cursor);
-    const lineNum = matchIndex >= 0 ? lineNumberForIndex(params.content, matchIndex) : 0;
-
-    // Get context lines (3 before, 3 after)
-    const allLines = params.content.split('\n');
-    const contextBefore = allLines.slice(Math.max(0, lineNum - 4), lineNum).join('\n');
-    const contextAfter = allLines.slice(lineNum + 1, lineNum + 4).join('\n');
-
+function buildEditCandidates(
+  content: string,
+  matches: readonly EditMatch[],
+  count: number
+): EditPreviewCandidate[] {
+  const allLines = content.split(/\r?\n/u);
+  return matches.slice(0, 20).map((match, index) => {
+    const line = lineNumberForIndex(content, match.index);
+    const endLine = lineNumberForIndex(content, match.index + match.text.length - 1);
     return {
       index,
-      line: lineNum,
-      match,
-      contextBefore,
-      contextAfter,
-      isReplaceAll: (params.count ?? 1) > 1,
+      line,
+      match: match.text,
+      contextBefore: allLines.slice(Math.max(0, line - 4), line - 1).join('\n'),
+      contextAfter: allLines.slice(endLine, endLine + 3).join('\n'),
+      isReplaceAll: count > 1,
     };
   });
 }
 
-function formatEditPreview(params: {
-  kind: 'exact' | 'fuzzy';
+function editPreview(params: {
   content: string;
-  matches: string[];
+  matches: readonly EditMatch[];
+  count: number;
   newString: string;
-  strategy?: string;
-}): string {
-  const cursorByMatch = new Map<string, number>();
-  const lines = [
-    `Preview: ${params.kind === 'fuzzy' ? `Fuzzy ${params.strategy ?? 'match'}` : 'Exact match'} candidates (${params.matches.length})`,
-  ];
+  strategy?: FuzzyMatchResult['strategy'];
+}): ToolResult {
+  const candidates = buildEditCandidates(params.content, params.matches, params.count);
+  const kind = params.strategy ? 'Fuzzy ' + params.strategy : 'Exact match';
+  const lines = [`Preview: ${kind} candidates (${params.count})`];
 
-  params.matches.slice(0, 20).forEach((match, index) => {
-    const cursor = cursorByMatch.get(match) ?? 0;
-    const matchIndex = params.content.indexOf(match, cursor);
-    cursorByMatch.set(match, matchIndex >= 0 ? matchIndex + Math.max(match.length, 1) : cursor);
-    const lineNum = matchIndex >= 0 ? lineNumberForIndex(params.content, matchIndex) : '?';
-    lines.push(`${index + 1}. line ${lineNum}: "${previewLine(match)}"`);
-  });
-
-  if (params.matches.length > 20) {
-    lines.push(`... ${params.matches.length - 20} more candidates omitted`);
+  for (const candidate of candidates) {
+    lines.push(`${candidate.index + 1}. line ${candidate.line}: "${previewLine(candidate.match)}"`);
+  }
+  if (params.count > candidates.length) {
+    lines.push(`... ${params.count - candidates.length} more candidates omitted`);
   }
   lines.push(`Would replace with: "${previewLine(params.newString)}"`);
-  return lines.join('\n');
+  return { success: true, output: lines.join('\n'), metadata: { candidates } };
 }
 
 /**
  * Attempt to find old_string in content using fuzzy matching strategies.
- * Returns null if no match found, or the matched strings.
+ * Keep the selected offsets so identical text elsewhere cannot change the target.
  */
 function fuzzyMatch(content: string, oldString: string): FuzzyMatchResult | null {
+  const trimmed = oldString.trim();
+  if (!trimmed) return null;
   // Strategy 1: Line-by-line matching (allow different indentation)
-  const oldLines = oldString
-    .split('\n')
-    .map(l => l.trim())
-    .filter(Boolean);
+  const oldLines = trimmed.split('\n').map(line => line.trim());
   const contentLines = content.split('\n');
-  const lineMatches: string[] = [];
+  const lineMatches: EditMatch[] = [];
 
+  let offset = 0;
   for (let i = 0; i <= contentLines.length - oldLines.length; i++) {
+    const index = offset;
+    offset += contentLines[i].length + 1;
     let allMatch = true;
     for (let j = 0; j < oldLines.length; j++) {
       if (contentLines[i + j].trim() !== oldLines[j]) {
@@ -173,8 +163,11 @@ function fuzzyMatch(content: string, oldString: string): FuzzyMatchResult | null
       }
     }
     if (allMatch) {
-      const matchedStr = contentLines.slice(i, i + oldLines.length).join('\n');
-      lineMatches.push(matchedStr);
+      const end = i + oldLines.length;
+      const raw = contentLines.slice(i, end).join('\n');
+      // Leave the delimiter after the selected lines intact on CRLF files.
+      const text = end < contentLines.length && raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      lineMatches.push({ index, text });
     }
   }
 
@@ -184,16 +177,15 @@ function fuzzyMatch(content: string, oldString: string): FuzzyMatchResult | null
 
   // Strategy 2: Whitespace-tolerant token match. This preserves the actual
   // matched span without consuming unrelated leading/trailing blank lines.
-  const tokens = oldString.trim().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return null;
+  const tokens = trimmed.split(/\s+/u);
 
   const pattern = tokens.map(escapeRegExp).join('\\s+');
   const regex = new RegExp(pattern, 'g');
-  const wsMatches: string[] = [];
+  const wsMatches: EditMatch[] = [];
   let match: RegExpExecArray | null;
   while ((match = regex.exec(content)) !== null) {
     if (match[0]) {
-      wsMatches.push(match[0]);
+      wsMatches.push({ index: match.index, text: match[0] });
     }
     if (wsMatches.length > 5) break; // Safety limit
     if (match.index === regex.lastIndex) regex.lastIndex++;
@@ -254,26 +246,11 @@ async function editFile_(
     const count = (content.match(new RegExp(escapeRegExp(old_string), 'g')) || []).length;
 
     if (count > 0 && preview) {
-      const matchIndexes = findAllMatchIndexes(content, old_string);
-      const matches = matchIndexes.map(() => old_string);
-      return {
-        success: true,
-        output: formatEditPreview({
-          kind: 'exact',
-          content,
-          matches,
-          newString: new_string,
-        }),
-        metadata: {
-          candidates: buildEditCandidates({
-            kind: 'exact',
-            content,
-            matches,
-            newString: new_string,
-            count,
-          }),
-        },
-      };
+      const matches = findAllMatchIndexes(content, old_string).map(index => ({
+        index,
+        text: old_string,
+      }));
+      return editPreview({ content, matches, count, newString: new_string });
     }
 
     if (count === 0) {
@@ -297,25 +274,13 @@ async function editFile_(
       }
 
       if (preview) {
-        return {
-          success: true,
-          output: formatEditPreview({
-            kind: 'fuzzy',
-            content,
-            matches: fuzzyResult.matches,
-            newString: new_string,
-            strategy: fuzzyResult.strategy,
-          }),
-          metadata: {
-            candidates: buildEditCandidates({
-              kind: 'fuzzy',
-              content,
-              matches: fuzzyResult.matches,
-              newString: new_string,
-              strategy: fuzzyResult.strategy,
-            }),
-          },
-        };
+        return editPreview({
+          content,
+          matches: fuzzyResult.matches,
+          count: fuzzyResult.matches.length,
+          newString: new_string,
+          strategy: fuzzyResult.strategy,
+        });
       }
 
       if (fuzzyResult.matches.length > 1) {
@@ -324,21 +289,26 @@ async function editFile_(
           output: '',
           error: `Fuzzy match found ${fuzzyResult.matches.length} candidates. Provide a more specific string. First 3 candidates:\n${fuzzyResult.matches
             .slice(0, 3)
-            .map((m, i) => `  ${i + 1}: "${m.slice(0, 80)}..."`)
+            .map((match, i) => `  ${i + 1}: "${match.text.slice(0, 80)}..."`)
             .join('\n')}`,
         };
       }
 
       // Use the single fuzzy match only.
-      const match = fuzzyResult.matches[0];
-
-      const idx = content.indexOf(match);
-      const newContent = content.slice(0, idx) + new_string + content.slice(idx + match.length);
+      const { index, text } = fuzzyResult.matches[0];
+      const end = index + text.length;
+      const usesCrLf =
+        text.includes('\r\n') ||
+        (fuzzyResult.strategy === 'line' &&
+          (content.startsWith('\r\n', end) ||
+            (end === content.length && index >= 2 && content.startsWith('\r\n', index - 2))));
+      const replacement = usesCrLf ? new_string.replace(/\r?\n/gu, '\r\n') : new_string;
+      const newContent = content.slice(0, index) + replacement + content.slice(end);
 
       if (newContent !== content) writeFileSync(resolved, newContent, 'utf-8');
       return {
         success: true,
-        output: `Fuzzy edited ${normalizedPath} (matched by ${fuzzyResult.strategy}, "${match.slice(0, 50)}...")`,
+        output: `Fuzzy edited ${normalizedPath} (matched by ${fuzzyResult.strategy}, "${text.slice(0, 50)}...")`,
         ...(newContent !== content ? { metadata: { workspaceWritePath: normalizedPath } } : {}),
       };
     }

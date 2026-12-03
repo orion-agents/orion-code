@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto';
 
-import { truncateForContext } from '../core/tool-artifacts';
+import { storeArtifact } from '../core/tool-artifacts';
 import type { OrionCodeTool, ToolResult } from '../framework/tool';
+import { truncateToBytes } from '../utils/utf8';
 import type { BoundToolExecutionResultV1 } from './step-snapshot';
 import type { NestedToolExecutionServiceV1, ToolInvocationResultV1 } from './tool-gateway';
 
@@ -130,13 +131,28 @@ export class BatchReadExecutionServiceV1 implements NestedToolExecutionServiceV1
       skipped,
       steps: results,
     } as const;
-    const output = JSON.stringify(payload);
+    const stepsPreview = results.map(step => {
+      const clipped = truncateToBytes(step.output, BATCH_READ_CHILD_OUTPUT_BYTES_V1);
+      return clipped.text === step.output
+        ? step
+        : { ...step, output: clipped.text, truncated: true };
+    });
+    const completeOutput = JSON.stringify(payload);
+    const outputBytes = Buffer.byteLength(completeOutput, 'utf8');
+    const hasClippedStep = stepsPreview.some((step, index) => step !== results[index]);
+    const artifact = hasClippedStep
+      ? storeArtifact(input.invocation.context.cwd, 'batch_read', completeOutput, outputBytes)
+      : undefined;
+    const output = hasClippedStep
+      ? JSON.stringify({ ...payload, steps: stepsPreview })
+      : completeOutput;
     const result: ToolResult = {
       schemaVersion: 1,
       success,
       output,
       summary,
-      outputBytes: Buffer.byteLength(output, 'utf8'),
+      outputBytes,
+      ...(artifact ? { artifactRef: { id: artifact.id, outputBytes: artifact.outputBytes } } : {}),
       ...(!success
         ? { error: interrupted ? 'batch_read was interrupted.' : `${failed} child step(s) failed.` }
         : {}),
@@ -207,6 +223,8 @@ interface BatchReadOutputStepV1 {
   readonly summary: string;
   readonly output: string;
   readonly outputBytes: number;
+  readonly truncated?: true;
+  readonly artifactRef?: ToolResult['artifactRef'];
   readonly invocationId?: string;
   readonly receiptDigest?: string;
   readonly terminal?: ToolInvocationResultV1['receipt']['terminal'];
@@ -226,8 +244,9 @@ function completedStep(
     state: 'completed',
     success: child.receipt.success,
     summary: child.result.summary ?? summarize(raw),
-    output: truncateForContext(raw, BATCH_READ_CHILD_OUTPUT_BYTES_V1),
-    outputBytes: Buffer.byteLength(raw, 'utf8'),
+    output: raw,
+    outputBytes: child.result.outputBytes ?? Buffer.byteLength(raw, 'utf8'),
+    ...(child.result.artifactRef ? { truncated: true, artifactRef: child.result.artifactRef } : {}),
     invocationId: child.receipt.invocationId,
     receiptDigest: child.receipt.digest,
     terminal: child.receipt.terminal,

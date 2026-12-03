@@ -1,9 +1,11 @@
 import { spawn } from 'child_process';
 import { mkdirSync } from 'fs';
 import { isAbsolute, resolve } from 'path';
+import type { Readable } from 'stream';
 
 import { buildTool, type ToolResult } from '../../framework/tool';
 import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
+import { truncateToBytes } from '../../utils/utf8';
 import { assessCommandSecurity, containsRecursiveRm, isReadOnlyCommand } from '../bash_security';
 import {
   describeSandboxPlan,
@@ -17,7 +19,6 @@ import {
   normalizeToolPath,
   safePath,
   summarizeFailedToolResult,
-  truncateToBytes,
   validateOptionalSafeInteger,
 } from './common';
 
@@ -145,6 +146,54 @@ export const coreTool = buildTool({
   },
 });
 
+interface CommandOutput {
+  text: string;
+  bytes: number;
+  truncated: boolean;
+}
+
+function collectOutput(stream: Readable, maxBytes: number): CommandOutput {
+  const output: CommandOutput = { text: '', bytes: 0, truncated: false };
+  // Let the stream resolve UTF-8 characters split across pipe buffers.
+  stream.setEncoding('utf8');
+  stream.on('data', (chunk: string) => {
+    if (output.truncated) return;
+    const bounded = truncateToBytes(chunk, maxBytes - output.bytes);
+    output.text += bounded.text;
+    output.bytes += bounded.bytes;
+    output.truncated = bounded.text.length < chunk.length;
+  });
+  return output;
+}
+
+function formatOutput(output: CommandOutput, maxBytes: number, name: 'stdout' | 'stderr'): string {
+  const content = output.text.trim();
+  if (!output.truncated && Buffer.byteLength(content, 'utf8') <= maxBytes) return content;
+  const marker = '\n[... ' + name + ' truncated]';
+  const markerBytes = Buffer.byteLength(marker, 'utf8');
+  if (maxBytes <= markerBytes) return truncateToBytes(marker.trimStart(), maxBytes).text;
+  return truncateToBytes(content, maxBytes - markerBytes).text + marker;
+}
+
+function failedOutput(stdout: CommandOutput, stderr: CommandOutput, maxBytes: number): string {
+  if (!stderr.truncated && !stderr.text.trim()) return formatOutput(stdout, maxBytes, 'stdout');
+  if (!stdout.truncated && !stdout.text.trim()) return formatOutput(stderr, maxBytes, 'stderr');
+
+  // Reserve space for both streams. Put stderr first so the diagnostic
+  // survives even when the model-visible preview is smaller than this result.
+  const stderrHeader = '[stderr]\n';
+  const stdoutHeader = '\n[stdout]\n';
+  const room = maxBytes - Buffer.byteLength(stderrHeader + stdoutHeader, 'utf8');
+  const stdoutLimit = room - Math.min(stderr.bytes, Math.floor(room / 2));
+  const stderrLimit = room - Math.min(stdout.bytes, stdoutLimit);
+  return (
+    stderrHeader +
+    formatOutput(stderr, stderrLimit, 'stderr') +
+    stdoutHeader +
+    formatOutput(stdout, stdoutLimit, 'stdout')
+  );
+}
+
 // Issue #32 #3.2: execCommand_ 支持 abortSignal
 function resolveExecCommandPaths(
   cwd?: string,
@@ -236,13 +285,8 @@ async function execCommand_(
     // Close it immediately so the child receives EOF and can proceed.
     child.stdin?.end();
 
-    let stdoutData = '';
-    let stderrData = '';
-    let stdoutTruncated = false;
-    let stderrTruncated = false;
-    // Issue #32 修复：使用独立计数器
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
+    const stdout = collectOutput(child.stdout, maxBytes);
+    const stderr = collectOutput(child.stderr, maxBytes);
     let interrupted: 'aborted' | 'timeout' | null = null;
 
     // Issue #32 #3.2: AbortSignal 处理
@@ -312,87 +356,29 @@ async function execCommand_(
       }
     }, timeoutMs);
 
-    // Stream stdout with truncation
-    child.stdout.on('data', (data: Buffer) => {
-      if (!stdoutTruncated) {
-        const chunk = data.toString();
-        // Issue #30: count UTF-8 bytes, not UTF-16 code units, so CJK/emoji
-        // output is bounded by `maxBytes` (a UTF-16 count could exceed it ~2x).
-        const chunkBytes = Buffer.byteLength(chunk, 'utf8');
-        if (stdoutBytes + chunkBytes > maxBytes) {
-          stdoutTruncated = true;
-          const room = Math.max(0, maxBytes - stdoutBytes);
-          // Byte-accurate truncation that respects multi-byte character boundaries.
-          stdoutData += truncateToBytes(chunk, room).text;
-          stdoutBytes = maxBytes;
-        } else {
-          stdoutData += chunk;
-          stdoutBytes += chunkBytes;
-        }
-      }
-    });
-
-    // Stream stderr with truncation (Issue #32 修复：使用独立计数器)
-    child.stderr.on('data', (data: Buffer) => {
-      if (!stderrTruncated) {
-        const chunk = data.toString();
-        // Issue #30: count UTF-8 bytes, not UTF-16 code units.
-        const chunkBytes = Buffer.byteLength(chunk, 'utf8');
-        if (stderrBytes + chunkBytes > maxBytes) {
-          stderrTruncated = true;
-          const room = Math.max(0, maxBytes - stderrBytes);
-          stderrData += truncateToBytes(chunk, room).text;
-          stderrBytes = maxBytes;
-        } else {
-          stderrData += chunk;
-          stderrBytes += chunkBytes;
-        }
-      }
-    });
-
-    child.on('close', code => {
-      if (interrupted === 'aborted') {
+    child.on('close', (code, signal) => {
+      if (interrupted || code !== 0) {
+        const error =
+          interrupted === 'aborted'
+            ? 'Command aborted by user'
+            : interrupted === 'timeout'
+              ? 'Command timed out after ' + timeoutMs + 'ms'
+              : signal
+                ? 'Command terminated by signal ' + signal
+                : 'Command exited with code ' + code;
         finish({
           success: false,
-          output: truncateToBytes(stdoutData, maxBytes).text,
-          error: 'Command aborted by user',
+          output: failedOutput(stdout, stderr, maxBytes),
+          error,
+          metadata: !interrupted && code !== null ? { exitCode: code } : undefined,
         });
         return;
       }
-
-      if (interrupted === 'timeout') {
-        finish({
-          success: false,
-          output: truncateToBytes(stdoutData, maxBytes).text,
-          error: `Command timed out after ${timeoutMs}ms`,
-        });
-        return;
-      }
-
-      const output = stdoutData.trim();
-      const errOutput = stderrData.trim();
-
-      // Add truncation notice if output was truncated
-      let finalOutput = output;
-      if (stdoutTruncated) {
-        finalOutput += '\n\n[... output truncated, exceeded 50KB limit]';
-      }
-
-      if (code !== 0) {
-        finish({
-          success: false,
-          output: finalOutput || errOutput,
-          error: `Command exited with code ${code}`,
-        });
-      } else {
-        finish({
-          success: true,
-          output: finalOutput || '(no output)',
-          error: stderrTruncated
-            ? errOutput + '\n\n[... stderr truncated]'
-            : errOutput || undefined,
-        });
-      }
+      finish({
+        success: true,
+        output: formatOutput(stdout, maxBytes, 'stdout') || '(no output)',
+        error: formatOutput(stderr, maxBytes, 'stderr') || undefined,
+      });
     });
 
     child.on('error', err => {

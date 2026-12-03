@@ -220,11 +220,10 @@ export function recoverInterruptedTaskContext(input: {
     }
   }
   const goalState = restoreGoalState();
+  const interruptedGoal =
+    turn.mode === 'goal' && goalState && 'status' in goalState ? goalState : undefined;
   const goalInterruptedBeforeTools =
-    turn.mode === 'goal' &&
-    goalState &&
-    'status' in goalState &&
-    goalState.status === 'paused' &&
+    interruptedGoal?.status === 'paused' &&
     turn.itemIds.every(itemId => projection.items[itemId].kind !== 'command');
   // A Goal can crash on its first provider request, before a task seed is
   // bound to any tool. Persist its pause or a later reopen will see only the
@@ -256,7 +255,12 @@ export function recoverInterruptedTaskContext(input: {
     });
     let unconfirmedWorkspaceRevisions = 0;
     for (const event of events) {
-      if (!event.itemId || event.seq < checkpoint.event.seq) continue;
+      if (event.seq < checkpoint.event.seq) continue;
+      if (interruptedGoal && event.payload.type === 'turn.steered') {
+        taskContext.observeGoalSteering(event.payload.data.input, interruptedGoal.goalId);
+        continue;
+      }
+      if (!event.itemId) continue;
       const bound = intents.get(event.itemId);
       if (
         !bound ||
@@ -284,6 +288,17 @@ export function recoverInterruptedTaskContext(input: {
       taskContext.refreshVerificationWorkspace(taskOptions.captureVerificationWorkspace);
     }
     taskContext.recordProgress(seed.progressAtAdmission, unconfirmedWorkspaceRevisions);
+    taskContextState = taskContext.exportState();
+    taskContextRevision = taskContext.revision;
+  } else if (interruptedGoal && events.some(event => event.payload.type === 'turn.steered')) {
+    // A user correction is durable independently of the first tool in a turn.
+    const taskContext = createTaskContextService(taskOptions);
+    taskContext.observeUserInput(interruptedGoal.objective, interruptedGoal.goalId);
+    for (const event of events) {
+      if (event.payload.type === 'turn.steered') {
+        taskContext.observeGoalSteering(event.payload.data.input, interruptedGoal.goalId);
+      }
+    }
     taskContextState = taskContext.exportState();
     taskContextRevision = taskContext.revision;
   }

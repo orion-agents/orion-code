@@ -1,9 +1,10 @@
 import { createHash } from 'crypto';
-import { resolve } from 'path';
+import { basename, isAbsolute, relative, resolve, sep } from 'path';
 import type { LLMResponse, Message } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
-import type { TodoItem } from '../framework/tool-state';
+import type { TodoItem, TodoWriteAdjustment } from '../framework/tool-state';
 import { parseToolResultEnvelope } from '../framework/tool-serializer';
+import { createStopDecision } from '../framework/stop-decision';
 import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
@@ -15,14 +16,17 @@ import { createContextCapsule } from './capsule';
 import { createTaskContract, updateTaskContract } from './contract';
 import { checkToolDrift, evaluateCompletionGate, hasExplicitVerificationNeed } from './drift-guard';
 import { buildEvidenceIndex, bumpIncludedEvidence } from './evidence';
+import { goalVerificationCorrection } from './goal-verification';
 import { classifyIntent, shouldReplaceActiveInstruction } from './intent';
 import { ContextLedger } from './ledger';
 import { ProgressController } from './progress-controller';
 import { upgradeHarnessState } from './state';
 import { StopController } from './stop-controller';
 import {
+  clarifiesTodoFileTarget,
   executionChecklistIssue,
   isImplementationTodo,
+  todoFileTargets,
   TASK_RECOVERY_STRATEGY_HISTORY_LIMIT,
   requestedTaskDeferral,
   requestedWorkspaceChanges,
@@ -33,6 +37,7 @@ import {
   isTrustedEvidence,
   latestArtifactWrite,
   matchesRequestedCheck,
+  replaceRequestedCheck,
   requestedFileArtifact,
   requestedLocalChecks,
   requiredVerificationKinds,
@@ -105,6 +110,7 @@ export class HarnessKernel {
   private taskChecklistTargets: string[];
   private verificationWorkspace?: string;
   private goalTaskId?: string;
+  private goalVerificationBlocker?: string;
   private taskTodos: TaskTodoItem[];
   private reportedTaskBlocker?: TaskPlanStop;
   private readonly taskTodoReceipts: TaskTodoReceipt[];
@@ -138,6 +144,7 @@ export class HarnessKernel {
     this.completionBlockCount = state.completionBlockCount ?? 0;
     this.taskEpoch = state.taskEpoch ?? 1;
     this.goalTaskId = state.goalTaskId;
+    this.goalVerificationBlocker = state.goalVerificationBlocker;
     const restoredChanges = requestedWorkspaceChanges(
       state.activeInstruction ?? this.contract?.userIntent ?? ''
     );
@@ -211,6 +218,7 @@ export class HarnessKernel {
       this.taskChecklistTargets = [];
       this.taskTodos = [];
       this.taskTodoReceipts.length = 0;
+      this.goalVerificationBlocker = undefined;
       this.completionBlockCount = 0;
       this.activeConstraints = [];
       this.nonGoals = [];
@@ -256,6 +264,60 @@ export class HarnessKernel {
     return classifyIntent(input, this.toJSON());
   }
 
+  observeGoalSteering(input: string, goalId: string): void {
+    const contract = this.contract;
+    if (!contract || this.goalTaskId !== goalId || this.config.enabled === false) return;
+    const correction = goalVerificationCorrection(contract, input);
+    if (!correction) return;
+    this.ledger.recordUserRequirement(input);
+    if ('blocker' in correction) {
+      this.goalVerificationBlocker = correction.blocker;
+      this.touch();
+      return;
+    }
+    const { previous, next } = correction;
+    const rewrite = (statement: string) =>
+      replaceRequestedCheck(statement, previous, next, contract.allowedScope.cwd);
+    const priorEvidence = new Set(
+      this.ledger
+        .getEntries()
+        .filter(entry => matchesRequestedCheck(entry, previous, contract.allowedScope.cwd))
+        .flatMap(entry => [entry.id, `ledger:${entry.id}`])
+    );
+    this.contract = {
+      ...contract,
+      objective: rewrite(contract.objective),
+      userIntent: input.trim(),
+      requirements: contract.requirements.map(rewrite),
+      successCriteria: contract.successCriteria.map(rewrite),
+      criteria: contract.criteria?.map(item => {
+        const statement = rewrite(item.statement);
+        if (statement === item.statement) return item;
+        return {
+          ...item,
+          statement,
+          status: 'pending',
+          waiver: undefined,
+          evidenceRefs: item.evidenceRefs.filter(ref => !priorEvidence.has(ref)),
+        };
+      }),
+      updatedAt: Math.max(Date.now(), contract.updatedAt + 1),
+    };
+    this.taskTodos = this.taskTodos.map(todo => {
+      const content = rewrite(todo.content);
+      if (content === todo.content) return todo;
+      return {
+        ...todo,
+        content,
+        status: todo.status === 'completed' ? 'pending' : todo.status,
+      };
+    });
+    this.activeInstruction = input.trim();
+    this.goalVerificationBlocker = undefined;
+    this.refreshCapsule();
+    this.touch();
+  }
+
   activeTaskTodo(): string | undefined {
     return this.taskTodos.find(todo => todo.status === 'in_progress' && !todo.deferredReason)?.id;
   }
@@ -280,8 +342,10 @@ export class HarnessKernel {
     const target = action.path ? workspaceArtifactPath(this.cwd, action.path) : undefined;
     if (target) {
       const covering = this.taskTodos.filter(todo =>
-        workspaceChangeTargets(this.cwd, requestedWorkspaceChanges(todo.content).paths).includes(
-          target
+        todoFileTargets(todo.content, this.cwd, this.taskChecklistTargets).some(
+          scope =>
+            scope.candidates.includes(target) ||
+            (scope.unscopedBasename && basename(target) === scope.declared)
         )
       );
       return covering.length > 0 && covering.every(todo => todo.deferredReason)
@@ -359,9 +423,9 @@ export class HarnessKernel {
     const { digest, kind, passed, changedFile, command, cwd } = observation;
     if (this.taskTodoReceipts.some(([, recordedDigest]) => recordedDigest === digest)) return;
     const required = todo.verification ?? [];
+    const implementation = isImplementationTodo(todo);
     let evidence: TaskTodoReceipt[2];
-    if (required.length) {
-      if (!kind || !required.includes(kind)) return;
+    if (kind && required.includes(kind)) {
       const requested = todoChecks(todo.content).filter(check => check.kind === kind);
       if (
         requested.length &&
@@ -374,16 +438,21 @@ export class HarnessKernel {
         workspaceRevision: this.ledger.workspaceRevision,
         ...(requested.length ? { command, cwd: resolve(this.cwd, cwd ?? '.') } : {}),
       };
-    } else if (isImplementationTodo(todo)) {
-      if (!passed || !changedFile) return;
+    } else if (passed && changedFile && implementation) {
       const path = workspaceArtifactPath(this.cwd, changedFile);
-      const targets = workspaceChangeTargets(
-        this.cwd,
-        requestedWorkspaceChanges(todo.content).paths
-      );
-      if (!path || (targets.length && !targets.includes(path))) return;
+      const targets = todoFileTargets(todo.content, this.cwd, this.taskChecklistTargets);
+      if (
+        !path ||
+        (targets.length &&
+          !targets.some(
+            target =>
+              target.candidates.includes(path) ||
+              (target.unscopedBasename && basename(path) === target.declared)
+          ))
+      )
+        return;
       evidence = { changedFile: path };
-    } else if (!passed) {
+    } else if (required.length || implementation || !passed) {
       return;
     }
     const index = this.taskTodoReceipts.findIndex(
@@ -399,47 +468,88 @@ export class HarnessKernel {
     this.touch();
   }
 
-  updateTaskTodos(todos: TodoItem[], blockedReason?: string): string | undefined {
-    const previousTodos = new Map(this.taskTodos.map(todo => [todo.content, todo]));
-    const next = new Map(
-      todos.map(todo => {
-        const previous = previousTodos.get(todo.content);
-        return [
-          todo.content,
-          withTodoVerification(todo, previous?.id ?? this.taskTodoId(todo.content), previous),
-        ];
-      })
-    );
-    if (next.size !== todos.length) return 'Todo descriptions must be unique.';
-    if (this.taskTodos.some(todo => todo.deferredReason) && next.size > previousTodos.size) {
+  updateTaskTodos(
+    todos: TodoItem[],
+    blockedReason?: string
+  ): TodoWriteAdjustment | string | undefined {
+    const requested = new Map(todos.map(todo => [todo.content, todo]));
+    const originalNames = new Set(this.taskTodos.map(todo => todo.content));
+    const previousByRequest = new Map<string, TaskTodoItem>();
+    if (requested.size !== todos.length) return 'Todo descriptions must be unique.';
+    if (this.taskTodos.some(todo => todo.deferredReason) && todos.length > this.taskTodos.length) {
       return 'The user deferred part of the checklist. Wait for their continuation before adding steps.';
     }
     for (const previous of this.taskTodos) {
-      const replacement = next.get(previous.content);
+      let replacement = requested.get(previous.content);
+      if (!replacement && previous.status !== 'completed' && !previous.deferredReason) {
+        const refinements = todos.filter(
+          todo =>
+            !originalNames.has(todo.content) &&
+            !previousByRequest.has(todo.content) &&
+            clarifiesTodoFileTarget(previous, todo, this.cwd, this.taskChecklistTargets)
+        );
+        if (refinements.length === 1) replacement = refinements[0];
+      }
       if (!replacement) return `Keep the existing todo "${previous.content}" in the checklist.`;
       if (previous.deferredReason && replacement.status !== 'pending') {
         return `The user deferred "${previous.content}". Keep it pending until they explicitly continue.`;
       }
-      if (previous.status === 'completed' && replacement.status !== 'completed') {
+      if (
+        previous.status === 'completed' &&
+        replacement.status !== 'completed' &&
+        !this.missingTodoEvidence(previous)
+      ) {
         return `Add a new todo for further work on "${previous.content}".`;
       }
+      previousByRequest.set(replacement.content, previous);
     }
-    for (const todo of next.values()) {
-      if (todo.status !== 'completed') continue;
-      const missing = this.missingTodoEvidence(todo);
-      if (missing) return missing;
+    const warnings: string[] = [];
+    let hasIndependentUpdate = false;
+    let triedToAdvanceActiveTodo = false;
+    const next = todos.map(input => {
+      const previous = previousByRequest.get(input.content);
+      const todo = withTodoVerification(
+        input,
+        previous?.id ?? this.taskTodoId(input.content),
+        previous
+      );
+      const missing = todo.status === 'completed' ? this.missingTodoEvidence(todo) : undefined;
+      if (missing) {
+        warnings.push(missing);
+        triedToAdvanceActiveTodo ||= previous?.status === 'in_progress';
+        return { ...todo, status: 'pending' as const };
+      }
+      hasIndependentUpdate ||=
+        !previous ||
+        previous.status !== todo.status ||
+        previous.content !== todo.content ||
+        previous.verification?.length !== todo.verification?.length;
+      return todo;
+    });
+    // Keep the active step if it still needs evidence so its next tool call
+    // can supply it. Repeated stale claims on inactive steps can stay pending.
+    if (warnings.length && (triedToAdvanceActiveTodo || !hasIndependentUpdate)) {
+      return warnings.join('\n');
     }
     if (blockedReason !== undefined) {
-      const active = [...next.values()].find(todo => todo.status === 'in_progress');
+      const active = next.find(todo => todo.status === 'in_progress');
       if (!active || !blockedReason.trim()) return 'Report the blocker on an active todo.';
       this.reportedTaskBlocker = {
         code: 'task_step_blocked',
         message: `Blocked at “${active.content}”. ${redactTraceText(blockedReason.trim())}`,
       };
     }
-    this.taskTodos = [...next.values()];
+    this.taskTodos = next;
     this.touch();
-    return undefined;
+    if (warnings.length) {
+      const applied = next.map(({ content, activeForm, status, verification }) => ({
+        content,
+        activeForm,
+        status,
+        ...(verification ? { verification } : {}),
+      }));
+      return { todos: applied, warnings };
+    }
   }
 
   private taskTodoId(content: string): string {
@@ -451,6 +561,10 @@ export class HarnessKernel {
 
   private missingTodoEvidence(todo: TaskTodoItem): string | undefined {
     const receipts = this.taskTodoReceipts.filter(([step]) => step === todo.id);
+    const description = redactTraceText(todo.content);
+    const problems: string[] = [];
+    let missingChecks: string[] = [];
+    const implementation = isImplementationTodo(todo);
     if (todo.verification?.length) {
       const expected = todoChecks(todo.content);
       const verified = receipts.flatMap(([, , result]) =>
@@ -461,36 +575,86 @@ export class HarnessKernel {
           ? [result]
           : []
       );
-      const missing = todo.verification.flatMap(kind => {
+      missingChecks = todo.verification.flatMap(kind => {
         const selectors = expected.filter(check => check.kind === kind);
         if (selectors.length) {
           return selectors
             .filter(check => !verified.some(result => matchesTodoCheck(result, check, this.cwd)))
-            .map(check => check.command);
+            .map(check => this.formatTodoCheck(check.command, check.cwd));
         }
-        return verified.some(result => result.kind === kind) ? [] : [kind];
+        if (verified.some(result => result.kind === kind)) return [];
+        return [kind === 'diff' ? this.diffTodoCheckHint() : kind];
       });
-      if (missing.length === 0) return undefined;
-      return `Keep "${todo.content}" open until its required checks pass: ${missing.join(', ')}. Run each check directly with exec_command while this todo is in progress.`;
+      if (missingChecks.length) {
+        problems.push('Run each check directly with exec_command while this todo is in progress.');
+        if (missingChecks.some(item => item.includes('git diff'))) {
+          problems.push(
+            'A patch display only shows the changes. A compound shell call reports its overall result. A direct diff check records the verification receipt.'
+          );
+        }
+      }
     }
-    if (isImplementationTodo(todo)) {
+    if (implementation) {
       const changedFiles = new Set(
         receipts.flatMap(([, , result]) =>
           result && 'changedFile' in result ? [result.changedFile] : []
         )
       );
-      const targets = workspaceChangeTargets(
-        this.cwd,
-        requestedWorkspaceChanges(todo.content).paths
+      const targets = todoFileTargets(todo.content, this.cwd, this.taskChecklistTargets);
+      const needsClarification = targets.filter(
+        target =>
+          target.candidates.length > 1 ||
+          (target.unscopedBasename &&
+            !changedFiles.has(target.candidates[0]) &&
+            [...changedFiles].some(path => basename(path) === target.declared))
       );
-      const remaining = targets.filter(target => !changedFiles.has(target));
-      if (remaining.length)
-        return `Keep "${todo.content}" open until there are verified file changes for: ${remaining.join(', ')}.`;
-      if (changedFiles.size) return undefined;
-      return `Keep "${todo.content}" open until a successful workspace change is recorded for that step.`;
+      if (needsClarification.length) {
+        problems.push(
+          `Clarify the exact workspace-relative path for ${needsClarification.map(target => target.declared).join(', ')} in this todo.`
+        );
+      }
+      const remaining = targets.filter(
+        target =>
+          !needsClarification.includes(target) &&
+          (target.candidates.length !== 1 || !changedFiles.has(target.candidates[0]))
+      );
+      if (remaining.length) {
+        const paths = remaining.map(target => target.candidates[0] ?? target.declared).join(', ');
+        problems.push(`Wait for verified file changes for: ${redactTraceText(paths)}.`);
+      } else if (!targets.length && !changedFiles.size) {
+        problems.push('Record a successful workspace change for this step.');
+      }
     }
+    if (problems.length) {
+      const required = missingChecks.length
+        ? ` until its required checks pass: ${missingChecks.join(', ')}`
+        : '';
+      return `Keep "${description}" open${required}. ${problems.join(' ')}`;
+    }
+    if (implementation || todo.verification?.length) return undefined;
     if (receipts.some(([, , result]) => !result)) return undefined;
-    return `Keep "${todo.content}" open until a successful tool receipt is recorded for that step.`;
+    return `Keep "${description}" open until a successful tool receipt is recorded for that step.`;
+  }
+
+  private formatTodoCheck(command: string, cwd?: string): string {
+    const path = relative(this.cwd, resolve(this.cwd, cwd ?? '.'));
+    const inWorkspace = path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
+    const safeCommand = redactTraceText(command);
+    return inWorkspace
+      ? `exec_command(${JSON.stringify({ cwd: redactTraceText(path || '.'), command: safeCommand })})`
+      : `${safeCommand} in the required working directory`;
+  }
+
+  private diffTodoCheckHint(): string {
+    for (const { metadata } of this.ledger.getEntries().reverse()) {
+      if (metadata?.taskContractId !== this.contract?.id) continue;
+      if (metadata?.toolName !== 'exec_command' || typeof metadata.command !== 'string') continue;
+      const selector = diffCheckSelector(metadata.command);
+      if (!selector) continue;
+      const cwd = typeof metadata.cwd === 'string' ? metadata.cwd : '.';
+      return this.formatTodoCheck(selector.command, resolve(this.cwd, cwd, selector.cwd ?? '.'));
+    }
+    return this.formatTodoCheck('git diff --check');
   }
 
   updateCapabilityProfile(input: CapabilityProfileInput): HarnessState['capabilityProfile'] {
@@ -772,9 +936,28 @@ export class HarnessKernel {
       }
       if (result.missing.length > 0) result.canComplete = false;
     }
+    const goalBlocker = requireEveryCriterion ? this.goalVerificationBlocker : undefined;
+    if (goalBlocker) {
+      result.missing.push(goalBlocker);
+      result.canComplete = false;
+    }
     const progressDelta = this.recordProgress();
     result.progressDelta = progressDelta;
-    result.stopDecision = this.stopController.decideCompletion(result, progressDelta);
+    const completion = this.stopController.decideCompletion(result, progressDelta);
+    result.stopDecision = goalBlocker
+      ? createStopDecision({
+          ...completion,
+          status: 'blocked',
+          reason: { code: 'task_step_blocked', message: goalBlocker },
+          nextActions: [
+            {
+              kind: 'resume',
+              label: 'Resume and send the exact replacement check.',
+              command: '/goal resume',
+            },
+          ],
+        })
+      : completion;
 
     const mode =
       this.config.completionGate === true
@@ -933,6 +1116,9 @@ export class HarnessKernel {
         ? { taskChecklistTargets: this.taskChecklistTargets }
         : {}),
       ...(this.goalTaskId ? { goalTaskId: this.goalTaskId } : {}),
+      ...(this.goalVerificationBlocker
+        ? { goalVerificationBlocker: this.goalVerificationBlocker }
+        : {}),
       ...(this.taskTodos.length ? { taskTodos: this.taskTodos } : {}),
       ...(this.taskTodoReceipts.length ? { taskTodoReceipts: [...this.taskTodoReceipts] } : {}),
       rootObjective: this.rootObjective,
@@ -1147,6 +1333,23 @@ function todoChecks(content: string) {
   const direct = classifyDirectVerificationCommand(command);
   if (isLocalVerificationKind(direct)) requested.push({ kind: direct, command });
   return requested;
+}
+
+/** Reuse a recognizable diff selector only as a hint. No inspection call becomes evidence here. */
+function diffCheckSelector(command: string): { command: string; cwd?: string } | undefined {
+  if (classifyDirectVerificationCommand(command) === 'diff') return { command: command.trim() };
+  const match =
+    /^(?:cd\s+([\w./-]+)\s+&&\s+)?git\s+diff(?:\s+(--cached|--staged))?(?:\s+--check)?(?:\s+--(?:\s+([\w./-]+(?:\s+[\w./-]+)*))?)?$/u.exec(
+      command.trim()
+    );
+  if (!match) return undefined;
+  const [, cwd, staged, paths] = match;
+  return {
+    cwd,
+    command: ['git diff', staged, '--check', paths ? '-- ' + paths : undefined]
+      .filter(Boolean)
+      .join(' '),
+  };
 }
 
 function matchesTodoCheck(

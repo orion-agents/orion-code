@@ -48,6 +48,7 @@ interface Message {
       sessionUpdate: string;
       content?: { text?: string };
       toolCallId?: string;
+      title?: string;
       status?: string;
     };
   };
@@ -199,6 +200,8 @@ function writeFactPrefix(path: string, records: readonly FactRecord[]): void {
 
 let disconnects = 0;
 let mcpCallObserved = false;
+let mcpResultObserved: string | undefined;
+const mcpFailureDiagnostic = 'Echo rejected the requested value';
 let crashFixtureRequests = 0;
 let crashFixtureWaiting = false;
 let resumedVerificationSeen = false;
@@ -328,6 +331,10 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
       call = { id: 'mcp-call', name: 'mcp__proof__echo', args: { text: 'test' } };
     }
   }
+  if (input.includes('ACP_MCP_FIXTURE')) {
+    mcpResultObserved =
+      messages.find(message => message.tool_call_id === 'mcp-call')?.content ?? undefined;
+  }
   if (call) {
     chunk(response, {
       tool_calls: [
@@ -373,7 +380,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       break;
     case 'tools/call':
       fs.writeFileSync('mcp-proof.json', JSON.stringify({ pid: process.pid, arg: process.argv[2], value: process.env.ACP_VALUE }));
-      result = { content: [{ type: 'text', text: 'mcp-confirmed' }] };
+      if (process.argv[3] === 'rpc-error') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Fixture RPC error' } }) + '\n');
+        return;
+      }
+      result = process.argv[3] === 'error'
+        ? { isError: true, content: [{ type: 'text', text: '${mcpFailureDiagnostic}' }] }
+        : { content: [{ type: 'text', text: 'mcp-confirmed' }] };
       break;
   }
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
@@ -397,6 +410,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     clients = [];
     disconnects = 0;
     mcpCallObserved = false;
+    mcpResultObserved = undefined;
     crashFixtureRequests = 0;
     crashFixtureWaiting = false;
     resumedVerificationSeen = false;
@@ -814,33 +828,64 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     }
   });
 
-  test('starts the client MCP server in the session cwd with literal arguments and environment', async () => {
-    const peer = client();
-    await initialize(peer);
-    const script = join(directory, 'fixture.cjs');
-    writeFileSync(script, mcpScript);
-    const { sessionId } = await peer.request<{ sessionId: string }>('session/new', {
-      cwd: project,
-      mcpServers: [
-        {
-          name: 'proof',
-          command: process.execPath,
-          args: [script, literalMcpValue],
-          env: [{ name: 'ACP_VALUE', value: literalMcpValue }],
-        },
-      ],
-    });
-    await expect(prompt(peer, sessionId, 'ACP_MCP_FIXTURE use proof echo')).resolves.toEqual({
-      stopReason: 'end_turn',
-    });
-    expect(mcpCallObserved).toBe(true);
-    const evidence = JSON.parse(readFileSync(join(project, 'mcp-proof.json'), 'utf8'));
-    expect(evidence).toMatchObject({ arg: literalMcpValue, value: literalMcpValue });
-    assertProtocol(peer);
-    expect(peer.stdout.join('\n')).not.toContain(literalMcpValue);
-    expect(await peer.exit()).toBe(0);
-    expect(() => process.kill(evidence.pid, 0)).toThrow();
-  });
+  test.each([
+    { mode: 'ok', status: 'completed', diagnostic: 'mcp-confirmed' },
+    { mode: 'error', status: 'failed', diagnostic: mcpFailureDiagnostic },
+    { mode: 'rpc-error', status: 'failed', diagnostic: 'Fixture RPC error' },
+  ])(
+    'reports MCP tool $mode while preserving the stdio arguments and environment',
+    async ({ mode, status, diagnostic }) => {
+      const peer = client();
+      await initialize(peer);
+      const script = join(directory, 'fixture.cjs');
+      writeFileSync(script, mcpScript);
+      const { sessionId } = await peer.request<{ sessionId: string }>('session/new', {
+        cwd: project,
+        mcpServers: [
+          {
+            name: 'proof',
+            command: process.execPath,
+            args: [script, literalMcpValue, mode],
+            env: [{ name: 'ACP_VALUE', value: literalMcpValue }],
+          },
+        ],
+      });
+      await expect(prompt(peer, sessionId, 'ACP_MCP_FIXTURE use proof echo')).resolves.toEqual({
+        stopReason: 'end_turn',
+      });
+      expect(mcpCallObserved).toBe(true);
+      const result = JSON.parse(mcpResultObserved ?? '{}');
+      expect(result).toMatchObject({
+        success: mode === 'ok',
+        output: mode === 'rpc-error' ? '' : expect.stringContaining(diagnostic),
+        ...(mode === 'ok' ? {} : { error: expect.stringContaining(diagnostic) }),
+      });
+      const updates = peer.updates(sessionId);
+      const toolCallId = updates.find(
+        update => update.sessionUpdate === 'tool_call' && update.title === 'mcp__proof__echo'
+      )?.toolCallId;
+      expect(toolCallId).toBeTruthy();
+      expect(updates).toContainEqual(
+        expect.objectContaining({
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          status,
+          content: [
+            {
+              type: 'content',
+              content: { type: 'text', text: expect.stringContaining(diagnostic) },
+            },
+          ],
+        })
+      );
+      const evidence = JSON.parse(readFileSync(join(project, 'mcp-proof.json'), 'utf8'));
+      expect(evidence).toMatchObject({ arg: literalMcpValue, value: literalMcpValue });
+      assertProtocol(peer);
+      expect(peer.stdout.join('\n')).not.toContain(literalMcpValue);
+      expect(await peer.exit()).toBe(0);
+      expect(() => process.kill(evidence.pid, 0)).toThrow();
+    }
+  );
 
   test('interrupts active work and releases the lease when the client closes stdin', async () => {
     const peer = client();

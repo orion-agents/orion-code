@@ -1,3 +1,4 @@
+import { basename, isAbsolute } from 'path';
 import type { TodoItem } from '../framework/tool-state';
 import type { TaskTodoItem } from './types';
 import { workspaceArtifactPath } from './verification';
@@ -15,7 +16,7 @@ const sameFileScope =
   /^(?:(?:edit|modify|change|update)\s+(?:only\s+)?(?:this|that|the same)\s+file(?:\s+only)?|(?:只)?(?:修改|编辑|更新)(?:这个|该|同一)文件)[.,，。]?$/iu;
 
 export const TASK_CHECKLIST_REQUIRED =
-  'Create an execution checklist with todo_write before changing the workspace. Include distinct implementation and verification steps. You can inspect files first.';
+  'Create an execution checklist with todo_write before changing the workspace. Include the implementation work and a verification check. You can inspect files first.';
 
 export function supportsExecutionChecklist(mode: string): boolean {
   return mode === 'build' || mode === 'auto' || mode === 'goal';
@@ -67,11 +68,15 @@ function pathsInActions(actions: readonly string[]): string[] {
     ...new Set(
       actions.flatMap(action =>
         (action.split(referenceClause, 1)[0].match(pathToken) ?? [])
-          .map(token => token.replace(/^\x60|\x60$|\.+$/gu, ''))
+          .map(normalizePathToken)
           .filter(token => fileExtension.test(token))
       )
     ),
   ];
+}
+
+function normalizePathToken(token: string): string {
+  return token.replace(/^\x60|\x60$|\.+$/gu, '');
 }
 
 export function requestedWorkspaceChanges(instruction: string): {
@@ -98,7 +103,68 @@ function isVerification(todo: TodoItem): boolean {
 }
 
 export function isImplementationTodo(todo: TodoItem): boolean {
-  return !isVerification(todo) && modificationClauses(todo.content).length > 0;
+  return modificationClauses(todo.content).length > 0;
+}
+
+interface TodoFileTarget {
+  readonly declared: string;
+  readonly candidates: readonly string[];
+  /** Write evidence for another location may be kept until the user scope is clarified. */
+  readonly unscopedBasename: boolean;
+}
+
+function isBasename(path: string): boolean {
+  return !/[\\/]/u.test(path);
+}
+
+export function todoFileTargets(
+  content: string,
+  cwd: string,
+  taskTargets: readonly string[]
+): TodoFileTarget[] {
+  return requestedWorkspaceChanges(content).paths.map(declared => {
+    const path = workspaceArtifactPath(cwd, declared);
+    if (!path) return { declared, candidates: [], unscopedBasename: false };
+    const bare = isBasename(declared);
+    const scoped = bare ? taskTargets.filter(target => basename(target) === path) : [];
+    return {
+      declared,
+      candidates: scoped.length ? scoped : [path],
+      unscopedBasename: bare && scoped.length === 0,
+    };
+  });
+}
+
+/** A clarification changes only an unresolved file token, retaining the todo and its evidence. */
+export function clarifiesTodoFileTarget(
+  previous: TodoItem,
+  next: TodoItem,
+  cwd: string,
+  taskTargets: readonly string[]
+): boolean {
+  const original = todoFileTargets(previous.content, cwd, taskTargets);
+  const replacement = todoFileTargets(next.content, cwd, taskTargets);
+  if (original.length !== replacement.length) return false;
+  const changed = original.flatMap((from, index) =>
+    from.declared === replacement[index].declared ? [] : [{ from, to: replacement[index] }]
+  );
+  if (changed.length !== 1) return false;
+  const [{ from, to }] = changed;
+  if (!isBasename(from.declared) || isBasename(to.declared) || isAbsolute(to.declared))
+    return false;
+  const destination = to.candidates[0];
+  return (
+    destination !== undefined &&
+    basename(destination) === from.declared &&
+    (from.unscopedBasename || from.candidates.includes(destination)) &&
+    withoutTarget(previous.content, from.declared) === withoutTarget(next.content, to.declared)
+  );
+}
+
+function withoutTarget(content: string, target: string): string {
+  return content.replace(pathToken, token =>
+    normalizePathToken(token) === target ? '<path>' : token
+  );
 }
 
 export function workspaceChangeTargets(root: string, paths: readonly string[]): string[] {
@@ -119,9 +185,10 @@ export function executionChecklistIssue(
   const implementation = todos.filter(isImplementationTodo);
   if (!todos.some(isVerification) || implementation.length === 0) return TASK_CHECKLIST_REQUIRED;
   const planned = new Set(
-    workspaceChangeTargets(
-      cwd,
-      implementation.flatMap(todo => requestedWorkspaceChanges(todo.content).paths)
+    implementation.flatMap(todo =>
+      todoFileTargets(todo.content, cwd, targets).flatMap(target =>
+        target.candidates.length === 1 ? target.candidates : []
+      )
     )
   );
   const missing = targets.filter(path => !planned.has(path));

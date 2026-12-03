@@ -61,6 +61,9 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
         if model in READ_CASES:
             self.respond_reads(model, request)
             return
+        if last_user.startswith("provider stream ") and not has_tool_result:
+            self.respond_stream_termination(last_user.removeprefix("provider stream "))
+            return
 
         tool_probe = last_user in {"workspace write probe", "workspace boundary probe", "provider failure after tool"}
         if tool_probe and not has_tool_result:
@@ -147,6 +150,35 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
+    def respond_stream_termination(self, termination):
+        def send(choices, **extra):
+            chunk = {
+                "id": "chatcmpl-stream-termination",
+                "object": "chat.completion.chunk",
+                "model": "mock-print",
+                "choices": choices,
+                **extra,
+            }
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+
+        delta = {"content": "VISIBLE_STREAM_TEXT"}
+        if termination == "eof":
+            delta["tool_calls"] = [{
+                "index": 0,
+                "id": "tool-from-interrupted-stream",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps({"path": "partial-stream.txt", "content": "must not run"}),
+                },
+            }]
+        send([{"index": 0, "delta": delta, "finish_reason": None}])
+        if termination == "finish":
+            send([{"index": 0, "delta": {}, "finish_reason": "stop"}])
+        send([], usage={"prompt_tokens": 10, "completion_tokens": 5})
+        if termination == "done":
+            self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
 
     def respond_reads(self, model, request):
         requests = self.server.read_requests.setdefault(model, [])
@@ -238,6 +270,32 @@ def assert_success(result: subprocess.CompletedProcess[str], label: str) -> None
         raise AssertionError(
             f"{label} failed with {result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
         )
+
+
+def verify_stream_termination(workspace, base_command, env):
+    for termination, exit_code, status, reason in (
+        ("eof", 1, "failed", "provider_stream_incomplete"),
+        ("done", 0, "completed", "completed"),
+        ("finish", 0, "completed", "completed"),
+    ):
+        result = run_cli(
+            workspace, base_command, env,
+            ["--print", "--output-format", "jsonl", f"provider stream {termination}"],
+        )
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        outcomes = [frame for frame in frames if frame["type"] == "result"]
+        visible = "".join(frame["delta"] for frame in frames if frame["type"] == "item.delta")
+        if (
+            result.returncode != exit_code
+            or len(outcomes) != 1
+            or outcomes[0] is not frames[-1]
+            or (outcomes[0]["status"], outcomes[0]["reasonCode"]) != (status, reason)
+            or visible != "VISIBLE_STREAM_TEXT"
+            or any(frame["type"] in ("tool.started", "tool.finished") for frame in frames)
+            or (workspace / "partial-stream.txt").exists()
+        ):
+            raise AssertionError(f"Unexpected {termination} termination {result.returncode}: {result.stdout}")
+    print("PRINT_STREAM_TERMINATION_OK", flush=True)
 
 
 def verify_model_driven_reads(server, base_url, scratch, base_command, env):
@@ -427,6 +485,7 @@ def main() -> int:
             if stop_code == "provider_auth_failed" and not receipt["toolReceiptDigests"]:
                 raise AssertionError("Provider failure lost the earlier successful tool receipt")
         print("PRINT_PROVIDER_FAILURE_AND_OUTPUT_LIMIT_OK", flush=True)
+        verify_stream_termination(workspace, base_command, env)
         verify_model_driven_reads(server, base_url, scratch, base_command, env)
         print("PRINT_MODE_SMOKE_OK")
         return 0

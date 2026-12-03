@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'crypto';
 import type { IntentUpdate, TaskContract, TaskCriterion, TaskCriterionStatus } from './types';
+import { requestedLocalChecks, requiredVerificationKinds } from './verification';
 
 function normalizeLine(text: string): string {
   return text.trim().replace(/\s+/g, ' ');
@@ -196,7 +197,11 @@ export function createTaskContract(input: string, cwd: string): TaskContract {
   const requirements = unique(lines.filter(line => requirementHints.test(line)));
   const prohibitions = unique(lines.filter(line => prohibitionHints.test(line)));
   const successCriteria = unique([
-    ...lines.filter(line => verificationHints.test(line)),
+    ...lines.filter(
+      line =>
+        verificationHints.test(line) ||
+        (requestedLocalChecks(line).length > 0 && requiredVerificationKinds(line).length > 0)
+    ),
     requirements.length === 0 ? `Address the objective: ${objective}` : '',
   ]);
 

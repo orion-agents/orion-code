@@ -93,7 +93,7 @@ describe('LLMService fallback model', () => {
       // Return an async iterable that yields one final chunk
       async function* stream() {
         yield {
-          choices: [{ delta: { content: 'recovered' } }],
+          choices: [{ delta: { content: 'recovered' }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 1, completion_tokens: 1 },
           model: 'fallback-model',
         };
@@ -153,7 +153,7 @@ describe('LLMService fallback model', () => {
 
       async function* stream() {
         yield {
-          choices: [{ delta: { content: 'recovered' } }],
+          choices: [{ delta: { content: 'recovered' }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 1, completion_tokens: 1 },
           model: 'fallback-model',
         };
@@ -207,7 +207,7 @@ describe('LLMService fallback model', () => {
 
       async function* stream() {
         yield {
-          choices: [{ delta: { content: 'recovered' } }],
+          choices: [{ delta: { content: 'recovered' }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 1, completion_tokens: 1 },
           model: 'primary-model',
         };

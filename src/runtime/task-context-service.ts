@@ -17,6 +17,7 @@ import type {
   TurnSummary,
 } from '../harness/types';
 import type { LLMResponse, Message } from '../services/llm';
+import type { TodoWriteAdjustment } from '../framework/tool-state';
 
 export type DeepReadonly<T> = T extends (...args: never[]) => unknown
   ? T
@@ -94,6 +95,7 @@ export interface TaskContextService {
   readonly serviceId: 'task-context';
   readonly revision: number;
   observeUserInput(input: string, goalTaskId?: string): DeepReadonly<IntentUpdate> | undefined;
+  observeGoalSteering(input: string, goalId: string): void;
   classifyIntent(input: string): DeepReadonly<IntentUpdate>;
   observeCapability(input: CapabilityProfileInput): DeepReadonly<HarnessState['capabilityProfile']>;
   assembleMessages(messages: Message[], options?: PromptAssemblyOptions): Message[];
@@ -114,7 +116,7 @@ export interface TaskContextService {
   updateTaskTodos(
     todos: NonNullable<HarnessState['taskTodos']>,
     blockedReason?: string
-  ): string | undefined;
+  ): TodoWriteAdjustment | string | undefined;
   progressState(): HarnessProgressState;
   recordProgress(baseline: HarnessProgressState, unconfirmedWorkspaceRevisions?: number): void;
   auditCompletion(
@@ -183,6 +185,10 @@ class HarnessKernelTaskContextService implements TaskContextService {
     const result = this.mutate(() => this.kernel.updateContractFromUserInput(input, goalTaskId));
     this.refreshVerificationWorkspace();
     return result ? immutableClone(result) : undefined;
+  }
+
+  observeGoalSteering(input: string, goalId: string): void {
+    this.mutate(() => this.kernel.observeGoalSteering(input, goalId));
   }
 
   classifyIntent(input: string): DeepReadonly<IntentUpdate> {
@@ -261,7 +267,7 @@ class HarnessKernelTaskContextService implements TaskContextService {
   updateTaskTodos(
     todos: NonNullable<HarnessState['taskTodos']>,
     blockedReason?: string
-  ): string | undefined {
+  ): TodoWriteAdjustment | string | undefined {
     if (todos.some(todo => todo.status === 'completed')) this.refreshVerificationWorkspace();
     return this.mutate(() => this.kernel.updateTaskTodos(todos, blockedReason));
   }

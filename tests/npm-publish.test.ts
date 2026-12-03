@@ -99,9 +99,22 @@ test.each([
   expect(publish).not.toHaveBeenCalled();
 });
 
-test('reports a version already published under another tag', async () => {
-  lookup.mockResolvedValue(registryMetadata(previousVersion, integrity));
-  await expect(run()).rejects.toThrow('already exists in npm while latest is 0.4.9');
+test('resumes verification when the matching version is public before latest updates', async () => {
+  writeArtifact();
+  lookup
+    .mockResolvedValueOnce(registryMetadata(previousVersion, integrity))
+    .mockResolvedValueOnce(registryMetadata(previousVersion, integrity))
+    .mockResolvedValueOnce(registryMetadata(candidateVersion, integrity));
+
+  await expect(run()).resolves.toContain(`Verified ${name}@${candidateVersion} as latest`);
+  expect(publish).not.toHaveBeenCalled();
+  expect(wait).toHaveBeenCalledTimes(1);
+});
+
+test('rejects a different tarball already visible under the target version', async () => {
+  writeArtifact();
+  lookup.mockResolvedValue(registryMetadata(previousVersion, 'sha512-different'));
+  await expect(run()).rejects.toThrow('Registry integrity does not match');
   expect(publish).not.toHaveBeenCalled();
 });
 
@@ -136,6 +149,43 @@ test('publishes the exact tarball once and waits for the registry to confirm lat
   expect(publish).toHaveBeenCalledWith(path);
   expect(publish).toHaveBeenCalledTimes(1);
   expect(wait).toHaveBeenCalledTimes(2);
+});
+
+test('keeps checking when npm processing outlasts the first 30 seconds', async () => {
+  const path = writeArtifact();
+  for (let read = 0; read < 12; read += 1) {
+    lookup.mockResolvedValueOnce(registryMetadata());
+  }
+  lookup.mockResolvedValueOnce(registryMetadata(candidateVersion, integrity));
+
+  await expect(run()).resolves.toContain(`Published and verified ${name}@${candidateVersion}`);
+  expect(publish).toHaveBeenCalledWith(path);
+  expect(publish).toHaveBeenCalledTimes(1);
+  expect(wait).toHaveBeenCalledTimes(11);
+  expect(wait.mock.calls.reduce((elapsed, [ms]) => elapsed + ms, 0)).toBeGreaterThan(30_000);
+});
+
+test('verifies the published bytes if a newer stable release is already latest', async () => {
+  writeArtifact();
+  lookup
+    .mockResolvedValueOnce(registryMetadata())
+    .mockResolvedValueOnce(registryMetadata('0.4.11', integrity));
+
+  await expect(run()).resolves.toContain('Latest advanced to 0.4.11.');
+  expect(publish).toHaveBeenCalledTimes(1);
+});
+
+test('reports an unconfirmed latest tag without sending a second publish', async () => {
+  writeArtifact();
+  lookup
+    .mockResolvedValueOnce(registryMetadata())
+    .mockResolvedValue(registryMetadata(previousVersion, integrity));
+
+  await expect(run()).rejects.toThrow(
+    `Registry verification timed out for ${name}@${candidateVersion} (version visible, latest is ${previousVersion}).`
+  );
+  expect(publish).toHaveBeenCalledTimes(1);
+  expect(lookup.mock.calls.length).toBeLessThan(50);
 });
 
 test('reports a registry integrity mismatch without retrying the publication', async () => {
