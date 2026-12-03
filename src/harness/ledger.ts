@@ -40,15 +40,14 @@ function parseToolPayload(result: string): {
     const parsed = JSON.parse(result) as unknown;
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const record = parsed as Record<string, unknown>;
+      const metadata = record.metadata as Record<string, unknown> | undefined | null;
+      const exitCode = record.exitCode ?? metadata?.exitCode;
       return {
         structured: typeof record.success === 'boolean',
         success: typeof record.success === 'boolean' ? record.success : undefined,
         output: typeof record.output === 'string' ? record.output : undefined,
         error: typeof record.error === 'string' ? record.error : undefined,
-        exitCode:
-          typeof record.exitCode === 'number' && Number.isInteger(record.exitCode)
-            ? record.exitCode
-            : undefined,
+        exitCode: typeof exitCode === 'number' && Number.isInteger(exitCode) ? exitCode : undefined,
         sourceSha: typeof record.sourceSha === 'string' ? record.sourceSha : undefined,
         artifactHash: typeof record.artifactHash === 'string' ? record.artifactHash : undefined,
       };

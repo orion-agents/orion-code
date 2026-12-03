@@ -366,7 +366,12 @@ async function execCommand_(
               : signal
                 ? 'Command terminated by signal ' + signal
                 : 'Command exited with code ' + code;
-        finish({ success: false, output: failedOutput(stdout, stderr, maxBytes), error });
+        finish({
+          success: false,
+          output: failedOutput(stdout, stderr, maxBytes),
+          error,
+          metadata: !interrupted && code !== null ? { exitCode: code } : undefined,
+        });
         return;
       }
       finish({
