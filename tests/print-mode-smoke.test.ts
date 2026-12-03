@@ -22,7 +22,9 @@ describe('print pipeline with a canonical YAML profile', () => {
         cwd: root,
         env: {
           ...process.env,
-          ORION_BIN: '',
+          // CI builds the same checkout before Jest. Reuse it across fresh CLI processes.
+          ORION_BIN:
+            process.env.ORION_PRINT_SMOKE_USE_BUILD === '1' ? join(root, 'bin', 'orion') : '',
           ORION_REQUIRE_BOUND_RUNNER: '0',
           ORION_CODE_DISABLE_ENV_FILES: '1',
         },

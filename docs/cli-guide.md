@@ -221,6 +221,24 @@ Agent 应按预估字节安排批量读取，优先读取行范围或搜索命�
 [变更记录](../CHANGELOG.md)和[中文快速开始](../README.zh-CN.md)不承诺 npm 已发布；
 registry、tag、Release 与本地安装状态需要独立核验。
 
+### npm 自动发布
+
+正式版以 `main` 上的 `package.json` 中 `version` 为准。发布 PR 同步更新
+`npm-shrinkwrap.json`、`CHANGELOG.md` 和两份 README 的版本说明及安装命令。
+版本须是高于 npm 当前 `latest` 的新稳定版。当前版本和预发布版本会跳过，
+目标版本已存在但尚未成为 `latest` 时会报错。
+
+`main` 的 CI 通过后，`npm-publish.yml` 下载该次 CI 的 `release-package` 和
+`release-receipt`。它核对 `GO`、源提交、版本与 tarball 校验值，再将同一个包发布到
+`@orion-agents/orion-code` 的 `latest`，并从 npm registry 核对标签和包完整性。
+`main` 已推进时由新提交的 CI 接续。重新通过门禁即可处理仍未发布的版本。
+
+首次在 [npm 包设置](https://www.npmjs.com/package/@orion-agents/orion-code/access) 绑定 GitHub Actions
+Trusted Publisher。仓库填 `orion-agents/orion-code`，工作流填 `npm-publish.yml`，环境填
+`npm-release`，启用 **Allow npm publish**。GitHub 的 `npm-release` 环境限定 `main` 分支。
+绑定后两天内完成首次正式发布，后续由工作流通过 OIDC 自动认证。
+[npm Trusted Publishing 说明](https://docs.npmjs.com/trusted-publishers/)
+
 ## YAML 配置参数参考
 
 初始化只需配置模型连接，内置工具和已接入的扩展工具默认可用。
