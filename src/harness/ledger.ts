@@ -218,6 +218,7 @@ export class ContextLedger {
         resultTrust: parsed.structured ? 'structured' : 'opaque',
         error: params.error || parsed.error,
         changedFile,
+        ...(params.readOnly ? { readOnly: true } : {}),
         ...(params.readOnly && evidenceSuccess
           ? {
               readOnlyOutputHash: createHash('sha256')

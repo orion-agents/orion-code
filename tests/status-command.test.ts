@@ -604,6 +604,23 @@ describe('/status context diagnostics', () => {
       tools: TOOLS,
       currentModel: 'gpt-4o',
     });
+    store.setState({
+      harnessState: {
+        version: 2,
+        ledger: [],
+        updatedAt: 0,
+        progressState: {
+          schemaVersion: 1,
+          progressCountedByReason: {
+            workspace_change: 1,
+            verification_change: 2,
+            explicit_task_state: 3,
+            readonly_exploration: 4,
+            agent_output: 5,
+          },
+        },
+      },
+    });
     store.setLastLoopStats({
       turnsStarted: 1,
       llmRequests: 0,
@@ -663,6 +680,12 @@ describe('/status context diagnostics', () => {
 
     expect(result.success).toBe(true);
     expect(rendered).toContain('Agent Loop Stats');
+    expect(rendered).toContain('Recorded task progress:');
+    expect(rendered).toMatch(/Workspace changes\s+1/);
+    expect(rendered).toMatch(/Verification\s+2/);
+    expect(rendered).toMatch(/Task state\s+3/);
+    expect(rendered).toMatch(/Read-only findings\s+4/);
+    expect(rendered).toMatch(/Visible output\s+5/);
     expect(rendered).toContain('Requests   0 LLM / 1 turns');
     expect(rendered).toContain('Fast path  yes');
     expect(rendered).toContain('Provider   1 retries, delay 500ms, last provider_busy/529');

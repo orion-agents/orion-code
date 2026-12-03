@@ -395,6 +395,7 @@ export interface ProgressSnapshot {
   verificationObservations?: string[];
   exploredPaths?: string[];
   explorationObservations?: string[];
+  decisionObservations?: string[];
   todoStateHash?: string;
   decisions: string[];
   blockers: string[];
@@ -410,6 +411,8 @@ export type ProgressReason =
   | 'readonly_exploration'
   | 'agent_output'
   | 'no_effect';
+
+export type ProgressCounts = Record<Exclude<ProgressReason, 'no_effect'>, number>;
 
 export interface ProgressDelta {
   schemaVersion: 1;
@@ -436,6 +439,8 @@ export interface HarnessProgressState {
   schemaVersion: 1;
   snapshot?: ProgressSnapshot;
   lastDelta?: ProgressDelta;
+  /** Cumulative observations by category since progress counting began for this thread. */
+  progressCountedByReason?: ProgressCounts;
 }
 
 export interface CapabilityProfile {

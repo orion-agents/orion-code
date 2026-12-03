@@ -386,10 +386,10 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         : { status: 'failed', error: 'AgentLoop ended without a terminal Query event' };
     }
 
+    // The completion audit can precede the final visible answer or be bypassed
+    // by a terminal provider/tool outcome. Account for the entire committed turn.
+    this.options.taskContext.recordProgress(progressAtAdmission);
     if (completeEvent.stats?.finishReason === 'budget_exceeded') {
-      // A completion gate may have run before the last tools, or not at all.
-      // Record progress for the whole turn without running another completion audit.
-      this.options.taskContext.recordProgress(progressAtAdmission);
       taskContextCompletion = undefined;
     }
 
