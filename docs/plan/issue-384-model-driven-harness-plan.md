@@ -78,3 +78,27 @@ Codex CLI 0.173.0 `fcff6f6317b59220fa4a928b10c8f75cc706960d` 逐段复核，并�
 - 请求总数不再影响任务寿命。显式 Goal 耗时需要在执行中生效，保留步骤级 context 和工具限制。
 - 校验只在模型选择完成时审计完成证据，工具失败可交给同一回合里的模型决定后续动作。
 - 分别记录旧包复现、候选包的真实进程结果和测试结论。Loopback Provider 验证协议与工具执行路径。
+
+## 验收结果
+
+从干净提交 `5b08ec47be3b9da38a33f6d61528d878f21412d0` 构建并打包，在独立 npm 消费者目录安装。
+产物 SHA-256 为 `df40f4fbc14c8de3e606167c5da58ebac3f42ecdd36accd686ceeb2c5885a536`。
+CLI 使用 Node 22.22.3、临时 profile、回环 Provider 和真实本地工具。
+
+| 验收 | 实测结果 |
+| --- | --- |
+| 三组 20 文件读取 | 各 21 请求、20 个成功结果。Provider 和持久历史各得到 20 个不同内容。每组只有一份最终结果，恢复提示为 0 |
+| 256 文件长回合 | 默认配置及旧 24 次请求配置均为 257 请求、256 个成功结果。Provider、历史和最终 JSONL 指标一致 |
+| 四次失败后继续 | 失败结果逐次回到模型，随后实际读文件并运行通过的测试，7 请求、6 工具调用，状态 `completed` |
+| 模型主动报告阻塞 | 四次实际失败后完成一次独立读取，模型通过清单报告明确原因。JSONL 为 `task_step_blocked`，携带原因和 7/7 指标，退出 2 |
+| 取消与 Provider 失败 | 实际进程 SIGINT 为 `cancelled`，退出 130。Provider 401 为 `provider_auth_failed`，退出 1 |
+| 交互式 Goal | 8 token 的 Goal 记录 12 token 后暂停为 `goal_token_budget`。2,000 ms 的 Goal 中断等待中的 Provider 请求并以 `goal_time_budget` 暂停。两组各 1 请求、0 工具，空闲观察期间均未调度额外请求 |
+| Steering 与协议 | 生产 Thread 回归在工具结果之后消费 steering，同一回合的历史恰好记录一次。Provider、ACP、上下文暂停和子 Agent 租约回归通过 |
+
+全量 Jest 通过 311 套、3,971 项，6 项跳过，分支覆盖率 70.97%。全量回执摘要为
+`7ad19d9cc76dd2393dd53aa8d1b2f87abd87585818604fc04ff3ce6dffc413ef`。
+构建、Lint、格式、发布基础检查、Harness confluence 和 30 轮任务评估均通过。
+项目会话评测通过 3/3，false completion 为 0。T3 真实模型判断按项目评测技能记为 `not_run`。
+
+安装版、原版复现、Goal 与工程门禁的 JSON 回执保存在本机任务目录
+`/Users/hope/ai-native/tasks/orion-code-issue-384`。
