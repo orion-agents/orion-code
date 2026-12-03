@@ -583,7 +583,9 @@ export class ThreadRuntimeV1 {
   private scheduleTurn(
     active: NonNullable<ReturnType<ThreadRuntimeV1['getAdmissionSnapshot']>['activeTurn']>
   ): void {
-    if (this.activeRun) throw new Error('ThreadRuntime attempted to schedule a second active run');
+    // Admission can open a turn after the preceding terminal is durable but
+    // before its resources settle. That run's finally block starts the new turn.
+    if (this.activeRun) return;
     const abortController = new AbortController();
     this.activeAbort = abortController;
     this.activeTurnId = active.turnId;

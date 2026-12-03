@@ -61,10 +61,11 @@ async function writeFileSync_(path: string, content: string, cwd?: string): Prom
     const bytes = Buffer.byteLength(content, 'utf8');
     const previousText =
       previous && previous.size === bytes && previous.isFile() ? safeReadFileSync(resolved) : null;
-    const changed =
-      !previous || previous.size !== bytes || (previousText !== null && previousText !== content);
-    mkdirSync(dirname(resolved), { recursive: true });
-    writeFileSync(resolved, content, 'utf-8');
+    const changed = previousText !== content;
+    if (changed) {
+      mkdirSync(dirname(resolved), { recursive: true });
+      writeFileSync(resolved, content, 'utf-8');
+    }
     return {
       success: true,
       output: `Wrote ${content.split('\n').length} lines to ${normalizedPath}`,

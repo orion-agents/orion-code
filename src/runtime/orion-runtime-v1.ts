@@ -4,6 +4,7 @@ import { resolve } from 'path';
 import type { ToolContext } from '../framework/tool';
 import type { StopDecision } from '../framework/stop-decision';
 import type { HarnessState } from '../harness/types';
+import { getConfigDir } from '../product/paths';
 import { supportsExecutionChecklist } from '../harness/task-checklist';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
 import { acquireFileLockSync, FileLockBusyError } from '../services/file-lock';
@@ -37,6 +38,7 @@ import {
 } from './first-party-tool-services';
 import {
   GoalRuntimeCoordinatorV2,
+  readGoalRuntimePersistenceV2,
   recoverInterruptedGoalState,
   type GoalRuntimeControlResultV2,
   type GoalRuntimeControlV2,
@@ -95,6 +97,7 @@ import {
 } from './thread-runtime';
 import type { ThreadCommandAdmissionV1 } from './thread-admission';
 import { ThreadToolInvocationJournalV1 } from './thread-tool-journal';
+import { captureVerificationWorkspace } from './workspace-verification';
 import { ToolGateway, type ToolPolicyServiceV1 } from './tool-gateway';
 import {
   parseTurnCommitV1,
@@ -782,13 +785,25 @@ export class OrionRuntimeV1 {
         ? startupProjection.turns[startupProjection.activeTurnId]
         : undefined;
       const previousCommit = restoreLatestTurnCommit(eventStore);
-      const taskOptions = mergeTaskContextOptions(this.options.taskContext, previousCommit);
+      const captureWorkspace = () =>
+        captureVerificationWorkspace(this.options.taskContext.cwd, [
+          getConfigDir(),
+          this.options.eventStore.rootDir,
+        ]);
+      const taskOptions = {
+        ...mergeTaskContextOptions(this.options.taskContext, previousCommit),
+        captureVerificationWorkspace: captureWorkspace,
+      };
       const recovered = recoverInterruptedTaskContext({
         store: eventStore,
         previousCommit,
         taskOptions,
         loadImportedHistory: this.options.loadImportedHistory,
-        restoreGoalState: () => recoverInterruptedGoalState(previousCommit),
+        restoreGoalState: () => {
+          if (orphan?.mode === 'goal') return recoverInterruptedGoalState(previousCommit);
+          const saved = readGoalRuntimePersistenceV2(previousCommit);
+          return saved.state ?? saved.tombstone;
+        },
       });
       const restored = recovered ?? previousCommit;
       const taskContext = createTaskContextService({
@@ -882,7 +897,10 @@ export class OrionRuntimeV1 {
       });
       const approval = new FirstPartyToolApprovalServiceV1(this.options.approvalHandler);
       const sandbox = new FirstPartySandboxServiceV1();
-      const execution = new ExecutionService(this.options.workspaceMutationCoordinator);
+      const execution = new ExecutionService(
+        this.options.workspaceMutationCoordinator,
+        captureWorkspace
+      );
       const toolJournal = new ThreadToolInvocationJournalV1(eventStore);
       const gateway = new ToolGateway({
         policy,
@@ -1040,12 +1058,16 @@ export class OrionRuntimeV1 {
         },
         get remainingGoalTokens() {
           const state = goal.state;
-          return state?.status === 'active'
+          return activeTurnContext?.mode === 'goal' &&
+            state?.status === 'active' &&
+            state.budget.maxTokens !== undefined
             ? Math.max(0, state.budget.maxTokens - state.tokensUsed)
             : undefined;
         },
         get goalDeadlineAt() {
-          return activeTurnContext ? goal.deadlineAt(activeTurnContext.turnId) : undefined;
+          return activeTurnContext?.mode === 'goal'
+            ? goal.deadlineAt(activeTurnContext.turnId)
+            : undefined;
         },
         allowToolPressureCompaction: true,
         onContextUsage: this.options.loop?.onContextUsage,
@@ -1056,33 +1078,37 @@ export class OrionRuntimeV1 {
             ? withStopDecision(commit, prepared.stopDecision)
             : commit;
           let durableCommit: TurnCommitV1 | undefined;
-          goal.commitTurn(committed, fields => {
-            if (
-              activeTurnContext &&
-              fields.stopDecision &&
-              /^(goal_checkpoint|goal_manual_continuation)/u.test(fields.stopDecision.reason.code)
-            ) {
-              const checkpoint = activeTurnContext.startItem({ kind: 'reasoning' });
-              activeTurnContext.completeItem(checkpoint, {
-                content: fields.stopDecision.reason.message,
-                summary: fields.stopDecision.reason.message,
+          goal.commitTurn(
+            committed,
+            fields => {
+              if (
+                activeTurnContext &&
+                fields.stopDecision &&
+                /^(goal_checkpoint|goal_manual_continuation)/u.test(fields.stopDecision.reason.code)
+              ) {
+                const checkpoint = activeTurnContext.startItem({ kind: 'reasoning' });
+                activeTurnContext.completeItem(checkpoint, {
+                  content: fields.stopDecision.reason.message,
+                  summary: fields.stopDecision.reason.message,
+                });
+              }
+              durableCommit = turnCommits.commit({
+                turnId: committed.turnId,
+                history: committed.history,
+                taskContextState: committed.taskContextState,
+                taskContextRevision: committed.taskContextRevision,
+                terminal: terminalFromAgentCommit(
+                  committed.queryComplete,
+                  activeTurnContext?.mode !== 'goal'
+                ),
+                ...(fields.goalState ? { goalState: fields.goalState } : {}),
+                ...(fields.stopDecision ? { stopDecision: fields.stopDecision } : {}),
+                ...(prepared?.plan ? { plan: prepared.plan } : {}),
               });
-            }
-            durableCommit = turnCommits.commit({
-              turnId: committed.turnId,
-              history: committed.history,
-              taskContextState: committed.taskContextState,
-              taskContextRevision: committed.taskContextRevision,
-              terminal: terminalFromAgentCommit(
-                committed.queryComplete,
-                activeTurnContext?.mode !== 'goal'
-              ),
-              ...(fields.goalState ? { goalState: fields.goalState } : {}),
-              ...(fields.stopDecision ? { stopDecision: fields.stopDecision } : {}),
-              ...(prepared?.plan ? { plan: prepared.plan } : {}),
-            });
-            return durableCommit;
-          });
+              return durableCommit;
+            },
+            activeTurnContext?.mode === 'goal'
+          );
           if (!durableCommit) {
             throw new OrionRuntimeV1Error(
               'ORION_RUNTIME_INVALID_CONFIGURATION',
@@ -1110,6 +1136,15 @@ export class OrionRuntimeV1 {
               run: async context => {
                 activeTurnContext = context;
                 try {
+                  const goalId = context.mode === 'goal' ? goal.state?.goalId : undefined;
+                  if (goalId) {
+                    restoreGoalTaskCheckpoint(eventStore, taskContext, goalId);
+                    goal.markTurnStarted(
+                      context.turnId,
+                      undefined,
+                      taskContext.exportState().ledger.map(entry => entry.id)
+                    );
+                  }
                   return await agentLoop.run(context);
                 } finally {
                   activeTurnContext = undefined;
@@ -1119,14 +1154,6 @@ export class OrionRuntimeV1 {
             maintenanceRunner: compactRunner,
             projectPath: this.options.projectPath,
             requireTurnCommit: true,
-            onTurnStarted: turn => {
-              goal.markTurnStarted(
-                turn.turnId,
-                turn.startedAt,
-                taskContext.exportState().ledger.map(entry => entry.id)
-              );
-              this.options.thread?.onTurnStarted?.(turn);
-            },
             onTurnDurablyTerminal: terminal =>
               goal.afterDurableTerminal(terminal.turnId, terminal.terminal) ??
               this.options.thread?.onTurnDurablyTerminal?.(terminal),
@@ -1214,9 +1241,11 @@ export class OrionRuntimeV1 {
         : undefined;
       if (
         !this.closeRequested &&
-        !(orphan && orphan.mode !== 'maintenance' && !orphan.commit) &&
-        restoredTurn?.status === 'completed' &&
-        eventStore.loadProjection().queue.length === 0
+        !(orphan?.mode === 'goal' && !orphan.commit) &&
+        restoredTurn?.status === restored?.terminal &&
+        restoredTurn !== undefined &&
+        !thread.getAdmissionSnapshot().activeTurn &&
+        thread.getAdmissionSnapshot().queue.length === 0
       ) {
         const continuation = goal.takeRestoredContinuation();
         if (continuation) thread.startGoalContinuation(continuation);
@@ -1541,6 +1570,24 @@ function parseTaskContextState(commit: TurnCommitV1): HarnessState {
     return JSON.parse(commit.taskContext) as HarnessState;
   } catch {
     invalidConfiguration('Durable TurnCommit TaskContext is not valid JSON.');
+  }
+}
+
+function restoreGoalTaskCheckpoint(
+  store: ThreadEventStore,
+  taskContext: TaskContextService,
+  goalId: string
+): void {
+  if (taskContext.exportState().goalTaskId === goalId) return;
+  const goalCommits = Object.values(store.loadProjection().turns)
+    .flatMap(turn => (turn.mode === 'goal' && turn.commit ? [turn.commit] : []))
+    .sort((left, right) => right.seq - left.seq);
+  for (const saved of goalCommits) {
+    const commit = parseTurnCommitV1(saved.receipt);
+    const state = parseTaskContextState(commit);
+    if (state.goalTaskId !== goalId) continue;
+    taskContext.restoreGoalCheckpoint(state, commit.taskContextRevision);
+    return;
   }
 }
 

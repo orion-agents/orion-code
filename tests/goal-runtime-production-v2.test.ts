@@ -162,7 +162,7 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     expect(interrupted.afterDurableTerminal(cancelled.turnId, 'interrupted')).toBeUndefined();
   });
 
-  test('enforces Goal token, no-progress and repeated-blocker policies on the production path', () => {
+  test('enforces an explicit Goal cap and distinguishes a concrete blocker from observation-only turns', () => {
     const budget = createCoordinator({ maxTokens: 20, maxElapsedMs: 100_000 });
     const budgetFirst = createAgentCommit({ turnId: randomUUID(), progress: true });
     commitAndTerminal(budget, budgetFirst, 'completed');
@@ -170,18 +170,18 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     const budgetSecond = createAgentCommit({ turnId: randomUUID(), progress: true });
     commitAndTerminal(budget, budgetSecond, 'completed');
     expect(budget.state).toMatchObject({
-      status: 'paused',
+      status: 'budget_limited',
       lastStopDecision: { reason: { code: 'goal_token_budget' } },
     });
 
     const noProgress = createCoordinator();
-    for (let index = 0; index < 3; index++) {
+    for (let index = 0; index < 9; index++) {
       const turn = createAgentCommit({ turnId: randomUUID(), progress: false });
       commitAndTerminal(noProgress, turn, 'completed');
     }
     expect(noProgress.state).toMatchObject({
-      status: 'paused',
-      lastStopDecision: { reason: { code: 'no_progress' } },
+      status: 'active',
+      noProgressCount: 9,
     });
 
     const blocked = createCoordinator();
@@ -195,7 +195,7 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
       commitAndTerminal(blocked, turn, 'completed');
     }
     expect(blocked.state).toMatchObject({
-      status: 'paused',
+      status: 'blocked',
       lastStopDecision: { reason: { code: 'blocked' } },
     });
   });
@@ -216,7 +216,7 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     });
     goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
     expect(goal.state).toMatchObject({
-      status: 'paused',
+      status: scenario.code === 'task_step_blocked' ? 'blocked' : 'paused',
       tokensUsed: scenario.tokens,
       continuationCount: 1,
       lastStopDecision: {
@@ -278,7 +278,7 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     expect(goal.state).toMatchObject({ status: 'active', noProgressCount: 0 });
   });
 
-  test('checkpoints a budget boundary only with fresh successful verification and unfinished work', () => {
+  test('checkpoints ongoing work without reusing earlier verification evidence', () => {
     let now = 100;
     const goal = new GoalRuntimeCoordinatorV2({
       definition: {
@@ -303,16 +303,16 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     expect(goal.state?.status).toBe('active');
     expect(goal.afterDurableTerminal(first.turnId, 'completed')).toMatchObject({ mode: 'goal' });
 
-    // Replaying a prior verification under the next turn must not buy another continuation.
+    // The next turn stays eligible, but its checkpoint cannot claim old evidence.
     const replay = checkpointTurn('verification:one', 100);
     goal.markTurnStarted(replay.turnId, now);
     now++;
     goal.commitTurn(replay, fields => durableReceipt(replay.turnId, 'completed', fields));
     expect(goal.state).toMatchObject({
-      status: 'paused',
-      lastStopDecision: { reason: { code: 'goal_checkpoint_unverified' } },
+      status: 'active',
+      lastStopDecision: { reason: { code: 'goal_checkpoint' }, evidenceRefs: [] },
     });
-    expect(goal.afterDurableTerminal(replay.turnId, 'completed')).toBeUndefined();
+    expect(goal.afterDurableTerminal(replay.turnId, 'completed')).toMatchObject({ mode: 'goal' });
   });
 
   test.each([
@@ -322,7 +322,7 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     'empty_plan',
     'complete_plan',
   ] as const)(
-    'pauses at a budget checkpoint for %s instead of treating activity as evidence',
+    'keeps a checkpoint eligible for %s without treating activity as completion',
     fixture => {
       const goal = new GoalRuntimeCoordinatorV2({
         definition: {
@@ -343,10 +343,10 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
       goal.markTurnStarted(turn.turnId, 100);
       goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
       expect(goal.state).toMatchObject({
-        status: 'paused',
-        lastStopDecision: { reason: { code: 'goal_checkpoint_unverified' } },
+        status: 'active',
+        lastStopDecision: { reason: { code: 'goal_checkpoint' } },
       });
-      expect(goal.afterDurableTerminal(turn.turnId, 'completed')).toBeUndefined();
+      expect(goal.afterDurableTerminal(turn.turnId, 'completed')).toMatchObject({ mode: 'goal' });
     }
   );
 
@@ -361,12 +361,15 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     const turn = checkpointTurn('verification:old-same-time', 100);
     goal.markTurnStarted(turn.turnId, 100, ['verification:old-same-time']);
     goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
-    expect(goal.state?.lastStopDecision?.reason.code).toBe('goal_checkpoint_unverified');
-    expect(goal.afterDurableTerminal(turn.turnId, 'completed')).toBeUndefined();
+    expect(goal.state?.lastStopDecision).toMatchObject({
+      reason: { code: 'goal_checkpoint' },
+      evidenceRefs: [],
+    });
+    expect(goal.afterDurableTerminal(turn.turnId, 'completed')).toMatchObject({ mode: 'goal' });
   });
 
   test.each(['maxTokens', 'maxElapsedMs'] as const)(
-    'cannot resume or reset an exhausted %s ceiling',
+    'raises an exhausted %s ceiling on the same Goal and schedules only on resume',
     limit => {
       let now = 100;
       const goal = new GoalRuntimeCoordinatorV2({
@@ -391,16 +394,59 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
       expect(result).toMatchObject({ accepted: false, scheduleContinuation: false });
       expect(goal.state).toEqual(before);
       expect(goal.afterDurableTerminal(resumeId, 'completed')).toBeUndefined();
+
+      const invalidBudget = randomUUID();
+      expect(
+        goal.control({ action: 'budget', budget: { [limit]: 10 } }, invalidBudget, fields =>
+          durableReceipt(invalidBudget, 'completed', fields)
+        )
+      ).toMatchObject({ accepted: false, scheduleContinuation: false });
+      expect(goal.state).toEqual(before);
+
+      const budgetId = randomUUID();
+      expect(
+        goal.control({ action: 'budget', budget: { [limit]: 50 } }, budgetId, fields =>
+          durableReceipt(budgetId, 'completed', fields)
+        )
+      ).toMatchObject({
+        accepted: true,
+        scheduleContinuation: false,
+        state: {
+          goalId: before?.goalId,
+          tokensUsed: before?.tokensUsed,
+          elapsedMs: before?.elapsedMs,
+          status: 'paused',
+          budget: { [limit]: 50 },
+        },
+      });
+      expect(goal.afterDurableTerminal(budgetId, 'completed')).toBeUndefined();
+
+      const secondResume = randomUUID();
+      expect(
+        goal.control({ action: 'resume' }, secondResume, fields =>
+          durableReceipt(secondResume, 'completed', fields)
+        )
+      ).toMatchObject({
+        accepted: true,
+        scheduleContinuation: true,
+        state: {
+          goalId: before?.goalId,
+          tokensUsed: before?.tokensUsed,
+          elapsedMs: before?.elapsedMs,
+        },
+      });
+      expect(goal.afterDurableTerminal(secondResume, 'completed')).toMatchObject({ mode: 'goal' });
+      expect(goal.afterDurableTerminal(secondResume, 'completed')).toBeUndefined();
     }
   );
 
-  test('manual continuation and finite Goal budgets persist across resume and restore', () => {
+  test('new Goals have no inherited caps and manual continuation persists across resume and restore', () => {
     const goal = new GoalRuntimeCoordinatorV2({ continuation: 'manual', clock: () => 100 });
     const controlId = randomUUID();
     goal.control({ action: 'create', objective: 'Finish verified work' }, controlId, fields =>
       durableReceipt(controlId, 'completed', fields)
     );
-    expect(goal.state?.budget).toEqual({ maxTokens: 1_000_000, maxElapsedMs: 7_200_000 });
+    expect(goal.state?.budget).toEqual({});
     expect(goal.afterDurableTerminal(controlId, 'completed')).toBeDefined();
     const turn = checkpointTurn('verification:fresh', 100);
     goal.markTurnStarted(turn.turnId, 100);

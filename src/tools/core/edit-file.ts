@@ -335,7 +335,7 @@ async function editFile_(
       const idx = content.indexOf(match);
       const newContent = content.slice(0, idx) + new_string + content.slice(idx + match.length);
 
-      writeFileSync(resolved, newContent, 'utf-8');
+      if (newContent !== content) writeFileSync(resolved, newContent, 'utf-8');
       return {
         success: true,
         output: `Fuzzy edited ${normalizedPath} (matched by ${fuzzyResult.strategy}, "${match.slice(0, 50)}...")`,
@@ -362,7 +362,7 @@ async function editFile_(
       newContent = content.slice(0, idx) + new_string + content.slice(idx + old_string.length);
     }
 
-    writeFileSync(resolved, newContent, 'utf-8');
+    if (newContent !== content) writeFileSync(resolved, newContent, 'utf-8');
 
     return {
       success: true,

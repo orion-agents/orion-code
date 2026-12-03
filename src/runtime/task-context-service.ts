@@ -33,6 +33,7 @@ export interface TaskContextServiceOptions {
   readonly config?: HarnessConfig;
   readonly revision?: number;
   readonly requireLocalVerificationReceipt?: boolean;
+  readonly captureVerificationWorkspace?: () => string | null;
 }
 
 export interface TaskContextToolInput {
@@ -100,6 +101,8 @@ export interface TaskContextService {
   observeAppliedSkills(skills: TaskContextAppliedSkill[]): void;
   checkToolUse(input: TaskContextToolInput): DeepReadonly<DriftCheckResult>;
   observeToolResult(input: TaskContextToolResultInput): void;
+  observeVerificationWorkspace(fingerprint: string | null): void;
+  refreshVerificationWorkspace(capture?: () => string | null): void;
   noteIndeterminateWorkspaceChange(): void;
   observeTurn(input: TaskContextTurnInput): DeepReadonly<TurnSummary> | undefined;
   activeTaskTodo(): string | undefined;
@@ -127,6 +130,7 @@ export interface TaskContextService {
   getCapsule(): DeepReadonly<ContextCapsule> | undefined;
   explain(): TaskContextExplanation;
   snapshot(): DeepReadonly<TaskContextSnapshotV1>;
+  restoreGoalCheckpoint(state: HarnessState, revision: number): void;
   /** Mutable clone intended for the future atomic TurnCommit owner. */
   exportState(): HarnessState;
 }
@@ -148,20 +152,26 @@ function immutableClone<T>(value: T): DeepReadonly<T> {
 class HarnessKernelTaskContextService implements TaskContextService {
   readonly serviceId = 'task-context' as const;
 
-  private readonly kernel: HarnessKernel;
+  private kernel: HarnessKernel;
+  private readonly captureVerificationWorkspace?: () => string | null;
   private revisionValue: number;
 
-  constructor(options: TaskContextServiceOptions) {
+  constructor(private readonly options: TaskContextServiceOptions) {
     if (!Number.isSafeInteger(options.revision ?? 0) || (options.revision ?? 0) < 0) {
       throw new RangeError('TaskContext revision must be a non-negative safe integer.');
     }
     this.revisionValue = options.revision ?? 0;
-    this.kernel = new HarnessKernel({
-      cwd: options.cwd,
-      modelId: options.modelId,
-      state: options.state ? structuredClone(options.state) : undefined,
-      config: { completionGate: 'block', ...options.config },
-      requireLocalVerificationReceipt: options.requireLocalVerificationReceipt,
+    this.captureVerificationWorkspace = options.captureVerificationWorkspace;
+    this.kernel = this.createKernel(options.state);
+  }
+
+  private createKernel(state: HarnessState | undefined): HarnessKernel {
+    return new HarnessKernel({
+      cwd: this.options.cwd,
+      modelId: this.options.modelId,
+      state: state ? structuredClone(state) : undefined,
+      config: { completionGate: 'block', ...this.options.config },
+      requireLocalVerificationReceipt: this.options.requireLocalVerificationReceipt,
     });
   }
 
@@ -171,6 +181,7 @@ class HarnessKernelTaskContextService implements TaskContextService {
 
   observeUserInput(input: string, goalTaskId?: string): DeepReadonly<IntentUpdate> | undefined {
     const result = this.mutate(() => this.kernel.updateContractFromUserInput(input, goalTaskId));
+    this.refreshVerificationWorkspace();
     return result ? immutableClone(result) : undefined;
   }
 
@@ -202,6 +213,16 @@ class HarnessKernelTaskContextService implements TaskContextService {
 
   observeToolResult(input: TaskContextToolResultInput): void {
     this.mutate(() => this.kernel.recordToolResult(input));
+  }
+
+  observeVerificationWorkspace(fingerprint: string | null): void {
+    this.mutate(() => this.kernel.observeVerificationWorkspace(fingerprint));
+  }
+
+  refreshVerificationWorkspace(capture = this.captureVerificationWorkspace): void {
+    if (capture && this.kernel.hasCurrentWorkspaceVerification(true)) {
+      this.observeVerificationWorkspace(capture());
+    }
   }
 
   noteIndeterminateWorkspaceChange(): void {
@@ -241,6 +262,7 @@ class HarnessKernelTaskContextService implements TaskContextService {
     todos: NonNullable<HarnessState['taskTodos']>,
     blockedReason?: string
   ): string | undefined {
+    if (todos.some(todo => todo.status === 'completed')) this.refreshVerificationWorkspace();
     return this.mutate(() => this.kernel.updateTaskTodos(todos, blockedReason));
   }
 
@@ -256,6 +278,7 @@ class HarnessKernelTaskContextService implements TaskContextService {
     enforceTaskTodos = false,
     requireEveryCriterion = false
   ): TaskContextCompletionDecisionV1 {
+    this.refreshVerificationWorkspace();
     const result = this.mutate(() =>
       this.kernel.beforeComplete(enforceTaskTodos, requireEveryCriterion)
     );
@@ -314,6 +337,19 @@ class HarnessKernelTaskContextService implements TaskContextService {
 
   exportState(): HarnessState {
     return structuredClone(this.kernel.toJSON());
+  }
+
+  restoreGoalCheckpoint(state: HarnessState, revision: number): void {
+    const counts = this.kernel.progressState().progressCountedByReason;
+    this.kernel = this.createKernel({
+      ...state,
+      progressState: {
+        schemaVersion: 1,
+        ...state.progressState,
+        ...(counts ? { progressCountedByReason: counts } : {}),
+      },
+    });
+    this.revisionValue = Math.max(this.revisionValue, revision) + 1;
   }
 
   private mutate<T>(operation: () => T): T {

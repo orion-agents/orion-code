@@ -113,6 +113,8 @@ export interface ToolInvocationReceiptV1 {
   readonly success: boolean;
   readonly result: ToolResult;
   readonly outputDigest: string;
+  /** Runtime-captured workspace identity for this local verification result. */
+  readonly verificationWorkspace?: string | null;
   readonly startedAt: number;
   readonly finishedAt: number;
   readonly durationMs: number;
@@ -388,6 +390,7 @@ export class ToolGateway {
       terminalPhase: 'execute',
       result: executed.result,
       durationMs: executed.durationMs,
+      verificationWorkspace: executed.verificationWorkspace,
     });
   }
 
@@ -402,6 +405,7 @@ export class ToolGateway {
       readonly terminalPhase: ToolInvocationReceiptV1['terminalPhase'];
       readonly result: ToolResult;
       readonly durationMs?: number;
+      readonly verificationWorkspace?: string | null;
     }
   ): Promise<ToolInvocationResultV1> {
     const finishedAt = this.clock();
@@ -426,6 +430,9 @@ export class ToolGateway {
       success: outcome.terminal === 'completed' && outcome.result.success,
       result: structuredClone(outcome.result),
       outputDigest: digestRuntimeValue(outcome.result),
+      ...(outcome.verificationWorkspace !== undefined
+        ? { verificationWorkspace: outcome.verificationWorkspace }
+        : {}),
       startedAt: intent.startedAt,
       finishedAt,
       durationMs: outcome.durationMs ?? Math.max(0, finishedAt - intent.startedAt),

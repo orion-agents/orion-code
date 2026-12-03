@@ -145,7 +145,7 @@ export function projectTaskToolEvidence(
           toolReceiptDigest: receipt.digest,
           command,
           cwd: resolve(cwd, typeof args.cwd === 'string' ? normalizeToolPath(args.cwd) : '.'),
-          passed: receipt.success,
+          passed: receipt.success && receipt.verificationWorkspace !== null,
         }
       : undefined;
   return { changedFile, verification };
@@ -157,10 +157,13 @@ export function recordTaskTodoToolReceipt(
   receipt: ToolInvocationReceiptV1,
   { changedFile, verification }: ReturnType<typeof projectTaskToolEvidence>
 ): void {
+  if (verification && receipt.verificationWorkspace !== undefined) {
+    taskContext.observeVerificationWorkspace(receipt.verificationWorkspace);
+  }
   if (!todo || receipt.terminalPhase !== 'execute' || (!receipt.success && !verification)) return;
   taskContext.recordTaskTodoReceipt(todo, {
     digest: receipt.digest,
-    passed: receipt.success,
+    passed: verification?.passed ?? receipt.success,
     kind: isLocalVerificationKind(verification?.kind) ? verification.kind : undefined,
     changedFile,
     command: verification?.command,
@@ -249,6 +252,7 @@ export function recoverInterruptedTaskContext(input: {
       state: seed.state,
       revision: seed.revision,
       requireLocalVerificationReceipt: true,
+      captureVerificationWorkspace: undefined,
     });
     let unconfirmedWorkspaceRevisions = 0;
     for (const event of events) {
@@ -275,6 +279,9 @@ export function recoverInterruptedTaskContext(input: {
         taskContext.noteIndeterminateWorkspaceChange();
         unconfirmedWorkspaceRevisions++;
       }
+    }
+    if (taskOptions.captureVerificationWorkspace) {
+      taskContext.refreshVerificationWorkspace(taskOptions.captureVerificationWorkspace);
     }
     taskContext.recordProgress(seed.progressAtAdmission, unconfirmedWorkspaceRevisions);
     taskContextState = taskContext.exportState();

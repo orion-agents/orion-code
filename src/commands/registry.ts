@@ -41,7 +41,7 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
     busyPolicy: 'queue-next',
     defaultAction: 'show-status',
     lifecycle: stable(),
-    argumentSchema: raw(['status', 'pause', 'resume', 'clear']),
+    argumentSchema: raw(['status', 'pause', 'resume', 'budget', 'clear']),
   },
   plan: {
     id: 'builtin.workflow.plan',

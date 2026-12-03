@@ -6,11 +6,18 @@ import type { TaskContextCompletionDecisionV1 } from './task-context-service';
 import { digestRuntimeValue } from './protocol/canonical';
 import { isRuntimeId } from './protocol/runtime-protocol-v1';
 
-export type GoalLifecycleStatusV2 = 'active' | 'paused' | 'completed' | 'failed';
+export type GoalLifecycleStatusV2 =
+  | 'active'
+  | 'paused'
+  | 'blocked'
+  | 'usage_limited'
+  | 'budget_limited'
+  | 'completed'
+  | 'failed';
 
 export interface GoalLifecycleBudgetV2 {
-  readonly maxTokens: number;
-  readonly maxElapsedMs: number;
+  readonly maxTokens?: number;
+  readonly maxElapsedMs?: number;
 }
 
 export interface GoalLifecycleStateV2 {
@@ -43,7 +50,6 @@ export interface GoalTurnObservationV2 {
   readonly continuationMode?: 'agent' | 'manual';
   /** Present only at a per-turn resource boundary; these refs must be verified by TaskContext. */
   readonly checkpoint?: {
-    readonly unfinishedPlan: boolean;
     readonly verificationRefs: readonly string[];
   };
 }
@@ -62,8 +68,10 @@ export interface GoalLifecycleOptionsV2 {
   readonly state?: GoalLifecycleStateV2;
 }
 
-const MAX_NO_PROGRESS_TURNS = 3;
-const MAX_BLOCKED_CONTINUATIONS = 2;
+const GOAL_BUDGET_RESOURCES = [
+  { key: 'maxTokens', used: 'tokensUsed', flag: '--max-tokens', unit: 'tokens' },
+  { key: 'maxElapsedMs', used: 'elapsedMs', flag: '--max-elapsed-ms', unit: 'ms' },
+] as const;
 
 export function isGoalBudgetStopReason(code: string | undefined): boolean {
   return code === 'goal_budget' || code === 'goal_token_budget' || code === 'goal_time_budget';
@@ -92,11 +100,20 @@ export class GoalLifecycleServiceV2 {
     this.clock = options.clock ?? Date.now;
     if (options.state) {
       assertGoalLifecycleStateV2(options.state);
-      this.stateValue = deepFreeze(structuredClone(options.state));
+      const restored = options.state;
+      const decision = restored.lastStopDecision;
+      this.stateValue =
+        restored.status === 'paused' && decision && isGoalBudgetStopReason(decision.reason.code)
+          ? withDigest({
+              ...withoutDigest(restored),
+              status: 'budget_limited' as const,
+              lastStopDecision: goalBudgetDecision(restored, decision.reason.code),
+            })
+          : deepFreeze(structuredClone(restored));
       return;
     }
     const objective = options.objective.trim();
-    validateBudget(options.budget);
+    validateGoalBudget(options.budget);
     if (!objective) throw new Error('Goal objective must not be empty');
     const now = this.clock();
     this.stateValue = withDigest({
@@ -136,15 +153,19 @@ export class GoalLifecycleServiceV2 {
     const noProgressCount = observation.madeProgress ? 0 : this.stateValue.noProgressCount + 1;
     const blockedCount = observation.blocked ? this.stateValue.blockedCount + 1 : 0;
     const requestReason = observation.requestDecision?.reason;
-    const budgetReason =
-      requestReason && isGoalBudgetStopReason(requestReason.code) ? requestReason : undefined;
-    const tokenBudgetReached = tokensUsed >= this.stateValue.budget.maxTokens;
-    const timeBudgetReached = elapsedMs >= this.stateValue.budget.maxElapsedMs;
+    const usage = { tokensUsed, elapsedMs, budget: this.stateValue.budget };
+    const exhausted = exhaustedGoalBudget(usage);
+    const budgetCode = isGoalBudgetStopReason(requestReason?.code)
+      ? requestReason?.code
+      : exhausted?.key === 'maxTokens'
+        ? 'goal_token_budget'
+        : exhausted
+          ? 'goal_time_budget'
+          : undefined;
     const resourceSnapshot = {
       ...observation.requestDecision?.resources,
       turns: { used: continuationCount },
-      tokens: { used: tokensUsed, limit: this.stateValue.budget.maxTokens },
-      elapsedMs: { used: elapsedMs, limit: this.stateValue.budget.maxElapsedMs },
+      ...goalResources(usage),
     };
 
     let status: GoalLifecycleStatusV2 = 'active';
@@ -172,40 +193,38 @@ export class GoalLifecycleServiceV2 {
       (observation.requestDecision.disposition === 'resume_allowed' ||
         isProviderFailure(observation.requestDecision))
     ) {
-      status = 'paused';
+      const quota =
+        observation.requestDecision.reason.code === 'provider_quota_or_credit_exhausted';
+      status = quota ? 'usage_limited' : 'paused';
       decision = goalDecision(
         'failed',
         'pause_scope',
-        observation.requestDecision.disposition === 'resume_allowed'
+        quota || observation.requestDecision.disposition === 'resume_allowed'
           ? observation.requestDecision.reason.code
           : 'provider_failure',
         observation.requestDecision.reason.message,
         resourceSnapshot
       );
-    } else if (budgetReason || tokenBudgetReached || timeBudgetReached) {
-      status = 'paused';
-      const code =
-        budgetReason?.code ?? (tokenBudgetReached ? 'goal_token_budget' : 'goal_time_budget');
-      const message =
-        budgetReason?.message ??
-        (tokenBudgetReached
-          ? 'Goal token allowance reached.'
-          : 'Goal elapsed time allowance reached.');
-      decision = goalDecision(
-        'stopped',
-        'pause_scope',
-        code,
-        `${message} The saved budget cannot be reset by resume. Inspect the receipts, then clear and explicitly create a new Goal with an appropriate budget.`,
-        resourceSnapshot
-      );
+    } else if (budgetCode) {
+      status = 'budget_limited';
+      decision = goalBudgetDecision(usage, budgetCode, resourceSnapshot);
     } else if (isTaskPlanStopDecision(observation.requestDecision)) {
       const { code, message } = observation.requestDecision.reason;
-      status = 'paused';
+      status = code === 'task_step_blocked' ? 'blocked' : 'paused';
       decision = goalDecision(
         code === 'task_step_blocked' ? 'blocked' : 'stopped',
         'pause_scope',
         code,
         message,
+        resourceSnapshot
+      );
+    } else if (observation.blocked) {
+      status = 'blocked';
+      decision = goalDecision(
+        'blocked',
+        'pause_scope',
+        requestReason?.code ?? 'blocked',
+        observation.blocked,
         resourceSnapshot
       );
     } else if (hasVerifiedGoalCompletion(observation.taskContextCompletion)) {
@@ -234,24 +253,6 @@ export class GoalLifecycleServiceV2 {
         nextActions: [{ kind: 'inspect', label: 'Inspect the durable completion receipt.' }],
         resources: resourceSnapshot,
       });
-    } else if (blockedCount >= MAX_BLOCKED_CONTINUATIONS) {
-      status = 'paused';
-      decision = goalDecision(
-        'blocked',
-        'pause_scope',
-        'blocked',
-        observation.blocked ?? 'Goal remained blocked.',
-        resourceSnapshot
-      );
-    } else if (noProgressCount >= MAX_NO_PROGRESS_TURNS) {
-      status = 'paused';
-      decision = goalDecision(
-        'stopped',
-        'pause_scope',
-        'no_progress',
-        `Goal made no observable progress for ${MAX_NO_PROGRESS_TURNS} turns.`,
-        resourceSnapshot
-      );
     } else if (observation.continuationMode === 'manual') {
       status = 'paused';
       decision = goalDecision(
@@ -262,18 +263,13 @@ export class GoalLifecycleServiceV2 {
         resourceSnapshot
       );
     } else if (observation.checkpoint) {
-      const verified =
-        observation.checkpoint.unfinishedPlan && observation.checkpoint.verificationRefs.length > 0;
-      status = verified ? 'active' : 'paused';
       decision = createStopDecision({
         scope: 'goal',
         status: 'stopped',
-        disposition: verified ? 'resume_allowed' : 'pause_scope',
+        disposition: 'resume_allowed',
         reason: {
-          code: verified ? 'goal_checkpoint' : 'goal_checkpoint_unverified',
-          message: verified
-            ? 'Goal checkpoint saved with fresh successful verification and an unfinished plan; continuing automatically.'
-            : 'Goal checkpoint saved. Automatic continuation requires an unfinished plan and fresh successful verification from this turn; inspect the evidence, then use /goal resume.',
+          code: 'goal_checkpoint',
+          message: 'Goal checkpoint saved; continuing from the durable task state.',
         },
         evidence: observation.checkpoint.verificationRefs.map(ref => ({
           kind: 'verification' as const,
@@ -281,15 +277,9 @@ export class GoalLifecycleServiceV2 {
           detail: ref,
         })),
         evidenceRefs: [...observation.checkpoint.verificationRefs],
-        nextActions: verified
-          ? [{ kind: 'inspect', label: 'Inspect the durable checkpoint and ongoing Goal.' }]
-          : [
-              {
-                kind: 'resume',
-                label: 'Resume after inspecting the checkpoint.',
-                command: '/goal resume',
-              },
-            ],
+        nextActions: [
+          { kind: 'inspect', label: 'Inspect the durable checkpoint and ongoing Goal.' },
+        ],
         resources: resourceSnapshot,
       });
     }
@@ -323,13 +313,17 @@ export class GoalLifecycleServiceV2 {
   }
 
   resume(): GoalLifecycleStateV2 {
-    if (this.stateValue.status !== 'paused') return this.state;
-    if (
-      isGoalBudgetStopReason(this.stateValue.lastStopDecision?.reason.code) ||
-      this.stateValue.tokensUsed >= this.stateValue.budget.maxTokens ||
-      this.stateValue.elapsedMs >= this.stateValue.budget.maxElapsedMs
-    )
+    if (!['paused', 'blocked', 'usage_limited'].includes(this.stateValue.status)) return this.state;
+    const exhausted = exhaustedGoalBudget(this.stateValue);
+    if (exhausted) {
+      this.stateValue = withDigest({
+        ...withoutDigest(this.stateValue),
+        status: 'budget_limited' as const,
+        lastStopDecision: goalBudgetDecision(this.stateValue),
+        updatedAt: Math.max(this.stateValue.updatedAt + 1, this.clock()),
+      });
       return this.state;
+    }
     const content = {
       ...withoutDigest(this.stateValue),
       status: 'active' as const,
@@ -340,6 +334,58 @@ export class GoalLifecycleServiceV2 {
     };
     delete (content as { lastStopDecision?: StopDecision }).lastStopDecision;
     this.stateValue = withDigest(content);
+    return this.state;
+  }
+
+  updateBudget(
+    update: GoalLifecycleBudgetV2,
+    ceilings: GoalLifecycleBudgetV2
+  ): GoalLifecycleStateV2 {
+    const state = this.stateValue;
+    if (!['paused', 'blocked', 'usage_limited', 'budget_limited'].includes(state.status)) {
+      throw new Error(`Goal budget cannot change while the Goal is ${state.status}.`);
+    }
+    validateGoalBudget(update);
+    if (update.maxTokens === undefined && update.maxElapsedMs === undefined) {
+      throw new Error('Specify a new total token or elapsed-time limit.');
+    }
+    for (const { key, used, flag, unit } of GOAL_BUDGET_RESOURCES) {
+      const next = update[key];
+      if (next === undefined) continue;
+      const ceiling = ceilings[key];
+      if (ceiling !== undefined && next > ceiling) {
+        throw new Error(`${flag} exceeds the configured ceiling of ${ceiling} ${unit}.`);
+      }
+      if (next <= Math.max(state.budget[key] ?? 0, state[used])) {
+        throw new Error(
+          `${flag} must exceed the saved limit and the ${state[used]} ${unit} already used.`
+        );
+      }
+    }
+    const budget = { ...state.budget, ...update };
+    const usage = { ...state, budget };
+    const exhausted = exhaustedGoalBudget(usage);
+    const status = state.status === 'budget_limited' && !exhausted ? 'paused' : state.status;
+    const resources = { turns: { used: state.continuationCount }, ...goalResources(usage) };
+    const decision =
+      status === 'budget_limited'
+        ? goalBudgetDecision(usage, undefined, resources)
+        : state.status === 'budget_limited'
+          ? goalDecision(
+              'stopped',
+              'pause_scope',
+              'goal_budget_updated',
+              'Goal budget updated. Use /goal resume to continue from the saved checkpoint.',
+              resources
+            )
+          : state.lastStopDecision && createStopDecision({ ...state.lastStopDecision, resources });
+    this.stateValue = withDigest({
+      ...withoutDigest(state),
+      budget,
+      status,
+      ...(decision ? { lastStopDecision: decision } : {}),
+      updatedAt: Math.max(state.updatedAt + 1, this.clock()),
+    });
     return this.state;
   }
 
@@ -355,8 +401,7 @@ export class GoalLifecycleServiceV2 {
       message,
       {
         turns: { used: this.stateValue.continuationCount },
-        tokens: { used: this.stateValue.tokensUsed, limit: this.stateValue.budget.maxTokens },
-        elapsedMs: { used: this.stateValue.elapsedMs, limit: this.stateValue.budget.maxElapsedMs },
+        ...goalResources(this.stateValue),
       }
     );
     this.stateValue = withDigest({
@@ -395,7 +440,7 @@ export function assertGoalLifecycleStateV2(state: GoalLifecycleStateV2): void {
   ) {
     throw new Error('GoalLifecycleStateV2 failed integrity validation');
   }
-  validateBudget(state.budget);
+  validateGoalBudget(state.budget);
   for (const value of [
     state.generation,
     state.continuationCount,
@@ -410,6 +455,69 @@ export function assertGoalLifecycleStateV2(state: GoalLifecycleStateV2): void {
   }
 }
 
+type GoalUsage = Pick<GoalLifecycleStateV2, 'budget' | 'tokensUsed' | 'elapsedMs'>;
+
+function exhaustedGoalBudget(usage: GoalUsage): (typeof GOAL_BUDGET_RESOURCES)[number] | undefined {
+  return GOAL_BUDGET_RESOURCES.find(({ key, used }) => {
+    const limit = usage.budget[key];
+    return limit !== undefined && usage[used] >= limit;
+  });
+}
+
+function goalResources({ budget, tokensUsed, elapsedMs }: GoalUsage): StopDecision['resources'] {
+  return {
+    tokens: {
+      used: tokensUsed,
+      ...(budget.maxTokens === undefined ? {} : { limit: budget.maxTokens }),
+    },
+    elapsedMs: {
+      used: elapsedMs,
+      ...(budget.maxElapsedMs === undefined ? {} : { limit: budget.maxElapsedMs }),
+    },
+  };
+}
+
+function goalBudgetDecision(
+  usage: GoalUsage,
+  code?: string,
+  resources = goalResources(usage)
+): StopDecision {
+  const exhausted = GOAL_BUDGET_RESOURCES.filter(({ key, used }) => {
+    const limit = usage.budget[key];
+    return limit !== undefined && usage[used] >= limit;
+  });
+  const affected = exhausted.length
+    ? exhausted
+    : GOAL_BUDGET_RESOURCES.filter(({ key }) =>
+        code === 'goal_token_budget' ? key === 'maxTokens' : key === 'maxElapsedMs'
+      );
+  const command = `/goal budget ${affected.map(({ flag }) => `${flag} <new-total>`).join(' ')}`;
+  const limits = affected
+    .map(({ key, used, unit }) => `${usage[used]}/${usage.budget[key] ?? 'unlimited'} ${unit}`)
+    .join(', ');
+  const message = `Goal budget reached (${limits}). Progress saved. Use ${command}, then /goal resume.`;
+  return createStopDecision({
+    scope: 'goal',
+    status: 'stopped',
+    disposition: 'pause_scope',
+    reason: {
+      code: code ?? (affected[0]?.key === 'maxTokens' ? 'goal_token_budget' : 'goal_time_budget'),
+      message,
+    },
+    evidence: [{ kind: 'resource_limit', source: 'goal-lifecycle-v2', detail: limits }],
+    nextActions: [
+      {
+        kind: 'inspect',
+        label: 'Inspect the saved Goal usage and checkpoint.',
+        command: '/goal status',
+      },
+      { kind: 'raise_budget', label: 'Authorize a higher total, then resume.', command },
+    ],
+    resumable: false,
+    resources,
+  });
+}
+
 function goalDecision(
   status: StopDecision['status'],
   disposition: StopDecision['disposition'],
@@ -417,30 +525,24 @@ function goalDecision(
   message: string,
   resources: StopDecision['resources']
 ): StopDecision {
-  const exhaustedBudget = isGoalBudgetStopReason(code);
   return createStopDecision({
     scope: 'goal',
     status,
     disposition,
     reason: { code, message },
     evidence: [{ kind: 'runtime', source: 'goal-lifecycle-v2', detail: message }],
-    nextActions: exhaustedBudget
-      ? [
-          { kind: 'inspect', label: 'Inspect the saved Goal usage and receipts.' },
-          {
-            kind: 'change_input',
-            label: 'Explicitly clear and create a new Goal after configuring its total budget.',
-          },
-        ]
-      : [
-          { kind: 'inspect', label: 'Inspect the durable Goal state.' },
-          {
-            kind: 'resume',
-            label: 'Resume after resolving the stop condition.',
-            command: '/goal resume',
-          },
-        ],
-    ...(exhaustedBudget ? { resumable: false } : {}),
+    nextActions:
+      code === 'persistence_error'
+        ? [{ kind: 'inspect', label: 'Inspect the saved Goal state.' }]
+        : [
+            { kind: 'inspect', label: 'Inspect the durable Goal state.' },
+            {
+              kind: 'resume',
+              label: 'Resume after resolving the stop condition.',
+              command: '/goal resume',
+            },
+          ],
+    resumable: code !== 'persistence_error',
     resources,
   });
 }
@@ -452,12 +554,15 @@ function isProviderFailure(decision: StopDecision): boolean {
   );
 }
 
-function validateBudget(budget: GoalLifecycleBudgetV2): void {
+export function validateGoalBudget(budget: GoalLifecycleBudgetV2): void {
   if (
-    !Number.isSafeInteger(budget.maxTokens) ||
-    budget.maxTokens <= 0 ||
-    !Number.isSafeInteger(budget.maxElapsedMs) ||
-    budget.maxElapsedMs <= 0
+    !budget ||
+    typeof budget !== 'object' ||
+    Array.isArray(budget) ||
+    GOAL_BUDGET_RESOURCES.some(({ key }) => {
+      const value = budget[key];
+      return value !== undefined && (!Number.isSafeInteger(value) || value <= 0);
+    })
   ) {
     throw new Error('Goal budget values must be positive safe integers');
   }

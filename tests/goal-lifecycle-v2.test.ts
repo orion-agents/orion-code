@@ -65,26 +65,25 @@ describe('GoalLifecycleServiceV2', () => {
     });
   });
 
-  test('pauses on bounded no-progress and blocked policies without a fixed turn cap', () => {
+  test('keeps ordinary work eligible and stops immediately for a concrete blocker', () => {
     const noProgress = createGoal();
-    for (let index = 0; index < 2; index++) {
+    for (let index = 0; index < 9; index++) {
       expect(
         noProgress.finalizeTurn({ ...baseObservation, madeProgress: false }).state.status
       ).toBe('active');
     }
-    expect(
-      noProgress.finalizeTurn({ ...baseObservation, madeProgress: false }).state.lastStopDecision
-    ).toMatchObject({ reason: { code: 'no_progress' } });
+    expect(noProgress.state).toMatchObject({ status: 'active', noProgressCount: 9 });
 
     const blocked = createGoal();
-    expect(
-      blocked.finalizeTurn({ ...baseObservation, madeProgress: false, blocked: 'missing auth' })
-        .state.status
-    ).toBe('active');
-    expect(
-      blocked.finalizeTurn({ ...baseObservation, madeProgress: false, blocked: 'missing auth' })
-        .state.lastStopDecision
-    ).toMatchObject({ status: 'blocked', reason: { code: 'blocked' } });
+    const result = blocked.finalizeTurn({
+      ...baseObservation,
+      madeProgress: false,
+      blocked: 'missing auth',
+    });
+    expect(result.state.status).toBe('blocked');
+    expect(result.scheduleContinuation).toBe(false);
+    expect(result.decision).toMatchObject({ status: 'blocked', reason: { code: 'blocked' } });
+    expect(blocked.resume().status).toBe('active');
   });
 
   test.each(['task_step_blocked', 'task_deferred'])('pauses on the first %s decision', code => {
@@ -105,7 +104,7 @@ describe('GoalLifecycleServiceV2', () => {
     });
     expect(result.scheduleContinuation).toBe(false);
     expect(result.state).toMatchObject({
-      status: 'paused',
+      status: code === 'task_step_blocked' ? 'blocked' : 'paused',
       tokensUsed: baseObservation.tokenDelta,
       lastStopDecision: { scope: 'goal', disposition: 'pause_scope', reason },
     });
@@ -149,7 +148,7 @@ describe('GoalLifecycleServiceV2', () => {
       taskContextCompletion: completion,
     });
     expect(budget.state).toMatchObject({
-      status: 'paused',
+      status: 'budget_limited',
       lastStopDecision: { reason: { code: 'goal_token_budget' } },
     });
   });

@@ -449,9 +449,16 @@ describe('OrionRuntimeV1 production composition root', () => {
     expect(reopened.runtime.graph.taskContext.auditCompletion(true).canComplete).toBe(true);
     const stepReceipts = reopened.runtime.graph.taskContext.exportState().taskTodoReceipts;
     expect(stepReceipts?.map(([step]) => step)).toEqual(storedTodos.map(todo => todo.id));
-    const durableToolReceipts = parseTurnCommitV1(
+    const receiptAfterReopen = parseTurnCommitV1(
       reopened.runtime.graph.eventStore.loadProjection().turns[continued.turnId].commit!.receipt
-    ).toolReceiptDigests;
+    );
+    expect(
+      JSON.parse(receiptAfterReopen.taskContext).progressState.progressCountedByReason
+    ).toMatchObject({
+      readonly_exploration: 2,
+      agent_output: 1,
+    });
+    const durableToolReceipts = receiptAfterReopen.toolReceiptDigests;
     expect(new Set(stepReceipts?.map(([, digest]) => digest)).size).toBe(2);
     expect(durableToolReceipts).toEqual(
       expect.arrayContaining(stepReceipts?.map(([, digest]) => digest) ?? [])

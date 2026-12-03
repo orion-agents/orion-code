@@ -267,7 +267,7 @@ describe('#51 verification gate reopens after a fail-then-pass', () => {
 describe('#52.1 removed Goal subcommands never fall through to create', () => {
   const { parseTargetCommand } = require('../src/commands/target-command');
 
-  it.each(['exit', 'confirm', 'edit', 'replace', 'budget'])(
+  it.each(['exit', 'confirm', 'edit', 'replace'])(
     '/goal %s is rejected instead of creating a Goal',
     word => {
       const result = parseTargetCommand(`/goal ${word}`);

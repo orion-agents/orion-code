@@ -32,8 +32,8 @@ defaultModel: example-model
 #   budget:
 #     maxModelVisibleToolBytes: 65536
 #   goalBudget:
-#     maxTokens: 1000000
-#     maxElapsedMs: 7200000 # accumulated active turn time, not paused time
+#     maxTokens: 1000000 # optional default and authorization ceiling
+#     maxElapsedMs: 7200000 # optional default and ceiling for active Goal time
 
 # Optional TUI settings
 # ui:

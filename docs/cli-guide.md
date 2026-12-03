@@ -104,21 +104,33 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 
 ## Goal 续跑
 
-只有明确创建的 Goal 可以自动续跑；普通对话不会自动升级为 Goal。新建 Goal 默认总预算为
-100 万 tokens、2 小时活动回合时间，可在 `agentLoop.goalBudget.maxTokens` 和
-`maxElapsedMs` 中设置。总用量和预算随 Goal 一起保存，暂停、恢复和重启不会清零；
-重启不自动恢复已暂停的 Goal。该时间是活动回合累计时间，不包含用户暂停期间。
-`/goal status` 展示已用与总量；已耗尽的 Goal 不能通过 `/goal resume` 重新获得预算。
-需要更多资源时先检查证据、清除当前 Goal，再以适当配置明确新建 Goal。
+明确创建的 Goal 会按会话续跑。`/goal status` 显示当前状态、累计用量、预算和可采取的操作。
+新建 Goal 默认不设 token 或活动时间上限。可用 `agentLoop.goalBudget` 设置默认总量和授权上限，
+也可在创建时指定单个 Goal 的限额。时间预算以毫秒计，仅累计 Goal 自身的活动回合时间。
+
+```text
+/goal --max-tokens 50000 --max-elapsed-ms 600000 -- 修复失败的测试并验证
+/goal status
+/goal budget --max-tokens 100000
+/goal resume
+```
+
+进入 `budget_limited` 后，先用 `/goal budget` 授权高于已用量和原上限的新总量。如果两个资源均已
+耗尽，需要分别提高。调整会保存新额度，随后用 `/goal resume` 继续原 Goal。Goal ID、历史、累计用量、
+清单与证据随会话恢复。如果配置的上限较低，需要先在 `orion.yaml` 中调整上限。
+
+`paused` 和 `blocked` 显示暂停原因。Provider 配额耗尽进入 `usage_limited`，提供方给出重试时间
+时会一并显示。恢复服务或解决阻塞后执行 `/goal resume`。已经停止的 Goal 所在会话里，发送普通
+`continue` 仍会走对话回合，Goal 的预算和状态保持原值。
 
 `agentLoop.continuation: agent` 为默认值。Goal 回合结束后，运行时先保存完整工具分组、TaskContext
 和 Goal 状态。仍处于活动状态的 Goal 在会话空闲时续跑，已排队的用户输入优先。`manual` 在每个
 需要继续的 Goal 回合后暂停，由 `/goal resume` 启动下一回合。
 
-模型选择完成时，TaskContext 核对成功验证及其他验收证据。没有 Agent 编写的 todo 时，TaskContext
-使用自身验收项作为工作列表。已通过或用户授权豁免的验收项显示完成，待验收项保持待办。
-Goal 总预算到期、持续无进展、阻塞、Provider 故障或用户中断时，停止原因、证据和累计资源
-保存在该回合的 TurnCommit 中。
+模型选择完成时，TaskContext 核对成功验证及其他验收证据。背景调查和失败后的排查可以继续推进。
+切换策略、等待压缩或单次测试失败产生的状态随回合落盘。Goal 只有在证据满足时才显示 `completed`，
+此时可在 `/goal status` 查看完成证据与累计用量。用 `/usage` 可分别查看文件改动、验证、任务状态、
+只读探索和可见输出。
 
 ## RSI 优化项目 Skill
 

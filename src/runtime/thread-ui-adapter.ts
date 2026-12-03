@@ -457,17 +457,6 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
 
   private projectGoalCommit(receipt: string): void {
     const persistence = readGoalRuntimePersistenceV2(parseTurnCommitV1(receipt));
-    if (persistence.state?.status === 'completed') {
-      this.emit({
-        type: 'goal_event',
-        event: {
-          type: 'goal_cleared',
-          goalId: persistence.state.goalId,
-          reason: 'completion_auto_exit',
-        },
-      });
-      return;
-    }
     if (persistence.state) {
       this.emit({
         type: 'goal_event',
@@ -720,6 +709,7 @@ function goalUiSnapshot(
           ? 'blocked'
           : state.status,
     tokenBudget: state.budget.maxTokens,
+    timeBudgetMs: state.budget.maxElapsedMs,
     tokensUsed: state.tokensUsed,
     timeUsedMs: state.elapsedMs,
     continuationCount: state.continuationCount,

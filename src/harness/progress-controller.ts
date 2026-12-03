@@ -1,7 +1,9 @@
 import { createHash } from 'crypto';
+import { classifyDirectVerificationCommand } from '../framework/verification-command';
 import type {
   ContextLedgerEntry,
   HarnessProgressState,
+  ProgressCounts,
   ProgressDelta,
   ProgressReason,
   ProgressSnapshot,
@@ -61,11 +63,19 @@ interface ProgressInput {
   now?: number;
 }
 
+function isVerificationObservation(entry: ContextLedgerEntry): boolean {
+  if (entry.type !== 'verification' && entry.type !== 'test_result') return false;
+  if (entry.metadata?.readOnly !== true && !metadataString(entry, 'readOnlyOutputHash'))
+    return true;
+  const command = metadataString(entry, 'command');
+  return !!command && classifyDirectVerificationCommand(command) !== undefined;
+}
+
 function buildSnapshot(params: ProgressInput): ProgressSnapshot {
   const states = criterionStates(params.contract);
   const checks = params.ledger.filter(
     entry =>
-      (entry.type === 'verification' || entry.type === 'test_result') &&
+      isVerificationObservation(entry) &&
       isFreshVerification(entry, params.workspaceRevision) &&
       isTrustedEvidence(entry)
   );
@@ -78,7 +88,9 @@ function buildSnapshot(params: ProgressInput): ProgressSnapshot {
     ]);
     verificationByTarget.set(target, canonicalHash([target, entry.metadata?.success]));
   }
-  const reads = params.ledger.filter(entry => metadataString(entry, 'readOnlyOutputHash'));
+  const reads = params.ledger.filter(
+    entry => metadataString(entry, 'readOnlyOutputHash') && !isVerificationObservation(entry)
+  );
   const explorationObservations = reads.map(entry =>
     canonicalHash([
       metadataString(entry, 'toolName'),
@@ -89,9 +101,9 @@ function buildSnapshot(params: ProgressInput): ProgressSnapshot {
     ])
   );
   const changedFiles = unique(params.ledger.map(entry => metadataString(entry, 'changedFile')));
-  const decisions = unique(
-    params.ledger.filter(entry => entry.type === 'decision').map(entry => entry.content)
-  ).slice(-20);
+  const decisionContents = params.ledger
+    .filter(entry => entry.type === 'decision')
+    .map(entry => entry.content);
   const blockers = unique(
     params.ledger
       .filter(entry => entry.type === 'blocker' || entry.type === 'risk')
@@ -111,7 +123,8 @@ function buildSnapshot(params: ProgressInput): ProgressSnapshot {
     todoStateHash: params.taskTodos?.length
       ? canonicalHash(params.taskTodos.map(todo => [todo.id, todo.status]).sort())
       : undefined,
-    decisions,
+    decisions: unique(decisionContents.slice(-20)),
+    decisionObservations: unique(decisionContents.map(canonicalHash)),
     blockers,
     diagnostics,
     toolSignature,
@@ -125,36 +138,47 @@ function difference(current: string[], previous: string[]): string[] {
   return current.filter(item => !before.has(item));
 }
 
-function classifyProgress(
+const PROGRESS_REASONS: ReadonlyArray<keyof ProgressCounts> = [
+  'workspace_change',
+  'verification_change',
+  'explicit_task_state',
+  'readonly_exploration',
+  'agent_output',
+];
+
+function measureProgress(
   snapshot: ProgressSnapshot,
   previous: ProgressSnapshot | undefined,
-  changes: Pick<ProgressDelta, 'newChangedFiles' | 'criterionChanges' | 'newDecisions'>,
   unconfirmedWorkspaceRevisions = 0
-): ProgressReason {
-  if (
-    changes.newChangedFiles.length ||
-    (snapshot.workspaceRevision ?? 0) - (previous?.workspaceRevision ?? 0) >
-      unconfirmedWorkspaceRevisions
-  ) {
-    return 'workspace_change';
-  }
-  if (
-    difference(snapshot.verificationObservations ?? [], previous?.verificationObservations ?? [])
-      .length
-  ) {
-    return 'verification_change';
-  }
-  if (changes.criterionChanges.length || snapshot.todoStateHash !== previous?.todoStateHash) {
-    return 'explicit_task_state';
-  }
-  if (
-    difference(snapshot.explorationObservations ?? [], previous?.explorationObservations ?? [])
-      .length
-  ) {
-    return 'readonly_exploration';
-  }
-  if (changes.newDecisions.length) return 'agent_output';
-  return 'no_effect';
+) {
+  const previousStates = new Map(previous?.criterionStates.map(item => [item.id, item.status]));
+  const criterionChanges = snapshot.criterionStates
+    .filter(item => previousStates.get(item.id) !== item.status)
+    .map(item => ({ id: item.id, from: previousStates.get(item.id), to: item.status }));
+  const newChangedFiles = difference(snapshot.changedFiles, previous?.changedFiles ?? []);
+  const newDecisions = difference(snapshot.decisions, previous?.decisions ?? []);
+  const revisionChange = (snapshot.workspaceRevision ?? 0) - (previous?.workspaceRevision ?? 0);
+  const previousChecks = revisionChange === 0 ? previous?.verificationObservations : undefined;
+  const counts: ProgressCounts = {
+    workspace_change: Math.max(
+      newChangedFiles.length,
+      revisionChange - unconfirmedWorkspaceRevisions
+    ),
+    verification_change: difference(snapshot.verificationObservations ?? [], previousChecks ?? [])
+      .length,
+    explicit_task_state: Number(
+      criterionChanges.length > 0 || snapshot.todoStateHash !== previous?.todoStateHash
+    ),
+    readonly_exploration: difference(
+      snapshot.explorationObservations ?? [],
+      previous?.explorationObservations ?? []
+    ).length,
+    agent_output: difference(
+      snapshot.decisionObservations ?? [],
+      previous?.decisionObservations ?? previous?.decisions.map(canonicalHash) ?? []
+    ).length,
+  };
+  return { counts, criterionChanges, newChangedFiles, newDecisions };
 }
 
 /** Harness-owned deterministic progress tracker used by all completion adapters. */
@@ -168,18 +192,20 @@ export class ProgressController {
   observe(params: ProgressInput, baseline = this.state): ProgressDelta {
     const snapshot = buildSnapshot(params);
     const previous = baseline.snapshot;
-    const previousStates = new Map(previous?.criterionStates.map(item => [item.id, item.status]));
-    const criterionChanges = snapshot.criterionStates
-      .filter(item => previousStates?.get(item.id) !== item.status)
-      .map(item => ({ id: item.id, from: previousStates?.get(item.id), to: item.status }));
-    const newChangedFiles = difference(snapshot.changedFiles, previous?.changedFiles ?? []);
-    const newDecisions = difference(snapshot.decisions, previous?.decisions ?? []);
-    const reason = classifyProgress(
-      snapshot,
-      previous,
-      { newChangedFiles, criterionChanges, newDecisions },
-      params.unconfirmedWorkspaceRevisions
-    );
+    const progress = measureProgress(snapshot, previous, params.unconfirmedWorkspaceRevisions);
+    const reason: ProgressReason =
+      PROGRESS_REASONS.find(kind => progress.counts[kind] > 0) ?? 'no_effect';
+    // The caller may need a turn-wide delta for lifecycle decisions. Counters
+    // still start at the last observation, so the final audit cannot recount
+    // changes that were already seen by an intermediate completion audit.
+    const counted =
+      baseline === this.state
+        ? progress
+        : measureProgress(snapshot, this.state.snapshot, params.unconfirmedWorkspaceRevisions);
+    const progressCountedByReason = { ...counted.counts };
+    for (const kind of PROGRESS_REASONS) {
+      progressCountedByReason[kind] += this.state.progressCountedByReason?.[kind] ?? 0;
+    }
     const changed = reason !== 'no_effect';
     const repeatedSignatureCount =
       previous && !changed ? (baseline.lastDelta?.repeatedSignatureCount ?? 0) + 1 : 0;
@@ -187,11 +213,11 @@ export class ProgressController {
       schemaVersion: 1,
       changed,
       reason,
-      criterionChanges,
+      criterionChanges: progress.criterionChanges,
       newEvidenceRefs: difference(snapshot.evidenceRefs, previous?.evidenceRefs ?? []),
-      newChangedFiles,
+      newChangedFiles: progress.newChangedFiles,
       newExploredPaths: difference(snapshot.exploredPaths ?? [], previous?.exploredPaths ?? []),
-      newDecisions,
+      newDecisions: progress.newDecisions,
       newBlockers: difference(snapshot.blockers, previous?.blockers ?? []),
       newDiagnostics: difference(snapshot.diagnostics, previous?.diagnostics ?? []),
       toolSignature: snapshot.toolSignature,
@@ -199,7 +225,7 @@ export class ProgressController {
       repeatedSignatureCount,
       recordedAt: params.now ?? Date.now(),
     };
-    this.state = { schemaVersion: 1, snapshot, lastDelta: delta };
+    this.state = { schemaVersion: 1, snapshot, lastDelta: delta, progressCountedByReason };
     return structuredClone(delta);
   }
 

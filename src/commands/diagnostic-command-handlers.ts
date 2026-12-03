@@ -1205,7 +1205,17 @@ function handleUsage(ctx: CommandContext): CommandResult {
 
   console.log();
   handleLoopStats(ctx);
-  const lastProgress = snapshot.harnessState?.progressState?.lastDelta?.reason;
+  const progress = snapshot.harnessState?.progressState;
+  const counts = progress?.progressCountedByReason;
+  if (counts) {
+    console.log(HEADER('  Recorded task progress:'));
+    console.log(`    Workspace changes  ${DIM(counts.workspace_change.toLocaleString())}`);
+    console.log(`    Verification       ${DIM(counts.verification_change.toLocaleString())}`);
+    console.log(`    Task state         ${DIM(counts.explicit_task_state.toLocaleString())}`);
+    console.log(`    Read-only findings ${DIM(counts.readonly_exploration.toLocaleString())}`);
+    console.log(`    Visible output     ${DIM(counts.agent_output.toLocaleString())}`);
+  }
+  const lastProgress = progress?.lastDelta?.reason;
   if (lastProgress) console.log(DIM('  Last recorded task progress: ' + lastProgress));
   handleCost(ctx);
   return { success: true };

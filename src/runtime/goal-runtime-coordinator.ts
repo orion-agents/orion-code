@@ -6,6 +6,7 @@ import {
   assertGoalLifecycleStateV2,
   isGoalBudgetStopReason,
   isTaskPlanStopDecision,
+  validateGoalBudget,
   type GoalLifecycleBudgetV2,
   type GoalLifecycleStateV2,
   type GoalTurnObservationV2,
@@ -42,6 +43,7 @@ export type GoalRuntimeControlV2 =
     }
   | { readonly action: 'pause' }
   | { readonly action: 'resume' }
+  | { readonly action: 'budget'; readonly budget: GoalLifecycleBudgetV2 }
   | { readonly action: 'clear' };
 
 export interface GoalRuntimeControlResultV2 {
@@ -61,12 +63,6 @@ export interface GoalRuntimeCoordinatorOptionsV2 {
   readonly continuation?: 'agent' | 'manual';
   readonly defaultBudget?: GoalLifecycleBudgetV2;
 }
-
-/** Total resource bounds for newly created Goals, independent of per-turn checkpoints. */
-export const DEFAULT_GOAL_RUNTIME_BUDGET_V2: GoalLifecycleBudgetV2 = Object.freeze({
-  maxTokens: 1_000_000,
-  maxElapsedMs: 2 * 60 * 60 * 1_000,
-});
 
 export interface GoalRuntimeCommitFieldsV2 {
   readonly goalState?: GoalRuntimePersistedStateV2;
@@ -127,7 +123,8 @@ export class GoalRuntimeCoordinatorV2 {
     this.clock = options.clock ?? Date.now;
     this.continuationInput = options.continuationInput ?? defaultContinuationInput;
     this.continuation = options.continuation ?? 'agent';
-    this.defaultBudget = options.defaultBudget ?? DEFAULT_GOAL_RUNTIME_BUDGET_V2;
+    this.defaultBudget = { ...options.defaultBudget };
+    validateGoalBudget(this.defaultBudget);
 
     const restored = parseGoalPersistence(options.restoredCommit);
     this.tombstoneValue = restored.tombstone;
@@ -141,9 +138,7 @@ export class GoalRuntimeCoordinatorV2 {
         ? undefined
         : options.definition;
     if (definition) this.lifecycle = createLifecycle(definition, this.clock);
-    this.restoredContinuationAvailable = Boolean(
-      restored.state?.status === 'active' && options.restoredCommit?.terminal === 'completed'
-    );
+    this.restoredContinuationAvailable = restored.state?.status === 'active';
   }
 
   get state(): GoalLifecycleStateV2 | undefined {
@@ -197,10 +192,18 @@ export class GoalRuntimeCoordinatorV2 {
           message = 'Goal objective must not be empty.';
           break;
         }
+        if (
+          (control.budget?.maxTokens ?? 0) > (this.defaultBudget.maxTokens ?? Infinity) ||
+          (control.budget?.maxElapsedMs ?? 0) > (this.defaultBudget.maxElapsedMs ?? Infinity)
+        ) {
+          accepted = false;
+          message = 'Requested Goal budget exceeds the configured ceiling.';
+          break;
+        }
         candidate = createLifecycle(
           {
             objective,
-            budget: control.budget ?? this.defaultBudget,
+            budget: { ...this.defaultBudget, ...control.budget },
           },
           this.clock
         );
@@ -228,13 +231,33 @@ export class GoalRuntimeCoordinatorV2 {
           break;
         }
         candidate = createLifecycleFromState(current, this.clock);
-        if (current.status === 'paused') candidate.resume();
-        else if (current.status !== 'active') accepted = false;
-        if (candidate.state.status !== 'active') accepted = false;
-        scheduleContinuation = accepted && candidate.state.status === 'active';
+        const resumed = candidate.resume();
+        accepted = current.status !== 'active' && resumed.status === 'active';
+        scheduleContinuation = accepted;
         message = accepted
           ? 'Goal resumed.'
-          : `Goal cannot resume from ${current.status}; inspect its persisted budget and stop reason. An exhausted budget requires clearing and explicitly creating a new Goal with an appropriate total budget.`;
+          : resumed.status === 'budget_limited'
+            ? 'Goal budget is exhausted. Increase its total with /goal budget before resuming.'
+            : `Goal cannot resume from ${resumed.status}.`;
+        break;
+      }
+      case 'budget': {
+        if (!current) {
+          accepted = false;
+          message = 'No Goal exists to update.';
+          break;
+        }
+        candidate = createLifecycleFromState(current, this.clock);
+        try {
+          const updated = candidate.updateBudget(control.budget, this.defaultBudget);
+          message =
+            updated.status === 'budget_limited'
+              ? 'Goal budget updated. A resource is still exhausted.'
+              : 'Goal budget updated. Use /goal resume when ready.';
+        } catch (error) {
+          accepted = false;
+          message = error instanceof Error ? error.message : String(error);
+        }
         break;
       }
       case 'clear': {
@@ -299,7 +322,9 @@ export class GoalRuntimeCoordinatorV2 {
     const state = this.state;
     const startedAt = this.turnStartedAt.get(turnId);
     if (this.closed || state?.status !== 'active' || startedAt === undefined) return undefined;
-    const remainingMs = Math.max(0, state.budget.maxElapsedMs - state.elapsedMs);
+    const limit = state.budget.maxElapsedMs;
+    if (limit === undefined) return undefined;
+    const remainingMs = Math.max(0, limit - state.elapsedMs);
     return Math.min(Number.MAX_SAFE_INTEGER, startedAt + remainingMs);
   }
 
@@ -309,17 +334,29 @@ export class GoalRuntimeCoordinatorV2 {
    */
   commitTurn(
     turn: AgentLoopTurnCommitV1,
-    persist: GoalRuntimePersistTurnV2
+    persist: GoalRuntimePersistTurnV2,
+    goalTurn = true
   ): GoalRuntimeDurableReceiptV2 {
     if (this.closed) throw new Error('Closed Goal runtime cannot commit a turn.');
     const requestDecision = requestDecisionForGoal(turn);
-    if (!this.lifecycle) {
+    if (!this.lifecycle || !goalTurn) {
+      const state = this.lifecycle?.state;
+      const saved = state ?? this.tombstoneValue;
       const receipt = persist({
-        ...(this.tombstoneValue ? { goalState: this.tombstoneValue } : {}),
+        ...(saved ? { goalState: saved } : {}),
         ...(requestDecision ? { stopDecision: requestDecision } : {}),
       });
-      if (this.tombstoneValue) {
-        assertPersistedStateReceipt(this.tombstoneValue, requestDecision, receipt);
+      if (saved) assertPersistedStateReceipt(saved, requestDecision, receipt);
+      if (state?.status === 'active') {
+        if (receipt.turnId !== turn.turnId)
+          throw new Error('Goal TurnCommit receipt has a different turnId.');
+        // Thread admission may have preferred a queued user turn over the last
+        // continuation. Offer it again at this turn's durable idle boundary.
+        this.restoredContinuationAvailable = false;
+        this.pendingContinuations.set(turn.turnId, {
+          terminal: receipt.terminal,
+          request: this.createContinuationRequest(state),
+        });
       }
       return receipt;
     }
@@ -369,7 +406,7 @@ export class GoalRuntimeCoordinatorV2 {
   ): (ThreadTurnRequestV1 & { readonly mode: 'goal'; readonly kind: 'goal' }) | undefined {
     const pending = this.pendingContinuations.get(turnId);
     this.pendingContinuations.delete(turnId);
-    if (this.closed || !pending || pending.terminal !== terminal || terminal !== 'completed') {
+    if (this.closed || !pending || pending.terminal !== terminal) {
       return undefined;
     }
     return pending.request;
@@ -429,15 +466,21 @@ export class GoalRuntimeCoordinatorV2 {
     const aborted = turn.queryComplete.stats?.finishReason === 'cancelled';
     const providerFailure = isProviderFailureDecision(requestDecision);
     const goalBudgetStopped = isGoalBudgetStopReason(requestDecision?.reason.code);
+    const boundaryBlocked =
+      requestDecision?.status === 'blocked' ||
+      requestDecision?.reason.code === 'provider_preflight_budget' ||
+      turn.queryComplete.stats?.finishReason === 'compact_paused';
     // A checklist deferral can stop before the first provider request.
     const taskPlanStoppedBeforeRequests =
       isTaskPlanStopDecision(requestDecision) &&
       turn.queryComplete.stats?.llmRequests === 0 &&
       subagentTokens === 0;
     const accountingFailure =
+      this.lifecycle?.state.budget.maxTokens === undefined ||
       usage ||
       aborted ||
       goalBudgetStopped ||
+      boundaryBlocked ||
       (failed && providerFailure) ||
       taskPlanStoppedBeforeRequests
         ? undefined
@@ -446,14 +489,15 @@ export class GoalRuntimeCoordinatorV2 {
       failed && !providerFailure
         ? turn.queryComplete.content || 'Goal turn failed before a complete durable observation.'
         : undefined;
-    const blocked =
-      requestDecision?.status === 'blocked' ? requestDecision.reason.message : undefined;
+    const blocked = boundaryBlocked ? requestDecision?.reason.message : undefined;
     return {
       ...(requestDecision ? { requestDecision } : {}),
       ...(turn.taskContextCompletion ? { taskContextCompletion: turn.taskContextCompletion } : {}),
       madeProgress: madeProgress(turn),
       continuationMode: this.continuation,
-      ...(turn.queryComplete.stats?.finishReason === 'budget_exceeded' && !goalBudgetStopped
+      ...(turn.queryComplete.stats?.finishReason === 'budget_exceeded' &&
+      !goalBudgetStopped &&
+      !boundaryBlocked
         ? {
             checkpoint: checkpointEvidence(
               turn,
@@ -519,7 +563,12 @@ function parseGoalPersistence(commit: TurnCommitV1 | undefined): {
   }
   const state = persisted as GoalLifecycleStateV2;
   assertGoalLifecycleStateV2(state);
-  return { state };
+  return {
+    state:
+      state.status === 'paused' && isGoalBudgetStopReason(state.lastStopDecision?.reason.code)
+        ? createLifecycleFromState(state, Date.now).state
+        : state,
+  };
 }
 
 /** Keep a crashed Goal's saved budget and require a deliberate resume. */
@@ -611,19 +660,7 @@ function checkpointEvidence(
       );
     })
     .map(entry => entry.id);
-  return {
-    unfinishedPlan:
-      turn.taskContextState.taskTodos?.some(todo => todo.status !== 'completed') === true ||
-      (turn.taskContextState.ledger.some(entry => entry.type === 'todo')
-        ? (turn.taskContextState.capsule?.currentPlan.some(step => step.status !== 'completed') ??
-          false)
-        : (turn.taskContextState.contract?.criteria?.some(
-            criterion =>
-              criterion.status !== 'passed' &&
-              !(criterion.status === 'waived' && criterion.waiver?.authorizedBy === 'user')
-          ) ?? false)),
-    verificationRefs,
-  };
+  return { verificationRefs };
 }
 
 function isProviderFailureDecision(decision: StopDecision | undefined): boolean {

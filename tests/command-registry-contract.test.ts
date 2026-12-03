@@ -175,12 +175,12 @@ describe('Command registry contract', () => {
       expect(goal?.name).toBe('goal');
     });
 
-    it('/goal advertises only the v0.2 lifecycle controls', () => {
+    it('/goal advertises durable lifecycle controls including budget updates', () => {
       const goal = findCommand('goal');
-      expect(goal?.argumentHint).toBe('[objective | status | pause | resume | clear]');
+      expect(goal?.argumentHint).toBe('[objective | status | pause | resume | budget | clear]');
       expect(goal?.argumentSchema).toMatchObject({
         kind: 'subcommands',
-        subcommands: ['status', 'pause', 'resume', 'clear'],
+        subcommands: ['status', 'pause', 'resume', 'budget', 'clear'],
       });
     });
 

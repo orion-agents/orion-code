@@ -412,6 +412,77 @@ describe('v0.1.9 Harness contract compatibility', () => {
     expect(progress()).toMatchObject({ changed: false, reason: 'no_effect' });
   });
 
+  test('counts combined progress once across repeated audits and restart', () => {
+    const options = { cwd: '/repo', modelId: 'test' };
+    let harness = createContextHarness(options);
+    harness.updateContractFromUserInput('Inspect the working tree.');
+    harness.beforeComplete();
+    const admission = harness.progressState();
+    const tool = (
+      name: string,
+      args: Record<string, unknown>,
+      observation: { readOnly?: boolean; changedFile?: string } = {},
+      success = true
+    ) =>
+      harness.recordToolResult({
+        name,
+        args,
+        ...observation,
+        result: JSON.stringify({ success, output: 'observed' }),
+        duration: 1,
+        success,
+      });
+    const read = (path: string) => tool('read_file', { path }, { readOnly: true });
+    const gitStatus = () =>
+      tool('exec_command', { command: 'git status --short' }, { readOnly: false });
+    const gitCheck = () =>
+      tool('exec_command', { command: 'git diff --check' }, { readOnly: true });
+    const write = () => tool('edit_file', { path: 'sample.ts' }, { changedFile: 'sample.ts' });
+    const say = (content: string) => harness.recordAssistantResponse({ model: 'test', content });
+    const counts = () => harness.progressState().progressCountedByReason;
+
+    tool('exec_command', { command: 'git status --short' }, { readOnly: false }, false);
+    expect(harness.recordProgress().reason).toBe('no_effect');
+    read('first.ts');
+    read('second.ts');
+    read('second.ts');
+    gitStatus();
+    say('I will inspect the changes.');
+    expect(harness.beforeComplete().progressDelta?.reason).toBe('readonly_exploration');
+    expect(harness.getCapsule()?.changedFiles).toEqual([]);
+    expect(counts()).toMatchObject({ readonly_exploration: 3, agent_output: 1 });
+
+    write();
+    gitCheck();
+    harness.beforeComplete();
+    say('Inspection complete.');
+    expect(harness.recordProgress(admission).reason).toBe('workspace_change');
+    const expected = {
+      workspace_change: 1,
+      verification_change: 1,
+      explicit_task_state: 1,
+      readonly_exploration: 3,
+      agent_output: 2,
+    };
+    expect(counts()).toEqual(expected);
+
+    harness = createContextHarness({
+      ...options,
+      state: JSON.parse(JSON.stringify(harness.toJSON())),
+    });
+    read('second.ts');
+    gitStatus();
+    gitCheck();
+    say('Inspection complete.');
+    expect(harness.recordProgress().reason).toBe('no_effect');
+    expect(counts()).toEqual(expected);
+
+    write();
+    gitCheck();
+    harness.recordProgress();
+    expect(counts()).toEqual({ ...expected, workspace_change: 2, verification_change: 2 });
+  });
+
   test('versions immutable capability profiles only when runtime capability changes', () => {
     const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
     const first = harness.updateCapabilityProfile({

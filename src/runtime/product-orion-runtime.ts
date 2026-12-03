@@ -25,10 +25,7 @@ import { getProjectThreadsV2Dir } from '../product/paths';
 import { createBuiltinToolCatalogV1, type BuiltinToolCatalogV1 } from './builtin-tool-provider';
 import type { CapabilityToolCandidateV1 } from './capabilities';
 import type { GoalLifecycleStateV2 } from './goal-lifecycle-v2';
-import {
-  DEFAULT_GOAL_RUNTIME_BUDGET_V2,
-  type GoalRuntimeDefinitionV2,
-} from './goal-runtime-coordinator';
+import type { GoalRuntimeDefinitionV2 } from './goal-runtime-coordinator';
 import { resolveRuntimeLoopBudget } from './loop-budget';
 import {
   loadThreadCutoverIndexV1,
@@ -205,10 +202,7 @@ export function createProductOrionRuntimeV1(
     ...(goalSeed ? { goal: goalSeed } : {}),
     goalPolicy: {
       continuation: options.config.agentLoop?.continuation ?? 'agent',
-      defaultBudget: {
-        ...DEFAULT_GOAL_RUNTIME_BUDGET_V2,
-        ...options.config.agentLoop?.goalBudget,
-      },
+      defaultBudget: options.config.agentLoop?.goalBudget,
     },
     skills: { providers: [...(options.skillProviders ?? [])] },
     mcp: {
@@ -735,10 +729,9 @@ function loadProductGoalSeed(
   }
   const legacy = loaded.value;
   const status: GoalLifecycleStateV2['status'] =
-    legacy.status === 'active' ? 'active' : legacy.status === 'complete' ? 'completed' : 'paused';
+    legacy.status === 'complete' ? 'completed' : legacy.status;
   const budget = {
-    maxTokens: legacy.tokenBudget ?? Number.MAX_SAFE_INTEGER,
-    maxElapsedMs: Number.MAX_SAFE_INTEGER,
+    ...(legacy.tokenBudget == null ? {} : { maxTokens: legacy.tokenBudget }),
   };
   const content = {
     version: 2 as const,
@@ -776,8 +769,8 @@ function buildGoalRuntimeContext(state: GoalLifecycleStateV2 | undefined): strin
     `- Status: ${state.status}`,
     `- Generation: ${state.generation}`,
     `- Continuations: ${state.continuationCount}`,
-    `- Tokens: ${state.tokensUsed}/${state.budget.maxTokens}`,
-    `- Elapsed ms: ${state.elapsedMs}/${state.budget.maxElapsedMs}`,
+    `- Tokens: ${state.tokensUsed}/${state.budget.maxTokens ?? 'unlimited'}`,
+    `- Elapsed ms: ${state.elapsedMs}/${state.budget.maxElapsedMs ?? 'unlimited'}`,
     state.status === 'active'
       ? '- Continue autonomously; only TaskContext may verify completion.'
       : '- Do not autonomously continue this Goal unless the user explicitly resumes it.',
@@ -807,7 +800,7 @@ async function buildProductMessages(
   const history = durable ?? legacyHistory(sessionId);
   const withoutOldSystem = history.filter(message => message.role !== 'system');
   const snapshot = options.store.getSnapshot();
-  const goalContent = buildGoalRuntimeContext(composition.goal.state);
+  const goalContent = mode === 'goal' ? buildGoalRuntimeContext(composition.goal.state) : undefined;
   const review = projection.planReview;
   const planReceipt =
     mode !== 'plan' && review?.status === 'approved'

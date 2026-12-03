@@ -71,7 +71,7 @@ export function createTuiChromeViewModel(
       ? 'BUILD'
       : state.agentMode.pendingBaseMode.toUpperCase()
     : null;
-  const goalMode = Boolean(state.goal);
+  const goalMode = state.goal?.status === 'active';
   const modeLabel = `${goalMode ? `GOAL · ${baseModeLabel}` : baseModeLabel}${pendingModeLabel ? ` → ${pendingModeLabel} NEXT` : ''}`;
   const baseTone =
     state.agentMode.baseMode === 'plan'
@@ -91,7 +91,15 @@ export function createTuiChromeViewModel(
       : '';
     const objective = ` ${state.goal.objective}`;
     const plan = state.goal.planPhase ? ` ${state.goal.planPhase}` : '';
-    const usage = ` tokens:${formatGoalTokenUsage(state.goal.tokensUsed)}`;
+    const budgetLimited = state.goal.status === 'budget_limited';
+    const tokenLimit = budgetLimited ? state.goal.tokenBudget : undefined;
+    const timeLimit = budgetLimited ? state.goal.timeBudgetMs : undefined;
+    const tokens = formatGoalTokenUsage(state.goal.tokensUsed);
+    const usage = `tokens:${tokens}${tokenLimit === undefined ? '' : `/${formatGoalTokenUsage(tokenLimit)}`}`;
+    const time =
+      timeLimit === undefined
+        ? ''
+        : ` time:${Math.floor(state.goal.timeUsedMs / 1000)}/${timeLimit / 1000}s`;
     const statusShowsAudit = state.statusMessage.startsWith('Goal audit failed (');
     const audit =
       !statusShowsAudit && state.goal.auditRemaining?.[0]
@@ -101,10 +109,12 @@ export function createTuiChromeViewModel(
       state.goal.nextAction && !state.statusMessage.includes(state.goal.nextAction)
         ? ` next:${state.goal.nextAction}`
         : '';
-    const actions = state.goal.stopReason
-      ? ` ${(state.goal.stopReason.match(/\/goal\s+(?:resume|clear)\b/giu) ?? []).join(' ')}`
-      : '';
-    const progressLabel = `${usage.trim()}${actions} goal:${state.goal.status}${progress}`;
+    const actions = budgetLimited
+      ? ' /goal budget'
+      : ['paused', 'blocked', 'usage_limited'].includes(state.goal.status)
+        ? ' /goal resume /goal clear'
+        : '';
+    const progressLabel = `goal:${state.goal.status}${progress}${actions} ${usage}${time}`;
     all.set('goal', {
       id: 'goal',
       // Usage is the durable progress signal operators need most. Keep it at
