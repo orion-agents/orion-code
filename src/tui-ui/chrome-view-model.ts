@@ -91,8 +91,9 @@ export function createTuiChromeViewModel(
       : '';
     const objective = ` ${state.goal.objective}`;
     const plan = state.goal.planPhase ? ` ${state.goal.planPhase}` : '';
-    const tokenLimit = state.goal.tokenBudget;
-    const timeLimit = state.goal.timeBudgetMs;
+    const budgetLimited = state.goal.status === 'budget_limited';
+    const tokenLimit = budgetLimited ? state.goal.tokenBudget : undefined;
+    const timeLimit = budgetLimited ? state.goal.timeBudgetMs : undefined;
     const tokens = formatGoalTokenUsage(state.goal.tokensUsed);
     const usage = `tokens:${tokens}${tokenLimit === undefined ? '' : `/${formatGoalTokenUsage(tokenLimit)}`}`;
     const time =
@@ -108,13 +109,12 @@ export function createTuiChromeViewModel(
       state.goal.nextAction && !state.statusMessage.includes(state.goal.nextAction)
         ? ` next:${state.goal.nextAction}`
         : '';
-    const actions =
-      state.goal.status === 'budget_limited'
-        ? ' /goal budget'
-        : ['paused', 'blocked', 'usage_limited'].includes(state.goal.status)
-          ? ' /goal resume'
-          : '';
-    const progressLabel = `goal:${state.goal.status}${actions} ${usage}${time}${progress}`;
+    const actions = budgetLimited
+      ? ' /goal budget'
+      : ['paused', 'blocked', 'usage_limited'].includes(state.goal.status)
+        ? ' /goal resume /goal clear'
+        : '';
+    const progressLabel = `goal:${state.goal.status}${progress}${actions} ${usage}${time}`;
     all.set('goal', {
       id: 'goal',
       // Usage is the durable progress signal operators need most. Keep it at

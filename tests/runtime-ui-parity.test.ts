@@ -417,8 +417,12 @@ describe('runtime/UI renderer parity contract', () => {
     const ui = createRecordingController('ui-events');
     const runtime = createRecordingController('runtime-events');
 
-    expect(ui.controller.submit('/goal budget 5000')).toEqual({ type: 'command_handled' });
-    expect(runtime.controller.submit('/goal budget 5000')).toEqual({ type: 'command_handled' });
+    expect(ui.controller.submit('/goal replace another objective')).toEqual({
+      type: 'command_handled',
+    });
+    expect(runtime.controller.submit('/goal replace another objective')).toEqual({
+      type: 'command_handled',
+    });
     await ui.controller.waitForIdle();
     await runtime.controller.waitForIdle();
 

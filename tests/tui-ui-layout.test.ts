@@ -753,6 +753,33 @@ describe('tui-ui layout', () => {
     expect(status).toContain('/goal clear');
   });
 
+  it('shows a budget-limited Goal and its recovery action at 80 columns', () => {
+    const state = reduce([
+      {
+        type: 'goalEvent',
+        event: {
+          type: 'goal_updated',
+          reason: 'durable_turn_commit',
+          goal: {
+            goalId: 'goal-budget-status',
+            objective: 'Finish with verified evidence',
+            revision: 2,
+            status: 'budget_limited',
+            tokensUsed: 60,
+            tokenBudget: 50,
+            timeUsedMs: 3000,
+            continuationCount: 1,
+            updatedAt: 100,
+          },
+        },
+      },
+    ]);
+    const status = renderFrameRows(renderTuiUiFrame(state, { width: 80, height: 8 }))[4];
+    expect(status).toContain('BUILD');
+    expect(status).toContain('goal:budget_limited /goal budget');
+    expect(status).toContain('tokens:60/50');
+  });
+
   it('keeps a long multi-line prompt inside a bounded, closed viewport', () => {
     const value = Array.from({ length: 20 }, (_, index) => `line-${index}`).join('\n');
     const state = reduce([{ type: 'setPrompt', value, cursor: value.length }]);
