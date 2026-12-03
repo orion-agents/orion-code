@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { resolve } from 'path';
 import type { LLMResponse, Message } from '../services/llm';
+import { redactTraceText } from '../services/redaction';
 import type { TodoItem } from '../framework/tool-state';
 import { parseToolResultEnvelope } from '../framework/tool-serializer';
 import {
@@ -22,7 +23,7 @@ import { StopController } from './stop-controller';
 import {
   executionChecklistIssue,
   isImplementationTodo,
-  MAX_TASK_STEP_FAILURES,
+  TASK_RECOVERY_STRATEGY_HISTORY_LIMIT,
   requestedTaskDeferral,
   requestedWorkspaceChanges,
   workspaceChangeTargets,
@@ -104,6 +105,7 @@ export class HarnessKernel {
   private taskChecklistTargets: string[];
   private goalTaskId?: string;
   private taskTodos: TaskTodoItem[];
+  private reportedTaskBlocker?: TaskPlanStop;
   private readonly taskTodoReceipts: TaskTodoReceipt[];
   private rootObjective?: string;
   private activeInstruction?: string;
@@ -174,6 +176,7 @@ export class HarnessKernel {
   }
 
   updateContractFromUserInput(input: string, goalTaskId?: string): IntentUpdate | undefined {
+    this.reportedTaskBlocker = undefined;
     if (this.config.enabled === false) return;
     if (goalTaskId && this.goalTaskId === goalTaskId && this.contract) return;
     const deferral = requestedTaskDeferral(input);
@@ -289,9 +292,6 @@ export class HarnessKernel {
   }
 
   prepareTaskPlanStopCheck(): () => TaskPlanStop | undefined {
-    const initialFailures = new Map(
-      this.taskTodos.map(todo => [todo.id, todo.recovery?.failures ?? 0])
-    );
     return () => {
       if (this.hasOnlyDeferredWork()) {
         return {
@@ -300,21 +300,9 @@ export class HarnessKernel {
             'The remaining checklist steps are deferred at your request. Say “continue” to resume them.',
         };
       }
-      const step = this.taskTodos.find(todo => todo.status === 'in_progress');
-      const recovery = step?.recovery;
-      if (
-        !step ||
-        !recovery ||
-        Math.min(
-          recovery.consecutiveFailures,
-          recovery.failures - (initialFailures.get(step.id) ?? 0)
-        ) < MAX_TASK_STEP_FAILURES
-      )
-        return;
-      return {
-        code: 'task_step_blocked',
-        message: `Blocked at “${step.content}” after ${recovery.consecutiveFailures} failed attempts (${recovery.strategies.length} distinct strategies). Last failure: ${recovery.lastFailure}. Inspect the results before resuming.`,
-      };
+      const blocker = this.reportedTaskBlocker;
+      this.reportedTaskBlocker = undefined;
+      return blocker;
     };
   }
 
@@ -401,7 +389,7 @@ export class HarnessKernel {
     this.touch();
   }
 
-  updateTaskTodos(todos: TodoItem[]): string | undefined {
+  updateTaskTodos(todos: TodoItem[], blockedReason?: string): string | undefined {
     const previousTodos = new Map(this.taskTodos.map(todo => [todo.content, todo]));
     const next = new Map(
       todos.map(todo => {
@@ -430,6 +418,14 @@ export class HarnessKernel {
       if (todo.status !== 'completed') continue;
       const missing = this.missingTodoEvidence(todo);
       if (missing) return missing;
+    }
+    if (blockedReason !== undefined) {
+      const active = [...next.values()].find(todo => todo.status === 'in_progress');
+      if (!active || !blockedReason.trim()) return 'Report the blocker on an active todo.';
+      this.reportedTaskBlocker = {
+        code: 'task_step_blocked',
+        message: `Blocked at “${active.content}”. ${redactTraceText(blockedReason.trim())}`,
+      };
     }
     this.taskTodos = [...next.values()];
     this.touch();
@@ -637,7 +633,7 @@ export class HarnessKernel {
         failures: (previous?.failures ?? 0) + 1,
         consecutiveFailures: (previous?.consecutiveFailures ?? 0) + 1,
         strategies: [...new Set([...(previous?.strategies ?? []), strategy])].slice(
-          -MAX_TASK_STEP_FAILURES
+          -TASK_RECOVERY_STRATEGY_HISTORY_LIMIT
         ),
         lastFailure: params.verification
           ? `${params.verification.kind} verification failed`

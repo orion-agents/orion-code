@@ -63,6 +63,7 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 
 最后一行始终为 `result`，包含 `status`、`reasonCode`、`exitCode` 与 `resumable`。
 进程退出码与该行一致。
+当当前回合的持久化回执包含用量时，`result.metrics.llmRequests` 和 `result.metrics.toolCalls` 提供模型请求数和工具调用数。
 
 | `status` | 退出码 | 含义 |
 | --- | ---: | --- |
@@ -72,7 +73,7 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 | `approval_required` | 3 | 需要交互式授权，待审批操作未执行 |
 | `cancelled` | 130 | 请求被中断 |
 
-`reasonCode` 细化原因，例如 `llm_request_budget`、`provider_auth_failed` 和
+`reasonCode` 细化原因，例如 `goal_time_budget`、`provider_auth_failed` 和
 `resume_failed`。选择默认文本或 `--output-format json` 时，输出和默认退出行为继续适用。
 为这两类输出加 `--strict-exit` 可启用上表退出码。
 
@@ -101,7 +102,7 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 
 启动方式遵循 [ACP v1 stdio 规范](https://agentclientprotocol.com/protocol/v1/transports)。
 
-## Goal 续跑与检查点
+## Goal 续跑
 
 只有明确创建的 Goal 可以自动续跑；普通对话不会自动升级为 Goal。新建 Goal 默认总预算为
 100 万 tokens、2 小时活动回合时间，可在 `agentLoop.goalBudget.maxTokens` 和
@@ -110,21 +111,14 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 `/goal status` 展示已用与总量；已耗尽的 Goal 不能通过 `/goal resume` 重新获得预算。
 需要更多资源时先检查证据、清除当前 Goal，再以适当配置明确新建 Goal。
 
-`agentLoop.continuation: agent` 为默认值；`manual` 在每次 Goal 回合后保存并暂停，
-由 `/goal resume` 启动下一回合。配置只影响新建 Goal 的总预算，不能通过重启绕开既有预算。
-每轮的请求／工具预算使用明确的用户目标与配置选择任务档位，不使用模型生成的续跑文字
-提升档位；当前 CLI 运行链路不会套用旧的 8 请求固定上限。
+`agentLoop.continuation: agent` 为默认值。Goal 回合结束后，运行时先保存完整工具分组、TaskContext
+和 Goal 状态。仍处于活动状态的 Goal 在会话空闲时续跑，已排队的用户输入优先。`manual` 在每个
+需要继续的 Goal 回合后暂停，由 `/goal resume` 启动下一回合。
 
-达到单轮请求或工具预算时先保存 TaskContext、完整工具分组和 Goal 状态。仅当尚有未完成
-工作，且这一轮实际产生结构化、成功、带零退出码的验证证据时，才输出检查点并自动进入
-下一轮。同一个旧验证记录不能在后续检查点重复换取续跑。读取文件、修改计划、模型声称
-“已完成”或失败测试都不能代替成功验证。没有 Agent 编写的 todo 时，TaskContext 使用
-自身验收项作为工作列表，以稳定 criterion id 和证据状态展示；已通过或用户授权豁免的
-验收项显示完成，未通过项保持待办。显式 todo 的展示优先。
-
-没有剩余计划／验证证据时会暂停并解释原因，使用 `/goal resume` 需要先检查当前状态。
-Goal 总预算、连续无进展、持续阻塞、Provider 故障和用户中断仍优先停止续跑。
-检查点说明以持久化会话活动显示，实际证据引用和累计资源保存在对应 TurnCommit 中。
+模型选择完成时，TaskContext 核对成功验证及其他验收证据。没有 Agent 编写的 todo 时，TaskContext
+使用自身验收项作为工作列表。已通过或用户授权豁免的验收项显示完成，待验收项保持待办。
+Goal 总预算到期、持续无进展、阻塞、Provider 故障或用户中断时，停止原因、证据和累计资源
+保存在该回合的 TurnCommit 中。
 
 ## RSI 优化项目 Skill
 
@@ -140,7 +134,7 @@ orion rsi resume --run ./rsi-run
 
 `selection.json` 包含 `version: 1`、仓库根目录的绝对路径 `repository`、完整的 Git `baseCommit`、以及 1–16 条已完成或失败的持久化回合 `turns`。每条回合包含 `sessionId`、`turnId`、`category`、`result`，也可指定 `skill`。类别为 `cross_module_callers`、`local_edit_cost`、`missing_verification`、`missing_tool`，反馈结果为 `corrected`、`failed`、`accepted`。
 
-`suite.json` 使用 `version: 1`、本地 OpenAI 兼容 `endpoint`（`http://127.0.0.1:端口/v1`）、`model`、`repeats`、`maxRequests`、`maxTools`、`maxTokens`、`timeoutMs`。每个 `tasks` 条目包含 `id`、`split`、`category`、`prompt`、初始 `files` 和 `expected`。`expected` 指定允许修改的路径及其验收全文，其余文件保持原样。留出组覆盖四类任务，开发组使用独立样本。为本地兼容服务选择固定模型，两组共用同一模型档案。每轮的请求、工具和时间有单组限制，记录到的 token 超预算时结果为 `inconclusive`。样本提示和 fixture 文件可能进入操作者选中的本地模型服务，输入应使用获准的测试数据。
+`suite.json` 使用 `version: 1`、本地 OpenAI 兼容 `endpoint`（`http://127.0.0.1:端口/v1`）、`model`、`repeats`、`maxRequests`、`maxTools`、`maxTokens`、`timeoutMs`。每个 `tasks` 条目包含 `id`、`split`、`category`、`prompt`、初始 `files` 和 `expected`。`expected` 指定允许修改的路径及其验收全文，其余文件保持原样。留出组覆盖四类任务，开发组使用独立样本。为本地兼容服务选择固定模型，两组共用同一模型档案。`timeoutMs` 限制每组评估进程的运行时间。请求数、工具数或 token 超出评估额度时，结果为 `inconclusive`。样本提示和 fixture 文件可能进入操作者选中的本地模型服务，输入应使用获准的测试数据。
 
 `propose --input selection.json --out ./rsi-run` 可单独生成提案；之后运行 `evaluate --run ./rsi-run --suite suite.json`。取消或中断后，`resume` 继续还未领取的配对，已发起但未完整记录的配对保留为 `indeterminate`。重复执行复用已有收据。源代码中 `scripts/smoke/rsi-proposal-smoke.py` 的 `task_suite` 函数提供完整样本。
 
@@ -174,14 +168,11 @@ orion rsi observe --run ./rsi-run --input rollback-follow-up.json
 额度耗尽后，每个结果仍保留最多 2 KiB 的恢复预览（显式单结果上限更低时取较低值），
 保留实际成功／失败、错误及可容纳的正文，不再用同一遗漏提示替代随后的小结果。
 完整输出及 artifact 引用仍通过原始工具事件保存。预览不是完整文件，截断不代表命令失败。
-共享额度是压缩阈值；模型可见总量仍受“额度 + 工具调用数上限 × 恢复预览上限”约束，
-实际字节数包含 JSON 信封并如实计入统计，不通过少计字节规避预算。
+共享额度是压缩阈值。实际字节数包含 JSON 信封，模型上下文达到容量边界时由压缩恢复处理。
 
 普通 BUILD／AUTO 回合有成功工具结果、模型可见工具输出用到共享额度的 90% 时，可尝试一次本地
-压缩。压缩会保留完整工具分组和原始记录，并且无需额外模型摘要请求。复杂或发布档位到达默认请求
-上限时，如果压缩后仍留有足够上下文，本轮最多继续 8 次模型请求。显式配置的请求上限严格执行，
-工具调用上限和累计字节统计照常生效。达到最终上限时，终端显示停止原因和恢复方式，可用 `/usage`
-查看档位、用量及上限。Goal 续跑仍由 Goal 自己的检查点和总预算决定。
+压缩。压缩会保留完整工具分组和原始记录，且无需额外模型摘要请求。`/usage` 显示模型请求数、
+工具调用数和当前的工具结果压缩额度。
 
 每个模型可见结果的 `metadata` 包含 `budgetLimitBytes`、`budgetRemainingBytes`、
 `budgetExhausted` 和 `budgetSnapshot: before_result`，明确表示该结果加入前的余额。
@@ -422,16 +413,12 @@ projects:
 会话存储维护最近激活的会话。`/resume --last` 优先加载当前项目最近激活且可恢复的会话，
 否则按项目历史选择。`/resume` 仍可从列表选择。
 
-### 单轮预算与 Goal
+### 工具输出与 Goal 预算
 
 ```yaml
 agentLoop:
   continuation: agent
-  budgetPolicy: fixed
   budget:
-    maxLlmRequestsPerUserTurn: 24
-    maxToolCallsPerUserTurn: 120
-    maxReadOnlyFragmentation: 3
     maxModelVisibleToolBytes: 65536
   goalBudget:
     maxTokens: 1000000
@@ -441,17 +428,13 @@ agentLoop:
 | 字段 | 省略时的行为／单位 |
 | --- | --- |
 | `continuation` | 默认 `agent`；`manual` 每次 Goal 回合后暂停，等待明确 resume |
-| `budgetPolicy` | BUILD / AUTO 默认 `adaptive`，依据实际工具结果判断是否继续。`fixed` 按设定的请求上限停止 |
-| `budget.maxLlmRequestsPerUserTurn` | 显式填写即启用硬上限。默认 `24`、复杂 `48`、发布 `64` 在自适应模式下用作进度检查点 |
-| `budget.maxToolCallsPerUserTurn` | 默认 `120` 次工具调用；复杂／发布档位 `180 / 240` |
-| `budget.maxReadOnlyFragmentation` | 默认 `3`；连续单个只读调用后注入批量读取建议，不是并发数 |
 | `budget.maxModelVisibleToolBytes` | 默认 `65536` bytes；复杂／发布档位 `98304 / 131072`；是压缩额度，详见工具输出预算 |
 | `goalBudget.maxTokens` | 新建 Goal 默认总预算 `1000000` tokens，含模型请求累计用量 |
 | `goalBudget.maxElapsedMs` | 新建 Goal 默认 `7200000` 毫秒，即两小时活动回合累计时间 |
 
-这些数字均须为正安全整数。自适应模式连续 8 次请求未获得新工具证据时提示改变做法，再尝试一个同样长度的窗口，仍无进展则暂停。单回合最多 256 次模型请求以保护资源，工具调用上限继续生效。`/usage` 显示本轮策略和停止原因。
-新建 Goal 使用新总预算，已保存 Goal 的预算／用量不会因修改 YAML 或重启清零。
-开启 `agent` 不会把普通对话自动变成 Goal；检查点依旧需要未完成工作与本轮成功验证证据。
+这些数字均须为正安全整数。模型根据收到的工具结果决定是否继续，`/usage` 显示模型请求数、工具调用数和停止原因。
+Orion 读取旧配置时会忽略 `budgetPolicy`、`maxLlmRequestsPerUserTurn`、`maxToolCallsPerUserTurn` 和 `maxReadOnlyFragmentation`，下次保存规范 YAML 时移除这些键。
+新建 Goal 使用配置中的累计 token 和活跃耗时预算。修改 YAML 或重启后，已有 Goal 继续使用保存的预算和用量。预算到期会停止活动回合并暂停 Goal。只有用户明确创建的 Goal 才能自动续作。
 
 ### TUI
 

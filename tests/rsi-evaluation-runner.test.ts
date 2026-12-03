@@ -219,13 +219,7 @@ describe('RSI evaluation runner', () => {
       const config = readRsiJson(join(options.env!.ORION_CODE_CONFIG_DIR!, 'orion.yaml'));
       expect(config).toMatchObject({
         defaultModel: 'rsi-evaluation',
-        agentLoop: {
-          continuation: 'manual',
-          budget: {
-            maxLlmRequestsPerUserTurn: suite.maxRequests,
-            maxToolCallsPerUserTurn: suite.maxTools,
-          },
-        },
+        agentLoop: { continuation: 'manual' },
       });
       if (task.id === 'callers' && !candidate) {
         writeFileSync(join(cwd, 'client.ts'), task.files['client.ts']);

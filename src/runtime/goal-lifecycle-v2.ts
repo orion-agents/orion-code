@@ -65,6 +65,10 @@ export interface GoalLifecycleOptionsV2 {
 const MAX_NO_PROGRESS_TURNS = 3;
 const MAX_BLOCKED_CONTINUATIONS = 2;
 
+export function isGoalBudgetStopReason(code: string | undefined): boolean {
+  return code === 'goal_budget' || code === 'goal_token_budget' || code === 'goal_time_budget';
+}
+
 export function isTaskPlanStopDecision(
   decision: StopDecision | undefined
 ): decision is StopDecision & { reason: TaskPlanStop } {
@@ -131,7 +135,13 @@ export class GoalLifecycleServiceV2 {
     const continuationCount = this.stateValue.continuationCount + 1;
     const noProgressCount = observation.madeProgress ? 0 : this.stateValue.noProgressCount + 1;
     const blockedCount = observation.blocked ? this.stateValue.blockedCount + 1 : 0;
+    const requestReason = observation.requestDecision?.reason;
+    const budgetReason =
+      requestReason && isGoalBudgetStopReason(requestReason.code) ? requestReason : undefined;
+    const tokenBudgetReached = tokensUsed >= this.stateValue.budget.maxTokens;
+    const timeBudgetReached = elapsedMs >= this.stateValue.budget.maxElapsedMs;
     const resourceSnapshot = {
+      ...observation.requestDecision?.resources,
       turns: { used: continuationCount },
       tokens: { used: tokensUsed, limit: this.stateValue.budget.maxTokens },
       elapsedMs: { used: elapsedMs, limit: this.stateValue.budget.maxElapsedMs },
@@ -172,16 +182,20 @@ export class GoalLifecycleServiceV2 {
         observation.requestDecision.reason.message,
         resourceSnapshot
       );
-    } else if (
-      tokensUsed >= this.stateValue.budget.maxTokens ||
-      elapsedMs >= this.stateValue.budget.maxElapsedMs
-    ) {
+    } else if (budgetReason || tokenBudgetReached || timeBudgetReached) {
       status = 'paused';
+      const code =
+        budgetReason?.code ?? (tokenBudgetReached ? 'goal_token_budget' : 'goal_time_budget');
+      const message =
+        budgetReason?.message ??
+        (tokenBudgetReached
+          ? 'Goal token allowance reached.'
+          : 'Goal elapsed time allowance reached.');
       decision = goalDecision(
         'stopped',
         'pause_scope',
-        'goal_budget',
-        'Goal budget reached. The saved budget cannot be reset by resume; inspect the receipts, then clear and explicitly create a new Goal with an appropriate budget.',
+        code,
+        `${message} The saved budget cannot be reset by resume. Inspect the receipts, then clear and explicitly create a new Goal with an appropriate budget.`,
         resourceSnapshot
       );
     } else if (isTaskPlanStopDecision(observation.requestDecision)) {
@@ -311,6 +325,7 @@ export class GoalLifecycleServiceV2 {
   resume(): GoalLifecycleStateV2 {
     if (this.stateValue.status !== 'paused') return this.state;
     if (
+      isGoalBudgetStopReason(this.stateValue.lastStopDecision?.reason.code) ||
       this.stateValue.tokensUsed >= this.stateValue.budget.maxTokens ||
       this.stateValue.elapsedMs >= this.stateValue.budget.maxElapsedMs
     )
@@ -402,29 +417,30 @@ function goalDecision(
   message: string,
   resources: StopDecision['resources']
 ): StopDecision {
+  const exhaustedBudget = isGoalBudgetStopReason(code);
   return createStopDecision({
     scope: 'goal',
     status,
     disposition,
     reason: { code, message },
     evidence: [{ kind: 'runtime', source: 'goal-lifecycle-v2', detail: message }],
-    nextActions:
-      code === 'goal_budget'
-        ? [
-            { kind: 'inspect', label: 'Inspect the saved Goal usage and receipts.' },
-            {
-              kind: 'change_input',
-              label: 'Explicitly clear and create a new Goal after configuring its total budget.',
-            },
-          ]
-        : [
-            { kind: 'inspect', label: 'Inspect the durable Goal state.' },
-            {
-              kind: 'resume',
-              label: 'Resume after resolving the stop condition.',
-              command: '/goal resume',
-            },
-          ],
+    nextActions: exhaustedBudget
+      ? [
+          { kind: 'inspect', label: 'Inspect the saved Goal usage and receipts.' },
+          {
+            kind: 'change_input',
+            label: 'Explicitly clear and create a new Goal after configuring its total budget.',
+          },
+        ]
+      : [
+          { kind: 'inspect', label: 'Inspect the durable Goal state.' },
+          {
+            kind: 'resume',
+            label: 'Resume after resolving the stop condition.',
+            command: '/goal resume',
+          },
+        ],
+    ...(exhaustedBudget ? { resumable: false } : {}),
     resources,
   });
 }

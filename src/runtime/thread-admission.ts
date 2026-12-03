@@ -21,6 +21,7 @@ export interface ActiveThreadTurnV1 {
   readonly kind: ThreadTurnKindV1;
   readonly startedAt: number;
   readonly interruptIntentId?: string;
+  readonly steeringClosed?: true;
 }
 
 export interface QueuedThreadTurnV1 {
@@ -191,13 +192,25 @@ export class ThreadAdmissionControllerV1 {
   steer(input: string): TurnAdmissionV1 {
     if (this.shutdown) return rejected('shutdown');
     if (!this.activeTurn) return rejected('no_active_turn');
-    if (this.activeTurn.kind === 'maintenance') return rejected('non_steerable');
+    if (
+      this.activeTurn.kind === 'maintenance' ||
+      this.activeTurn.steeringClosed ||
+      this.activeTurn.interruptIntentId
+    ) {
+      return rejected('non_steerable');
+    }
     if (!validInput(input, this.maxInputBytes)) return rejected('invalid_input');
     return {
       status: 'steered',
       activeTurnId: this.activeTurn.turnId,
       itemId: this.nextId('steer item'),
     };
+  }
+
+  closeSteering(turnId: string): void {
+    if (this.activeTurn?.turnId === turnId && !this.activeTurn.steeringClosed) {
+      this.activeTurn = { ...this.activeTurn, steeringClosed: true };
+    }
   }
 
   interrupt(): InterruptAdmissionV1 {

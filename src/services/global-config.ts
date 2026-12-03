@@ -129,22 +129,14 @@ export interface SkillsConfig {
   paths?: string[];
 }
 
-/** Agent-loop guardrails. Defaults remain internal, these fields only override them. */
+/** Model-visible tool output compression. */
 export interface AgentLoopBudgetConfig {
-  /** Maximum LLM requests allowed for one user turn. */
-  maxLlmRequestsPerUserTurn?: number;
-  /** Maximum tool calls allowed for one user turn. */
-  maxToolCallsPerUserTurn?: number;
-  /** Consecutive single read-only tool turns before injecting a batch_read hint. */
-  maxReadOnlyFragmentation?: number;
   /** Shared tool-output compression allowance; bounded per-result recovery previews remain. */
   maxModelVisibleToolBytes?: number;
 }
 
 export interface AgentLoopConfig {
-  /** Fixed uses the selected profile or explicitly configured request maximum. */
-  budgetPolicy?: 'adaptive' | 'fixed';
-  /** Optional budget overrides. Orion Code may still raise defaults for complex tasks. */
+  /** Optional tool-output compression allowance overrides. */
   budget?: AgentLoopBudgetConfig;
   /** Whether an explicitly created Goal may schedule another turn without user input. */
   continuation?: 'agent' | 'manual';
@@ -515,18 +507,7 @@ export function validateGlobalConfigDocumentStrict(
   }
   if (value.agentLoop !== undefined) {
     if (!isRecord(value.agentLoop)) invalidField('agentLoop');
-    validateKnownKeys(
-      value.agentLoop,
-      ['budgetPolicy', 'budget', 'continuation', 'goalBudget'],
-      'agentLoop'
-    );
-    if (
-      value.agentLoop.budgetPolicy !== undefined &&
-      value.agentLoop.budgetPolicy !== 'adaptive' &&
-      value.agentLoop.budgetPolicy !== 'fixed'
-    ) {
-      invalidField('agentLoop.budgetPolicy');
-    }
+    validateKnownKeys(value.agentLoop, ['budget', 'continuation', 'goalBudget'], 'agentLoop');
     if (
       value.agentLoop.continuation !== undefined &&
       value.agentLoop.continuation !== 'agent' &&
@@ -556,24 +537,12 @@ export function validateGlobalConfigDocumentStrict(
     }
     if (value.agentLoop.budget !== undefined) {
       if (!isRecord(value.agentLoop.budget)) invalidField('agentLoop.budget');
-      validateKnownKeys(
+      validateKnownKeys(value.agentLoop.budget, ['maxModelVisibleToolBytes'], 'agentLoop.budget');
+      validateOptionalPositiveInteger(
         value.agentLoop.budget,
-        [
-          'maxLlmRequestsPerUserTurn',
-          'maxToolCallsPerUserTurn',
-          'maxReadOnlyFragmentation',
-          'maxModelVisibleToolBytes',
-        ],
-        'agentLoop.budget'
-      );
-      for (const key of [
-        'maxLlmRequestsPerUserTurn',
-        'maxToolCallsPerUserTurn',
-        'maxReadOnlyFragmentation',
         'maxModelVisibleToolBytes',
-      ]) {
-        validateOptionalPositiveInteger(value.agentLoop.budget, key, `agentLoop.budget.${key}`);
-      }
+        'agentLoop.budget.maxModelVisibleToolBytes'
+      );
     }
   }
   if (value.subagents !== undefined) {
@@ -713,6 +682,28 @@ export function validateGlobalConfigDocumentStrict(
   }
 }
 
+/** Make retired turn counters inert while retaining supported settings and strict tree checks. */
+function withoutRetiredAgentLoopSettings(document: unknown): unknown {
+  if (!isRecord(document) || !isRecord(document.agentLoop)) return document;
+  validateDocumentTree(document);
+
+  const agentLoop = { ...document.agentLoop };
+  delete agentLoop.budgetPolicy;
+  if (isRecord(agentLoop.budget)) {
+    const budget = { ...agentLoop.budget };
+    delete budget.maxLlmRequestsPerUserTurn;
+    delete budget.maxToolCallsPerUserTurn;
+    delete budget.maxReadOnlyFragmentation;
+    if (Object.keys(budget).length > 0) agentLoop.budget = budget;
+    else delete agentLoop.budget;
+  }
+
+  const normalized = { ...document };
+  if (Object.keys(agentLoop).length > 0) normalized.agentLoop = agentLoop;
+  else delete normalized.agentLoop;
+  return normalized;
+}
+
 /** Parse exact file bytes through the strict Settings validator. */
 export function parseGlobalConfigDocumentStrict(content: string | Buffer): GlobalConfigDocument {
   const text = typeof content === 'string' ? content : content.toString('utf8');
@@ -755,14 +746,16 @@ export function parseGlobalConfigDocumentStrict(content: string | Buffer): Globa
       ),
     };
   }
-  validateGlobalConfigDocumentStrict(parsed);
-  return parsed;
+  const document = withoutRetiredAgentLoopSettings(parsed);
+  validateGlobalConfigDocumentStrict(document);
+  return document;
 }
 
 /** Canonical YAML write path. Comments are not retained after a settings mutation. */
 export function serializeGlobalConfigDocumentStrict(document: GlobalConfigDocument): string {
-  validateGlobalConfigDocumentStrict(document);
-  return dumpYaml(document, { noRefs: true, lineWidth: -1, sortKeys: false });
+  const normalized = withoutRetiredAgentLoopSettings(document);
+  validateGlobalConfigDocumentStrict(normalized);
+  return dumpYaml(normalized, { noRefs: true, lineWidth: -1, sortKeys: false });
 }
 
 const TUI_THEME_PREFERENCES = new Set<TuiThemePreference>([
@@ -974,11 +967,12 @@ export function saveGlobalConfig(config: GlobalConfig): void {
 }
 
 function saveGlobalConfigUnlocked(path: string, config: GlobalConfig): void {
-  validateGlobalConfigDocumentStrict(config);
+  const document = withoutRetiredAgentLoopSettings(config);
+  validateGlobalConfigDocumentStrict(document);
   atomicWriteFileSync(
     path,
     serializeGlobalConfigDocumentStrict(
-      sanitizeGlobalConfig(config) as unknown as GlobalConfigDocument
+      sanitizeGlobalConfig(document as unknown as GlobalConfig) as unknown as GlobalConfigDocument
     ),
     { mode: 0o600, fsync: true }
   );

@@ -458,7 +458,7 @@ describe('OrionRuntimeV1 production composition root', () => {
     );
   });
 
-  test('reports a verified step blocker after bounded, distinguishable test attempts', async () => {
+  test('continues after four failed checks and records the model-reported blocker', async () => {
     const root = mkdtempSync(join(tmpdir(), 'orion-step-retry-'));
     roots.push(root);
     writeFileSync(
@@ -476,7 +476,8 @@ describe('OrionRuntimeV1 production composition root', () => {
       execFixture('repeat-check', 'npm test'),
       execFixture('focused-check', 'npm test -- focused'),
       execFixture('second-focus', 'npm test -- second'),
-      { content: 'This response must not reach the user.', model: 'model-test' },
+      execFixture('inspect-config', 'cat package.json'),
+      todoUpdate('report-blocker', [check], 'Every test invocation exits with status 1.'),
     ]);
     const fixture = createFixture(
       roots,
@@ -500,22 +501,96 @@ describe('OrionRuntimeV1 production composition root', () => {
     });
     if (turn.status !== 'started') throw new Error('Expected a started turn.');
     await fixture.runtime.thread.waitForIdle();
-    expect(llm.chatStream).toHaveBeenCalledTimes(5);
-    expect(JSON.stringify(jest.mocked(llm.chatStream).mock.calls[3][0])).toContain(
-      '2 consecutive failed attempts, 1 distinct strategies'
+    expect(llm.chatStream).toHaveBeenCalledTimes(7);
+    const lastRequest = jest.mocked(llm.chatStream).mock.calls[6][0];
+    expect(lastRequest).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role: 'tool', tool_call_id: 'second-focus' }),
+        expect.objectContaining({ role: 'tool', tool_call_id: 'inspect-config' }),
+      ])
     );
     const projected = fixture.runtime.graph.eventStore.loadProjection();
     const commit = parseTurnCommitV1(projected.turns[turn.turnId].commit!.receipt);
     expect(JSON.parse(commit.outcome!)).toMatchObject({
-      finishReason: 'completion_gate',
-      stopDecision: { reason: { code: 'task_step_blocked' }, disposition: 'resume_allowed' },
+      finishReason: 'blocked',
+      stopDecision: {
+        status: 'blocked',
+        reason: { code: 'task_step_blocked', message: expect.stringContaining('status 1') },
+        disposition: 'resume_allowed',
+      },
     });
-    expect(JSON.stringify(projected.items)).toContain('4 failed attempts (3 distinct strategies)');
     expect(JSON.parse(commit.taskContext!).taskTodos[0]).toMatchObject({
       content: 'Run npm test',
       status: 'in_progress',
       recovery: { failures: 4, consecutiveFailures: 4, lastFailure: 'test verification failed' },
     });
+  }, 20_000);
+
+  test('delivers steering after tool results within the same production turn', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'orion-active-steer-'));
+    roots.push(root);
+    writeFileSync(join(root, 'fixture.txt'), 'known file contents');
+    let startProvider!: () => void;
+    let finishProvider!: () => void;
+    const startedProvider = new Promise<void>(resolve => {
+      startProvider = resolve;
+    });
+    const providerResponse = new Promise<void>(resolve => {
+      finishProvider = resolve;
+    });
+    const llm = createLoopLlm([{ content: 'Check completed.', model: 'model-test' }]);
+    jest.mocked(llm.chatStream).mockImplementationOnce(async () => {
+      startProvider();
+      await providerResponse;
+      return execFixture('read-before-steer', 'cat fixture.txt');
+    });
+    const fixture = createFixture(
+      roots,
+      runtimes,
+      { root, eventRoot: join(root, 'events'), threadId: randomUUID() },
+      {
+        modelExecutor: llm,
+        toolCatalog: createBuiltinToolCatalogV1([execCommandTool]),
+        resolveCapabilityConfiguration: () => capabilityConfiguration(root, true),
+      }
+    );
+    await fixture.runtime.start();
+    const turn = fixture.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: 'Read fixture.txt', mode: 'build' },
+    });
+    if (turn.status !== 'started') throw new Error('Expected a started turn.');
+    await startedProvider;
+    const steering = 'Then summarize the exact contents.';
+    const admission = fixture.runtime.thread.dispatch({
+      type: 'turn.steer',
+      data: { input: steering },
+    });
+    finishProvider();
+    expect(admission).toMatchObject({ status: 'steered', activeTurnId: turn.turnId });
+    await fixture.runtime.thread.waitForIdle();
+
+    const calls = jest.mocked(llm.chatStream).mock.calls;
+    expect(calls).toHaveLength(2);
+    const messages = calls[1][0];
+    const toolIndex = messages.findIndex(
+      message => message.role === 'tool' && message.tool_call_id === 'read-before-steer'
+    );
+    const steeringIndex = messages.findIndex(
+      message => message.role === 'user' && message.content === steering
+    );
+    expect(toolIndex).toBeGreaterThanOrEqual(0);
+    expect(steeringIndex).toBeGreaterThan(toolIndex);
+    expect(
+      messages.filter(message => message.role === 'user' && message.content === steering)
+    ).toHaveLength(1);
+    const projection = fixture.runtime.graph.eventStore.loadProjection();
+    expect(Object.keys(projection.turns)).toEqual([turn.turnId]);
+    const commit = parseTurnCommitV1(projection.turns[turn.turnId].commit!.receipt);
+    const history = JSON.parse(commit.history) as { role: string; content: string }[];
+    expect(
+      history.filter(message => message.role === 'user' && message.content === steering)
+    ).toHaveLength(1);
   }, 20_000);
 
   test('finishes only the first requested step, retains deferral on restart and resumes by user request', async () => {
@@ -961,7 +1036,11 @@ function readFixture(id: string, path: string): import('../src/services/llm').LL
   };
 }
 
-function todoUpdate(id: string, todos: TodoItem[]): import('../src/services/llm').LLMResponse {
+function todoUpdate(
+  id: string,
+  todos: TodoItem[],
+  blockedReason?: string
+): import('../src/services/llm').LLMResponse {
   return {
     content: '',
     model: 'model-test',
@@ -969,7 +1048,7 @@ function todoUpdate(id: string, todos: TodoItem[]): import('../src/services/llm'
       {
         id,
         type: 'function',
-        function: { name: 'todo_write', arguments: JSON.stringify({ todos }) },
+        function: { name: 'todo_write', arguments: JSON.stringify({ todos, blockedReason }) },
       },
     ],
   };

@@ -113,7 +113,8 @@ export interface AgentLoopOptionsV1 {
   readonly streamCallbacks?: StreamCallbacks;
   readonly loopBudget?: Partial<LoopBudget>;
   readonly remainingGoalTokens?: QueryParams['remainingGoalTokens'];
-  readonly allowBudgetRecovery?: boolean;
+  readonly goalDeadlineAt?: QueryParams['goalDeadlineAt'];
+  readonly allowToolPressureCompaction?: boolean;
   readonly enableTaskTodos?: boolean;
   readonly resolveGoalTask?: () =>
     | { readonly goalId: string; readonly objective: string }
@@ -246,7 +247,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
             threadId: context.threadId,
             turnId: context.turnId,
             requestIndex: stepInput.requestIndex,
-            input: context.input,
+            input: stepInput.input ?? context.input,
             mode: context.mode,
             messages: stepInput.messages,
             taskContextRevision: this.options.taskContext.revision,
@@ -298,9 +299,18 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         },
         loopBudget: this.options.loopBudget,
         remainingGoalTokens: this.options.remainingGoalTokens,
-        allowBudgetRecovery:
-          this.options.allowBudgetRecovery === true &&
+        goalDeadlineAt: this.options.goalDeadlineAt,
+        allowToolPressureCompaction:
+          this.options.allowToolPressureCompaction === true &&
           (context.mode === 'build' || context.mode === 'auto'),
+        takePendingSteering: closeIfEmpty => {
+          const inputs = context.takePendingSteering?.(closeIfEmpty) ?? [];
+          for (const input of inputs) {
+            taskContextCompletion = undefined;
+            this.options.taskContext.observeUserInput(input, goal?.goalId);
+          }
+          return inputs;
+        },
         onContextUsage: this.options.onContextUsage,
         compactCoordinator: this.options.compactCoordinator,
       })) {
@@ -309,30 +319,25 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
             finishReasoning();
             completeAssistant(assistantContent);
             activeStep = undefined;
+            taskContextCompletion = undefined;
             break;
           case 'assistant_tool_calls':
           case 'message':
             finishReasoning();
             completeAssistant(event.content);
             break;
-          case 'budget_recovery': {
-            const content =
-              event.reason === 'progress'
-                ? 'Observed new tool evidence. Continuing the task.'
-                : 'No new tool evidence yet. Trying a different step before pausing.';
-            const item = context.startItem({ kind: 'reasoning', name: 'loop:progress-checkpoint' });
-            context.completeItem(item, { content, summary: content });
-            break;
-          }
-          case 'warning':
-          case 'strategy_exhausted': {
-            const content = event.type === 'warning' ? event.message : event.suggestion;
+          case 'warning': {
+            const content = event.message;
             const item = context.startItem({ kind: 'reasoning', stepId: activeStep?.stepId });
             context.completeItem(item, { content, summary: compactSummary(content) });
             break;
           }
           case 'complete':
-            if (executionChecklist && event.stats?.finishReason === 'completion_gate') {
+            if (
+              executionChecklist &&
+              (event.stats?.finishReason === 'completion_gate' ||
+                event.stats?.stopDecision?.reason.code === 'task_step_blocked')
+            ) {
               const item = context.startItem({ kind: 'message', role: 'system' });
               context.completeItem(item, {
                 content: event.content,

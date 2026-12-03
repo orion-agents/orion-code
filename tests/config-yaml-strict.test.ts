@@ -71,6 +71,7 @@ describe('v0.4 canonical YAML configuration', () => {
     'sandbox: {allowNetwrok: true}',
     'projects: {/repo: {unknown: true}}',
     'agentLoop: {budget: {maxCalls: 1}}',
+    'agentLoop: {budget: {maxLlmRequestsPerUserTurn: 1, maxCalls: 1}}',
     'agentLoop: {continuation: forever}',
     'agentLoop: {goalBudget: {maxTokens: 0}}',
     'agentLoop: {goalBudget: {maxTokens: 9007199254740992}}',
@@ -105,14 +106,35 @@ describe('v0.4 canonical YAML configuration', () => {
   });
 
   test('loads Goal continuation policy and merges total budget overrides without dropping fields', () => {
-    writeFileSync(
-      path,
-      'agentLoop:\n  continuation: manual\n  goalBudget:\n    maxTokens: 2000\n    maxElapsedMs: 30000\n  budget:\n    maxLlmRequestsPerUserTurn: 5\n'
-    );
+    const source = `agentLoop:
+  continuation: manual
+  budgetPolicy: fixed
+  goalBudget:
+    maxTokens: 2000
+    maxElapsedMs: 30000
+  budget:
+    maxLlmRequestsPerUserTurn: 5
+    maxToolCallsPerUserTurn: 9
+    maxReadOnlyFragmentation: 2
+    maxModelVisibleToolBytes: 32768
+`;
+    writeFileSync(path, source);
     expect(loadConfig({ agentLoop: { goalBudget: { maxTokens: 4000 } } }).agentLoop).toEqual({
       continuation: 'manual',
       goalBudget: { maxTokens: 4000, maxElapsedMs: 30000 },
-      budget: { maxLlmRequestsPerUserTurn: 5 },
+      budget: { maxModelVisibleToolBytes: 32768 },
+    });
+    expect(readFileSync(path, 'utf8')).toBe(source);
+
+    updateGlobalConfig({ defaultEffort: 'low' });
+    const saved = readFileSync(path, 'utf8');
+    expect(saved).not.toMatch(
+      /budgetPolicy|maxLlmRequestsPerUserTurn|maxToolCallsPerUserTurn|maxReadOnlyFragmentation/u
+    );
+    expect(parseGlobalConfigDocumentStrict(saved).agentLoop).toEqual({
+      continuation: 'manual',
+      goalBudget: { maxTokens: 2000, maxElapsedMs: 30000 },
+      budget: { maxModelVisibleToolBytes: 32768 },
     });
   });
 

@@ -3,8 +3,6 @@ import { digestRuntimeValue } from '../runtime/protocol/canonical';
 import type { ToolExternalAssertion } from './external-assertion';
 import { classifyDirectVerificationCommand, SHELL_CONTROL_OPERATOR } from './verification-command';
 
-export const ADAPTIVE_CHECKPOINT_REQUESTS = 8;
-
 const DIRECT_REPOSITORY_READ =
   /^(?:(?:rg|grep|cat|head|tail|ls)|git\s+(?:grep|show|log|status|diff|ls-files))(?=\s|$)/u;
 // Credit bounded line printing, without interpreting arbitrary sed programs as reads.
@@ -21,15 +19,17 @@ interface LoopObservation {
   readonly assertion?: ToolExternalAssertion;
 }
 
-/** Request-scoped evidence. Assistant prose, failed actions and repeated probes earn no progress. */
+/** Distinct evidence observations for diagnostics. They do not govern sampling or tool execution. */
 export class LoopProgress {
   private readonly seen = new Set<string>();
-  private lastProgress = 0;
-  private recoveryAt: number | undefined;
 
   constructor(private readonly cwd: string) {}
 
-  observe(observation: LoopObservation, requests: number): void {
+  get observations(): number {
+    return this.seen.size;
+  }
+
+  observe(observation: LoopObservation): void {
     const { name, args, output, fileEdit, assertion } = observation;
     if (name === 'todo_write') return;
     const verified = assertion?.status === 'passed' ? assertion : undefined;
@@ -73,23 +73,6 @@ export class LoopProgress {
                   name === 'git_diff'
                 ? [name, observed]
                 : [name, args];
-    const digest = digestRuntimeValue(identity);
-    if (this.seen.has(digest)) return;
-    this.seen.add(digest);
-    this.lastProgress = requests;
-    this.recoveryAt = undefined;
-  }
-
-  checkpoint(requests: number): 'working' | 'recover' | 'stop' {
-    if (requests - this.lastProgress < ADAPTIVE_CHECKPOINT_REQUESTS) return 'working';
-    if (this.recoveryAt !== undefined) {
-      return requests - this.recoveryAt < ADAPTIVE_CHECKPOINT_REQUESTS ? 'working' : 'stop';
-    }
-    this.recoveryAt = requests;
-    return 'recover';
-  }
-
-  recentlyAdvanced(requests: number): boolean {
-    return this.lastProgress > 0 && requests - this.lastProgress < ADAPTIVE_CHECKPOINT_REQUESTS;
+    this.seen.add(digestRuntimeValue(identity));
   }
 }

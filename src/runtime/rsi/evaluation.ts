@@ -172,13 +172,7 @@ async function runArm(
         ],
         defaultModel: 'rsi-evaluation',
         subagents: { mode: 'off' },
-        agentLoop: {
-          continuation: 'manual',
-          budget: {
-            maxLlmRequestsPerUserTurn: suite.maxRequests,
-            maxToolCallsPerUserTurn: suite.maxTools,
-          },
-        },
+        agentLoop: { continuation: 'manual' },
       })
     );
     const inputPath = join(sandbox, 'input.json');

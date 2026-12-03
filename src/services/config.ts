@@ -197,20 +197,17 @@ function loadAgentLoopConfig(
   globalConfig: GlobalConfig,
   overrides: Partial<OrionCodeCLIConfig>
 ): AgentLoopConfig | undefined {
-  const budget: AgentLoopBudgetConfig = {
-    ...globalConfig.agentLoop?.budget,
-    ...overrides.agentLoop?.budget,
-  };
+  const maxModelVisibleToolBytes =
+    overrides.agentLoop?.budget?.maxModelVisibleToolBytes ??
+    globalConfig.agentLoop?.budget?.maxModelVisibleToolBytes;
 
   const continuation = overrides.agentLoop?.continuation ?? globalConfig.agentLoop?.continuation;
-  const budgetPolicy = overrides.agentLoop?.budgetPolicy ?? globalConfig.agentLoop?.budgetPolicy;
   const goalBudget = {
     ...globalConfig.agentLoop?.goalBudget,
     ...overrides.agentLoop?.goalBudget,
   };
   const result: AgentLoopConfig = {
-    ...(budgetPolicy ? { budgetPolicy } : {}),
-    ...(Object.keys(budget).length > 0 ? { budget } : {}),
+    ...(maxModelVisibleToolBytes === undefined ? {} : { budget: { maxModelVisibleToolBytes } }),
     ...(continuation ? { continuation } : {}),
     ...(Object.keys(goalBudget).length > 0 ? { goalBudget } : {}),
   };

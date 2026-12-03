@@ -352,8 +352,8 @@ describe('v0.1.9 Harness contract compatibility', () => {
     );
     expect(decision).toMatchObject({
       status: 'stopped',
-      disposition: 'pause_scope',
-      reason: { code: 'no_progress' },
+      disposition: 'resume_allowed',
+      reason: { code: 'completion_gate' },
       resumable: true,
       criterionStates: [{ id: contract.criteria![0].id, status: 'pending' }],
       progressDelta: { repeatedSignatureCount: 3 },

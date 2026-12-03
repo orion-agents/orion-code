@@ -185,7 +185,7 @@ export function buildHarnessContext(
         );
         if (todo.status === 'in_progress' && todo.recovery?.consecutiveFailures) {
           coreLines.push(
-            `  ${todo.recovery.consecutiveFailures} consecutive failed attempts, ${todo.recovery.strategies.length} distinct strategies. Last result: ${todo.recovery.lastFailure}. Inspect the output and try a materially different bounded action.`
+            `  ${todo.recovery.consecutiveFailures} consecutive failed attempts, ${todo.recovery.strategies.length} recent distinct strategies. Last result: ${todo.recovery.lastFailure}.`
           );
         }
       }

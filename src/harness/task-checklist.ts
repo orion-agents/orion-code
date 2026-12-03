@@ -21,7 +21,7 @@ export function supportsExecutionChecklist(mode: string): boolean {
   return mode === 'build' || mode === 'auto' || mode === 'goal';
 }
 
-export const MAX_TASK_STEP_FAILURES = 4;
+export const TASK_RECOVERY_STRATEGY_HISTORY_LIMIT = 4;
 
 /** Deferral is applied from explicit user input. Tool arguments cannot defer work. */
 export function requestedTaskDeferral(input: string): 'first' | 'current' | 'all' | undefined {
@@ -49,11 +49,6 @@ export function requestedTaskDeferral(input: string): 'first' | 'current' | 'all
 
 export function taskTodoDisplayStatus(todo: Omit<TaskTodoItem, 'id'>): string {
   if (todo.deferredReason) return 'deferred';
-  if (
-    todo.status === 'in_progress' &&
-    (todo.recovery?.consecutiveFailures ?? 0) >= MAX_TASK_STEP_FAILURES
-  )
-    return 'blocked';
   return todo.status;
 }
 

@@ -1,6 +1,12 @@
-import type { AgentContext, SessionUpdate, StopReason, ToolKind } from '@agentclientprotocol/sdk';
+import type {
+  AgentContext,
+  PromptResponse,
+  SessionUpdate,
+  ToolKind,
+} from '@agentclientprotocol/sdk';
 import type { FirstPartyApprovalRequestV1 } from '../runtime/first-party-tool-services';
 import type {
+  LoopBudgetStopView,
   RuntimeToolFinishedEvent,
   RuntimeToolStartedEvent,
   TranscriptAppendEntry,
@@ -9,6 +15,30 @@ import type {
 import { redactTraceText } from '../services/redaction';
 
 const ALLOW_ONCE = 'allow-once';
+
+export function acpPausedOutcome(
+  reasonCode?: string,
+  historicalKind?: LoopBudgetStopView['kind']
+): PromptResponse {
+  switch (reasonCode) {
+    case 'goal_token_budget':
+      return { stopReason: 'max_tokens', _meta: { orion: { reasonCode } } };
+    case 'goal_time_budget':
+    case 'provider_preflight_budget':
+      // ACP v1 has no elapsed-time or provider preflight stop reason.
+      return { stopReason: 'refusal', _meta: { orion: { reasonCode } } };
+    case 'llm_request_budget':
+    case 'request_safety_limit':
+    case 'budget_paused_compact_pending':
+      return { stopReason: 'max_turn_requests' };
+    default:
+      if (historicalKind === 'llm_request_limit') return { stopReason: 'max_turn_requests' };
+      return {
+        stopReason: 'refusal',
+        ...(reasonCode ? { _meta: { orion: { reasonCode } } } : {}),
+      };
+  }
+}
 
 function toolKind(name: string): ToolKind {
   switch (name) {
@@ -42,7 +72,7 @@ export class AcpSessionUpdates implements UiEventSink {
   private pending = Promise.resolve();
   private messageSequence = 0;
   private replaying = false;
-  budgetStop?: StopReason;
+  budgetStop?: PromptResponse;
 
   constructor(
     private readonly sessionId: string,
@@ -61,8 +91,7 @@ export class AcpSessionUpdates implements UiEventSink {
   append(entry: TranscriptAppendEntry): string {
     const id = 'message-' + ++this.messageSequence;
     if (!this.replaying && entry.budgetStop) {
-      this.budgetStop =
-        entry.budgetStop.kind === 'llm_request_limit' ? 'max_turn_requests' : 'refusal';
+      this.budgetStop = acpPausedOutcome(entry.budgetStop.reasonCode, entry.budgetStop.kind);
     }
     if (
       (entry.role === 'assistant' && entry.title !== 'reasoning') ||

@@ -108,7 +108,10 @@ export interface TaskContextService {
   prepareTaskPlanStopCheck(): ReturnType<HarnessKernel['prepareTaskPlanStopCheck']>;
   requiresVerification(): boolean;
   recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void;
-  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined;
+  updateTaskTodos(
+    todos: NonNullable<HarnessState['taskTodos']>,
+    blockedReason?: string
+  ): string | undefined;
   progressState(): HarnessProgressState;
   recordProgress(baseline: HarnessProgressState, unconfirmedWorkspaceRevisions?: number): void;
   auditCompletion(
@@ -234,8 +237,11 @@ class HarnessKernelTaskContextService implements TaskContextService {
     this.mutate(() => this.kernel.recordTaskTodoReceipt(step, observation));
   }
 
-  updateTaskTodos(todos: NonNullable<HarnessState['taskTodos']>): string | undefined {
-    return this.mutate(() => this.kernel.updateTaskTodos(todos));
+  updateTaskTodos(
+    todos: NonNullable<HarnessState['taskTodos']>,
+    blockedReason?: string
+  ): string | undefined {
+    return this.mutate(() => this.kernel.updateTaskTodos(todos, blockedReason));
   }
 
   progressState(): HarnessProgressState {

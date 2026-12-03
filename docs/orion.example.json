@@ -76,8 +76,7 @@
   },
   "agentLoop": {
     "budget": {
-      "maxLlmRequestsPerUserTurn": 200,
-      "maxToolCallsPerUserTurn": 400
+      "maxModelVisibleToolBytes": 65536
     }
   },
   "sandbox": {

@@ -589,8 +589,5 @@ export const GOAL_INVARIANTS = {
   maxConsecutiveNoProgressTurns: 3,
   /** Two blocked autonomous loops are enough to stop and ask for review. */
   maxConsecutiveBlockedContinuationTurns: 2,
-  maxAutonomousLlmRequestsPerTurn: 8,
-  maxAutonomousToolCallsPerTurn: 32,
-  maxAutonomousModelVisibleBytesPerTurn: 32 * 1024,
   tokenBudgetMin: 1,
 } as const;

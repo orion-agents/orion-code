@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import { acpPausedOutcome } from '../src/acp/session-updates';
 
 jest.setTimeout(45_000);
 
@@ -21,6 +22,21 @@ const root = resolve(__dirname, '..');
 const entry = process.env.ORION_ACP_TEST_ENTRY ?? join(root, 'bin', 'orion');
 const literalMcpValue = '$' + '{ACP_MUST_STAY_LITERAL}';
 const execFileAsync = promisify(execFile);
+
+test('projects resource stops in ACP v1 and keeps the historical request-count reason', () => {
+  expect(acpPausedOutcome('goal_token_budget')).toEqual({
+    stopReason: 'max_tokens',
+    _meta: { orion: { reasonCode: 'goal_token_budget' } },
+  });
+  expect(acpPausedOutcome('goal_time_budget')).toEqual({
+    stopReason: 'refusal',
+    _meta: { orion: { reasonCode: 'goal_time_budget' } },
+  });
+  expect(acpPausedOutcome('llm_request_budget')).toEqual({ stopReason: 'max_turn_requests' });
+  expect(acpPausedOutcome(undefined, 'llm_request_limit')).toEqual({
+    stopReason: 'max_turn_requests',
+  });
+});
 
 interface Message {
   jsonrpc: string;

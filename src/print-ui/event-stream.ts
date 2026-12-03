@@ -17,6 +17,7 @@ export interface PrintOutcome {
   status: keyof typeof EXIT_CODES;
   reasonCode: string;
   resumable: boolean;
+  metrics?: { llmRequests: number; toolCalls: number };
 }
 
 interface PrintItem {
@@ -44,7 +45,9 @@ type PrintEvent =
   | ({ type: 'result'; exitCode: number } & PrintOutcome);
 
 function decisionOutcome(decision: StopDecision): PrintOutcome {
-  const { status, reason, resumable } = decision;
+  const { status, reason, resumable, resources } = decision;
+  const llmRequests = resources.llmRequests?.used;
+  const toolCalls = resources.toolCalls?.used;
   return {
     status:
       status === 'stopped' ||
@@ -54,6 +57,9 @@ function decisionOutcome(decision: StopDecision): PrintOutcome {
         : status,
     reasonCode: reason.code,
     resumable: resumable ?? status === 'stopped',
+    ...(llmRequests === undefined || toolCalls === undefined
+      ? {}
+      : { metrics: { llmRequests, toolCalls } }),
   };
 }
 
@@ -111,7 +117,8 @@ export class PrintEventStreamV1 {
           ? { status: 'failed' as const, reasonCode: 'event_projection_failed', resumable: false }
           : (this.terminalOutcome ?? fallback);
     const exitCode = EXIT_CODES[outcome.status];
-    this.emit({ type: 'result', ...outcome, exitCode });
+    const metrics = this.committedOutcome?.metrics;
+    this.emit({ type: 'result', ...outcome, ...(metrics ? { metrics } : {}), exitCode });
     this.exitCode = exitCode;
     return exitCode;
   }
@@ -165,9 +172,9 @@ export class PrintEventStreamV1 {
         };
         return;
       case 'turn.interrupted':
-        this.terminalOutcome = {
+        this.terminalOutcome = this.committedOutcome ?? {
           status: 'cancelled',
-          reasonCode: this.committedOutcome?.reasonCode ?? 'cancelled',
+          reasonCode: 'cancelled',
           resumable: true,
         };
         return;

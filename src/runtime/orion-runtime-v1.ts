@@ -834,7 +834,11 @@ export class OrionRuntimeV1 {
 
       const todoCatalog = this.options.enableTaskTodos
         ? createBuiltinToolCatalogV1(
-            [createTodoWriteTool(todos => taskContext.updateTaskTodos(todos))],
+            [
+              createTodoWriteTool((todos, blockedReason) =>
+                taskContext.updateTaskTodos(todos, blockedReason)
+              ),
+            ],
             { context: this.options.toolContext }
           )
         : undefined;
@@ -1040,7 +1044,10 @@ export class OrionRuntimeV1 {
             ? Math.max(0, state.budget.maxTokens - state.tokensUsed)
             : undefined;
         },
-        allowBudgetRecovery: true,
+        get goalDeadlineAt() {
+          return activeTurnContext ? goal.deadlineAt(activeTurnContext.turnId) : undefined;
+        },
+        allowToolPressureCompaction: true,
         onContextUsage: this.options.loop?.onContextUsage,
         compactCoordinator: this.options.loop?.compactCoordinator,
         commitTurn: commit => {

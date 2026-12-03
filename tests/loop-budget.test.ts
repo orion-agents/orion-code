@@ -1,16 +1,10 @@
 import { DEFAULT_LOOP_BUDGET } from '../src/framework';
-import { GOAL_INVARIANTS } from '../src/runtime/goals/types';
-import {
-  capAutonomousGoalLoopBudget,
-  resolveAutonomousGoalLoopBudget,
-  resolveRuntimeLoopBudget,
-} from '../src/runtime/loop-budget';
+import { resolveRuntimeLoopBudget } from '../src/runtime/loop-budget';
 
 describe('runtime loop budget', () => {
   it('keeps the conservative default for simple chat', () => {
-    expect(resolveRuntimeLoopBudget('hello', {})).toMatchObject({
-      maxLlmRequestsPerUserTurn: DEFAULT_LOOP_BUDGET.maxLlmRequestsPerUserTurn,
-      maxToolCallsPerUserTurn: DEFAULT_LOOP_BUDGET.maxToolCallsPerUserTurn,
+    expect(resolveRuntimeLoopBudget('hello', {})).toEqual({
+      maxModelVisibleToolBytes: DEFAULT_LOOP_BUDGET.maxModelVisibleToolBytes,
       profile: 'default',
       baseProfile: 'default',
       configOverride: false,
@@ -19,8 +13,6 @@ describe('runtime loop budget', () => {
 
   it('raises budget for complex Chinese coding tasks', () => {
     expect(resolveRuntimeLoopBudget('完成本次开发，修复所有测试问题', {})).toMatchObject({
-      maxLlmRequestsPerUserTurn: 48,
-      maxToolCallsPerUserTurn: 180,
       maxModelVisibleToolBytes: 96 * 1024,
       profile: 'complex',
       baseProfile: 'complex',
@@ -37,8 +29,7 @@ describe('runtime loop budget', () => {
       'large task: continue implementation',
     ]) {
       expect(resolveRuntimeLoopBudget(input, {})).toMatchObject({
-        maxLlmRequestsPerUserTurn: 48,
-        maxToolCallsPerUserTurn: 180,
+        maxModelVisibleToolBytes: 96 * 1024,
       });
     }
   });
@@ -54,15 +45,12 @@ describe('runtime loop budget', () => {
         }
       )
     ).toMatchObject({
-      maxLlmRequestsPerUserTurn: 48,
-      maxToolCallsPerUserTurn: 180,
+      maxModelVisibleToolBytes: 96 * 1024,
     });
   });
 
   it('raises budget further for release tasks', () => {
     expect(resolveRuntimeLoopBudget('push, PR, npm publish', {})).toMatchObject({
-      maxLlmRequestsPerUserTurn: 64,
-      maxToolCallsPerUserTurn: 240,
       maxModelVisibleToolBytes: 128 * 1024,
       profile: 'release',
       baseProfile: 'release',
@@ -80,68 +68,20 @@ describe('runtime loop budget', () => {
     });
   });
 
-  it('lets config override adaptive defaults', () => {
+  it('lets configuration override the tool output compression allowance', () => {
     expect(
       resolveRuntimeLoopBudget('push, PR, npm publish', {
         agentLoop: {
           budget: {
-            maxLlmRequestsPerUserTurn: 96,
-            maxToolCallsPerUserTurn: 360,
+            maxModelVisibleToolBytes: 256 * 1024,
           },
         },
       })
-    ).toMatchObject({
-      maxLlmRequestsPerUserTurn: 96,
-      maxToolCallsPerUserTurn: 360,
+    ).toEqual({
+      maxModelVisibleToolBytes: 256 * 1024,
       profile: 'config',
       baseProfile: 'release',
       configOverride: true,
-    });
-  });
-
-  it('caps autonomous Goal continuations below user-turn and config profiles', () => {
-    const configured = resolveRuntimeLoopBudget('push, PR, npm publish', {
-      agentLoop: {
-        budget: {
-          maxLlmRequestsPerUserTurn: 96,
-          maxToolCallsPerUserTurn: 360,
-          maxModelVisibleToolBytes: 256 * 1024,
-        },
-      },
-    });
-
-    expect(capAutonomousGoalLoopBudget(configured)).toMatchObject({
-      maxLlmRequestsPerUserTurn: GOAL_INVARIANTS.maxAutonomousLlmRequestsPerTurn,
-      maxToolCallsPerUserTurn: GOAL_INVARIANTS.maxAutonomousToolCallsPerTurn,
-      maxModelVisibleToolBytes: GOAL_INVARIANTS.maxAutonomousModelVisibleBytesPerTurn,
-      profile: 'config',
-      baseProfile: 'release',
-    });
-  });
-
-  it('keeps fixed request limits explicit and leaves tool-only overrides adaptive', () => {
-    expect(
-      resolveRuntimeLoopBudget('work on it', { agentLoop: { budgetPolicy: 'fixed' } })
-    ).toMatchObject({ requestPolicy: 'fixed', maxLlmRequestsPerUserTurn: 24 });
-    expect(
-      resolveRuntimeLoopBudget('work on it', {
-        agentLoop: { budget: { maxToolCallsPerUserTurn: 300 } },
-      })
-    ).toMatchObject({ requestPolicy: 'adaptive', maxToolCallsPerUserTurn: 300 });
-    expect(
-      resolveRuntimeLoopBudget('work on it', {
-        agentLoop: { budgetPolicy: 'adaptive', budget: { maxLlmRequestsPerUserTurn: 12 } },
-      })
-    ).toMatchObject({ requestPolicy: 'fixed', maxLlmRequestsPerUserTurn: 12 });
-    expect(resolveAutonomousGoalLoopBudget({}).requestPolicy).toBe('fixed');
-  });
-
-  it('resolves autonomous Goal budgets without promoting model-authored objective text', () => {
-    expect(resolveAutonomousGoalLoopBudget({})).toMatchObject({
-      profile: 'default',
-      baseProfile: 'default',
-      maxLlmRequestsPerUserTurn: GOAL_INVARIANTS.maxAutonomousLlmRequestsPerTurn,
-      maxToolCallsPerUserTurn: GOAL_INVARIANTS.maxAutonomousToolCallsPerTurn,
     });
   });
 });

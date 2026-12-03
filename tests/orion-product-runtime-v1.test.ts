@@ -232,14 +232,9 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
   );
 
   test.each([
-    { label: 'empty output after tool work', success: true, requests: 2, code: 'empty_output' },
-    {
-      label: 'request budget without tool progress',
-      success: false,
-      requests: 1,
-      code: 'budget_exhausted_without_progress',
-    },
-  ])('keeps the tool receipt and fails on $label', async ({ success, requests, code }) => {
+    { label: 'successful tool', success: true },
+    { label: 'failed tool', success: false },
+  ])('delivers the $label result before reporting empty model output', async ({ success }) => {
     const session = createSession(projectPath, 'model-test');
     const llm = createFakeLlm([
       {
@@ -259,7 +254,6 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       success ? { success, output: 'read evidence' } : { success, output: '', error: 'read failed' }
     );
     const fixture = createProductFixture(llm, readFileTool(execute));
-    if (!success) fixture.config.agentLoop = { budget: { maxLlmRequestsPerUserTurn: 1 } };
     const runtime = createProductOrionRuntimeV1(fixture, session.id);
     await runtime.start();
     try {
@@ -271,7 +265,11 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       await runtime.thread.waitForIdle();
 
       expect(execute).toHaveBeenCalledTimes(1);
-      expect(llm.chatStream).toHaveBeenCalledTimes(requests);
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      const toolResult = llm.chatStream.mock.calls[1][0].find(
+        message => message.role === 'tool' && message.tool_call_id === 'partial-tool'
+      );
+      expect(JSON.parse(toolResult!.content)).toMatchObject({ success });
       const { turnId } = admission;
       const projection = runtime.thread.getProjection();
       expect(projection.turns[turnId]).toMatchObject({
@@ -281,8 +279,8 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       const receipt = parseTurnCommitV1(projection.turns[turnId]!.commit!.receipt);
       expect(JSON.parse(receipt.stopDecision!)).toMatchObject({
         status: 'failed',
-        reason: { code },
-        resources: { llmRequests: { used: requests }, toolCalls: { used: 1 } },
+        reason: { code: 'empty_output' },
+        resources: { llmRequests: { used: 2 }, toolCalls: { used: 1 } },
         nextActions: expect.arrayContaining([expect.objectContaining({ kind: 'inspect' })]),
       });
       expect(
@@ -932,7 +930,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   );
 
-  test('continues a verified budget checkpoint through the real product loop and pauses a read-only checkpoint', async () => {
+  test('keeps verification and subsequent tool work in one Goal turn until verified completion', async () => {
     writeFileSync(
       join(projectPath, 'package.json'),
       JSON.stringify({
@@ -977,11 +975,15 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
           },
         ],
       },
+      {
+        content: 'npm test passed for this fixture.',
+        model: 'model-test',
+        usage: { promptTokens: 10, completionTokens: 5 },
+      },
     ]);
     const fixture = createProductFixture(llm);
     fixture.config.agentLoop = {
       continuation: 'agent',
-      budget: { maxLlmRequestsPerUserTurn: 1 },
       goalBudget: { maxTokens: 10_000, maxElapsedMs: 60_000 },
     };
     const core = createFirstPartyCoreToolProviderV1({
@@ -998,21 +1000,18 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     try {
       await runtime.controlGoal({
         action: 'create',
-        objective: 'Finish implementation.\nRun npm test.\nRun npm run build.',
+        objective: 'Run npm test.',
       });
       await runtime.thread.waitForIdle();
-      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(llm.chatStream).toHaveBeenCalledTimes(3);
       const turns = Object.values(runtime.thread.getProjection().turns).filter(
         turn => turn.mode === 'goal'
       );
-      expect(turns).toHaveLength(2);
-      const first = parseTurnCommitV1(turns[0].commit!.receipt);
-      const second = parseTurnCommitV1(turns[1].commit!.receipt);
-      const firstState = JSON.parse(
-        first.taskContext
-      ) as import('../src/harness/types').HarnessState;
-      expect(firstState.rootObjective).toBe('Finish implementation.');
-      expect(firstState.ledger).toEqual(
+      expect(turns).toHaveLength(1);
+      const commit = parseTurnCommitV1(turns[0].commit!.receipt);
+      const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+      expect(state.rootObjective).toBe('Run npm test.');
+      expect(state.ledger).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             type: 'verification',
@@ -1020,41 +1019,32 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
           }),
         ])
       );
-      expect(firstState.capsule?.currentPlan.length).toBeGreaterThan(0);
-      expect(JSON.parse(first.stopDecision!)).toMatchObject({
-        reason: { code: 'goal_checkpoint' },
+      expect(commit.toolReceiptDigests).toHaveLength(2);
+      expect(JSON.parse(commit.stopDecision!)).toMatchObject({
+        status: 'completed',
+        reason: { code: 'verified_completion' },
         evidenceRefs: expect.any(Array),
-      });
-      expect(JSON.parse(second.stopDecision!)).toMatchObject({
-        reason: { code: 'goal_checkpoint_unverified' },
+        resources: { llmRequests: { used: 3 }, toolCalls: { used: 2 } },
       });
       expect(runtime.graph.goal.state).toMatchObject({
-        status: 'paused',
-        tokensUsed: 30,
+        status: 'completed',
+        tokensUsed: 45,
         budget: { maxTokens: 10_000, maxElapsedMs: 60_000 },
       });
-      const checkpoints = runtime.graph.eventStore
-        .replay(0)
-        .events.filter(
-          event =>
-            event.payload.type === 'item.completed' &&
-            String(event.payload.data.content).startsWith('Goal checkpoint saved')
-        );
-      expect(checkpoints).toHaveLength(2);
     } finally {
-      await runtime.close('budget checkpoint verified');
+      await runtime.close('Goal completion verified');
     }
     const restarted = createProductOrionRuntimeV1(fixture, session.id);
     await restarted.start();
     try {
       expect(restarted.graph.goal.state).toMatchObject({
-        status: 'paused',
-        tokensUsed: 30,
+        status: 'completed',
+        tokensUsed: 45,
         budget: { maxTokens: 10_000, maxElapsedMs: 60_000 },
       });
-      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(llm.chatStream).toHaveBeenCalledTimes(3);
     } finally {
-      await restarted.close('checkpoint restart verified');
+      await restarted.close('Goal completion restart verified');
     }
   });
 
@@ -1102,8 +1092,12 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       expect(commit.history).not.toContain('goal-budget-read-1');
       expect(JSON.parse(commit.goalState!)).toMatchObject({ status: 'paused', tokensUsed: 50 });
       expect(JSON.parse(commit.stopDecision!)).toMatchObject({
-        reason: { code: 'goal_budget' },
-        resources: { tokens: { used: 50, limit: 40 } },
+        reason: { code: 'goal_token_budget' },
+        resources: {
+          tokens: { used: 50, limit: 40 },
+          llmRequests: { used: 2 },
+          toolCalls: { used: 1 },
+        },
       });
     } finally {
       await runtime.close('Goal token ceiling verified');
@@ -1124,7 +1118,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
-  test('commits Goal progress from the whole turn when the next request is over budget', async () => {
+  test('commits Goal progress when elapsed time expires while waiting for the provider', async () => {
     const session = createSession(projectPath, 'model-test');
     const usage = { promptTokens: 10, completionTokens: 2 };
     const paths = ['first.txt', 'second.txt'];
@@ -1136,9 +1130,26 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     const llm = createFakeLlm([
       { content: 'Finished.', model: 'model-test', usage },
       { content: '', model: 'model-test', toolCalls, usage },
+      { content: 'Late response.', model: 'model-test', usage },
     ]);
+    const respond = llm.chatStream.getMockImplementation()!;
+    let providerRequestExpired = false;
+    llm.chatStream.mockImplementation(async (...args) => {
+      if (llm.chatStream.mock.calls.length !== 3) return respond(...args);
+      const signal = args[3]?.abortSignal;
+      if (!signal) throw new Error('Expected the live Goal deadline to reach the provider');
+      return await new Promise<LLMResponse>((_, reject) => {
+        const onAbort = () => {
+          providerRequestExpired = true;
+          reject(signal.reason);
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      });
+    });
     const fixture = createProductFixture(llm);
-    fixture.config.agentLoop = { budget: { maxLlmRequestsPerUserTurn: 2 } };
+    const maxElapsedMs = 1_000;
+    fixture.config.agentLoop = { goalBudget: { maxElapsedMs } };
     const core = createFirstPartyCoreToolProviderV1({
       context: {
         cwd: projectPath,
@@ -1156,7 +1167,8 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         objective: 'Run `npm test` and ensure it passes.',
       });
       await runtime.thread.waitForIdle();
-      expect(llm.chatStream).toHaveBeenCalledTimes(2);
+      expect(llm.chatStream).toHaveBeenCalledTimes(3);
+      expect(providerRequestExpired).toBe(true);
       for (const path of paths)
         expect(readFileSync(join(projectPath, path), 'utf8')).toBe('changed');
       const turn = Object.values(runtime.thread.getProjection().turns).find(
@@ -1171,7 +1183,20 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         newChangedFiles: paths,
       });
       expect(state.completionBlockCount).toBe(1);
-      expect(runtime.graph.goal.state).toMatchObject({ status: 'paused', noProgressCount: 0 });
+      expect(runtime.graph.goal.state).toMatchObject({
+        status: 'paused',
+        noProgressCount: 0,
+        tokensUsed: 24,
+      });
+      expect(JSON.parse(commit.stopDecision!)).toMatchObject({
+        status: 'stopped',
+        reason: { code: 'goal_time_budget' },
+        resources: {
+          llmRequests: { used: 3 },
+          toolCalls: { used: 2 },
+          elapsedMs: { limit: maxElapsedMs },
+        },
+      });
     } finally {
       await runtime.close('Goal budget progress verified');
     }

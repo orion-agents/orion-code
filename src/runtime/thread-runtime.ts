@@ -93,6 +93,8 @@ export interface ThreadTurnExecutionContextV1 {
     input?: { readonly content?: string; readonly summary?: string; readonly outputDigest?: string }
   ): void;
   failItem(handle: ThreadItemHandleV1, error: string): void;
+  /** Drain committed input in order. A closing drain seals the turn only when empty. */
+  takePendingSteering?(closeIfEmpty?: boolean): string[];
   onSteer(handler: (input: string, itemId: string) => void | Promise<void>): void;
 }
 
@@ -154,6 +156,7 @@ export class ThreadRuntimeV1 {
   private readonly compactMaintenance = new Map<string, ThreadCompactMaintenanceRequestV1>();
   private readonly goalControlTurns = new Map<string, ThreadGoalControlRequestV1>();
   private readonly queuedGoalControls = new Map<string, ThreadGoalControlRequestV1>();
+  private readonly pendingSteering = new Map<string, string[]>();
   private activeAbort: AbortController | undefined;
   private activeTurnId: string | undefined;
   private activeRun: Promise<void> | undefined;
@@ -285,9 +288,15 @@ export class ThreadRuntimeV1 {
               payload: { type: 'item.completed', data: { content: steerInput } },
             },
           ]);
-          void Promise.resolve(this.steerHandler?.(steerInput, result.itemId)).catch(
-            () => undefined
-          );
+          if (this.activeTurnId === result.activeTurnId) {
+            try {
+              void Promise.resolve(this.steerHandler?.(steerInput, result.itemId)).catch(
+                () => undefined
+              );
+            } catch {
+              // A callback cannot veto already committed input.
+            }
+          }
           break;
         }
         case 'interrupt_requested':
@@ -493,6 +502,7 @@ export class ThreadRuntimeV1 {
     for (const request of this.queuedGoalControls.values()) request.onRejected?.('shutdown');
     this.goalControlTurns.clear();
     this.queuedGoalControls.clear();
+    this.pendingSteering.clear();
     this.admission.close();
     this.activeAbort?.abort(reason);
     this.consumers.clear();
@@ -675,8 +685,18 @@ export class ThreadRuntimeV1 {
       failItem: (handle, error) => {
         this.commitAndPublish([{ ...handle, payload: { type: 'item.failed', data: { error } } }]);
       },
+      takePendingSteering: closeIfEmpty => {
+        if (this.closed || this.activeTurnId !== active.turnId || abortSignal.aborted) return [];
+        const pending = this.pendingSteering.get(active.turnId);
+        if (pending) {
+          this.pendingSteering.delete(active.turnId);
+          return pending;
+        }
+        if (closeIfEmpty) this.admission.closeSteering(active.turnId);
+        return [];
+      },
       onSteer: handler => {
-        this.steerHandler = handler;
+        if (this.activeTurnId === active.turnId) this.steerHandler = handler;
       },
     };
   }
@@ -686,6 +706,8 @@ export class ThreadRuntimeV1 {
     outcome: ThreadTurnOutcomeV1 | { status: 'failed' | 'interrupted'; error: string }
   ): void {
     const turnId = active.turnId;
+    this.admission.closeSteering(turnId);
+    this.pendingSteering.delete(turnId);
     const goalControl = this.goalControlTurns.has(turnId);
     let terminalPublished = false;
     try {
@@ -852,6 +874,16 @@ export class ThreadRuntimeV1 {
 
   private publish(events: readonly RuntimeEventEnvelopeV1[]): void {
     for (const event of events) {
+      // Project committed steering before a live observer can drain it or submit more input.
+      if (event.turnId && event.durability === 'durable') {
+        if (event.payload.type === 'turn.steered') {
+          const pending = this.pendingSteering.get(event.turnId);
+          if (pending) pending.push(event.payload.data.input);
+          else this.pendingSteering.set(event.turnId, [event.payload.data.input]);
+        } else if (event.payload.type === 'turn.interrupt_requested') {
+          this.pendingSteering.delete(event.turnId);
+        }
+      }
       for (const buffer of this.consumers.values()) buffer.offer(event);
     }
     for (const observer of this.liveObservers) {

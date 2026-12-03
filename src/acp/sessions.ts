@@ -10,16 +10,18 @@ import { isAbsolute, join } from 'node:path';
 
 import { CONFIG_FILE_NAME } from '../product/identity';
 import { getConfigDir } from '../product/paths';
+import type { StopDecision } from '../framework/stop-decision';
 import type { AgentRuntimeRunnerV1 } from '../runtime/agent-runtime-runner';
 import { OrionRuntimeV1Error } from '../runtime/orion-runtime-v1';
 import { FirstPartyMcpAdapterError, type FirstPartyMcpServerConfigV1 } from '../runtime/mcp';
 import { createProductUiRuntime } from '../runtime/product-bootstrap';
 import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
+import { parseTurnCommitV1 } from '../runtime/turn-commit';
 import type { OrionCodeUiRuntime } from '../runtime/ui-events';
 import { acquireFileLockSync, FileLockBusyError } from '../services/file-lock';
 import { redactTraceText } from '../services/redaction';
 import { loadSessionMeta, resolveProjectPath, resumeSession } from '../services/session-storage';
-import { AcpSessionUpdates } from './session-updates';
+import { acpPausedOutcome, AcpSessionUpdates } from './session-updates';
 
 const SESSION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
@@ -118,6 +120,7 @@ interface ActiveTurn {
   id?: string;
   terminal?: 'completed' | 'interrupted' | 'failed';
   error?: string;
+  stopDecision?: StopDecision;
 }
 
 class AcpSession {
@@ -154,9 +157,17 @@ class AcpSession {
     const turn = this.active;
     if (!turn) return;
     for (const { turnId, payload } of events) {
-      if (payload.type === 'turn.started' && !turn.id) turn.id = turnId;
+      if (payload.type === 'turn.started' && payload.data.mode !== 'maintenance' && !turn.id) {
+        turn.id = turnId;
+      }
       if (turn.id !== turnId) continue;
       switch (payload.type) {
+        case 'turn.committed': {
+          const commit = parseTurnCommitV1(payload.data.receipt);
+          if (commit.stopDecision)
+            turn.stopDecision = JSON.parse(commit.stopDecision) as StopDecision;
+          break;
+        }
         case 'turn.completed':
           turn.terminal = 'completed';
           break;
@@ -195,15 +206,22 @@ class AcpSession {
         if (!signal.aborted) throw error;
       }
       await this.updates.flush();
-      if (turn.terminal === 'completed') {
-        return { stopReason: this.updates.budgetStop ?? 'end_turn' };
-      }
-      if (signal.aborted && (turn.terminal === 'interrupted' || !turn.id)) {
+      const decision = turn.stopDecision;
+      if (
+        decision?.status === 'cancelled' ||
+        (signal.aborted && (turn.terminal === 'interrupted' || !turn.id))
+      ) {
         return { stopReason: 'cancelled' };
       }
+      if (turn.terminal && (decision?.status === 'stopped' || decision?.status === 'blocked')) {
+        return acpPausedOutcome(decision.reason.code);
+      }
+      if (turn.terminal === 'completed')
+        return this.updates.budgetStop ?? { stopReason: 'end_turn' };
       throw new Error(turn.error ?? 'The Runtime did not commit a terminal result');
     } catch (error) {
-      throw RequestError.internalError(undefined, diagnostic(error));
+      const reasonCode = turn.stopDecision?.reason.code;
+      throw RequestError.internalError(reasonCode ? { reasonCode } : undefined, diagnostic(error));
     } finally {
       this.active = undefined;
     }

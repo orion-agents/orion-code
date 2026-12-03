@@ -21,7 +21,7 @@ node .agents/skills/orion-e2e-eval/scripts/run-e2e.mjs --mode live
   全链路。模型响应用固定测试脚本，工具、文件、PTY、持久化和进程由 Orion 实际执行。
 - `--mode live` 用现有模型完成真实对话。默认读取当前 `orion.yaml` 中声明的默认模型。可用
   `--config /absolute/path/to/orion.yaml` 选配置，用 `--env-file /path/to/dotenv` 解析该模型的
-  凭据引用。脚本仅在独立临时 profile 和合成项目中运行，每回合最多发起 6 次模型请求和 8 次工具调用。
+  凭据引用。脚本仅在独立临时 profile 和合成项目中运行，每个对话有 75 秒时限。通过验收的回合最多记录 6 次模型请求和 8 次工具调用。
 - `--mode all` 依次跑两套。可重复传入 `--surface harness|acp|tui|terminal|rsi` 缩小范围，例如
   `--mode live --surface acp` 只验证 ACP Harness。实时 RSI 会先产生可供取证的 ACP 对话。
 - 默认向系统临时目录写回执。`--out` 接受一个尚未创建且父目录已存在的目录。读取

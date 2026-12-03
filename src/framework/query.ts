@@ -22,7 +22,7 @@ import type { ProviderErrorType } from '../services/provider-diagnostics';
 import type { OrionCodeTool, ToolContext } from './tool';
 import type { CostTracker } from '../core/cost-tracker';
 import { toOpenAITools } from './tool';
-import { createStrategyTracker, type StrategyTracker } from '../core/strategy-tracker';
+import type { StrategyTracker } from '../core/strategy-tracker';
 import {
   AutoCompact,
   type AutoCompactAttempt,
@@ -53,14 +53,12 @@ import {
 } from '../services/model-context';
 import type { ToolExternalAssertion } from './external-assertion';
 import { createStopDecision, type StopDecision, type StopDecisionStatus } from './stop-decision';
-import { ADAPTIVE_CHECKPOINT_REQUESTS, LoopProgress } from './loop-progress';
+import { LoopProgress } from './loop-progress';
 import {
-  ADAPTIVE_REQUEST_SAFETY_LIMIT,
   DEFAULT_LOOP_BUDGET,
   type LoopBudget,
   type LoopBudgetBaseProfile,
   type LoopBudgetSource,
-  type RequestBudgetPolicy,
 } from './loop-budget-contract';
 
 export { DEFAULT_LOOP_BUDGET } from './loop-budget-contract';
@@ -69,9 +67,6 @@ export type { LoopBudget, LoopBudgetBaseProfile, LoopBudgetSource } from './loop
 export const DEFAULT_MAX_MODEL_VISIBLE_TOOL_RESULT_BYTES = 4096;
 /** Bounded recovery visibility after the shared compression allowance is spent. */
 export const MIN_MODEL_VISIBLE_TOOL_RESULT_BYTES = 2048;
-
-/** Read-only tools eligible for the fragmentation hint; kept loop-local so Query has no tool registry. */
-const BATCH_READ_ALLOWED_TOOLS = new Set(['git_status', 'list_files', 'glob', 'grep', 'read_file']);
 
 function isAborted(signal?: AbortSignal): boolean {
   return signal?.aborted === true;
@@ -153,16 +148,12 @@ export type LoopContinuationAction =
   | 'inspect_loop_stats'
   | 'raise_budget';
 
-const COMPLEX_LOOP_BUDGET: Pick<
-  LoopBudget,
-  'maxLlmRequestsPerUserTurn' | 'maxToolCallsPerUserTurn' | 'maxModelVisibleToolBytes'
-> = {
-  maxLlmRequestsPerUserTurn: 48,
-  maxToolCallsPerUserTurn: 180,
-  maxModelVisibleToolBytes: 96 * 1024,
-};
-
 const TOOL_PRESSURE_COMPACT_RATIO = 0.9;
+type RequestResourceStopCode =
+  | 'goal_token_budget'
+  | 'goal_time_budget'
+  | 'provider_preflight_budget';
+
 export interface LoopStats {
   turnsStarted: number;
   llmRequests: number;
@@ -179,19 +170,13 @@ export interface LoopStats {
   /** Structured compact failure when the request pauses to protect context integrity. */
   compactFailure?: CompactPauseFailure;
   budgetExceededReason?: string;
-  budgetExhaustedWithoutProgress?: true;
+  budgetStopCode?: RequestResourceStopCode;
+  toolProgressObservations?: number;
   budgetCompaction?: 'compacted' | 'disabled' | 'unavailable';
-  budgetCompactPending?: true;
-  loopBudgetBaseLlmRequests?: number;
   missingAssistantOutput?: 'empty_output' | 'no_visible_output';
   providerStop?: { code: string; message: string };
   loopBudgetSource?: LoopBudgetSource;
-  loopBudgetRequestPolicy?: RequestBudgetPolicy;
-  adaptiveStop?: 'no_progress_after_recovery' | 'request_safety_limit';
   loopBudgetBaseProfile?: LoopBudgetBaseProfile;
-  loopBudgetMaxLlmRequests?: number;
-  loopBudgetMaxToolCalls?: number;
-  loopBudgetMaxReadOnlyFragmentation?: number;
   loopBudgetMaxModelVisibleBytes?: number;
   loopBudgetConfigOverride?: boolean;
   providerRetryCount?: number;
@@ -222,8 +207,6 @@ export interface LoopStats {
   verificationFailedCommands?: string[];
   verificationMissingCommands?: string[];
   verificationSkippedReason?: string;
-  singleReadOnlyStreak: number;
-  batchReadSuggestionCount: number;
   localFastPathUsed: boolean;
 }
 
@@ -261,8 +244,6 @@ function createLoopStats(): LoopStats {
     providerRetryErrorTypes: [],
     providerFallbackCount: 0,
     providerUsingFallback: false,
-    singleReadOnlyStreak: 0,
-    batchReadSuggestionCount: 0,
     localFastPathUsed: false,
   };
 }
@@ -296,39 +277,21 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
       },
     });
   }
-  const budgetWithoutProgress =
-    finishReason === 'budget_exceeded' && stats.budgetExhaustedWithoutProgress;
   const missingOutput = finishReason === 'failed' ? stats.missingAssistantOutput : undefined;
   const providerStop = finishReason === 'failed' ? stats.providerStop : undefined;
   const status: StopDecisionStatus =
-    finishReason === 'completed'
-      ? 'completed'
-      : finishReason === 'cancelled'
-        ? 'cancelled'
-        : finishReason === 'failed' || budgetWithoutProgress
-          ? 'failed'
-          : finishReason === 'blocked'
-            ? 'blocked'
-            : 'stopped';
+    finishReason === 'completed' ||
+    finishReason === 'cancelled' ||
+    finishReason === 'failed' ||
+    finishReason === 'blocked'
+      ? finishReason
+      : 'stopped';
   const reasonCode =
     providerStop?.code ??
     missingOutput ??
-    (finishReason === 'budget_exceeded' ? stats.adaptiveStop : undefined) ??
-    (budgetWithoutProgress
-      ? 'budget_exhausted_without_progress'
-      : finishReason === 'budget_exceeded'
-        ? /LLM request budget/iu.test(stats.budgetExceededReason ?? '')
-          ? stats.budgetCompactPending
-            ? 'budget_paused_compact_pending'
-            : stats.budgetCompaction === 'disabled'
-              ? 'context_compact_disabled'
-              : 'llm_request_budget'
-          : /tool call budget/iu.test(stats.budgetExceededReason ?? '')
-            ? 'tool_call_budget'
-            : /preflight|provider/iu.test(stats.budgetExceededReason ?? '')
-              ? 'provider_preflight_budget'
-              : 'resource_budget'
-        : finishReason);
+    (finishReason === 'budget_exceeded'
+      ? (stats.budgetStopCode ?? 'resource_budget')
+      : finishReason);
   const resumable =
     finishReason === 'budget_exceeded' ||
     finishReason === 'completion_gate' ||
@@ -405,28 +368,16 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
         providerStop?.message ??
         (missingOutput
           ? missingAssistantOutputMessage(stats.toolCalls)
-          : budgetWithoutProgress
-            ? (stats.adaptiveStop && stats.budgetExceededReason) || REQUEST_BUDGET_WITHOUT_PROGRESS
-            : finishReason === 'budget_exceeded'
-              ? budgetStopReason(stats)
-              : `Request finished with ${finishReason}`),
+          : finishReason === 'budget_exceeded'
+            ? (stats.budgetExceededReason ?? 'Request resource budget reached')
+            : `Request finished with ${finishReason}`),
     },
     evidence,
     nextActions,
     resources: {
       turns: { used: stats.turnsStarted },
-      llmRequests: {
-        used: stats.llmRequests,
-        ...(stats.loopBudgetMaxLlmRequests === undefined
-          ? {}
-          : { limit: stats.loopBudgetMaxLlmRequests }),
-      },
-      toolCalls: {
-        used: stats.toolCalls,
-        ...(stats.loopBudgetMaxToolCalls === undefined
-          ? {}
-          : { limit: stats.loopBudgetMaxToolCalls }),
-      },
+      llmRequests: { used: stats.llmRequests },
+      toolCalls: { used: stats.toolCalls },
       modelVisibleToolBytes: {
         used: stats.modelVisibleToolBytes,
         ...(stats.loopBudgetMaxModelVisibleBytes === undefined
@@ -496,24 +447,15 @@ function isLoopBudgetBaseProfile(value: unknown): value is LoopBudgetBaseProfile
 }
 
 function resolveLoopBudget(partial?: Partial<LoopBudget>): LoopBudget {
-  const numericOverrides = Object.fromEntries(
-    Object.entries(partial ?? {}).filter(
-      ([, value]) => typeof value === 'number' && Number.isFinite(value) && value > 0
-    )
-  );
-  const hasNumericOverrides = Object.keys(numericOverrides).length > 0;
-  const hasExplicitProfile = partial?.profile !== undefined || partial?.baseProfile !== undefined;
-  const inferredConfigOverride = hasNumericOverrides && !hasExplicitProfile;
-  const configOverride = partial?.configOverride === true || inferredConfigOverride;
-
+  const visibleBytes = partial?.maxModelVisibleToolBytes;
+  const hasOverride =
+    visibleBytes !== undefined && Number.isSafeInteger(visibleBytes) && visibleBytes > 0;
+  const hasProfile = partial?.profile !== undefined || partial?.baseProfile !== undefined;
+  const configOverride = partial?.configOverride === true || (hasOverride && !hasProfile);
   return {
-    ...DEFAULT_LOOP_BUDGET,
-    ...numericOverrides,
-    requestPolicy:
-      partial?.requestPolicy ??
-      (configOverride && numericOverrides.maxLlmRequestsPerUserTurn !== undefined
-        ? 'fixed'
-        : 'adaptive'),
+    maxModelVisibleToolBytes: hasOverride
+      ? visibleBytes
+      : DEFAULT_LOOP_BUDGET.maxModelVisibleToolBytes,
     profile: isLoopBudgetSource(partial?.profile)
       ? partial.profile
       : configOverride
@@ -528,52 +470,10 @@ function resolveLoopBudget(partial?: Partial<LoopBudget>): LoopBudget {
 
 function applyLoopBudgetStats(stats: LoopStats, budget: LoopBudget): void {
   stats.loopBudgetSource = budget.profile ?? 'default';
-  stats.loopBudgetRequestPolicy = budget.requestPolicy;
   stats.loopBudgetBaseProfile =
     budget.baseProfile ?? (budget.profile === 'config' ? 'default' : (budget.profile ?? 'default'));
-  stats.loopBudgetMaxLlmRequests =
-    budget.requestPolicy === 'adaptive'
-      ? ADAPTIVE_REQUEST_SAFETY_LIMIT
-      : budget.maxLlmRequestsPerUserTurn;
-  stats.loopBudgetMaxToolCalls = budget.maxToolCallsPerUserTurn;
-  stats.loopBudgetMaxReadOnlyFragmentation = budget.maxReadOnlyFragmentation;
   stats.loopBudgetMaxModelVisibleBytes = budget.maxModelVisibleToolBytes;
   stats.loopBudgetConfigOverride = budget.configOverride === true;
-}
-
-function shouldPromoteDefaultBudget(stats: LoopStats, budget: LoopBudget): boolean {
-  if (
-    budget.requestPolicy !== 'adaptive' ||
-    budget.configOverride === true ||
-    budget.profile !== 'default'
-  )
-    return false;
-  if (stats.llmRequests < budget.maxLlmRequestsPerUserTurn) return false;
-
-  return (
-    stats.toolCalls >= 8 || stats.readOnlyToolCalls >= 6 || stats.modelVisibleToolBytes >= 16 * 1024
-  );
-}
-
-function promoteDefaultBudgetToComplex(budget: LoopBudget): LoopBudget {
-  return {
-    ...budget,
-    maxLlmRequestsPerUserTurn: Math.max(
-      budget.maxLlmRequestsPerUserTurn,
-      COMPLEX_LOOP_BUDGET.maxLlmRequestsPerUserTurn
-    ),
-    maxToolCallsPerUserTurn: Math.max(
-      budget.maxToolCallsPerUserTurn,
-      COMPLEX_LOOP_BUDGET.maxToolCallsPerUserTurn
-    ),
-    maxModelVisibleToolBytes: Math.max(
-      budget.maxModelVisibleToolBytes,
-      COMPLEX_LOOP_BUDGET.maxModelVisibleToolBytes
-    ),
-    profile: 'complex',
-    baseProfile: 'complex',
-    configOverride: false,
-  };
 }
 
 function getLlmRequestDiagnostics(llm: LLMService): LLMRequestDiagnostics | undefined {
@@ -610,9 +510,6 @@ function applyLlmRequestDiagnostics(
   }
 }
 
-const REQUEST_BUDGET_WITHOUT_PROGRESS =
-  'Agent loop exhausted its request budget without successful tool work.';
-
 function missingAssistantOutputMessage(toolCalls: number): string {
   const recovery = toolCalls
     ? 'Inspect the recorded tool results and ask for a checkpoint before repeating work.'
@@ -620,45 +517,22 @@ function missingAssistantOutputMessage(toolCalls: number): string {
   return `Model returned no visible response. ${recovery}`;
 }
 
-function budgetStopReason(stats: LoopStats): string {
-  const limit = stats.budgetExceededReason ?? 'Request resource budget reached';
-  if (stats.budgetCompactPending) return `${limit}. A compact checkpoint is pending.`;
-  if (stats.budgetCompaction === 'disabled') return `${limit}. Auto-compaction is disabled.`;
-  if (stats.budgetCompaction === 'unavailable')
-    return `${limit}. Compaction did not free enough context.`;
-  return limit;
-}
-
 function budgetExceededEvent(
   llm: LLMService,
   stats: LoopStats,
-  reason: string,
-  withoutProgress = false
+  code: RequestResourceStopCode,
+  reason: string
 ): Extract<QueryEvent, { type: 'complete' }> {
-  const continuationActions: LoopContinuationAction[] = withoutProgress
-    ? ['inspect_loop_stats', 'narrow_instruction']
-    : ['reply_continue', 'narrow_instruction', 'inspect_loop_stats', 'raise_budget'];
-  const continuationHint = withoutProgress
-    ? 'Inspect /usage and give a narrower next step or ask for a brief checkpoint.'
-    : 'Reply `继续` to continue the same objective, give a narrower next step, inspect /usage, or raise agentLoop.budget for intentional long work.';
   return {
     type: 'complete',
-    content: withoutProgress
-      ? `${stats.adaptiveStop ? reason : REQUEST_BUDGET_WITHOUT_PROGRESS} Session history was saved. ${continuationHint}`
-      : [
-          `Agent loop budget reached: ${reason}.`,
-          'I stopped this turn to avoid unnecessary model requests and preserved the current session state.',
-          'To continue the same objective, reply `继续` or provide the next concrete step.',
-          'Use /usage to inspect request/tool counts. For intentional long work, raise agentLoop.budget in orion.yaml.',
-        ].join('\n'),
+    content: reason,
     model: llm.getModel(),
     stats: cloneLoopStats(
       {
         ...stats,
+        budgetStopCode: code,
         budgetExceededReason: reason,
-        ...(withoutProgress ? { budgetExhaustedWithoutProgress: true } : {}),
-        continuationActions,
-        continuationHint,
+        continuationActions: ['inspect_loop_stats'],
       },
       'budget_exceeded'
     ),
@@ -842,7 +716,6 @@ function summarizeModelVisibleToolResult(
 
 export type QueryEvent =
   | { type: 'request_start'; model: string; turn: number }
-  | { type: 'budget_recovery'; additionalRequests: number; reason: 'progress' | 'recovery' }
   | {
       type: 'prompt_assembly';
       modelId: string;
@@ -898,7 +771,6 @@ export type QueryEvent =
       batchCount?: number;
       batchIndex?: number;
     }
-  | { type: 'strategy_exhausted'; suggestion: string }
   | { type: 'message'; role: 'assistant'; content: string }
   | { type: 'warning'; message: string }
   | {
@@ -1011,8 +883,6 @@ export interface QueryParams {
   resolveStep?: (input: QueryStepResolveInput) => QueryStepRuntime | Promise<QueryStepRuntime>;
   /** LLM service instance */
   llm: LLMService;
-  /** @deprecated Use loopBudget.maxLlmRequestsPerUserTurn. This alias is resource-only. */
-  maxTurns?: number;
   /** Abort signal for cancellation */
   abortSignal?: AbortSignal;
   /** Streaming callbacks (onChunk writes to stdout, etc.) */
@@ -1035,12 +905,16 @@ export interface QueryParams {
   maxParallelToolCalls?: number;
   /** Maximum bytes of one tool result to expose to the next model request. */
   maxModelVisibleToolResultBytes?: number;
-  /** Per-user-turn budget guardrails for model requests, tools, and model-visible tool output. */
+  /** Shared tool-output compression allowance for this turn. */
   loopBudget?: Partial<LoopBudget>;
   /** Remaining reported tokens for an active Goal at turn admission. */
   remainingGoalTokens?: number;
-  /** Allow same-turn compact recovery for root BUILD/AUTO work. */
-  allowBudgetRecovery?: boolean;
+  /** Absolute deadline for the remaining elapsed Goal budget. */
+  goalDeadlineAt?: number;
+  /** Permit proactive compaction when tool results approach their visibility allowance. */
+  allowToolPressureCompaction?: boolean;
+  /** Take durably admitted user input. Seal steering when requested and the inbox is empty. */
+  takePendingSteering?: (closeIfEmpty?: boolean) => readonly string[];
   /** Runtime observer for current context pressure. Renderers consume Store state instead. */
   onContextUsage?: (usage: ContextUsageSnapshot) => void;
   /** Runtime observer for autonomous core compaction. */
@@ -1238,27 +1112,41 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     tools: initialTools,
     toolExecutor: initialToolExecutor,
     llm,
-    abortSignal,
+    abortSignal: userSignal,
+    goalDeadlineAt,
     streamCallbacks,
     costTracker,
-    strategyTracker = createStrategyTracker({ maxAttempts: 5 }), // 增加到 5 次
+    strategyTracker,
     harness,
-    input,
     maxParallelToolCalls = 6,
   } = params;
 
+  const remainingTime =
+    goalDeadlineAt === undefined ? undefined : Math.max(0, goalDeadlineAt - Date.now());
+  // The provider and tools retain their own per-operation timeouts for distant deadlines.
+  const goalTimeSignal =
+    remainingTime !== undefined && remainingTime <= 2_147_483_647
+      ? AbortSignal.timeout(Math.ceil(remainingTime))
+      : undefined;
+  const abortSignal =
+    userSignal && goalTimeSignal
+      ? AbortSignal.any([userSignal, goalTimeSignal])
+      : (userSignal ?? goalTimeSignal);
+  const interrupted = (): boolean =>
+    isAborted(abortSignal) || (goalDeadlineAt !== undefined && Date.now() >= goalDeadlineAt);
+
+  let input = params.input;
   let turn = 0;
-  let consecutiveCompletionGateBlocks = 0;
+  const rejectedCompletionStates = new Set<string>();
   let successfulToolCalls = 0;
   const stats = createLoopStats();
   let pendingCompact: QueryCompactCommit | undefined;
   const uncompactedMessages = messages.map(message => ({ ...message }));
   const appendMessage = (message: Message): void => {
     messages.push(message);
-    uncompactedMessages.push({ ...message });
-    if (pendingCompact) {
-      pendingCompact.uncompactedHistory = uncompactedMessages.map(entry => ({ ...entry }));
-    }
+    const snapshot = { ...message };
+    uncompactedMessages.push(snapshot);
+    pendingCompact?.uncompactedHistory.push(snapshot);
   };
   let compactPrepareSource: CompactPrepareSourceReceipt | undefined;
   const captureCompactPrepareSource = (): CompactPrepareSourceReceipt | undefined => {
@@ -1273,67 +1161,50 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     return compactPrepareSource;
   };
   let aggregateUsage: { promptTokens: number; completionTokens: number } | undefined;
-  // Preserve the old option as a resource-budget alias. It no longer emits a
-  // task-like `max_turns` completion or claims that the objective completed.
-  const legacyRequestBudget =
-    typeof params.maxTurns === 'number' && Number.isFinite(params.maxTurns) && params.maxTurns > 0
-      ? Math.floor(params.maxTurns)
-      : undefined;
-  let loopBudget = resolveLoopBudget({
-    ...params.loopBudget,
-    ...(params.loopBudget?.maxLlmRequestsPerUserTurn === undefined && legacyRequestBudget
-      ? { maxLlmRequestsPerUserTurn: legacyRequestBudget, requestPolicy: 'fixed' }
-      : {}),
-  });
-  if (params.allowBudgetRecovery === false) loopBudget = { ...loopBudget, requestPolicy: 'fixed' };
+  const loopBudget = resolveLoopBudget(params.loopBudget);
   applyLoopBudgetStats(stats, loopBudget);
-  const progress =
-    loopBudget.requestPolicy === 'adaptive'
-      ? new LoopProgress(params.toolContext?.cwd ?? process.cwd())
-      : undefined;
-  let nextProgressCheckpoint = loopBudget.maxLlmRequestsPerUserTurn;
+  const progress = new LoopProgress(params.toolContext?.cwd ?? process.cwd());
+  function interruptedCompleteEvent(): Extract<QueryEvent, { type: 'complete' }> {
+    return attachCompactCommit(
+      isAborted(userSignal)
+        ? cancelledCompleteEvent(llm, stats)
+        : budgetExceededEvent(
+            llm,
+            stats,
+            'goal_time_budget',
+            'Goal elapsed time allowance reached.'
+          ),
+      pendingCompact,
+      messages,
+      aggregateUsage
+    );
+  }
+  function appendSteering(steering: readonly string[]): void {
+    for (const text of steering) appendMessage({ role: 'user', content: text });
+    if (steering.length > 0) input = steering[steering.length - 1];
+  }
   const maxModelVisibleToolResultBytes = Math.max(
     512,
     params.maxModelVisibleToolResultBytes ?? DEFAULT_MAX_MODEL_VISIBLE_TOOL_RESULT_BYTES
   );
-  const fragmentedReadOnlyTools = new Set(BATCH_READ_ALLOWED_TOOLS);
   function goalTokenBudgetStop(): Extract<QueryEvent, { type: 'complete' }> | undefined {
     if (params.remainingGoalTokens === undefined) return undefined;
     const usage = aggregateUsage ?? { promptTokens: 0, completionTokens: 0 };
     const used = usage.promptTokens + usage.completionTokens;
     if (used < params.remainingGoalTokens) return undefined;
     return attachCompactCommit(
-      budgetExceededEvent(llm, stats, 'Goal token allowance reached'),
+      budgetExceededEvent(llm, stats, 'goal_token_budget', 'Goal token allowance reached.'),
       pendingCompact,
       messages,
       usage
     );
   }
-  function requestBudgetStop(): Extract<QueryEvent, { type: 'complete' }> {
-    return attachCompactCommit(
-      budgetExceededEvent(
-        llm,
-        { ...stats, ...(pendingCompact ? { budgetCompactPending: true } : {}) },
-        `LLM request budget ${loopBudget.maxLlmRequestsPerUserTurn} reached`,
-        successfulToolCalls === 0 && consecutiveCompletionGateBlocks === 0
-      ),
-      pendingCompact,
-      messages,
-      aggregateUsage
-    );
-  }
-  // 无限循环，依赖安全机制停止
   while (true) {
     turn++;
 
     // Check abort
-    if (isAborted(abortSignal)) {
-      yield attachCompactCommit(
-        cancelledCompleteEvent(llm, stats),
-        pendingCompact,
-        messages,
-        aggregateUsage
-      );
+    if (interrupted()) {
+      yield interruptedCompleteEvent();
       return;
     }
 
@@ -1343,9 +1214,13 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
 
+    appendSteering(params.takePendingSteering?.() ?? []);
     const planStop = params.checkTaskPlanStop?.();
     if (planStop) {
-      const finish = cloneLoopStats(stats, 'completion_gate');
+      const finish = cloneLoopStats(
+        stats,
+        planStop.code === 'task_step_blocked' ? 'blocked' : 'completion_gate'
+      );
       const decision = finish.stopDecision!;
       finish.stopDecision = {
         ...decision,
@@ -1365,80 +1240,13 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
 
-    if (
-      progress?.recentlyAdvanced(stats.llmRequests) &&
-      shouldPromoteDefaultBudget(stats, loopBudget)
-    ) {
-      loopBudget = promoteDefaultBudgetToComplex(loopBudget);
-      applyLoopBudgetStats(stats, loopBudget);
-    }
-
-    if (progress) {
-      const checkpoint = progress.checkpoint(stats.llmRequests);
-      const activeStep =
-        checkpoint !== 'working' && params.checkTaskPlanStop
-          ? harness?.toJSON().taskTodos?.find(todo => todo.status === 'in_progress')?.content
-          : undefined;
-      const safetyLimitReached = stats.llmRequests >= ADAPTIVE_REQUEST_SAFETY_LIMIT;
-      if (safetyLimitReached || checkpoint === 'stop') {
-        const adaptiveStop = safetyLimitReached
-          ? 'request_safety_limit'
-          : 'no_progress_after_recovery';
-        const reason = safetyLimitReached
-          ? `Adaptive loop reached its emergency ceiling of ${ADAPTIVE_REQUEST_SAFETY_LIMIT} model requests`
-          : activeStep
-            ? `The checklist step “${activeStep}” did not produce new evidence after a recovery attempt.`
-            : 'No new tool evidence was observed after attempting a narrower recovery step.';
-        yield attachCompactCommit(
-          budgetExceededEvent(llm, { ...stats, adaptiveStop }, reason, !safetyLimitReached),
-          pendingCompact,
-          messages,
-          aggregateUsage
-        );
-        return;
-      }
-      if (checkpoint === 'recover') {
-        appendMessage({
-          role: 'system',
-          content: activeStep
-            ? `[Orion Code loop] The current checklist step is “${activeStep}”. Try a materially different, bounded action that addresses this step and report the observed blocker if it remains.`
-            : '[Orion Code loop] No new tool evidence was observed recently. Try one materially different, bounded check that advances the user objective, or report the verified blocker without repeating earlier calls.',
-        });
-        yield {
-          type: 'budget_recovery',
-          additionalRequests: ADAPTIVE_CHECKPOINT_REQUESTS,
-          reason: 'recovery',
-        };
-      } else if (
-        stats.llmRequests >= nextProgressCheckpoint &&
-        progress.recentlyAdvanced(stats.llmRequests)
-      ) {
-        yield {
-          type: 'budget_recovery',
-          additionalRequests: ADAPTIVE_CHECKPOINT_REQUESTS,
-          reason: 'progress',
-        };
-      }
-      if (stats.llmRequests >= nextProgressCheckpoint) {
-        nextProgressCheckpoint = stats.llmRequests + ADAPTIVE_CHECKPOINT_REQUESTS;
-      }
-    }
-
-    const requestLimitReached =
-      !progress && stats.llmRequests >= loopBudget.maxLlmRequestsPerUserTurn;
     const toolOutputPressure =
-      params.allowBudgetRecovery === true &&
+      params.allowToolPressureCompaction === true &&
       successfulToolCalls > 0 &&
-      consecutiveCompletionGateBlocks === 0 &&
-      stats.toolCalls < loopBudget.maxToolCallsPerUserTurn &&
       stats.modelVisibleToolBytes >=
         Math.ceil(loopBudget.maxModelVisibleToolBytes * TOOL_PRESSURE_COMPACT_RATIO);
     const shouldTryBudgetCompact =
       toolOutputPressure && !pendingCompact && stats.budgetCompaction === undefined;
-    if (requestLimitReached && !shouldTryBudgetCompact) {
-      yield requestBudgetStop();
-      return;
-    }
 
     const resolvedStep = params.resolveStep
       ? await params.resolveStep({
@@ -1460,10 +1268,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     });
 
     // Request start
-    if (!requestLimitReached) {
-      yield { type: 'request_start', model: llm.getModel(), turn };
-      stats.turnsStarted = turn;
-    }
+    yield { type: 'request_start', model: llm.getModel(), turn };
+    stats.turnsStarted = turn;
 
     const coordinator = params.compactCoordinator;
     coordinator?.configure({
@@ -1544,19 +1350,14 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         compactPrepareSource = undefined;
         // The speculative validator may have written diagnostics for a prompt
         // the provider will never receive. Restore the original assembly.
-        if (candidatePromptAssembled && harness && !requestLimitReached) {
+        if (candidatePromptAssembled && harness) {
           requestMessages = assembleRequest();
           requestEstimatedTokens = estimateMessagesTokens(requestMessages);
         }
       }
     }
-    if (isAborted(abortSignal)) {
-      yield attachCompactCommit(
-        cancelledCompleteEvent(llm, stats),
-        pendingCompact,
-        messages,
-        aggregateUsage
-      );
+    if (interrupted()) {
+      yield interruptedCompleteEvent();
       return;
     }
     if (!budgetCompactDue && preCompactAttempt.status === 'paused') {
@@ -1631,11 +1432,6 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       });
     }
 
-    if (requestLimitReached) {
-      yield requestBudgetStop();
-      return;
-    }
-
     const assemblyStats = harness?.toJSON().promptAssemblyStats;
     if (assemblyStats) {
       yield {
@@ -1682,13 +1478,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       }
     }
 
-    if (isAborted(abortSignal)) {
-      yield attachCompactCommit(
-        cancelledCompleteEvent(llm, stats),
-        pendingCompact,
-        messages,
-        aggregateUsage
-      );
+    if (interrupted()) {
+      yield interruptedCompleteEvent();
       return;
     }
 
@@ -1730,19 +1521,14 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       }
     } catch (error) {
       applyLlmRequestDiagnostics(stats, getLlmRequestDiagnostics(llm));
-      if (isAborted(abortSignal)) {
-        yield attachCompactCommit(
-          cancelledCompleteEvent(llm, stats),
-          pendingCompact,
-          messages,
-          aggregateUsage
-        );
+      if (interrupted()) {
+        yield interruptedCompleteEvent();
         return;
       }
       if (error instanceof ProviderRequestPreflightError) {
         stats.llmRequests = Math.max(0, stats.llmRequests - 1);
         yield attachCompactCommit(
-          budgetExceededEvent(llm, stats, error.message),
+          budgetExceededEvent(llm, stats, 'provider_preflight_budget', error.message),
           pendingCompact,
           messages,
           aggregateUsage
@@ -1788,13 +1574,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       };
     }
 
-    if (isAborted(abortSignal)) {
-      yield attachCompactCommit(
-        cancelledCompleteEvent(llm, stats),
-        pendingCompact,
-        messages,
-        aggregateUsage
-      );
+    if (interrupted()) {
+      yield interruptedCompleteEvent();
       return;
     }
 
@@ -1840,22 +1621,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     // Handle tool calls
     if (response.toolCalls && response.toolCalls.length > 0) {
       const toolCalls = response.toolCalls;
-      if (stats.toolCalls + toolCalls.length > loopBudget.maxToolCallsPerUserTurn) {
-        yield attachCompactCommit(
-          budgetExceededEvent(
-            llm,
-            stats,
-            `tool call budget ${loopBudget.maxToolCallsPerUserTurn} would be exceeded by ${toolCalls.length} requested tools`
-          ),
-          pendingCompact,
-          messages,
-          aggregateUsage
-        );
-        return;
-      }
-
-      // Save assistant tool-call message only after budget checks, so future
-      // requests never inherit unresolved tool calls if this turn is stopped.
+      // Pair every authorized call with its result before sampling again.
       const assistantMsg: Message = {
         role: 'assistant',
         content: visibleContent,
@@ -1874,9 +1640,13 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       const preparedCalls = prepareToolCalls({
         toolCalls,
         tools,
-        startApproach: (toolName: string) => strategyTracker.startApproach(toolName),
-        addToolToTracker: (attemptId: string, toolName: string) =>
-          strategyTracker.addTool(attemptId, toolName),
+        ...(strategyTracker
+          ? {
+              startApproach: (toolName: string) => strategyTracker.startApproach(toolName),
+              addToolToTracker: (attemptId: string, toolName: string) =>
+                strategyTracker.addTool(attemptId, toolName),
+            }
+          : {}),
         harnessDriftCheck: harness
           ? ({ name, args }) => harness.beforeToolUse({ name, args })
           : undefined,
@@ -1889,15 +1659,6 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           stats.unsafeToolCalls++;
         }
       }
-      const singleFragmentedReadOnlyCall =
-        preparedCalls.length === 1 &&
-        preparedCalls[0].tool?.isReadOnly?.(preparedCalls[0].args) === true &&
-        fragmentedReadOnlyTools.has(preparedCalls[0].tc.function.name);
-      stats.singleReadOnlyStreak = singleFragmentedReadOnlyCall
-        ? stats.singleReadOnlyStreak + 1
-        : 0;
-
-      let pendingStrategySuggestion: string | undefined;
       const answeredToolCallIds = new Set<string>();
       const preparedCallById = new Map(preparedCalls.map(call => [call.tc.id, call]));
 
@@ -1918,13 +1679,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         harnessBlockedResult: harness ? drift => harness.asToolBlockedResult(drift) : undefined,
         maxParallelToolCalls,
       })) {
-        if (isAborted(abortSignal)) {
-          yield attachCompactCommit(
-            cancelledCompleteEvent(llm, stats),
-            pendingCompact,
-            messages,
-            aggregateUsage
-          );
+        if (interrupted()) {
+          yield interruptedCompleteEvent();
           return;
         }
 
@@ -1958,7 +1714,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         stats.lastToolSuccess = executed.success;
         if (executed.success) successfulToolCalls++;
 
-        strategyTracker.recordResult(
+        strategyTracker?.recordResult(
           attemptId,
           executed.strategyResult,
           executed.strategyError,
@@ -1978,31 +1734,24 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           readOnly: prepared.tool?.isReadOnly?.(args) === true,
         });
         if (
-          progress &&
           prepared.tool &&
           executed.resultTrust === 'structured' &&
           executed.success &&
           tc.function.name !== 'batch_read' &&
           (!executed.toolReceiptDigest || !prepared.tool.isFileEdit?.(args) || executed.changedFile)
         ) {
-          progress.observe(
-            {
-              name: tc.function.name,
-              args,
-              output: parseToolResultEnvelope(executed.result).output ?? '',
-              fileEdit: prepared.tool.isFileEdit?.(args) === true,
-              assertion: executed.externalAssertion,
-            },
-            stats.llmRequests
-          );
+          progress.observe({
+            name: tc.function.name,
+            args,
+            output: parseToolResultEnvelope(executed.result).output ?? '',
+            fileEdit: prepared.tool.isFileEdit?.(args) === true,
+            assertion: executed.externalAssertion,
+          });
         }
-        if ((harness || progress) && tc.function.name === 'batch_read' && prepared.tool) {
+        if (tc.function.name === 'batch_read' && prepared.tool) {
           for (const step of parseBatchReadEvidenceSteps(executed.result)) {
             if (step.success) {
-              progress?.observe(
-                { name: step.tool, args: step.args, output: step.output },
-                stats.llmRequests
-              );
+              progress.observe({ name: step.tool, args: step.args, output: step.output });
             }
             harness?.recordToolResult({
               name: step.tool,
@@ -2021,6 +1770,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           }
         }
 
+        stats.toolProgressObservations = progress.observations;
         if (executed.permissionDecision) {
           yield {
             type: 'permission_decision',
@@ -2065,7 +1815,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
             const skippedError = `Skipped after permission denial for ${tc.function.name}.`;
             const skippedResult = JSON.stringify({ success: false, error: skippedError });
             const skippedBytes = byteLength(skippedResult);
-            strategyTracker.recordResult(skippedPrepared.attemptId, 'failed', skippedError, 0);
+            strategyTracker?.recordResult(skippedPrepared.attemptId, 'failed', skippedError, 0);
             harness?.recordToolResult({
               name: skipped.function.name,
               args: skippedPrepared.args,
@@ -2116,35 +1866,40 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           );
           return;
         }
-
-        if (!pendingStrategySuggestion && strategyTracker.isExhausted()) {
-          pendingStrategySuggestion = strategyTracker.suggestAlternative() ?? undefined;
-        }
-      }
-
-      if (pendingStrategySuggestion) {
-        yield { type: 'strategy_exhausted', suggestion: pendingStrategySuggestion };
-        appendMessage({
-          role: 'user',
-          content: pendingStrategySuggestion,
-        });
-        strategyTracker.reset();
-      }
-
-      if (stats.singleReadOnlyStreak >= loopBudget.maxReadOnlyFragmentation) {
-        appendMessage({
-          role: 'system',
-          content: [
-            '[Orion Code loop hint]',
-            `You have made ${stats.singleReadOnlyStreak} consecutive turns with a single read-only local tool call.`,
-            'For independent local exploration, prefer batch_read with up to 8 steps using git_status, list_files, glob, grep, and read_file.',
-          ].join(' '),
-        });
-        stats.batchReadSuggestionCount++;
-        stats.singleReadOnlyStreak = 0;
       }
 
       // Continue to next turn
+      continue;
+    }
+
+    if (response.finishReason === 'tool_calls') {
+      stats.providerStop = {
+        code: 'provider_missing_tool_calls',
+        message: 'The provider requested tool use without returning a tool call.',
+      };
+      yield attachCompactCommit(
+        {
+          type: 'complete',
+          content: stats.providerStop.message,
+          model: response.model || llm.getModel(),
+          stats: cloneLoopStats(stats, 'failed'),
+        },
+        pendingCompact,
+        messages,
+        aggregateUsage
+      );
+      return;
+    }
+
+    const queuedSteering = params.takePendingSteering?.() ?? [];
+    if (response.endTurn === false || queuedSteering.length > 0) {
+      if (visibleContent) {
+        appendMessage({ role: 'assistant', content: visibleContent });
+        harness?.recordAssistantResponse({ ...response, content: visibleContent });
+        if (holdAssistant) streamCallbacks?.onChunk?.(visibleContent);
+        yield { type: 'message', role: 'assistant', content: visibleContent };
+      }
+      appendSteering(queuedSteering);
       continue;
     }
 
@@ -2179,8 +1934,12 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     // No tool calls — done, unless the harness requires one more pass.
     const completionGate = harness?.beforeComplete();
     if (completionGate && !completionGate.canComplete) {
-      consecutiveCompletionGateBlocks++;
-      if (consecutiveCompletionGateBlocks >= 2) {
+      const rejectedState = JSON.stringify([
+        completionGate.missing,
+        completionGate.stopDecision?.criterionStates,
+        completionGate.stopDecision?.evidenceRefs,
+      ]);
+      if (rejectedCompletionStates.has(rejectedState)) {
         const missing = completionGate.missing?.length
           ? completionGate.missing.join('; ')
           : 'required verification evidence is missing';
@@ -2201,11 +1960,11 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         );
         return;
       }
+      rejectedCompletionStates.add(rejectedState);
       appendMessage(harness!.asCompletionBlockedMessage(completionGate));
       stats.finishReason = 'completion_gate';
       continue;
     }
-    consecutiveCompletionGateBlocks = 0;
     if (holdAssistant) {
       appendMessage(assistantMsg);
       harness?.recordAssistantResponse(response);
@@ -2266,6 +2025,10 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           validatePostCompact,
           abortSignal
         );
+    if (interrupted()) {
+      yield interruptedCompleteEvent();
+      return;
+    }
     if (postCompactAttempt.status === 'paused') {
       yield attachCompactCommit(
         compactPausedEvent(llm, stats, postCompactAttempt.failure, response.content),
@@ -2328,6 +2091,12 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         ...pendingCompact,
         after: contextBeforeThresholdCompact,
       };
+    }
+
+    const finalSteering = params.takePendingSteering?.(true) ?? [];
+    if (finalSteering.length > 0) {
+      appendSteering(finalSteering);
+      continue;
     }
 
     yield {
