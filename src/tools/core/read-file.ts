@@ -3,13 +3,13 @@ import { existsSync } from 'fs';
 import { buildTool, type ToolResult } from '../../framework/tool';
 import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
 import { errorMessage } from '../../utils/errors';
+import { truncateToBytes } from '../../utils/utf8';
 import {
   isWithinWorkspace,
   normalizeToolPath,
   safePath,
   safeReadFileSync,
   safeStatSync,
-  truncateToBytes,
 } from './common';
 
 const descriptor = coreToolDescriptorV1('read_file');

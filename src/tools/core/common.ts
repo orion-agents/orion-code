@@ -150,19 +150,3 @@ export function isExecCwdWithinWorkspace(workdir: string, projectRoot: string): 
   // take the shared symlink-aware boundary check.
   return existsSync(root) ? isWorkspacePath(root, workdir) : true;
 }
-
-/**
- * Truncate text to at most maxBytes UTF-8 bytes, cutting on a character
- * boundary (never inside a multi-byte sequence or surrogate pair). Returns the
- * truncated text and the byte length it was cut at. String.slice counts UTF-16
- * code units, not bytes, so it is wrong for enforcing a byte budget on CJK or
- * emoji content and can split a surrogate pair.
- */
-export function truncateToBytes(text: string, maxBytes: number): { text: string; bytes: number } {
-  const buf = Buffer.from(text, 'utf-8');
-  if (buf.length <= maxBytes) return { text, bytes: buf.length };
-  let cut = maxBytes;
-  // Walk back past UTF-8 continuation bytes (0x80-0xBF) to a lead-byte boundary.
-  while (cut > 0 && (buf[cut] & 0xc0) === 0x80) cut--;
-  return { text: buf.subarray(0, cut).toString('utf-8'), bytes: cut };
-}

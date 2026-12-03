@@ -5,6 +5,7 @@ import type { Readable } from 'stream';
 
 import { buildTool, type ToolResult } from '../../framework/tool';
 import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
+import { truncateToBytes } from '../../utils/utf8';
 import { assessCommandSecurity, containsRecursiveRm, isReadOnlyCommand } from '../bash_security';
 import {
   describeSandboxPlan,
@@ -18,7 +19,6 @@ import {
   normalizeToolPath,
   safePath,
   summarizeFailedToolResult,
-  truncateToBytes,
   validateOptionalSafeInteger,
 } from './common';
 

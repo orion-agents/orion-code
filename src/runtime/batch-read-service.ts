@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 
 import { storeArtifact } from '../core/tool-artifacts';
 import type { OrionCodeTool, ToolResult } from '../framework/tool';
-import { truncateToBytes } from '../tools/core/common';
+import { truncateToBytes } from '../utils/utf8';
 import type { BoundToolExecutionResultV1 } from './step-snapshot';
 import type { NestedToolExecutionServiceV1, ToolInvocationResultV1 } from './tool-gateway';
 

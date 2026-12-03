@@ -792,7 +792,7 @@ describe('query generator', () => {
       .mockRejectedValueOnce(new Error('network error'))
       .mockImplementationOnce(async function* () {
         yield {
-          choices: [{ delta: { content: 'Recovered' } }],
+          choices: [{ delta: { content: 'Recovered' }, finish_reason: 'stop' }],
           model: 'primary-model',
           usage: { prompt_tokens: 3, completion_tokens: 1 },
         };

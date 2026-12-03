@@ -585,6 +585,7 @@ describe('LLMService', () => {
     test.each([
       ['{"path":"a.ts"}', null],
       ['{"path":', 'tool_calls'],
+      ['not-json', 'tool_calls'],
     ])('rejects calls with arguments %s and finish %s', async (args, finishReason) => {
       const llm = createService();
       const create = jest.fn(async function* () {

@@ -1172,7 +1172,11 @@ describe('services branch coverage: LLM optional/provider paths', () => {
                   content: '',
                   tool_calls: [
                     { index: 0, id: 'real-id', function: { arguments: '1}' } },
-                    { index: 1, id: 'bad', function: { name: 'bad', arguments: 'not-json' } },
+                    {
+                      index: 1,
+                      id: 'named',
+                      function: { name: 'named', arguments: ' { "x" : 2 }' },
+                    },
                     { index: 2, id: 'empty', function: { name: 'empty', arguments: '' } },
                   ],
                 },
@@ -1180,6 +1184,7 @@ describe('services branch coverage: LLM optional/provider paths', () => {
             ],
             usage: { prompt_tokens: 4, completion_tokens: 2, cost_usd: 0 },
           },
+          { choices: [{ finish_reason: 'tool_calls', delta: {} }] },
         ])
       )
       .mockResolvedValueOnce(
@@ -1209,6 +1214,42 @@ describe('services branch coverage: LLM optional/provider paths', () => {
               },
             ],
           },
+          { choices: [{ finish_reason: 'tool_calls', delta: {} }] },
+        ])
+      )
+      .mockResolvedValueOnce(
+        asyncStream([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'full',
+                      function: { name: 'snapshotTool', arguments: '{"x":' },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'full',
+                      function: { name: 'snapshotTool', arguments: '{"x":3}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
         ])
       );
     (llm as any).client = { chat: { completions: { create } } };
@@ -1227,7 +1268,7 @@ describe('services branch coverage: LLM optional/provider paths', () => {
       model: 'stream-model',
       toolCalls: [
         { id: 'real-id', function: { name: 'first', arguments: '{"a":1}' } },
-        { id: 'bad', function: { arguments: '{}' } },
+        { id: 'named', function: { arguments: '{"x":2}' } },
         { id: 'empty', function: { arguments: '{}' } },
       ],
     });
@@ -1241,6 +1282,10 @@ describe('services branch coverage: LLM optional/provider paths', () => {
       { id: 'msg', type: 'function', function: { name: 'messageTool', arguments: '{"x":2}' } },
     ]);
     expect(callback).not.toHaveBeenCalled();
+    const third = await llm.chatStream([{ role: 'user', content: 'final snapshot' }], callback);
+    expect(third.toolCalls).toEqual([
+      { id: 'full', type: 'function', function: { name: 'snapshotTool', arguments: '{"x":3}' } },
+    ]);
   });
 
   test('covers fallback/reset no-op and model/config accessors', () => {

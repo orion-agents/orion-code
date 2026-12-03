@@ -591,16 +591,24 @@ function readCompletionTermination(response: WireChatCompletion) {
 
 type StreamToolCall = NonNullable<LLMResponse['toolCalls']>[number];
 
+function parseStreamToolArguments(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return value as Record<string, unknown>;
+    }
+  } catch {
+    // An incomplete argument fragment may be followed by more frames.
+  }
+  return undefined;
+}
+
 function normalizeCompleteStreamToolCall(call: StreamToolCall): boolean {
   if (!call.function.name.trim()) return false;
-  try {
-    const args: unknown = JSON.parse(call.function.arguments.trim() || '{}');
-    if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
-    call.function.arguments = JSON.stringify(args);
-    return true;
-  } catch {
-    return false;
-  }
+  const args = parseStreamToolArguments(call.function.arguments.trim() || '{}');
+  if (!args) return false;
+  call.function.arguments = JSON.stringify(args);
+  return true;
 }
 
 export class LLMService {
@@ -935,18 +943,18 @@ export class LLMService {
         for (const [position, call] of calls.entries()) {
           const index = call.index ?? position;
           const previous = toolCallsMap.get(index);
-          // A compatibility gateway can send the final full message after
-          // deltas. Its tool arguments are a snapshot, while deltas append.
-          const fragment = call.function?.arguments;
+          if (!delta?.tool_calls && !call.id && !previous) continue;
+          const fragment = call.function?.arguments ?? '';
+          // Some gateways use message frames for deltas. A full named call
+          // in a message frame can also carry the authoritative snapshot.
+          const snapshot =
+            !delta?.tool_calls && call.function?.name && parseStreamToolArguments(fragment);
           toolCallsMap.set(index, {
             id: call.id ?? previous?.id ?? 'call_' + index,
             type: 'function',
             function: {
               name: call.function?.name || previous?.function.name || '',
-              arguments:
-                delta?.tool_calls && previous
-                  ? previous.function.arguments + (fragment ?? '')
-                  : (fragment ?? previous?.function.arguments ?? ''),
+              arguments: snapshot ? fragment : (previous?.function.arguments ?? '') + fragment,
             },
           });
         }
