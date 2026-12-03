@@ -74,7 +74,7 @@ describe('strategy tracker integration with query()', () => {
     expect(attempts[0].toolsUsed).toContain('flaky_tool');
   });
 
-  test('yields strategy_exhausted and injects suggestion after maxAttempts failures', async () => {
+  test('keeps failure thresholds diagnostic while the model receives the actual results', async () => {
     // Three tool calls in a single turn, then a final response
     const llm = makeMockLLM([
       {
@@ -120,21 +120,15 @@ describe('strategy tracker integration with query()', () => {
       events.push(ev);
     }
 
-    const exhausted = events.find(e => e.type === 'strategy_exhausted');
-    expect(exhausted).toBeDefined();
-    expect((exhausted as any).suggestion).toMatch(/flaky_tool|alternative/i);
-
-    // The suggestion is added as a user message in the conversation
-    const userSuggestionMsg = messages.find(
-      m =>
-        m.role === 'user' &&
-        typeof m.content === 'string' &&
-        /alternative|flaky_tool/i.test(m.content)
-    );
-    expect(userSuggestionMsg).toBeDefined();
+    expect(tracker.isExhausted()).toBe(true);
+    expect(messages.filter(message => message.role === 'user')).toEqual([
+      { role: 'user', content: 'do it' },
+    ]);
+    expect(messages.filter(message => message.role === 'tool')).toHaveLength(3);
+    expect(events.at(-1)).toMatchObject({ type: 'complete', content: 'giving up' });
   });
 
-  test('seals every tool result before injecting and resetting an exhausted strategy', async () => {
+  test('seals every result with no extra input at the strategy failure threshold', async () => {
     const llm = makeMockLLM([
       {
         content: '',
@@ -180,7 +174,7 @@ describe('strategy tracker integration with query()', () => {
     const secondRequest = (llm.chatStream as jest.Mock).mock.calls[1][0] as Message[];
     const batchStart = secondRequest.findIndex(message => message.tool_calls?.length === 3);
     expect(
-      secondRequest.slice(batchStart, batchStart + 5).map(message => ({
+      secondRequest.slice(batchStart, batchStart + 4).map(message => ({
         role: message.role,
         toolCallId: message.tool_call_id,
       }))
@@ -189,11 +183,10 @@ describe('strategy tracker integration with query()', () => {
       { role: 'tool', toolCallId: 'c1' },
       { role: 'tool', toolCallId: 'c2' },
       { role: 'tool', toolCallId: 'c3' },
-      { role: 'user', toolCallId: undefined },
     ]);
   });
 
-  test('does not yield strategy_exhausted on successful tool calls', async () => {
+  test('records successful tool calls separately from failures', async () => {
     const okTool: OrionCodeTool = buildTool({
       name: 'ok_tool',
       description: 'always works',
@@ -230,7 +223,7 @@ describe('strategy tracker integration with query()', () => {
       events.push(ev);
     }
 
-    expect(events.find(e => e.type === 'strategy_exhausted')).toBeUndefined();
+    expect(events.at(-1)).toMatchObject({ type: 'complete', content: 'done' });
     expect(tracker.getSuccessfulAttempts().length).toBe(1);
     expect(tracker.getFailedAttempts().length).toBe(0);
   });

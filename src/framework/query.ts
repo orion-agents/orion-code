@@ -1945,7 +1945,13 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           : 'required verification evidence is missing';
         const stoppedStats = cloneLoopStats(stats, 'completion_gate');
         if (completionGate.stopDecision) {
-          stoppedStats.stopDecision = completionGate.stopDecision;
+          stoppedStats.stopDecision = {
+            ...completionGate.stopDecision,
+            resources: {
+              ...stoppedStats.stopDecision?.resources,
+              ...completionGate.stopDecision.resources,
+            },
+          };
         }
         yield attachCompactCommit(
           {

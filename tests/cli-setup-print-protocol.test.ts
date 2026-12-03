@@ -22,6 +22,8 @@ const register = join(root, 'node_modules', 'ts-node', 'register', 'transpile-on
 const runtimeFlags = entry.endsWith('.ts') ? ['--require', register] : [];
 const secret = 'setup-invalid-credential-sentinel';
 const validCredential = 'only-a-local-fixture-key';
+const blockerCause = 'The fixture tests failed because assertions did not match the file contents.';
+const blockerFixtureSecret = 'sk-blocker-fixture-placeholder';
 const python = ['python3', 'python'].find(
   command => spawnSync(command, ['--version'], { timeout: 3000 }).status === 0
 );
@@ -38,6 +40,7 @@ type Frame = {
   type: string;
   status?: string;
   reasonCode?: string;
+  reasonMessage?: string;
   metrics?: { llmRequests: number; toolCalls: number };
   content?: string;
 };
@@ -147,12 +150,28 @@ describe('CLI automation events and model-only setup', () => {
       return;
     }
     const priorTool = body.messages.some(message => message.tool_call_id === 'fixture-call');
-    let tool: { id: string; name: string; args: Record<string, string> } | undefined;
+    let tool: { id: string; name: string; args: Record<string, unknown> } | undefined;
     if (prompt === 'BLOCKED_READ' && !priorTool) {
       tool = {
         id: 'fixture-call',
         name: 'exec_command',
         args: { cwd: '../outside', command: 'pwd' },
+      };
+    } else if (
+      prompt === 'REPORT_BLOCKER' &&
+      !body.messages.some(message => message.tool_call_id === 'fixture-blocker')
+    ) {
+      tool = {
+        id: priorTool ? 'fixture-blocker' : 'fixture-call',
+        name: 'todo_write',
+        args: {
+          todos: [
+            { content: 'Run fixture tests', activeForm: 'Running tests', status: 'in_progress' },
+          ],
+          ...(priorTool
+            ? { blockedReason: `${blockerCause} API_KEY=${blockerFixtureSecret}` }
+            : {}),
+        },
       };
     } else if (['ADD_NOTE', 'SETUP_TASK', 'NEEDS_APPROVAL'].includes(prompt) && !priorTool) {
       tool = {
@@ -330,6 +349,7 @@ describe('CLI automation events and model-only setup', () => {
     });
     expect(terminal.sessionId).toBeTruthy();
     expect(terminal.turnId).toBeTruthy();
+    expect(terminal.reasonMessage).toBeUndefined();
   });
 
   test('streams a write receipt and resumes the same Thread without replaying tools', async () => {
@@ -373,12 +393,28 @@ describe('CLI automation events and model-only setup', () => {
     expect(blocked.terminal).toMatchObject({
       status: 'incomplete',
       reasonCode: 'blocked',
+      resumable: true,
       exitCode: 2,
       metrics: { llmRequests: 1, toolCalls: 1 },
     });
     expect(blocked.code).toBe(2);
     expect((await orion(['-p', '--strict-exit', 'BLOCKED_READ']).done).code).toBe(2);
     expect((await orion(['-p', '--output-format', 'json', 'BLOCKED_READ']).done).code).toBe(0);
+  });
+
+  test('shows the model-reported blocker cause and resumability in the final JSONL result', async () => {
+    configure();
+    const blocked = await jsonLines(['REPORT_BLOCKER']);
+    expect(blocked.code).toBe(2);
+    expect(blocked.terminal).toMatchObject({
+      status: 'incomplete',
+      reasonCode: 'task_step_blocked',
+      reasonMessage: expect.stringContaining(blockerCause),
+      resumable: true,
+      metrics: { llmRequests: 2, toolCalls: 2 },
+    });
+    expect(blocked.terminal.reasonMessage).toContain('API_KEY=[REDACTED_SECRET]');
+    expect(blocked.stdout).not.toContain(blockerFixtureSecret);
   });
 
   test('reports provider failure and signal cancellation once each', async () => {
@@ -389,6 +425,8 @@ describe('CLI automation events and model-only setup', () => {
       status: 'failed',
       exitCode: 1,
       reasonCode: 'provider_auth_failed',
+      reasonMessage:
+        'LLM provider error [auth_failed status=401]: Provider authentication failed. Check providers[].apiKey and its referenced environment variable.',
       metrics: { llmRequests: 1, toolCalls: 0 },
     });
     const run = orion(['-p', '--output-format=jsonl', 'CANCEL_PROVIDER']);

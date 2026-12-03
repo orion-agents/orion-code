@@ -1004,7 +1004,20 @@ describe('query generator', () => {
       assembleMessages: jest.fn((inputMessages: Message[]) => inputMessages),
       getCapsule: jest.fn(() => ({ summary: '' })),
       recordAssistantResponse: jest.fn(),
-      beforeComplete: jest.fn(() => ({ canComplete: false, reason: 'needs verification' })),
+      beforeComplete: jest.fn(() => ({
+        canComplete: false,
+        missing: ['Passing npm test'],
+        stopDecision: {
+          schemaVersion: 1,
+          scope: 'request',
+          status: 'stopped',
+          disposition: 'resume_allowed',
+          reason: { code: 'completion_gate', message: 'Passing npm test is required.' },
+          evidence: [],
+          nextActions: [],
+          resources: {},
+        },
+      })),
       asCompletionBlockedMessage: jest.fn(() => ({
         role: 'user' as const,
         content: 'Continue until verified.',
@@ -1036,6 +1049,7 @@ describe('query generator', () => {
         toolCalls: 0,
         loopBudgetSource: 'default',
         loopBudgetBaseProfile: 'default',
+        stopDecision: { resources: { llmRequests: { used: 2 }, toolCalls: { used: 0 } } },
       },
     });
     expect(complete.content).toContain('Completion gate stopped this turn');
