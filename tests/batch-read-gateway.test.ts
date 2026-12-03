@@ -1,5 +1,9 @@
 import { randomUUID } from 'crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 
+import { findArtifact, retrieveArtifact } from '../src/core/tool-artifacts';
 import type { OrionCodeTool } from '../src/framework/tool';
 import {
   BatchReadExecutionServiceV1,
@@ -21,6 +25,7 @@ import {
   createStaticPolicyDecisionV1,
   type ToolInvocationReceiptV1,
 } from '../src/runtime/tool-gateway';
+import { coreTool as readFile } from '../src/tools/core/read-file';
 
 describe('BatchReadExecutionServiceV1', () => {
   test('routes the parent and every child through the same policy/sandbox gateway with lineage', async () => {
@@ -173,6 +178,63 @@ describe('BatchReadExecutionServiceV1', () => {
         expect.objectContaining({ tool: 'grep', state: 'skipped' }),
       ],
     });
+  });
+
+  test('retains the full outputs before clipping Unicode and partial-failure rows (#397)', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'orion-batch-artifact-'));
+    const originalConfigDir = process.env.ORION_CODE_CONFIG_DIR;
+    process.env.ORION_CODE_CONFIG_DIR = join(cwd, 'config');
+    try {
+      const first = '甲🙂'.repeat(258) + 'first';
+      const second = '乙🚀'.repeat(258) + 'next';
+      writeFileSync(join(cwd, 'first.txt'), first);
+      writeFileSync(join(cwd, 'next.txt'), second);
+      const gateway = createGateway(new RecordingJournal());
+      const snapshot = createSnapshot(createCatalog([readFile]), ['batch_read', 'read_file']);
+      const result = await gateway.invoke({
+        invocationId: randomUUID(),
+        snapshot,
+        toolName: 'batch_read',
+        args: {
+          steps: ['first.txt', 'absent.txt', 'next.txt'].map(path => ({
+            tool: 'read_file',
+            args: { path },
+          })),
+        },
+        context: { cwd, config: { name: 'orion', mode: 'build' } },
+      });
+
+      const payload = JSON.parse(result.result.output);
+      expect(payload).toMatchObject({
+        success: false,
+        succeeded: 2,
+        failed: 1,
+        skipped: 0,
+        steps: [
+          { index: 1, terminal: 'completed', truncated: true },
+          { index: 2, terminal: 'failed', error: 'File not found: absent.txt' },
+          { index: 3, terminal: 'completed', truncated: true },
+        ],
+      });
+      for (const index of [0, 2]) {
+        expect(Buffer.byteLength(payload.steps[index].output)).toBeLessThanOrEqual(1600);
+        expect(payload.steps[index].output).not.toContain('\ufffd');
+      }
+      expect(result.result.artifactRef).toBeDefined();
+      const artifact = findArtifact(cwd, result.result.artifactRef!.id);
+      const raw = artifact ? retrieveArtifact(artifact.path) : null;
+      if (!raw) throw new Error('Batch artifact missing');
+      expect(Buffer.byteLength(raw)).toBe(result.result.outputBytes);
+      expect(JSON.parse(raw).steps).toMatchObject([
+        { index: 1, output: first },
+        { index: 2, error: 'File not found: absent.txt' },
+        { index: 3, output: second },
+      ]);
+    } finally {
+      if (originalConfigDir === undefined) delete process.env.ORION_CODE_CONFIG_DIR;
+      else process.env.ORION_CODE_CONFIG_DIR = originalConfigDir;
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
 

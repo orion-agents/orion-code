@@ -148,6 +148,7 @@ describe('tool-artifacts', () => {
 
     expect(truncated).toContain('truncated');
     expect(truncated).toContain('total');
+    expect(truncated).not.toContain('\ufffd');
   });
 
   test('cleanupArtifacts removes old files', () => {

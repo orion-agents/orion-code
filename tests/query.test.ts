@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
 import {
   DEFAULT_LOOP_BUDGET,
   QueryLoopError,
@@ -13,6 +17,7 @@ import { resetAutoCompact } from '../src/services/compact/auto-compact';
 import { CompactCoordinator } from '../src/services/compact/coordinator';
 import { canonicalMessagesFingerprint } from '../src/services/compact/fingerprint';
 import { CostTracker } from '../src/core/cost-tracker';
+import { findArtifact, retrieveArtifact } from '../src/core/tool-artifacts';
 import { resolveRuntimeLoopBudget } from '../src/runtime/loop-budget';
 import { estimateMessagesTokens } from '../src/utils/token-estimate';
 import { createContextHarness } from '../src/harness';
@@ -1457,6 +1462,112 @@ describe('query generator', () => {
         modelVisibleBudgetExceeded: true,
       });
       expect(JSON.parse(event.result).output).toBe(output);
+    }
+  );
+
+  test.each([512, 2048, 4096])(
+    'keeps batch JSON, ordered states and recovery within a %i-byte preview (#397)',
+    async previewBytes => {
+      const temp = mkdtempSync(join(tmpdir(), 'orion-batch-preview-'));
+      const originalConfigDir = process.env.ORION_CODE_CONFIG_DIR;
+      process.env.ORION_CODE_CONFIG_DIR = join(temp, 'config');
+      try {
+        const mixedOutput = '真实输出🙂\\\"\n'.repeat(130);
+        const steps = Array.from({ length: 8 }, (_, index) => ({
+          index: index + 1,
+          tool: index % 2 ? 'grep' : 'read_file',
+          state: index >= 5 ? 'skipped' : 'completed',
+          terminal: index >= 5 ? undefined : index === 4 ? 'failed' : 'completed',
+          success: index < 4,
+          output: index >= 5 ? '' : mixedOutput,
+          args: { path: 'escaped\\\"\n'.repeat(130) },
+        }));
+        const output = JSON.stringify({ version: 1, steps });
+        const llm = makeMockLLM([
+          {
+            content: '',
+            model: 'test-model',
+            toolCalls: [
+              { id: 'before', type: 'function', function: { name: 'read_file', arguments: '{}' } },
+              { id: 'batch', type: 'function', function: { name: 'batch_read', arguments: '{}' } },
+            ],
+          },
+          { content: 'Observed batch', model: 'test-model' },
+        ]);
+        const events: QueryEvent[] = [];
+        for await (const event of query({
+          messages: [{ role: 'user', content: 'Read my files' }],
+          tools: [mockTool, batchReadTool],
+          llm,
+          toolExecutor: async name =>
+            JSON.stringify({
+              schemaVersion: 1,
+              success: name !== 'batch_read',
+              output: name === 'batch_read' ? output : 'Before batch',
+              ...(name === 'batch_read'
+                ? { summary: 'Batch read', error: 'Failure ' + '\u0000'.repeat(1000) }
+                : {}),
+            }),
+          toolContext: { ...toolContext, cwd: temp },
+          maxModelVisibleToolResultBytes: previewBytes,
+          loopBudget: { maxModelVisibleToolBytes: 1 },
+        }))
+          events.push(event);
+
+        const result = events.find(
+          event => event.type === 'tool_result' && event.callId === 'batch'
+        );
+        if (result?.type !== 'tool_result') throw new Error('Batch tool result missing');
+        const modelResult = JSON.parse(result.modelVisibleResult);
+        const projected = JSON.parse(modelResult.output);
+        expect(Buffer.byteLength(result.modelVisibleResult)).toBeLessThanOrEqual(previewBytes);
+        expect(modelResult.success).toBe(false);
+        expect(modelResult.metadata).toMatchObject({
+          modelVisibleCompressed: true,
+          budgetExhausted: true,
+        });
+        if (previewBytes === 512) {
+          expect(projected.stepFields).toEqual(['index', 'status', 'truncated']);
+          expect(projected.steps).toEqual([
+            [1, 'completed', true],
+            [2, 'completed', true],
+            [3, 'completed', true],
+            [4, 'completed', true],
+            [5, 'failed', true],
+            [6, 'skipped', false],
+            [7, 'skipped', false],
+            [8, 'skipped', false],
+          ]);
+        } else {
+          expect(projected).toMatchObject({ success: false, succeeded: 4, failed: 1, skipped: 3 });
+          expect(projected.steps).toHaveLength(8);
+          for (const [index, step] of steps.entries()) {
+            expect(projected.steps[index]).toMatchObject({
+              index: step.index,
+              tool: step.tool,
+              state: step.state,
+              success: step.success,
+              truncated: step.output.length > 0,
+            });
+            expect(projected.steps[index].output).not.toContain('\ufffd');
+            if (step.output) expect(projected.steps[index].output).toContain('真实输出🙂');
+          }
+        }
+        expect(modelResult.artifactRef).toEqual(result.artifactRef);
+        const artifact = findArtifact(temp, modelResult.artifactRef.id);
+        expect(artifact).not.toBeNull();
+        expect(retrieveArtifact(artifact!.path)).toBe(output);
+        expect(JSON.parse(result.result).output).toBe(output);
+        expect(llm.chatStream.mock.calls.at(-1)?.[0]).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ role: 'tool', content: result.modelVisibleResult }),
+          ])
+        );
+      } finally {
+        if (originalConfigDir === undefined) delete process.env.ORION_CODE_CONFIG_DIR;
+        else process.env.ORION_CODE_CONFIG_DIR = originalConfigDir;
+        rmSync(temp, { recursive: true, force: true });
+      }
     }
   );
 

@@ -19,8 +19,9 @@ import type {
 import { ProviderRequestPreflightError } from '../services/llm';
 import { LLMProviderError, formatProviderErrorMessage } from '../services/provider-diagnostics';
 import type { ProviderErrorType } from '../services/provider-diagnostics';
-import type { OrionCodeTool, ToolContext } from './tool';
+import type { OrionCodeTool, ToolContext, ToolResult } from './tool';
 import type { CostTracker } from '../core/cost-tracker';
+import { storeArtifact } from '../core/tool-artifacts';
 import { toOpenAITools } from './tool';
 import type { StrategyTracker } from '../core/strategy-tracker';
 import {
@@ -634,12 +635,129 @@ function truncateModelField(text: string, maxSerializedBytes: number): string {
   return result;
 }
 
+interface BatchReadPreviewStep {
+  index: number;
+  tool: string;
+  state: 'completed' | 'skipped';
+  success: boolean;
+  terminal?: string;
+  output: string;
+  truncated: boolean;
+}
+
+function parseBatchPreviewSteps(output: string): BatchReadPreviewStep[] | undefined {
+  const batch = parseRecord(output);
+  if (
+    batch?.version !== 1 ||
+    !Array.isArray(batch.steps) ||
+    batch.steps.length === 0 ||
+    batch.steps.length > 8
+  )
+    return;
+  const steps: BatchReadPreviewStep[] = [];
+  for (const [index, step] of batch.steps.entries()) {
+    if (
+      !isRecord(step) ||
+      step.index !== index + 1 ||
+      typeof step.tool !== 'string' ||
+      !/^[a-z_]{1,32}$/u.test(step.tool) ||
+      (step.state !== 'completed' && step.state !== 'skipped') ||
+      typeof step.success !== 'boolean' ||
+      typeof step.output !== 'string'
+    )
+      return;
+    const terminal =
+      typeof step.terminal === 'string' &&
+      ['completed', 'failed', 'interrupted', 'indeterminate'].includes(step.terminal)
+        ? step.terminal
+        : undefined;
+    steps.push({
+      index: step.index,
+      tool: step.tool,
+      state: step.state,
+      success: step.success,
+      terminal,
+      output: step.output,
+      truncated: step.truncated === true,
+    });
+  }
+  return steps;
+}
+
+function projectBatchPreview(
+  steps: readonly BatchReadPreviewStep[],
+  compactEnvelope: (output: string) => string,
+  minimalEnvelope: (output: string) => string,
+  maxBytes: number
+): string {
+  const succeeded = steps.filter(step => step.state === 'completed' && step.success).length;
+  const skipped = steps.filter(step => step.state === 'skipped').length;
+  const failed = steps.length - succeeded - skipped;
+  const makePreview = (childBytes: number): string =>
+    compactEnvelope(
+      JSON.stringify({
+        version: 1,
+        success: failed === 0 && skipped === 0,
+        succeeded,
+        failed,
+        skipped,
+        steps: steps.map(step => {
+          const output = takeUtf8Prefix(step.output, childBytes);
+          return {
+            ...step,
+            output,
+            truncated: step.truncated || output.length < step.output.length,
+          };
+        }),
+      })
+    );
+
+  let preview = makePreview(0);
+  if (byteLength(preview) > maxBytes) {
+    // The recovery floor normally fits even eight object rows. Keep the same
+    // child identities and terminal states for callers with a smaller limit.
+    const output = JSON.stringify({
+      version: 1,
+      stepFields: ['index', 'status', 'truncated'],
+      steps: steps.map(step => [
+        step.index,
+        step.state === 'skipped'
+          ? 'skipped'
+          : (step.terminal ?? (step.success ? 'completed' : 'failed')),
+        step.truncated || step.output.length > 0,
+      ]),
+    });
+    const compact = compactEnvelope(output);
+    return byteLength(compact) <= maxBytes ? compact : minimalEnvelope(output);
+  }
+
+  let low = 1;
+  let high = maxBytes;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = makePreview(middle);
+    if (byteLength(candidate) <= maxBytes) {
+      preview = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return preview;
+}
+
 function summarizeModelVisibleToolResult(
   executed: ExecutedToolCall,
   maxBytes: number,
   budgetRemainingBytes: number,
-  budgetLimitBytes: number
-): { result: string; bytes: number; summarizedBytes: number } {
+  budgetLimitBytes: number,
+  projectPath?: string
+): {
+  result: string;
+  bytes: number;
+  summarizedBytes: number;
+  artifactRef?: ToolResult['artifactRef'];
+} {
   const rawBytes = byteLength(executed.result);
   const fullOutputBytes = executed.outputBytes ?? rawBytes;
   const envelope = parseToolResultEnvelope(executed.result);
@@ -662,6 +780,53 @@ function summarizeModelVisibleToolResult(
   });
   if (byteLength(fullResult) <= maxBytes) {
     return { result: fullResult, bytes: byteLength(fullResult), summarizedBytes: 0 };
+  }
+
+  if (executed.prepared.tc.function.name === 'batch_read') {
+    const steps = parseBatchPreviewSteps(output);
+    if (steps) {
+      const existing = executed.artifactRef;
+      const artifact =
+        existing &&
+        /^[a-z0-9_-]{1,64}$/iu.test(existing.id) &&
+        Number.isSafeInteger(existing.outputBytes)
+          ? existing
+          : storeArtifact(projectPath, 'batch_read', output, byteLength(output));
+      const artifactRef = artifact
+        ? { id: artifact.id, outputBytes: artifact.outputBytes }
+        : undefined;
+      const minimal = { success: executed.success, artifactRef };
+      const compactSummary = summary ? truncateModelField(summary, 128) : undefined;
+      const compactError = rawError ? truncateModelField(rawError, 128) : undefined;
+      const result = projectBatchPreview(
+        steps,
+        compactOutput =>
+          serializeToolResult({
+            ...minimal,
+            output: compactOutput,
+            outputBytes: fullOutputBytes,
+            summary: compactSummary,
+            error: compactError,
+            metadata: {
+              modelVisibleCompressed: true,
+              originalResultBytes: rawBytes,
+              ...budgetMetadata,
+            },
+          }),
+        compactOutput =>
+          serializeToolResult({
+            ...minimal,
+            output: compactOutput,
+            metadata: {
+              modelVisibleCompressed: true,
+              budgetExhausted: budgetMetadata.budgetExhausted,
+            },
+          }),
+        maxBytes
+      );
+      const bytes = byteLength(result);
+      return { result, bytes, summarizedBytes: Math.max(0, fullOutputBytes - bytes), artifactRef };
+    }
   }
 
   // Keep a real excerpt, status and a budget signal even after exhaustion. An
@@ -1703,7 +1868,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
             Math.min(maxModelVisibleToolResultBytes, remainingModelVisibleBytes)
           ),
           remainingModelVisibleBytes,
-          loopBudget.maxModelVisibleToolBytes
+          loopBudget.maxModelVisibleToolBytes,
+          params.toolContext?.cwd
         );
         stats.toolResultBytes += executed.outputBytes ?? byteLength(executed.result);
         stats.modelVisibleToolBytes += modelVisible.bytes;
@@ -1794,7 +1960,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           modelVisibleResult: modelVisible.result,
           duration: executed.duration,
           success: executed.success,
-          artifactRef: executed.artifactRef,
+          artifactRef: modelVisible.artifactRef ?? executed.artifactRef,
           externalAssertion: executed.externalAssertion,
           error: executed.error,
           summary: executed.summary,
