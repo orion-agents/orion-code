@@ -249,6 +249,17 @@ function createLoopStats(): LoopStats {
 }
 
 function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): StopDecision {
+  const resources: StopDecision['resources'] = {
+    turns: { used: stats.turnsStarted },
+    llmRequests: { used: stats.llmRequests },
+    toolCalls: { used: stats.toolCalls },
+    modelVisibleToolBytes: {
+      used: stats.modelVisibleToolBytes,
+      ...(stats.loopBudgetMaxModelVisibleBytes === undefined
+        ? {}
+        : { limit: stats.loopBudgetMaxModelVisibleBytes }),
+    },
+  };
   if (finishReason === 'compact_paused' && stats.compactFailure) {
     const failure = stats.compactFailure;
     return createStopDecision({
@@ -270,6 +281,7 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
         { kind: 'resume', label: 'Resume after changing context or budget', command: '继续' },
       ],
       resources: {
+        ...resources,
         tokens: {
           used: Math.max(0, Math.round(failure.afterTokens ?? failure.beforeTokens)),
           limit: Math.max(0, Math.round(failure.targetTokens)),
@@ -374,17 +386,7 @@ function stopDecisionForLoop(stats: LoopStats, finishReason: LoopFinishReason): 
     },
     evidence,
     nextActions,
-    resources: {
-      turns: { used: stats.turnsStarted },
-      llmRequests: { used: stats.llmRequests },
-      toolCalls: { used: stats.toolCalls },
-      modelVisibleToolBytes: {
-        used: stats.modelVisibleToolBytes,
-        ...(stats.loopBudgetMaxModelVisibleBytes === undefined
-          ? {}
-          : { limit: stats.loopBudgetMaxModelVisibleBytes }),
-      },
-    },
+    resources,
   });
 }
 

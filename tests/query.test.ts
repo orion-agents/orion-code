@@ -424,6 +424,10 @@ describe('query generator', () => {
             stopDecision: expect.objectContaining({
               disposition: 'pause_scope',
               reason: expect.objectContaining({ code: 'mandatory_context_over_budget' }),
+              resources: expect.objectContaining({
+                llmRequests: { used: 0 },
+                toolCalls: { used: 0 },
+              }),
             }),
           }),
         }),
