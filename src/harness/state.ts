@@ -105,6 +105,7 @@ export function upgradeHarnessState(
     contract,
     ledger,
     workspaceRevision: state?.workspaceRevision,
+    ...(state?.verificationWorkspace ? { verificationWorkspace: state.verificationWorkspace } : {}),
     capsule,
     completionBlockCount: state?.completionBlockCount ?? 0,
     taskEpoch,

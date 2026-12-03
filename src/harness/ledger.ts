@@ -95,6 +95,15 @@ export class ContextLedger {
     this.workspaceRevisionValue++;
   }
 
+  forgetVerificationBindings(): void {
+    this.entries = this.entries.map(entry =>
+      (entry.type === 'verification' || entry.type === 'test_result') &&
+      entry.metadata?.workspaceRevision === this.workspaceRevisionValue
+        ? { ...entry, metadata: { ...entry.metadata, workspaceRevision: undefined } }
+        : entry
+    );
+  }
+
   add(input: AddLedgerEntryInput): ContextLedgerEntry {
     const entry: ContextLedgerEntry = {
       id: randomUUID(),

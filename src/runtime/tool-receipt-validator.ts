@@ -90,6 +90,10 @@ export function validateDurableToolInvocationReceiptV1(input: {
     !isSha256(parsed.executionPolicyDigest) ||
     !isSha256(parsed.intentDigest) ||
     !isSha256(parsed.outputDigest) ||
+    (parsed.verificationWorkspace !== undefined &&
+      (parsed.toolName !== 'exec_command' ||
+        parsed.terminalPhase !== 'execute' ||
+        (parsed.verificationWorkspace !== null && !isSha256(parsed.verificationWorkspace)))) ||
     !validToolResult(parsed.result) ||
     digestRuntimeValue(parsed.result) !== parsed.outputDigest ||
     parsed.success !== (parsed.terminal === 'completed' && parsed.result.success) ||

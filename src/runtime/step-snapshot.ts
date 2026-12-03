@@ -1,4 +1,5 @@
 import type { ToolContext, ToolInputJSONSchema, ToolResult } from '../framework/tool';
+import { classifyDirectVerificationCommand } from '../framework/verification-command';
 import { ARTIFACT_THRESHOLD, storeArtifact, truncateForContext } from '../core/tool-artifacts';
 import { digestRuntimeValue } from './protocol/canonical';
 import { isRuntimeId } from './protocol/runtime-protocol-v1';
@@ -285,11 +286,15 @@ export interface BoundToolExecutionResultV1 {
   readonly terminal: 'completed' | 'failed' | 'interrupted' | 'indeterminate';
   readonly result: ToolResult;
   readonly durationMs: number;
+  readonly verificationWorkspace?: string | null;
 }
 
 /** The only runtime primitive allowed to call a frozen concrete tool executor. */
 export class ExecutionService {
-  constructor(private readonly workspaceMutations?: WorkspaceMutationCoordinatorV1) {}
+  constructor(
+    private readonly workspaceMutations?: WorkspaceMutationCoordinatorV1,
+    private readonly captureVerificationWorkspace?: () => string | null
+  ) {}
 
   async run(request: BoundToolExecutionRequestV1): Promise<BoundToolExecutionResultV1> {
     const startedAt = Date.now();
@@ -344,6 +349,14 @@ export class ExecutionService {
             )
           : await execute();
       const presented = persistLargeToolOutput(request.context.cwd, request.toolName, result);
+      // Capture the completed check's actual workspace, after any
+      // test-generated files have been written and before committing its receipt.
+      const verificationWorkspace =
+        descriptor?.executorId === 'builtin:exec_command:v1' &&
+        typeof request.args.command === 'string' &&
+        classifyDirectVerificationCommand(request.args.command)
+          ? this.captureVerificationWorkspace?.()
+          : undefined;
       return {
         terminal: timeoutController.signal.aborted
           ? 'interrupted'
@@ -352,6 +365,7 @@ export class ExecutionService {
             : 'failed',
         result: presented,
         durationMs: Date.now() - startedAt,
+        ...(verificationWorkspace !== undefined ? { verificationWorkspace } : {}),
       };
     } catch (error) {
       return {

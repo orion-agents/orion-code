@@ -4,6 +4,7 @@ import { resolve } from 'path';
 import type { ToolContext } from '../framework/tool';
 import type { StopDecision } from '../framework/stop-decision';
 import type { HarnessState } from '../harness/types';
+import { getConfigDir } from '../product/paths';
 import { supportsExecutionChecklist } from '../harness/task-checklist';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
 import { acquireFileLockSync, FileLockBusyError } from '../services/file-lock';
@@ -95,6 +96,7 @@ import {
 } from './thread-runtime';
 import type { ThreadCommandAdmissionV1 } from './thread-admission';
 import { ThreadToolInvocationJournalV1 } from './thread-tool-journal';
+import { captureVerificationWorkspace } from './workspace-verification';
 import { ToolGateway, type ToolPolicyServiceV1 } from './tool-gateway';
 import {
   parseTurnCommitV1,
@@ -782,7 +784,15 @@ export class OrionRuntimeV1 {
         ? startupProjection.turns[startupProjection.activeTurnId]
         : undefined;
       const previousCommit = restoreLatestTurnCommit(eventStore);
-      const taskOptions = mergeTaskContextOptions(this.options.taskContext, previousCommit);
+      const captureWorkspace = () =>
+        captureVerificationWorkspace(this.options.taskContext.cwd, [
+          getConfigDir(),
+          this.options.eventStore.rootDir,
+        ]);
+      const taskOptions = {
+        ...mergeTaskContextOptions(this.options.taskContext, previousCommit),
+        captureVerificationWorkspace: captureWorkspace,
+      };
       const recovered = recoverInterruptedTaskContext({
         store: eventStore,
         previousCommit,
@@ -882,7 +892,10 @@ export class OrionRuntimeV1 {
       });
       const approval = new FirstPartyToolApprovalServiceV1(this.options.approvalHandler);
       const sandbox = new FirstPartySandboxServiceV1();
-      const execution = new ExecutionService(this.options.workspaceMutationCoordinator);
+      const execution = new ExecutionService(
+        this.options.workspaceMutationCoordinator,
+        captureWorkspace
+      );
       const toolJournal = new ThreadToolInvocationJournalV1(eventStore);
       const gateway = new ToolGateway({
         policy,

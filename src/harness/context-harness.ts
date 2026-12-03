@@ -103,6 +103,7 @@ export class HarnessKernel {
   private taskEpoch: number;
   private taskChecklistRequired: boolean;
   private taskChecklistTargets: string[];
+  private verificationWorkspace?: string;
   private goalTaskId?: string;
   private taskTodos: TaskTodoItem[];
   private reportedTaskBlocker?: TaskPlanStop;
@@ -132,6 +133,7 @@ export class HarnessKernel {
     const state = upgradeHarnessState(options.state, { cwd: options.cwd });
     this.contract = state.contract;
     this.ledger = new ContextLedger(state.ledger, state.workspaceRevision);
+    this.verificationWorkspace = state.verificationWorkspace;
     this.capsule = state.capsule;
     this.completionBlockCount = state.completionBlockCount ?? 0;
     this.taskEpoch = state.taskEpoch ?? 1;
@@ -222,10 +224,18 @@ export class HarnessKernel {
     this.taskEpoch = intent.taskEpoch;
     const changes = requestedWorkspaceChanges(input);
     this.taskChecklistRequired ||= changes.checklistRequired;
+    const previousTargets = this.taskChecklistTargets;
     this.taskChecklistTargets = workspaceChangeTargets(this.cwd, [
-      ...this.taskChecklistTargets,
+      ...previousTargets,
       ...changes.paths,
     ]);
+    if (
+      intent.kind !== 'new_task' &&
+      this.taskChecklistTargets.some(target => !previousTargets.includes(target)) &&
+      this.hasCurrentWorkspaceVerification(true)
+    ) {
+      this.invalidateUnboundVerification();
+    }
     if (intent.rootObjectiveChanged || !this.rootObjective) {
       this.rootObjective = this.contract.objective;
     }
@@ -651,6 +661,40 @@ export class HarnessKernel {
     this.touch();
   }
 
+  hasCurrentWorkspaceVerification(activeTaskOnly = false): boolean {
+    const revision = this.ledger.workspaceRevision;
+    return (
+      this.ledger
+        .getEntries()
+        .some(
+          entry =>
+            entry.type === 'verification' &&
+            typeof entry.metadata?.toolReceiptDigest === 'string' &&
+            entry.metadata.workspaceRevision === revision &&
+            (!activeTaskOnly || entry.metadata.taskContractId === this.contract?.id)
+        ) ||
+      this.taskTodoReceipts.some(([, , evidence]) =>
+        evidence && 'kind' in evidence ? evidence.workspaceRevision === revision : false
+      )
+    );
+  }
+
+  observeVerificationWorkspace(fingerprint: string | null): void {
+    if (this.config.enabled === false || fingerprint === this.verificationWorkspace) return;
+    const previous = this.verificationWorkspace;
+    this.verificationWorkspace = fingerprint ?? undefined;
+    if (this.hasCurrentWorkspaceVerification()) {
+      if (previous && fingerprint) {
+        this.ledger.advanceWorkspaceRevision();
+        this.invalidateVerificationAfterWrite();
+      } else {
+        this.invalidateUnboundVerification();
+      }
+      this.refreshCapsule();
+    }
+    this.touch();
+  }
+
   ingestTurn(
     params: Omit<CreateTurnSummaryInput, 'turn' | 'taskEpoch' | 'intent'> & {
       intent?: IntentUpdate;
@@ -880,6 +924,7 @@ export class HarnessKernel {
       contract: this.contract,
       ledger: this.ledger.toJSON(),
       workspaceRevision: this.ledger.workspaceRevision,
+      ...(this.verificationWorkspace ? { verificationWorkspace: this.verificationWorkspace } : {}),
       capsule: this.capsule,
       completionBlockCount: this.completionBlockCount,
       taskEpoch: this.taskEpoch,
@@ -936,6 +981,25 @@ export class HarnessKernel {
     const configured = Number(this.config.maxRecentTurns ?? DEFAULT_CONFIG.maxRecentTurns);
     if (!Number.isFinite(configured)) return DEFAULT_CONFIG.maxRecentTurns;
     return Math.max(0, Math.min(80, Math.floor(configured)));
+  }
+
+  /** An unbound result must be rerun without recording a filesystem mutation. */
+  private invalidateUnboundVerification(): void {
+    this.ledger.forgetVerificationBindings();
+    for (const [index, [step, receipt, evidence]] of this.taskTodoReceipts.entries()) {
+      if (
+        evidence &&
+        'kind' in evidence &&
+        evidence.workspaceRevision === this.ledger.workspaceRevision
+      ) {
+        this.taskTodoReceipts[index] = [
+          step,
+          receipt,
+          { ...evidence, workspaceRevision: undefined },
+        ];
+      }
+    }
+    this.invalidateVerificationAfterWrite();
   }
 
   private invalidateVerificationAfterWrite(): void {

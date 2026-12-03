@@ -302,6 +302,7 @@ export interface HarnessState {
   ledger: ContextLedgerEntry[];
   /** Monotonic revision of observed workspace writes, retained independently of the ledger. */
   workspaceRevision?: number;
+  verificationWorkspace?: string;
   capsule?: ContextCapsule;
   completionBlockCount?: number;
   taskEpoch?: number;

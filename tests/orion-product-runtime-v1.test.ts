@@ -1396,6 +1396,139 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
+  test.each([false, true])(
+    'rejects a check after a multi-file shell write with interleaved check=%s',
+    async interleaved => {
+      const script = "require('node:assert/strict').equal(2 + 2, 4);\n";
+      writeFileSync(
+        join(projectPath, 'package.json'),
+        JSON.stringify({ scripts: { test: 'node verify.cjs', build: 'node verify.cjs' } })
+      );
+      writeFileSync(join(projectPath, 'verify.cjs'), script);
+      writeFileSync(join(projectPath, 'primary.txt'), 'before\n');
+      const shell = (id: string, command: string): LLMResponse => ({
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id,
+            type: 'function',
+            function: { name: 'exec_command', arguments: JSON.stringify({ command }) },
+          },
+        ],
+      });
+      const llm = createFakeLlm([
+        shell('check-before-write', 'npm test -- alpha'),
+        shell(
+          'write-two',
+          "printf 'after\\n' > primary.txt; printf 'new\\n' > secondary.txt; exit 1"
+        ),
+        ...(interleaved
+          ? [
+              shell('interleaved-build', 'npm run build'),
+              shell('wrong-selector', 'npm test -- beta'),
+            ]
+          : []),
+        { content: 'PREMATURE_SHELL_COMPLETION', model: 'model-test' },
+        shell('check-after-write', 'npm test -- alpha'),
+        { content: 'CONFIRMED_SHELL_COMPLETION', model: 'model-test' },
+      ]);
+      const fixture = createProductFixture(llm);
+      const core = createFirstPartyCoreToolProviderV1({
+        context: {
+          cwd: projectPath,
+          config: { name: fixture.config.name, mode: fixture.config.mode },
+        },
+      });
+      const runtime = createProductOrionRuntimeV1(
+        { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true },
+        createSession(projectPath, 'model-test').id
+      );
+      await runtime.start();
+      try {
+        runtime.thread.dispatch({
+          type: 'turn.start',
+          data: { input: 'Run `npm test -- alpha` and ensure it passes.', mode: 'build' },
+        });
+        await runtime.thread.waitForIdle();
+        const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
+        const commit = parseTurnCommitV1(turn.commit!.receipt);
+        expect(commit.history).toContain('CONFIRMED_SHELL_COMPLETION');
+        expect(commit.history).not.toContain('PREMATURE_SHELL_COMPLETION');
+        expect(readFileSync(join(projectPath, 'primary.txt'), 'utf8')).toBe('after\n');
+        expect(readFileSync(join(projectPath, 'secondary.txt'), 'utf8')).toBe('new\n');
+        const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+        expect(state.workspaceRevision).toBe(1);
+        expect(state.verificationWorkspace).toMatch(/^[a-f0-9]{64}$/u);
+        expect(
+          state.ledger
+            .filter(entry => entry.metadata?.command === 'npm test -- alpha')
+            .map(entry => entry.metadata?.workspaceRevision)
+        ).toEqual([0, 1]);
+      } finally {
+        await runtime.close('shell verification tested');
+      }
+    }
+  );
+
+  test('retains a check through no-op work and reruns it after an external edit and restart', async () => {
+    const checkedFile = join(projectPath, 'verify.cjs');
+    const script = "require('node:assert/strict').equal(100, 100);\n";
+    writeFileSync(
+      join(projectPath, 'package.json'),
+      JSON.stringify({ scripts: { test: 'node verify.cjs' } })
+    );
+    writeFileSync(checkedFile, script);
+    const session = createSession(projectPath, 'model-test');
+    const call = (id: string, name: string, args: Record<string, unknown>): LLMResponse => ({
+      content: '',
+      model: 'model-test',
+      toolCalls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+    });
+    const check = (id: string) => call(id, 'exec_command', { command: 'npm test -- alpha' });
+    const run = async (input: string, responses: LLMResponse[]) => {
+      const fixture = createProductFixture(createFakeLlm(responses));
+      const core = createFirstPartyCoreToolProviderV1({
+        context: {
+          cwd: projectPath,
+          config: { name: fixture.config.name, mode: fixture.config.mode },
+        },
+      });
+      const runtime = createProductOrionRuntimeV1(
+        { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true },
+        session.id
+      );
+      await runtime.start();
+      try {
+        runtime.thread.dispatch({ type: 'turn.start', data: { input, mode: 'build' } });
+        await runtime.thread.waitForIdle();
+        const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
+        return parseTurnCommitV1(turn.commit!.receipt);
+      } finally {
+        await runtime.close('external verification tested');
+      }
+    };
+
+    const first = await run('Run `npm test -- alpha` and ensure it passes.', [
+      check('before-restart'),
+      call('no-op-write', 'write_file', { path: 'verify.cjs', content: script }),
+      call('no-op-shell', 'exec_command', { command: 'true' }),
+      { content: 'UNCHANGED_WORKSPACE_VERIFIED', model: 'model-test' },
+    ]);
+    expect(first.history).toContain('UNCHANGED_WORKSPACE_VERIFIED');
+    expect(JSON.parse(first.taskContext).workspaceRevision).toBe(0);
+
+    writeFileSync(checkedFile, script.replace(/100/gu, '200'));
+    const resumed = await run('Continue.', [
+      { content: 'PREMATURE_RESTART_COMPLETION', model: 'model-test' },
+      check('after-restart'),
+      { content: 'CHANGED_WORKSPACE_VERIFIED', model: 'model-test' },
+    ]);
+    expect(resumed.history).toContain('CHANGED_WORKSPACE_VERIFIED');
+    expect(resumed.history).not.toContain('PREMATURE_RESTART_COMPLETION');
+    expect(JSON.parse(resumed.taskContext).workspaceRevision).toBe(1);
+  });
+
   test('commits PLAN with full tools and executes only after exact durable review approval', async () => {
     const session = createLegacySession('plan lifecycle context');
     const config: OrionCodeCLIConfig = {
