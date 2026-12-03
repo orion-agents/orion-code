@@ -313,6 +313,66 @@ describe('Context Harness', () => {
     expect(harness.updateTaskTodos([...done])).toBeUndefined();
   });
 
+  test('keeps restored stale completions open while another todo becomes active', () => {
+    const options = { cwd: '/repo', modelId: 'test', config: { completionGate: 'block' } } as const;
+    const contract = createTaskContract('Inspect fixtures', '/repo');
+    const old = { content: 'Run tests', activeForm: 'Running tests', status: 'completed' } as const;
+    const next = {
+      content: 'Inspect fixtures',
+      activeForm: 'Inspecting fixtures',
+      status: 'in_progress',
+    } as const;
+    const original = createContextHarness({
+      ...options,
+      state: { contract, ledger: [], updatedAt: 1, taskTodos: [old] },
+    });
+    const restored = createContextHarness({ ...options, state: original.toJSON() });
+    const result = restored.updateTaskTodos([old, next]);
+    expect(result).toMatchObject({
+      todos: [{ content: old.content, status: 'pending' }, next],
+      warnings: [expect.stringContaining('required checks pass: test')],
+    });
+    expect(restored.activeTaskTodo()).toBe(restored.toJSON().taskTodos?.[1].id);
+    expect(restored.beforeComplete(true).canComplete).toBe(false);
+    restored.updateContractFromUserInput('Update other/a.ts and other/b.ts');
+    expect(restored.toJSON().taskTodos).toBeUndefined();
+  });
+
+  test('requires an exact path when multiple requested files have the same basename', () => {
+    const options = { cwd: '/repo', modelId: 'test' };
+    const harness = createContextHarness(options);
+    harness.updateContractFromUserInput('Update tools/runner.py and tests/runner.py.');
+    const todo = {
+      content: 'Update runner.py',
+      activeForm: 'Updating a runner',
+      status: 'in_progress',
+    } as const;
+    expect(harness.updateTaskTodos([todo])).toBeUndefined();
+    const id = harness.activeTaskTodo()!;
+    harness.recordTaskTodoReceipt(id, {
+      digest: 'tools-write',
+      passed: true,
+      changedFile: 'tools/runner.py',
+    });
+    expect(harness.updateTaskTodos([{ ...todo, status: 'completed' }])).toContain('Clarify');
+    const narrowed = { ...todo, content: 'Update tests/runner.py' };
+    expect(harness.updateTaskTodos([narrowed])).toBeUndefined();
+    expect(harness.activeTaskTodo()).toBe(id);
+    const restored = createContextHarness({ ...options, state: harness.toJSON() });
+    const finish = { ...narrowed, status: 'completed' } as const;
+    expect(restored.updateTaskTodos([finish])).toContain('tests/runner.py');
+    expect(
+      restored.updateTaskTodos([{ ...narrowed, content: 'Update tools/runner.py' }])
+    ).toContain('Keep the existing todo');
+    restored.recordTaskTodoReceipt(id, {
+      digest: 'tests-write',
+      passed: true,
+      changedFile: 'tests/runner.py',
+    });
+    expect(restored.updateTaskTodos([finish])).toBeUndefined();
+    expect(restored.toJSON().taskTodos?.[0].id).toBe(id);
+  });
+
   test.each(['可执行', '可运行'])(
     'a line-count request with a %s example does not retry a completed answer',
     async qualifier => {

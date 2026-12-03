@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import { randomUUID } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -1001,6 +1002,198 @@ describe('OrionRuntimeV1 production composition root', () => {
     expect(commit.history).toContain('BOTH_FILES_UPDATED');
     expect(fixture.runtime.graph.taskContext.auditCompletion(true).canComplete).toBe(true);
   }, 20_000);
+
+  test.each(['clean', 'trailing whitespace'])(
+    'continues a stale todo batch and gives an executable Git diff check against %s changes',
+    async diffState => {
+      const root = mkdtempSync(join(tmpdir(), 'orion-runtime-v1-'));
+      roots.push(root);
+      const storage = { root, eventRoot: join(root, 'events'), threadId: randomUUID() };
+      const clean = diffState === 'clean';
+      const cwd = clean ? '.' : 'packages/target';
+      const path = join(cwd, 'fixture.txt');
+      const file = join(root, path);
+      mkdirSync(join(root, cwd), { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      writeFileSync(file, 'before\n');
+      execFileSync('git', ['add', '--', path], { cwd: root });
+      writeFileSync(file, clean ? 'after\n' : 'after  \n');
+      const historic: TodoItem = {
+        content: 'Inspect the fixture',
+        activeForm: 'Inspecting the fixture',
+        status: 'completed',
+      };
+      const diff: TodoItem = {
+        content: 'Review the fixture changes',
+        activeForm: 'Reviewing the fixture changes',
+        status: 'in_progress',
+        verification: ['diff'],
+      };
+      const chosen = clean ? [historic, diff] : [diff];
+      const claimed = chosen.map(todo => ({ ...todo, status: 'completed' as const }));
+      const llm = createLoopLlm([
+        todoUpdate('start-review', chosen),
+        execFixture('display', 'git diff -- fixture.txt', cwd),
+        todoUpdate('reject-display', claimed),
+        execFixture('compound', `cd ${cwd} && git diff --check -- fixture.txt`, '.'),
+        todoUpdate('reject-compound', claimed),
+        execFixture('direct', 'git diff --check -- fixture.txt', cwd),
+        todoUpdate('verified-remainder', claimed),
+        ...(clean
+          ? [
+              todoUpdate('recover-stale', [{ ...historic, status: 'in_progress' }, claimed[1]]),
+              execFixture('inspect', 'cat fixture.txt'),
+              todoUpdate('verified-both', claimed),
+            ]
+          : []),
+        { content: 'DIFF_VERIFIED', model: 'model-test' },
+      ]);
+      const { runtime } = createFixture(roots, runtimes, storage, {
+        toolCatalog: createBuiltinToolCatalogV1([execCommandTool]),
+        modelExecutor: llm,
+        enableTaskTodos: true,
+        resolveCapabilityConfiguration: () => capabilityConfiguration(root, true, 5),
+      });
+      await runtime.start();
+      const turn = runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Inspect the fixture changes.', mode: 'build' },
+      });
+      if (turn.status !== 'started') throw new Error('Expected a BUILD turn.');
+      await runtime.thread.waitForIdle();
+
+      const toolOutput = (index: number) => {
+        const messages = jest.mocked(llm.chatStream).mock.calls[index][0];
+        return JSON.parse(messages.at(-1)!.content) as {
+          success: boolean;
+          output: string;
+          error?: string;
+        };
+      };
+      if (clean) {
+        expect(toolOutput(1)).toMatchObject({
+          success: true,
+          output: expect.stringContaining('1. [⬚] Inspect the fixture'),
+        });
+      }
+      for (const attempt of [3, 5]) {
+        expect(toolOutput(attempt)).toMatchObject({
+          success: false,
+          error: expect.stringContaining(
+            `exec_command(${JSON.stringify({ cwd, command: 'git diff --check -- fixture.txt' })})`
+          ),
+        });
+      }
+      if (clean) {
+        expect(toolOutput(7)).toMatchObject({
+          success: true,
+          output: expect.stringContaining('2. [✅] Review the fixture changes'),
+        });
+      } else {
+        expect(JSON.stringify(toolOutput(6))).toContain('trailing whitespace');
+        expect(toolOutput(7)).toMatchObject({
+          success: false,
+          error: expect.stringContaining('git diff --check -- fixture.txt'),
+        });
+      }
+      const committed = parseTurnCommitV1(
+        runtime.thread.getProjection().turns[turn.turnId].commit!.receipt
+      );
+      expect(committed.history.includes('DIFF_VERIFIED')).toBe(clean);
+      const state = runtime.graph.taskContext.exportState();
+      expect(state.taskTodos?.map(todo => todo.status)).toEqual(
+        clean ? ['completed', 'completed'] : ['in_progress']
+      );
+      const diffEvidence = state.ledger.filter(
+        entry => entry.metadata?.verificationKind === 'diff'
+      );
+      expect(diffEvidence).toHaveLength(1);
+      expect(diffEvidence[0]?.metadata?.success).toBe(clean);
+    },
+    20_000
+  );
+
+  test.each([
+    'neither',
+    'check-only',
+    'edit-only',
+    'stale-check',
+    'both',
+    'clarified-path',
+  ] as const)(
+    'requires target write and verification for a mixed todo with %s evidence',
+    async mode => {
+      const root = mkdtempSync(join(tmpdir(), 'orion-runtime-v1-'));
+      roots.push(root);
+      const storage = { root, eventRoot: join(root, 'events'), threadId: randomUUID() };
+      mkdirSync(join(root, 'evaluators'));
+      const file = join(root, 'evaluators', 'runner.py');
+      writeFileSync(file, 'VALUE = 0\n');
+      writeFileSync(
+        join(root, 'package.json'),
+        JSON.stringify({ scripts: { test: 'node -e "process.exit(0)"' } })
+      );
+      const complete = mode === 'both' || mode === 'clarified-path';
+      const original: TodoItem = {
+        content: mode === 'clarified-path' ? 'Update runner.py' : 'Update evaluators/runner.py',
+        activeForm: 'Updating runner',
+        status: 'in_progress',
+      };
+      const withVerification: TodoItem = { ...original, verification: ['test'] };
+      const edits = complete || mode === 'edit-only' || mode === 'stale-check';
+      const checks = complete || mode === 'check-only';
+      const edit = {
+        path: 'evaluators/runner.py',
+        old_string: 'VALUE = 0',
+        new_string: 'VALUE = 1',
+      };
+      const llm = createLoopLlm([
+        todoUpdate('start', [original]),
+        todoUpdate('add-check', [withVerification]),
+        toolFixture('preview', 'edit_file', { ...edit, preview: true }),
+        ...(mode === 'stale-check' ? [execFixture('early-check', 'npm test -- expected')] : []),
+        ...(edits ? [toolFixture('write-runner', 'edit_file', edit)] : []),
+        ...(checks ? [execFixture('check', 'npm test -- expected')] : []),
+        todoUpdate('complete', [
+          { ...withVerification, content: 'Update evaluators/runner.py', status: 'completed' },
+        ]),
+        { content: 'MIXED_TODO_COMPLETE', model: 'model-test' },
+        { content: 'MIXED_TODO_COMPLETE', model: 'model-test' },
+      ]);
+      const { runtime } = createFixture(roots, runtimes, storage, {
+        toolCatalog: createBuiltinToolCatalogV1([execCommandTool, editFileTool]),
+        modelExecutor: llm,
+        enableTaskTodos: true,
+        resolveCapabilityConfiguration: () => capabilityConfiguration(root, true, 5),
+      });
+      await runtime.start();
+      const turn = runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Update evaluators/runner.py to use the new fixture value.', mode: 'build' },
+      });
+      if (turn.status !== 'started') throw new Error('Expected a BUILD turn.');
+      await runtime.thread.waitForIdle();
+      const committed = parseTurnCommitV1(
+        runtime.thread.getProjection().turns[turn.turnId].commit!.receipt
+      );
+      const state = runtime.graph.taskContext.exportState();
+      expect(readFileSync(file, 'utf8')).toBe(edits ? 'VALUE = 1\n' : 'VALUE = 0\n');
+      expect(state.taskTodos?.[0].status).toBe(complete ? 'completed' : 'in_progress');
+      expect(committed.history.includes('MIXED_TODO_COMPLETE')).toBe(complete);
+      if (complete) {
+        expect(state.taskTodos?.[0].content).toBe('Update evaluators/runner.py');
+        expect(state.taskTodoReceipts?.map(([id]) => id)).toEqual([
+          state.taskTodos?.[0].id,
+          state.taskTodos?.[0].id,
+        ]);
+        expect(state.taskTodoReceipts?.map(([, , effect]) => effect)).toEqual([
+          { changedFile: 'evaluators/runner.py' },
+          expect.objectContaining({ kind: 'test', passed: true }),
+        ]);
+      }
+    },
+    20_000
+  );
 });
 
 function execFixture(

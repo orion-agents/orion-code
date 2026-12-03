@@ -7,7 +7,7 @@
  */
 
 import { buildTool, type OrionCodeTool } from '../framework/tool';
-import type { TodoItem, ToolStateStore } from '../framework/tool-state';
+import type { TodoItem, TodoWriteAdjustment, ToolStateStore } from '../framework/tool-state';
 import { LOCAL_VERIFICATION_KINDS } from '../framework/verification-command';
 
 // ============================================================================
@@ -18,7 +18,7 @@ const TODO_PROMPT = `Use this tool to create and manage a structured task list f
 
 ## When to Use This Tool
 
-If the task context requires a checklist, create it before changing the workspace. Name the exact target paths in the implementation steps and include a separate verification step.
+If the task context requires a checklist, create it before changing the workspace. Name the exact target paths in the implementation steps and include verification.
 
 1. Complex multi-step tasks - When a task requires 3 or more distinct steps
 2. Non-trivial tasks - Tasks that require careful planning or multiple operations
@@ -53,15 +53,16 @@ For verification steps, also include verification with the required check kinds 
 
 - Keep at most ONE task in_progress at a time
 - Mark tasks complete IMMEDIATELY after finishing
-- Keep the descriptions of existing steps stable. Add new steps as needed.
+- Keep descriptions stable. To clarify an unfinished step, replace its bare filename with the exact workspace-relative path.
 - Only mark a step completed after running its work and checks while it is in progress.
+- An implementation step with verification requires both a file change and a passing check.
 - Run each verification command directly with exec_command and use its cwd argument for the project directory. If a check fails, retry that check successfully before completing the step.`;
 
 export const MAX_TODOS = 8;
 export const MAX_TODO_TEXT = 120;
 
 export function createTodoWriteTool(
-  save: (todos: TodoItem[], blockedReason?: string) => string | void
+  save: (todos: TodoItem[], blockedReason?: string) => TodoWriteAdjustment | string | void
 ): OrionCodeTool {
   const todoWriteTool: OrionCodeTool = buildTool({
     name: 'todo_write',
@@ -174,16 +175,18 @@ ${TODO_PROMPT}`,
           error: 'A blocker requires one active todo and a reason of up to 400 characters.',
         };
       }
-      const error =
+      const saved =
         typeof blocker === 'string' ? save(normalized, blocker.trim()) : save(normalized);
-      if (error) return { success: false, output: '', error };
-      const completed = normalized.filter(todo => todo.status === 'completed').length;
-      const current = normalized.find(todo => todo.status === 'in_progress');
+      if (typeof saved === 'string') return { success: false, output: '', error: saved };
+      const applied = saved?.todos ?? normalized;
+      const completed = applied.filter(todo => todo.status === 'completed').length;
+      const current = applied.find(todo => todo.status === 'in_progress');
+      const output = [formatTodosForDisplay(applied), ...(saved?.warnings ?? [])].join('\n');
       return {
         success: true,
-        output: formatTodosForDisplay(normalized),
-        summary: `${completed}/${normalized.length} complete${current ? ` · ${current.activeForm}` : ''}`,
-        metadata: { taskTodos: normalized },
+        output,
+        summary: `${completed}/${applied.length} complete${current ? ` · ${current.activeForm}` : ''}`,
+        metadata: { taskTodos: applied },
       };
     },
     isReadOnly: () => false,

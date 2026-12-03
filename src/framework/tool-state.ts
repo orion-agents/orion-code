@@ -14,6 +14,11 @@ export interface TodoItem {
   verification?: LocalVerificationKind[];
 }
 
+export interface TodoWriteAdjustment {
+  todos: TodoItem[];
+  warnings: string[];
+}
+
 export interface ToolState {
   todos: TodoItem[];
   /** v0.2.24 — Goal target mode (set by create_goal / update_goal) */

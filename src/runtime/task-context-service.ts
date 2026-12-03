@@ -17,6 +17,7 @@ import type {
   TurnSummary,
 } from '../harness/types';
 import type { LLMResponse, Message } from '../services/llm';
+import type { TodoWriteAdjustment } from '../framework/tool-state';
 
 export type DeepReadonly<T> = T extends (...args: never[]) => unknown
   ? T
@@ -115,7 +116,7 @@ export interface TaskContextService {
   updateTaskTodos(
     todos: NonNullable<HarnessState['taskTodos']>,
     blockedReason?: string
-  ): string | undefined;
+  ): TodoWriteAdjustment | string | undefined;
   progressState(): HarnessProgressState;
   recordProgress(baseline: HarnessProgressState, unconfirmedWorkspaceRevisions?: number): void;
   auditCompletion(
@@ -266,7 +267,7 @@ class HarnessKernelTaskContextService implements TaskContextService {
   updateTaskTodos(
     todos: NonNullable<HarnessState['taskTodos']>,
     blockedReason?: string
-  ): string | undefined {
+  ): TodoWriteAdjustment | string | undefined {
     if (todos.some(todo => todo.status === 'completed')) this.refreshVerificationWorkspace();
     return this.mutate(() => this.kernel.updateTaskTodos(todos, blockedReason));
   }
