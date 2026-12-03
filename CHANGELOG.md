@@ -22,6 +22,12 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.4] — UNRELEASED
+
+- Invalidate verification after shell or external edits. A matching fresh check is required to complete the task (#372).
+- Show separate durable counts for workspace changes, verification, task state, read-only findings, and model output in `/usage` (#373).
+- Restore a Goal in place after a token, active-time, or provider quota stop. New Goals only use explicitly configured or specified totals. Queued user turns run before automatic continuation (#385).
+
 ## [0.4.3] — UNRELEASED
 
 - Serve ACP v1 over stdio with `orion acp`, using the shared Runtime for coding tasks.
