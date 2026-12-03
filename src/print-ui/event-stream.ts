@@ -4,6 +4,7 @@ import type { ThreadRuntimeV1 } from '../runtime/thread-runtime';
 import { isToolTranscriptItem } from '../runtime/tool-transcript-entry';
 import { parseTurnCommitV1 } from '../runtime/turn-commit';
 import type { ToolPermissionRequest } from '../runtime/ui-events';
+import { redactTraceText } from '../services/redaction';
 
 const EXIT_CODES = {
   completed: 0,
@@ -16,7 +17,9 @@ const EXIT_CODES = {
 export interface PrintOutcome {
   status: keyof typeof EXIT_CODES;
   reasonCode: string;
+  reasonMessage?: string;
   resumable: boolean;
+  metrics?: { llmRequests: number; toolCalls: number };
 }
 
 interface PrintItem {
@@ -44,7 +47,9 @@ type PrintEvent =
   | ({ type: 'result'; exitCode: number } & PrintOutcome);
 
 function decisionOutcome(decision: StopDecision): PrintOutcome {
-  const { status, reason, resumable } = decision;
+  const { status, disposition, reason, resumable, resources } = decision;
+  const llmRequests = resources.llmRequests?.used;
+  const toolCalls = resources.toolCalls?.used;
   return {
     status:
       status === 'stopped' ||
@@ -53,7 +58,13 @@ function decisionOutcome(decision: StopDecision): PrintOutcome {
         ? 'incomplete'
         : status,
     reasonCode: reason.code,
-    resumable: resumable ?? status === 'stopped',
+    ...(status === 'completed' ? {} : { reasonMessage: redactTraceText(reason.message) }),
+    resumable:
+      resumable ??
+      (status === 'stopped' || (status === 'blocked' && disposition === 'resume_allowed')),
+    ...(llmRequests === undefined || toolCalls === undefined
+      ? {}
+      : { metrics: { llmRequests, toolCalls } }),
   };
 }
 
@@ -111,7 +122,17 @@ export class PrintEventStreamV1 {
           ? { status: 'failed' as const, reasonCode: 'event_projection_failed', resumable: false }
           : (this.terminalOutcome ?? fallback);
     const exitCode = EXIT_CODES[outcome.status];
-    this.emit({ type: 'result', ...outcome, exitCode });
+    const committed = this.committedOutcome;
+    const metrics = committed?.metrics;
+    const reasonMessage =
+      committed?.reasonCode === outcome.reasonCode ? committed.reasonMessage : undefined;
+    this.emit({
+      type: 'result',
+      ...outcome,
+      ...(metrics ? { metrics } : {}),
+      ...(reasonMessage === undefined ? {} : { reasonMessage }),
+      exitCode,
+    });
     this.exitCode = exitCode;
     return exitCode;
   }
@@ -165,9 +186,9 @@ export class PrintEventStreamV1 {
         };
         return;
       case 'turn.interrupted':
-        this.terminalOutcome = {
+        this.terminalOutcome = this.committedOutcome ?? {
           status: 'cancelled',
-          reasonCode: this.committedOutcome?.reasonCode ?? 'cancelled',
+          reasonCode: 'cancelled',
           resumable: true,
         };
         return;

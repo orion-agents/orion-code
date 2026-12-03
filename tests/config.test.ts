@@ -180,7 +180,7 @@ describe('loadConfig', () => {
       },
       agentLoop: {
         budget: {
-          maxLlmRequestsPerUserTurn: 96,
+          maxModelVisibleToolBytes: 96 * 1024,
         },
       },
     });
@@ -204,7 +204,7 @@ describe('loadConfig', () => {
     expect(config.skills).toEqual({ paths: ['/opt/openhorse/skills'] });
     expect(config.agentLoop).toEqual({
       budget: {
-        maxLlmRequestsPerUserTurn: 96,
+        maxModelVisibleToolBytes: 96 * 1024,
       },
     });
   });

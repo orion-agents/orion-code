@@ -1,6 +1,7 @@
 import type { FollowupQueueStore } from './followup-queue-store';
 import type { Store } from '../framework/store';
 import type { LoopContinuationAction, LoopStats } from '../framework/query';
+import type { StopNextAction } from '../framework/stop-decision';
 import type { LLMService } from '../services/llm';
 import type { CompactCoordinator } from '../services/compact';
 import type { ModelCoordinator } from './model-coordinator';
@@ -142,7 +143,13 @@ export interface TranscriptEntry {
 
 export interface LoopBudgetStopView {
   schemaVersion: 1;
-  kind: 'llm_request_limit' | 'tool_call_limit' | 'provider_preflight_limit' | 'other';
+  kind:
+    | 'llm_request_limit'
+    | 'tool_call_limit'
+    | 'goal_token_budget'
+    | 'goal_time_budget'
+    | 'provider_preflight_limit'
+    | 'other';
   reason: string;
   reasonCode?: string;
   recoverable: true;
@@ -158,6 +165,7 @@ export interface LoopBudgetStopView {
     success?: boolean;
   };
   actions: LoopContinuationAction[];
+  nextActions?: StopNextAction[];
 }
 
 export interface TranscriptAppendEntry extends Omit<TranscriptEntry, 'id'> {

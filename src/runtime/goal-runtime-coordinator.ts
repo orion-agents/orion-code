@@ -4,6 +4,7 @@ import type { AgentLoopTurnCommitV1 } from './agent-loop';
 import {
   GoalLifecycleServiceV2,
   assertGoalLifecycleStateV2,
+  isGoalBudgetStopReason,
   isTaskPlanStopDecision,
   type GoalLifecycleBudgetV2,
   type GoalLifecycleStateV2,
@@ -293,6 +294,15 @@ export class GoalRuntimeCoordinatorV2 {
     this.turnEvidenceAtStart.set(turnId, new Set(existingEvidenceRefs));
   }
 
+  /** Deadline for the active turn based on persisted elapsed time. */
+  deadlineAt(turnId: string): number | undefined {
+    const state = this.state;
+    const startedAt = this.turnStartedAt.get(turnId);
+    if (this.closed || state?.status !== 'active' || startedAt === undefined) return undefined;
+    const remainingMs = Math.max(0, state.budget.maxElapsedMs - state.elapsedMs);
+    return Math.min(Number.MAX_SAFE_INTEGER, startedAt + remainingMs);
+  }
+
   /**
    * Finalize Goal state and persist it with transcript/TaskContext in one TurnCommit.
    * The persist callback must synchronously return the authoritative durable receipt.
@@ -418,13 +428,18 @@ export class GoalRuntimeCoordinatorV2 {
     const failed = turn.queryComplete.stats?.finishReason === 'failed';
     const aborted = turn.queryComplete.stats?.finishReason === 'cancelled';
     const providerFailure = isProviderFailureDecision(requestDecision);
+    const goalBudgetStopped = isGoalBudgetStopReason(requestDecision?.reason.code);
     // A checklist deferral can stop before the first provider request.
     const taskPlanStoppedBeforeRequests =
       isTaskPlanStopDecision(requestDecision) &&
       turn.queryComplete.stats?.llmRequests === 0 &&
       subagentTokens === 0;
     const accountingFailure =
-      usage || aborted || (failed && providerFailure) || taskPlanStoppedBeforeRequests
+      usage ||
+      aborted ||
+      goalBudgetStopped ||
+      (failed && providerFailure) ||
+      taskPlanStoppedBeforeRequests
         ? undefined
         : 'Goal usage accounting is unavailable; autonomous continuation is stopped fail-closed.';
     const runtimeFailure =
@@ -438,7 +453,7 @@ export class GoalRuntimeCoordinatorV2 {
       ...(turn.taskContextCompletion ? { taskContextCompletion: turn.taskContextCompletion } : {}),
       madeProgress: madeProgress(turn),
       continuationMode: this.continuation,
-      ...(turn.queryComplete.stats?.finishReason === 'budget_exceeded'
+      ...(turn.queryComplete.stats?.finishReason === 'budget_exceeded' && !goalBudgetStopped
         ? {
             checkpoint: checkpointEvidence(
               turn,
@@ -543,7 +558,9 @@ function requestDecisionForGoal(turn: AgentLoopTurnCommitV1): StopDecision | und
     ],
     nextActions: [{ kind: 'resume', label: 'Resume after provider recovery.' }],
     resources: {
+      ...current?.resources,
       llmRequests: { used: stats?.llmRequests ?? 0 },
+      toolCalls: { used: stats?.toolCalls ?? 0 },
       tokens: {
         used:
           (turn.queryComplete.usage?.promptTokens ?? 0) +

@@ -150,7 +150,7 @@ describe('GoalLifecycleServiceV2', () => {
     });
     expect(budget.state).toMatchObject({
       status: 'paused',
-      lastStopDecision: { reason: { code: 'goal_budget' } },
+      lastStopDecision: { reason: { code: 'goal_token_budget' } },
     });
   });
 

@@ -60,7 +60,9 @@ For verification steps, also include verification with the required check kinds 
 export const MAX_TODOS = 8;
 export const MAX_TODO_TEXT = 120;
 
-export function createTodoWriteTool(save: (todos: TodoItem[]) => string | void): OrionCodeTool {
+export function createTodoWriteTool(
+  save: (todos: TodoItem[], blockedReason?: string) => string | void
+): OrionCodeTool {
   const todoWriteTool: OrionCodeTool = buildTool({
     name: 'todo_write',
     description: `Update the todo list for the current session.
@@ -69,6 +71,11 @@ ${TODO_PROMPT}`,
     parameters: {
       type: 'object',
       properties: {
+        blockedReason: {
+          type: 'string',
+          description:
+            'Report a concrete blocker and finish the current turn with the active step open.',
+        },
         todos: {
           type: 'array',
           minItems: 1,
@@ -153,7 +160,22 @@ ${TODO_PROMPT}`,
         };
       }
 
-      const error = save(normalized);
+      const blocker = args.blockedReason;
+      if (
+        blocker !== undefined &&
+        (typeof blocker !== 'string' ||
+          !blocker.trim() ||
+          blocker.length > 400 ||
+          inProgressCount !== 1)
+      ) {
+        return {
+          success: false,
+          output: '',
+          error: 'A blocker requires one active todo and a reason of up to 400 characters.',
+        };
+      }
+      const error =
+        typeof blocker === 'string' ? save(normalized, blocker.trim()) : save(normalized);
       if (error) return { success: false, output: '', error };
       const completed = normalized.filter(todo => todo.status === 'completed').length;
       const current = normalized.find(todo => todo.status === 'in_progress');

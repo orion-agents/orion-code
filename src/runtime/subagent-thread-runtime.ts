@@ -570,8 +570,8 @@ export class SubagentThreadRuntimeV1 {
 
       const projection = store.loadProjection();
       const turn = projection.turns[admission.turnId];
-      if (budget.failure) throw budget.failure;
       if (!turn || turn.status === 'active' || !turn.commit) {
+        if (budget.failure) throw budget.failure;
         throw new SubagentThreadRuntimeError(
           'ORION_SUBAGENT_CHILD_COMMIT_MISSING',
           'Child AgentLoop did not durably publish a terminal TurnCommitV1.'
@@ -580,19 +580,23 @@ export class SubagentThreadRuntimeV1 {
       const childCommit = parseTurnCommitV1(turn.commit.receipt);
       assertIndependentStepSnapshots(parent.stepSnapshotDigest, childCommit, turn.status);
       const usage = budget.snapshot();
+      const budgetFailure = turn.status === 'interrupted' ? undefined : budget.failure;
       const stopDecision = childStopDecision(
         childCommit,
         turn.status,
         usage,
         budget.limits,
-        parent
+        parent,
+        budgetFailure
       );
-      const summary = boundedChildSummary(
-        projection,
-        admission.turnId,
-        childCommit,
-        this.options.maxSummaryBytes
-      );
+      const summary = budgetFailure
+        ? truncateUtf8(budgetFailure.message, this.options.maxSummaryBytes)
+        : boundedChildSummary(
+            projection,
+            admission.turnId,
+            childCommit,
+            this.options.maxSummaryBytes
+          );
       const evidenceItems = boundedEvidence(
         evidence.snapshot(),
         childCommit,
@@ -1155,7 +1159,8 @@ function childStopDecision(
   terminal: 'completed' | 'failed' | 'interrupted',
   usage: SubagentThreadUsageV1,
   limits: SubagentThreadBudgetRequestV1,
-  parent: ParentThreadForkAnchorV1
+  parent: ParentThreadForkAnchorV1,
+  budgetFailure?: SubagentThreadRuntimeError
 ): StopDecision {
   const parsed = parseStopDecision(commit);
   const status: StopDecisionStatus =
@@ -1183,8 +1188,27 @@ function childStopDecision(
   return createStopDecision({
     ...base,
     scope: 'subagent',
+    ...(budgetFailure
+      ? {
+          status: 'stopped' as const,
+          disposition: 'resume_allowed' as const,
+          reason: { code: 'subagent_budget_exceeded', message: budgetFailure.message },
+          nextActions: [
+            { kind: 'retry' as const, label: 'Inspect the child budget before retrying.' },
+          ],
+        }
+      : {}),
     evidence: [
       ...base.evidence,
+      ...(budgetFailure
+        ? [
+            {
+              kind: 'resource_limit' as const,
+              source: 'subagent-lease',
+              detail: budgetFailure.message,
+            },
+          ]
+        : []),
       {
         kind: 'runtime',
         source: 'subagent-thread-runtime',

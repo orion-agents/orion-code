@@ -171,7 +171,7 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
     commitAndTerminal(budget, budgetSecond, 'completed');
     expect(budget.state).toMatchObject({
       status: 'paused',
-      lastStopDecision: { reason: { code: 'goal_budget' } },
+      lastStopDecision: { reason: { code: 'goal_token_budget' } },
     });
 
     const noProgress = createCoordinator();
@@ -380,7 +380,9 @@ describe('GoalRuntimeCoordinatorV2 production boundary', () => {
       goal.markTurnStarted(turn.turnId, now);
       now += 10;
       goal.commitTurn(turn, fields => durableReceipt(turn.turnId, 'completed', fields));
-      expect(goal.state?.lastStopDecision?.reason.code).toBe('goal_budget');
+      expect(goal.state?.lastStopDecision?.reason.code).toBe(
+        limit === 'maxTokens' ? 'goal_token_budget' : 'goal_time_budget'
+      );
       const before = goal.state;
       const resumeId = randomUUID();
       const result = goal.control({ action: 'resume' }, resumeId, fields =>
@@ -675,8 +677,6 @@ function createAgentCommit(input: {
     lastToolSuccess: input.progress,
     providerRetryErrorTypes: input.providerFailure ? ['provider_busy'] : [],
     providerLastRetryErrorType: input.providerFailure ? 'provider_busy' : undefined,
-    singleReadOnlyStreak: 0,
-    batchReadSuggestionCount: 0,
     localFastPathUsed: false,
     ...(stopReason
       ? {

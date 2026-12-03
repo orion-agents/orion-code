@@ -10,6 +10,7 @@ import {
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { findCommand } from '../src/commands';
+import { createStopDecision } from '../src/framework/stop-decision';
 import { Store } from '../src/framework/store';
 import { loadConfig } from '../src/services/config';
 import { buildRegistry } from '../src/services/model-registry';
@@ -551,9 +552,6 @@ describe('/status context diagnostics', () => {
       finishReason: 'completed',
       loopBudgetSource: 'complex',
       loopBudgetBaseProfile: 'complex',
-      loopBudgetMaxLlmRequests: 48,
-      loopBudgetMaxToolCalls: 180,
-      loopBudgetMaxReadOnlyFragmentation: 3,
       loopBudgetMaxModelVisibleBytes: 96 * 1024,
       loopBudgetConfigOverride: false,
       providerRetryCount: 2,
@@ -573,8 +571,6 @@ describe('/status context diagnostics', () => {
       verificationFailedCommands: [],
       verificationMissingCommands: ['npm test -- --runInBand', 'npm run lint'],
       verificationSkippedReason: 'Some expected verification commands have not passed yet.',
-      singleReadOnlyStreak: 3,
-      batchReadSuggestionCount: 1,
       localFastPathUsed: false,
     });
     const ctx: CommandContext = {
@@ -594,7 +590,7 @@ describe('/status context diagnostics', () => {
     expect(rendered).toContain('Tools      3 total (2 read-only, 1 unsafe)');
     expect(rendered).toContain('Saved');
     expect(rendered).toContain('Compact    pre_turn');
-    expect(rendered).toContain('Budget cap 2/48 LLM, 3/180 tools');
+    expect(rendered).toContain('Output allowance 96 KB model-visible');
     expect(rendered).toContain('(complex)');
     expect(rendered).toContain('Provider   2 retries, delay 1.5s');
     expect(rendered).not.toContain('primary-model -> fallback-model');
@@ -618,21 +614,23 @@ describe('/status context diagnostics', () => {
       modelVisibleToolBytes: 0,
       summarizedBytes: 500,
       finishReason: 'budget_exceeded',
-      budgetExceededReason: 'LLM request budget 96 reached',
-      continuationActions: [
-        'reply_continue',
-        'narrow_instruction',
-        'inspect_loop_stats',
-        'raise_budget',
-      ],
-      continuationHint:
-        'Reply `继续` to continue the same objective, give a narrower next step, inspect /usage, or raise agentLoop.budget for intentional long work.',
+      budgetExceededReason: 'Goal token allowance reached.',
+      budgetStopCode: 'goal_token_budget',
+      stopDecision: createStopDecision({
+        scope: 'goal',
+        status: 'stopped',
+        disposition: 'pause_scope',
+        reason: { code: 'goal_token_budget', message: 'Goal token allowance reached.' },
+        resources: {
+          llmRequests: { used: 0 },
+          toolCalls: { used: 1 },
+          tokens: { used: 96, limit: 96 },
+        },
+        evidence: [],
+        nextActions: [{ kind: 'inspect', label: 'Inspect Goal budget.', command: '/goal status' }],
+      }),
       loopBudgetSource: 'config',
       loopBudgetBaseProfile: 'release',
-      loopBudgetMaxLlmRequests: 96,
-      loopBudgetRequestPolicy: 'fixed',
-      loopBudgetMaxToolCalls: 360,
-      loopBudgetMaxReadOnlyFragmentation: 4,
       loopBudgetMaxModelVisibleBytes: 128 * 1024,
       loopBudgetConfigOverride: true,
       providerRetryCount: 1,
@@ -650,8 +648,7 @@ describe('/status context diagnostics', () => {
       verificationFailedCommands: ['npm run lint'],
       verificationMissingCommands: ['npm test -- --runInBand'],
       verificationSkippedReason: 'Some expected verification commands have not passed yet.',
-      singleReadOnlyStreak: 0,
-      batchReadSuggestionCount: 0,
+      toolProgressObservations: 1,
       localFastPathUsed: true,
     });
     const ctx: CommandContext = {
@@ -671,12 +668,11 @@ describe('/status context diagnostics', () => {
     expect(rendered).toContain('Provider   1 retries, delay 500ms, last provider_busy/529');
     expect(rendered).toContain('Fallback   final fallback-model');
     expect(rendered).toContain('Verify     node required=yes passed=1 failed=1 missing=1 claim=no');
-    expect(rendered).toContain('Budget     LLM request budget 96 reached');
-    expect(rendered).toContain('Policy     fixed');
-    expect(rendered).toContain(
-      'Next       reply_continue, narrow_instruction, inspect_loop_stats, raise_budget'
-    );
-    expect(rendered).toContain('Budget cap 0/96 LLM, 1/360 tools');
+    expect(rendered).toContain('Stop       goal_token_budget — Goal token allowance reached.');
+    expect(rendered).toContain('Tokens     96 / 96');
+    expect(rendered).toContain('Next       Inspect Goal budget.');
+    expect(rendered).toContain('Output allowance 128 KB model-visible');
+    expect(rendered).toContain('Tool evidence 1 distinct observation');
     expect(rendered).toContain('(config over release)');
     expect(rendered).toContain('Retry type provider_busy');
     expect(rendered).toContain('Failed     npm run lint');
@@ -684,7 +680,6 @@ describe('/status context diagnostics', () => {
     expect(rendered).toContain(
       'Verify why Some expected verification commands have not passed yet.'
     );
-    expect(rendered).toContain('Next why   Reply `继续` to continue the same objective');
     expect(rendered).toContain('Budget hit yes');
   });
 
@@ -935,8 +930,9 @@ describe('/status context diagnostics', () => {
       );
       expect(rendered).toContain('missing: npm test -- --runInBand');
       expect(rendered).toContain(
-        'complete finish=budget_exceeded llm=1 tools=1 budgetProfile=config/release(1/96llm,1/360tools,128 KBvisible,frag=4,override=yes) budget=LLM request budget 24 reached next=reply_continue,narrow_instruction,inspect_loop_stats,raise_budget hint=Reply `继续` to continue the same objective.'
+        'complete finish=budget_exceeded llm=1 tools=1 toolOutputProfile=config/release(128 KB visible,override=yes) budget=LLM request budget 24 reached next=reply_continue,narrow_instruction,inspect_loop_stats,raise_budget hint=Reply `继续` to continue the same objective.'
       );
+      expect(storedTrace).toContain('"loopBudgetMaxToolCalls":360');
     } finally {
       if (previousConfigDir === undefined) {
         delete process.env.ORION_CODE_CONFIG_DIR;

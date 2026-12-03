@@ -237,6 +237,63 @@ describe('LLMService', () => {
       });
     });
 
+    test.each([
+      { responseEndTurn: true, choiceEndTurn: false, expected: false },
+      { responseEndTurn: true, choiceEndTurn: null, expected: true },
+      { responseEndTurn: 'false', expected: undefined },
+      { expected: undefined },
+    ])(
+      'reads only a structured non-stream end_turn from $responseEndTurn and $choiceEndTurn',
+      async ({ responseEndTurn, choiceEndTurn, expected }) => {
+        const llm = new LLMService({ apiKey: 'test-key', model: 'configured-model' });
+        (llm as any).client = {
+          chat: {
+            completions: {
+              create: jest.fn().mockResolvedValue({
+                end_turn: responseEndTurn,
+                choices: [
+                  {
+                    message: { content: 'visible' },
+                    finish_reason: 'end_turn',
+                    end_turn: choiceEndTurn,
+                  },
+                ],
+              }),
+            },
+          },
+        };
+
+        const response = await llm.chat([{ role: 'user', content: 'Hi' }]);
+
+        expect(response.finishReason).toBe('stop');
+        expect(response.rawFinishReason).toBe('end_turn');
+        expect(response.endTurn).toBe(expected);
+      }
+    );
+
+    test.each(['legacy', 'resilience'] as const)(
+      'preserves explicit end_turn:false through a usage-only chunk in the %s stream',
+      async route => {
+        const llm = new LLMService({ apiKey: 'test-key', model: 'configured-model' });
+        if (route === 'resilience') llm.resilience = new ProviderResilienceCoordinator({});
+        const create = jest.fn(async function* () {
+          yield { choices: [{ delta: { content: 'partial answer' } }] };
+          yield { choices: [{ delta: {}, finish_reason: 'stop', end_turn: false }] };
+          yield { choices: [], usage: { prompt_tokens: 2, completion_tokens: 1 } };
+        });
+        (llm as any).client = { chat: { completions: { create } } };
+
+        const response = await llm.chatStream([{ role: 'user', content: 'Hi' }]);
+
+        expect(response).toMatchObject({
+          content: 'partial answer',
+          finishReason: 'stop',
+          endTurn: false,
+          usage: { promptTokens: 2, completionTokens: 1 },
+        });
+      }
+    );
+
     test('falls back to the configured model when the response omits one', async () => {
       // LLMResponse.model is declared `string`, but `model` is optional on the
       // wire and some OpenAI-compatible gateways leave it out. Without a

@@ -59,10 +59,13 @@ function formatLoopBudgetSource(stats: LoopStats): string {
 }
 
 function formatLoopStatsLines(stats: LoopStats, detail = false): string[] {
+  const decision = stats.stopDecision;
+  const requests = decision?.resources.llmRequests?.used ?? stats.llmRequests;
+  const calls = decision?.resources.toolCalls?.used ?? stats.toolCalls;
   const lines = [
     `Finish     ${stats.finishReason}`,
-    `Requests   ${stats.llmRequests} LLM / ${stats.turnsStarted} turns`,
-    `Tools      ${stats.toolCalls} total (${stats.readOnlyToolCalls} read-only, ${stats.unsafeToolCalls} unsafe)`,
+    `Requests   ${requests} LLM / ${stats.turnsStarted} turns`,
+    `Tools      ${calls} total (${stats.readOnlyToolCalls} read-only, ${stats.unsafeToolCalls} unsafe)`,
     `Tool bytes ${formatBytes(stats.modelVisibleToolBytes)} model-visible / ${formatBytes(stats.toolResultBytes)} total`,
   ];
 
@@ -75,18 +78,24 @@ function formatLoopStatsLines(stats: LoopStats, detail = false): string[] {
   if (stats.localFastPathUsed) {
     lines.push('Fast path  yes');
   }
-  if (stats.budgetExceededReason) {
+  if (decision) {
+    lines.push(`Stop       ${decision.reason.code} — ${decision.reason.message}`);
+    const { tokens, elapsedMs } = decision.resources;
+    if (tokens) {
+      lines.push(
+        `Tokens     ${tokens.used}${tokens.limit === undefined ? '' : ` / ${tokens.limit}`}`
+      );
+    }
+    if (elapsedMs) {
+      const limit = elapsedMs.limit === undefined ? '' : ` / ${formatDurationMs(elapsedMs.limit)}`;
+      lines.push(`Elapsed    ${formatDurationMs(elapsedMs.used)}${limit}`);
+    }
+  } else if (stats.budgetExceededReason) {
     lines.push(`Budget     ${stats.budgetExceededReason}`);
   }
-  if (stats.loopBudgetRequestPolicy) {
-    lines.push(`Policy     ${stats.loopBudgetRequestPolicy}`);
-  }
-  if (stats.stopDecision) {
-    lines.push(
-      `Stop       ${stats.stopDecision.reason.code} — ${stats.stopDecision.reason.message}`
-    );
-  }
-  if (stats.continuationActions && stats.continuationActions.length > 0) {
+  if (decision?.nextActions.length) {
+    lines.push(`Next       ${decision.nextActions.map(action => action.label).join(', ')}`);
+  } else if (stats.continuationActions?.length) {
     lines.push(`Next       ${stats.continuationActions.join(', ')}`);
   }
   if (stats.lastToolName) {
@@ -124,36 +133,16 @@ function formatLoopStatsLines(stats: LoopStats, detail = false): string[] {
     ];
     lines.push(`Verify     ${verificationParts.join(' ')}`);
   }
-  if (
-    typeof stats.loopBudgetMaxLlmRequests === 'number' ||
-    typeof stats.loopBudgetMaxToolCalls === 'number' ||
-    typeof stats.loopBudgetMaxModelVisibleBytes === 'number'
-  ) {
-    const caps = [
-      typeof stats.loopBudgetMaxLlmRequests === 'number'
-        ? `${stats.llmRequests}/${stats.loopBudgetMaxLlmRequests} LLM${stats.loopBudgetRequestPolicy === 'adaptive' ? ' (safety)' : ''}`
-        : undefined,
-      typeof stats.loopBudgetMaxToolCalls === 'number'
-        ? `${stats.toolCalls}/${stats.loopBudgetMaxToolCalls} tools`
-        : undefined,
-      typeof stats.loopBudgetMaxModelVisibleBytes === 'number'
-        ? `${formatBytes(stats.modelVisibleToolBytes)}/${formatBytes(stats.loopBudgetMaxModelVisibleBytes)} visible`
-        : undefined,
-      typeof stats.loopBudgetMaxReadOnlyFragmentation === 'number'
-        ? `fragment ${stats.singleReadOnlyStreak}/${stats.loopBudgetMaxReadOnlyFragmentation}`
-        : undefined,
-    ].filter(Boolean);
-    lines.push(`Budget cap ${caps.join(', ')} (${formatLoopBudgetSource(stats)})`);
-  }
-  if (stats.loopBudgetBaseLlmRequests !== undefined) {
+  if (typeof stats.loopBudgetMaxModelVisibleBytes === 'number') {
     lines.push(
-      `Budget recovery ${stats.loopBudgetBaseLlmRequests} → ${stats.loopBudgetMaxLlmRequests} LLM after compaction`
+      `Output allowance ${formatBytes(stats.loopBudgetMaxModelVisibleBytes)} model-visible (${formatLoopBudgetSource(stats)})`
     );
   }
   if (stats.budgetCompaction) lines.push(`Tool-output compact ${stats.budgetCompaction}`);
-  if (stats.singleReadOnlyStreak > 0 || stats.batchReadSuggestionCount > 0) {
+  const observations = stats.toolProgressObservations;
+  if (observations !== undefined) {
     lines.push(
-      `Read-only  streak ${stats.singleReadOnlyStreak}, batch_read hints ${stats.batchReadSuggestionCount}`
+      `Tool evidence ${observations} distinct ${observations === 1 ? 'observation' : 'observations'}`
     );
   }
 
@@ -293,39 +282,31 @@ function formatTraceEventLine(event: SessionTraceEvent): string {
     case 'strategy_exhausted':
       return `${prefix}${event.note ? ` ${WARN(event.note)}` : ''}`;
     case 'complete': {
+      const decision = event.stopDecision;
+      const requests = decision?.resources.llmRequests?.used ?? event.llmRequests;
+      const calls = decision?.resources.toolCalls?.used ?? event.toolCalls;
       const stats = [
         `finish=${event.finishReason ?? 'unknown'}`,
-        `llm=${typeof event.llmRequests === 'number' ? event.llmRequests : 'unknown'}`,
-        `tools=${typeof event.toolCalls === 'number' ? event.toolCalls : 'unknown'}`,
+        `llm=${requests ?? 'unknown'}`,
+        `tools=${calls ?? 'unknown'}`,
       ];
-      if (
-        event.loopBudgetSource ||
-        typeof event.loopBudgetMaxLlmRequests === 'number' ||
-        typeof event.loopBudgetMaxToolCalls === 'number' ||
-        typeof event.loopBudgetMaxModelVisibleBytes === 'number'
-      ) {
+      if (event.loopBudgetSource || typeof event.loopBudgetMaxModelVisibleBytes === 'number') {
         const source =
           event.loopBudgetSource === 'config' && event.loopBudgetBaseProfile
             ? `config/${event.loopBudgetBaseProfile}`
             : (event.loopBudgetSource ?? 'unknown');
-        const caps = [
-          typeof event.loopBudgetMaxLlmRequests === 'number'
-            ? `${typeof event.llmRequests === 'number' ? event.llmRequests : '?'}/${event.loopBudgetMaxLlmRequests}llm`
-            : undefined,
-          typeof event.loopBudgetMaxToolCalls === 'number'
-            ? `${typeof event.toolCalls === 'number' ? event.toolCalls : '?'}/${event.loopBudgetMaxToolCalls}tools`
-            : undefined,
+        const toolOutput = [
           typeof event.loopBudgetMaxModelVisibleBytes === 'number'
-            ? `${formatBytes(event.loopBudgetMaxModelVisibleBytes)}visible`
-            : undefined,
-          typeof event.loopBudgetMaxReadOnlyFragmentation === 'number'
-            ? `frag=${event.loopBudgetMaxReadOnlyFragmentation}`
+            ? `${formatBytes(event.loopBudgetMaxModelVisibleBytes)} visible`
             : undefined,
           event.loopBudgetConfigOverride ? 'override=yes' : undefined,
         ].filter(Boolean);
-        stats.push(`budgetProfile=${source}${caps.length ? `(${caps.join(',')})` : ''}`);
+        stats.push(
+          `toolOutputProfile=${source}${toolOutput.length ? `(${toolOutput.join(',')})` : ''}`
+        );
       }
-      if (event.budgetExceededReason) stats.push(`budget=${event.budgetExceededReason}`);
+      if (decision) stats.push(`stop=${decision.reason.code}`);
+      else if (event.budgetExceededReason) stats.push(`budget=${event.budgetExceededReason}`);
       if (event.continuationActions?.length)
         stats.push(`next=${event.continuationActions.join(',')}`);
       if (event.continuationHint) stats.push(`hint=${event.continuationHint}`);

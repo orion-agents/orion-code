@@ -212,6 +212,8 @@ export interface LLMResponse {
   finishReason?: LLMFinishReason;
   /** Exact non-empty provider finish_reason for diagnostics and compatibility. */
   rawFinishReason?: string;
+  /** Explicit provider signal about ending the turn, when supplied. */
+  endTurn?: boolean;
   /** 工具调用 */
   toolCalls?: Array<{
     id: string;
@@ -525,6 +527,7 @@ interface WireStreamChunk {
   id?: string;
   model?: string;
   usage?: unknown;
+  end_turn?: boolean | null;
   choices?: Array<{
     delta?: {
       content?: string | null;
@@ -537,6 +540,7 @@ interface WireStreamChunk {
       tool_calls?: WireToolCallDelta[];
     };
     finish_reason?: string | null;
+    end_turn?: boolean | null;
   }>;
 }
 
@@ -545,6 +549,7 @@ interface WireChatCompletion {
   id?: string;
   model?: string;
   usage?: unknown;
+  end_turn?: boolean | null;
   choices?: Array<{
     message?: {
       content?: string | null;
@@ -554,7 +559,14 @@ interface WireChatCompletion {
       }>;
     };
     finish_reason?: string | null;
+    end_turn?: boolean | null;
   }>;
+}
+
+function readEndTurn(response: WireChatCompletion | WireStreamChunk): boolean | undefined {
+  const choiceEndTurn = response.choices?.[0]?.end_turn;
+  if (typeof choiceEndTurn === 'boolean') return choiceEndTurn;
+  return typeof response.end_turn === 'boolean' ? response.end_turn : undefined;
 }
 
 export class LLMService {
@@ -796,6 +808,7 @@ export class LLMService {
       model: response.model ?? this.config.model,
       finishReason,
       rawFinishReason: providerFinishReason,
+      endTurn: readEndTurn(response),
       toolCalls,
     };
   }
@@ -933,6 +946,7 @@ export class LLMService {
             let providerRequestId: string | undefined;
             let providerFinishReason: string | undefined;
             let finishReason: LLMFinishReason | undefined;
+            let endTurn: boolean | undefined;
             const bufferForRecovery = visibleStreamText.length > 0;
             const toolCallsMap = new Map<
               number,
@@ -1022,6 +1036,7 @@ export class LLMService {
                 usedModel = chunk.model;
               }
 
+              endTurn = readEndTurn(chunk) ?? endTurn;
               const chunkFinishReason = rawFinishReason(choice?.finish_reason);
               if (chunkFinishReason) {
                 providerFinishReason = chunkFinishReason;
@@ -1058,6 +1073,7 @@ export class LLMService {
                 usage,
                 finishReason,
                 rawFinishReason: providerFinishReason,
+                endTurn,
                 toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
               } as LLMResponse,
               usage: usage
@@ -1122,6 +1138,7 @@ export class LLMService {
           let providerRequestId: string | undefined;
           let providerFinishReason: string | undefined;
           let finishReason: LLMFinishReason | undefined;
+          let endTurn: boolean | undefined;
           const bufferForRecovery = visibleStreamText.length > 0;
           const toolCallsMap = new Map<
             number,
@@ -1211,6 +1228,7 @@ export class LLMService {
               usedModel = chunk.model;
             }
 
+            endTurn = readEndTurn(chunk) ?? endTurn;
             const chunkFinishReason = rawFinishReason(choice?.finish_reason);
             if (chunkFinishReason) {
               providerFinishReason = chunkFinishReason;
@@ -1252,6 +1270,7 @@ export class LLMService {
             usage,
             finishReason,
             rawFinishReason: providerFinishReason,
+            endTurn,
             toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
           };
         }, retryConfig);

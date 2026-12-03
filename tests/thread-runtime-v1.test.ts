@@ -185,6 +185,121 @@ describe('ThreadRuntimeV1', () => {
     await runtime.waitForIdle();
   });
 
+  test('drains committed steering in order and seals only the finishing turn', async () => {
+    const store = createStore();
+    let firstContext: ThreadTurnExecutionContextV1 | undefined;
+    let finishWork: (() => void) | undefined;
+    let finishTeardown: (() => void) | undefined;
+    const nextTurnInput: string[][] = [];
+    const runtime = new ThreadRuntimeV1({
+      store,
+      runner: {
+        run: async context => {
+          if (context.input === 'initial') {
+            firstContext = context;
+            await new Promise<void>(resolve => {
+              finishWork = resolve;
+            });
+          } else {
+            nextTurnInput.push(context.takePendingSteering!());
+          }
+          return { status: 'completed' };
+        },
+      },
+      onTurnSettled: turnId =>
+        turnId === firstContext?.turnId
+          ? new Promise<void>(resolve => {
+              finishTeardown = resolve;
+            })
+          : undefined,
+    });
+    const stopObserving = runtime.observeLiveEvents(events => {
+      if (
+        events.some(
+          event => event.payload.type === 'turn.steered' && event.payload.data.input === 'one'
+        )
+      ) {
+        runtime.dispatch({ type: 'turn.steer', data: { input: 'two' } });
+      }
+    });
+    runtime.dispatch({ type: 'turn.start', data: { input: 'initial', mode: 'build' } });
+    expect(runtime.dispatch({ type: 'turn.steer', data: { input: 'one' } }).status).toBe('steered');
+    stopObserving();
+
+    await waitFor(() => firstContext !== undefined);
+    expect(firstContext?.takePendingSteering?.(true)).toEqual(['one', 'two']);
+    expect(runtime.dispatch({ type: 'turn.steer', data: { input: 'three' } }).status).toBe(
+      'steered'
+    );
+    expect(firstContext?.takePendingSteering?.()).toEqual(['three']);
+    expect(firstContext?.takePendingSteering?.(true)).toEqual([]);
+    expect(runtime.dispatch({ type: 'turn.steer', data: { input: 'too late' } })).toEqual({
+      status: 'rejected',
+      reason: 'non_steerable',
+    });
+    expect(runtime.dispatch({ type: 'turn.follow_up', data: { input: 'next' } }).status).toBe(
+      'queued'
+    );
+    finishWork?.();
+
+    await waitFor(() => finishTeardown !== undefined);
+    expect(runtime.getAdmissionSnapshot().activeTurn?.input).toBe('next');
+    expect(firstContext?.takePendingSteering?.(true)).toEqual([]);
+    expect(runtime.dispatch({ type: 'turn.steer', data: { input: 'for next' } }).status).toBe(
+      'steered'
+    );
+    finishTeardown?.();
+    await runtime.waitForIdle();
+
+    expect(nextTurnInput).toEqual([['for next']]);
+    const turns = Object.values(runtime.getProjection().turns);
+    expect(turns.map(turn => turn.steeringItemIds.length)).toEqual([3, 1]);
+  });
+
+  test('excludes steering from failed writes and clears unapplied steering on interrupt', async () => {
+    const store = createStore();
+    let active: ThreadTurnExecutionContextV1 | undefined;
+    const runtime = new ThreadRuntimeV1({
+      store,
+      runner: {
+        run: context => {
+          active = context;
+          return new Promise(resolve => {
+            context.abortSignal.addEventListener(
+              'abort',
+              () => resolve({ status: 'interrupted' }),
+              {
+                once: true,
+              }
+            );
+          });
+        },
+      },
+    });
+    runtime.dispatch({ type: 'turn.start', data: { input: 'initial', mode: 'build' } });
+    await waitFor(() => active !== undefined);
+    const brokenWrite = jest.spyOn(store, 'appendDurableBatch').mockImplementationOnce(() => {
+      throw new Error('write failed');
+    });
+    expect(() => runtime.dispatch({ type: 'turn.steer', data: { input: 'unsaved' } })).toThrow(
+      'write failed'
+    );
+    brokenWrite.mockRestore();
+    expect(active?.takePendingSteering?.()).toEqual([]);
+
+    expect(runtime.dispatch({ type: 'turn.steer', data: { input: 'saved' } }).status).toBe(
+      'steered'
+    );
+    runtime.dispatch({ type: 'turn.interrupt', data: {} });
+    expect(active?.takePendingSteering?.()).toEqual([]);
+    expect(runtime.dispatch({ type: 'turn.steer', data: { input: 'interrupted' } })).toEqual({
+      status: 'rejected',
+      reason: 'non_steerable',
+    });
+    await runtime.waitForIdle();
+    expect(Object.values(runtime.getProjection().turns)[0].steeringItemIds).toHaveLength(1);
+  });
+
   test('flushes interrupt intent before propagating AbortSignal', async () => {
     const store = createStore();
     let observedDurableIntent = false;

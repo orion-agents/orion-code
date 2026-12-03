@@ -28,21 +28,26 @@ import { sanitizeTerminalText } from '../tui-core/style';
 
 export type BudgetStopLocale = 'en' | 'zh-CN';
 
+const BUDGET_STOP_KINDS = new Map<string, LoopBudgetStopView['kind']>([
+  ['llm_request_budget', 'llm_request_limit'],
+  ['budget_paused_compact_pending', 'llm_request_limit'],
+  ['request_safety_limit', 'llm_request_limit'],
+  ['tool_call_budget', 'tool_call_limit'],
+  ['goal_token_budget', 'goal_token_budget'],
+  ['goal_time_budget', 'goal_time_budget'],
+  ['provider_preflight_budget', 'provider_preflight_limit'],
+]);
+
 /** Build the renderer-neutral recovery card for a recoverable loop-budget stop. */
 export function createLoopBudgetStopView(stats: RuntimeLoopStats): LoopBudgetStopView {
+  const decision = stats.stopDecision;
+  const reasonCode = decision?.reason.code ?? stats.budgetStopCode;
   const reason = sanitizeTerminalText(
-    stats.stopDecision?.reason.message ?? stats.budgetExceededReason ?? 'agent loop budget reached',
+    decision?.reason.message ?? stats.budgetExceededReason ?? 'Execution budget reached',
     1
   )
     .replace(/\s+/gu, ' ')
     .trim();
-  const kind: LoopBudgetStopView['kind'] = /LLM request budget/iu.test(reason)
-    ? 'llm_request_limit'
-    : /tool call budget/iu.test(reason)
-      ? 'tool_call_limit'
-      : /preflight|provider/iu.test(reason)
-        ? 'provider_preflight_limit'
-        : 'other';
   const tool = stats.lastToolName
     ? sanitizeTerminalText(stats.lastToolName, 1).replace(/\s+/gu, ' ').trim()
     : '';
@@ -52,31 +57,18 @@ export function createLoopBudgetStopView(stats: RuntimeLoopStats): LoopBudgetSto
 
   return {
     schemaVersion: 1,
-    kind,
+    kind: BUDGET_STOP_KINDS.get(reasonCode ?? '') ?? 'other',
     reason,
-    ...(stats.stopDecision ? { reasonCode: stats.stopDecision.reason.code } : {}),
+    ...(reasonCode ? { reasonCode } : {}),
     recoverable: true,
     statePreserved: true,
     source: stats.loopBudgetSource,
-    llmRequests: {
-      current: stats.llmRequests,
-      ...(typeof stats.loopBudgetMaxLlmRequests === 'number'
-        ? { maximum: stats.loopBudgetMaxLlmRequests }
-        : {}),
-    },
-    toolCalls: {
-      current: stats.toolCalls,
-      ...(typeof stats.loopBudgetMaxToolCalls === 'number'
-        ? { maximum: stats.loopBudgetMaxToolCalls }
-        : {}),
-    },
+    llmRequests: { current: decision?.resources.llmRequests?.used ?? stats.llmRequests },
+    toolCalls: { current: decision?.resources.toolCalls?.used ?? stats.toolCalls },
     modelVisibleToolBytes: {
       current: stats.modelVisibleToolBytes,
       maximum: stats.loopBudgetMaxModelVisibleBytes,
     },
-    ...(stats.loopBudgetBaseLlmRequests === undefined
-      ? {}
-      : { baseLlmRequestLimit: stats.loopBudgetBaseLlmRequests }),
     ...(tool
       ? {
           stopPoint: {
@@ -88,9 +80,8 @@ export function createLoopBudgetStopView(stats: RuntimeLoopStats): LoopBudgetSto
           },
         }
       : {}),
-    actions: stats.continuationActions?.length
-      ? [...stats.continuationActions]
-      : ['reply_continue', 'narrow_instruction', 'inspect_loop_stats', 'raise_budget'],
+    actions: [...(stats.continuationActions ?? [])],
+    ...(decision ? { nextActions: [...decision.nextActions] } : {}),
   };
 }
 
@@ -104,58 +95,57 @@ export function formatLoopBudgetStopView(
   view: LoopBudgetStopView,
   locale: BudgetStopLocale = 'en'
 ): string {
-  const count = (current: number, maximum: number | undefined, unit: string): string =>
-    maximum === undefined ? `${current} ${unit}` : `${current}/${maximum} ${unit}`;
-  const llm = count(
-    view.llmRequests.current,
-    view.llmRequests.maximum,
-    locale === 'zh-CN' ? '次模型请求' : 'model requests'
-  );
-  const tools = count(
-    view.toolCalls.current,
-    view.toolCalls.maximum,
-    locale === 'zh-CN' ? '次工具调用' : 'tool calls'
-  );
+  const chinese = locale === 'zh-CN';
+  const goal = view.kind === 'goal_token_budget' || view.kind === 'goal_time_budget';
+  const heading = goal
+    ? chinese
+      ? 'Goal 已暂停'
+      : 'Goal paused'
+    : chinese
+      ? '本轮已暂停'
+      : 'Turn paused';
+  const usage = chinese
+    ? `${view.llmRequests.current} 次模型请求，${view.toolCalls.current} 次工具调用`
+    : `${view.llmRequests.current} model requests, ${view.toolCalls.current} tool calls`;
+  const lines = [`${heading} · ${usage}`, view.reason];
   const visibleToolBytes = view.modelVisibleToolBytes;
-  const pressure = visibleToolBytes
-    ? count(visibleToolBytes.current, visibleToolBytes.maximum, 'bytes')
-    : undefined;
-  const stopPoint = view.stopPoint
-    ? `${view.stopPoint.tool}${view.stopPoint.summary ? ` — ${view.stopPoint.summary}` : ''}`
-    : undefined;
-
-  if (locale === 'zh-CN') {
-    const lines = [
-      `本轮已暂停：达到单次响应的执行预算（${llm}，${tools}）。`,
-      '这不是任务失败；当前会话状态已保存。',
-    ];
-    lines.push(view.reason);
-    if (pressure) lines.push(`模型可见工具输出 ${pressure}（${view.source ?? 'default'}）`);
-    if (stopPoint) lines.push(`停止位置：${stopPoint}`);
+  if (visibleToolBytes) {
+    const shown = formatBytes(visibleToolBytes.current);
+    const allowance =
+      visibleToolBytes.maximum === undefined ? '' : ` / ${formatBytes(visibleToolBytes.maximum)}`;
     lines.push(
-      '下一步：',
-      '• 回复 `继续`，按同一目标接着执行。',
-      '• 或给出一个更小、更具体的下一步。',
-      '• 运行 `/usage` 查看请求与工具用量。',
-      '• 对确实需要更长运行的任务，在 orion.yaml 中调高 `agentLoop.budget`。'
+      `${chinese ? '模型可见工具输出' : 'Model-visible tool output'} ${shown}${allowance}`
     );
-    return lines.join('\n');
   }
-
-  const lines = [
-    `Turn paused: the per-response execution budget was reached (${llm}, ${tools}).`,
-    'This is recoverable, not a task failure; the current session state is saved.',
+  if (view.stopPoint) {
+    const { tool, summary } = view.stopPoint;
+    lines.push(
+      `${chinese ? '停止位置' : 'Stopped after'} · ${tool}${summary ? ` — ${summary}` : ''}`
+    );
+  }
+  const actions = view.nextActions?.map(action => {
+    const command = action.command ? ` · \`${action.command}\`` : '';
+    return `${action.label}${command}`;
+  }) ?? [
+    ...(view.actions.includes('reply_continue') && !goal
+      ? [
+          chinese
+            ? '回复 `继续`，按同一目标接着执行。'
+            : 'Reply `继续` to continue the same objective.',
+        ]
+      : []),
+    ...(view.actions.includes('narrow_instruction')
+      ? [chinese ? '给出一个更具体的下一步。' : 'Give a smaller, concrete next step.']
+      : []),
+    ...(view.actions.includes('inspect_loop_stats')
+      ? [
+          chinese
+            ? '运行 `/usage` 查看请求与工具用量。'
+            : 'Run `/usage` to inspect request and tool usage.',
+        ]
+      : []),
   ];
-  lines.push(view.reason);
-  if (pressure) lines.push(`Model-visible tool output ${pressure} (${view.source ?? 'default'})`);
-  if (stopPoint) lines.push(`Stopped after: ${stopPoint}`);
-  lines.push(
-    'Next:',
-    '• Reply `继续` to continue the same objective.',
-    '• Or give a smaller, concrete next step.',
-    '• Run `/usage` to inspect request and tool usage.',
-    '• For intentional long work, raise `agentLoop.budget` in orion.yaml.'
-  );
+  lines.push(...actions.map(action => `• ${action}`));
   return lines.join('\n');
 }
 

@@ -26,7 +26,7 @@ export { buildEvidenceIndex, bumpIncludedEvidence, estimateTokens, rankEvidence 
 export { classifyIntent, shouldReplaceActiveInstruction } from './intent';
 export { summarizeHarnessStateForMeta, upgradeHarnessState } from './state';
 export { ProgressController } from './progress-controller';
-export { StopController, type StopControllerOptions } from './stop-controller';
+export { StopController } from './stop-controller';
 export { createTurnSummary } from './turn-summary';
 export {
   COMPACT_BENCHMARK_CORPUS_V1,

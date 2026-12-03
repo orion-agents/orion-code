@@ -390,10 +390,6 @@ export class ProductionSubagentRuntimeV1 implements ProductionSubagentExecutionP
       gateway,
       loadBaseMessages: () => baseMessages.map(message => ({ ...message })),
       toolContext: () => context,
-      loopBudget: {
-        maxLlmRequestsPerUserTurn: input.budget.limits.maxModelRequests,
-        maxToolCallsPerUserTurn: input.budget.limits.maxToolCalls,
-      },
       commitTurn: commit => commitAgentLoopTurn(turnCommits, commit),
     });
     return new CommitCompletingChildRunnerV1(

@@ -78,41 +78,30 @@ function formatLoopBudgetSource(stats: LoopStats): string {
 }
 
 function formatLoopStatsLines(stats: LoopStats): string[] {
+  const decision = stats.stopDecision;
+  const requests = decision?.resources.llmRequests?.used ?? stats.llmRequests;
+  const calls = decision?.resources.toolCalls?.used ?? stats.toolCalls;
   const lines = [
     `Finish     ${stats.finishReason}`,
-    `Requests   ${stats.llmRequests} LLM / ${stats.turnsStarted} turns`,
-    `Tools      ${stats.toolCalls} total (${stats.readOnlyToolCalls} read-only, ${stats.unsafeToolCalls} unsafe)`,
+    `Requests   ${requests} LLM / ${stats.turnsStarted} turns`,
+    `Tools      ${calls} total (${stats.readOnlyToolCalls} read-only, ${stats.unsafeToolCalls} unsafe)`,
     `Tool bytes ${formatBytes(stats.modelVisibleToolBytes)} model-visible / ${formatBytes(stats.toolResultBytes)} total`,
   ];
   if (stats.summarizedBytes > 0) {
     lines.push(`Saved      ${formatBytes(stats.summarizedBytes)} from model context`);
   }
   if (stats.compactTrigger) lines.push(`Compact    ${stats.compactTrigger}`);
-  if (stats.budgetExceededReason) lines.push(`Budget     ${stats.budgetExceededReason}`);
-  if (stats.loopBudgetRequestPolicy) lines.push(`Policy     ${stats.loopBudgetRequestPolicy}`);
-  if (stats.stopDecision) lines.push(`Stop       ${stats.stopDecision.reason.code}`);
+  if (decision) lines.push(`Stop       ${decision.reason.code}`);
+  else if (stats.budgetExceededReason) lines.push(`Budget     ${stats.budgetExceededReason}`);
   if ((stats.providerRetryCount ?? 0) > 0) {
     lines.push(
       `Provider   ${stats.providerRetryCount} retries, delay ${formatDurationMs(stats.providerRetryDelayMs ?? 0)}`
     );
   }
-  if (
-    typeof stats.loopBudgetMaxLlmRequests === 'number' ||
-    typeof stats.loopBudgetMaxToolCalls === 'number' ||
-    typeof stats.loopBudgetMaxModelVisibleBytes === 'number'
-  ) {
-    const caps = [
-      typeof stats.loopBudgetMaxLlmRequests === 'number'
-        ? `${stats.llmRequests}/${stats.loopBudgetMaxLlmRequests} LLM${stats.loopBudgetRequestPolicy === 'adaptive' ? ' (safety)' : ''}`
-        : undefined,
-      typeof stats.loopBudgetMaxToolCalls === 'number'
-        ? `${stats.toolCalls}/${stats.loopBudgetMaxToolCalls} tools`
-        : undefined,
-      typeof stats.loopBudgetMaxModelVisibleBytes === 'number'
-        ? `${formatBytes(stats.modelVisibleToolBytes)}/${formatBytes(stats.loopBudgetMaxModelVisibleBytes)} visible`
-        : undefined,
-    ].filter(Boolean);
-    lines.push(`Budget cap ${caps.join(', ')} (${formatLoopBudgetSource(stats)})`);
+  if (typeof stats.loopBudgetMaxModelVisibleBytes === 'number') {
+    lines.push(
+      `Output allowance ${formatBytes(stats.loopBudgetMaxModelVisibleBytes)} model-visible (${formatLoopBudgetSource(stats)})`
+    );
   }
   return lines;
 }

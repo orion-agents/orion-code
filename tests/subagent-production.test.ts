@@ -148,9 +148,13 @@ describe('ProductionSubagentRuntimeV1', () => {
 
     expect(outcome.result.status).toBe('failed');
     expect(outcome.result.usage.modelRequests).toBe(1);
-    // Query's frozen loop budget prevents request two before the provider
-    // boundary; the single admitted request was also charged to the tree lease.
-    expect(model.preflightCalls).toBe(1);
+    expect(outcome.result.stopDecision).toMatchObject({
+      status: 'stopped',
+      reason: { code: 'subagent_budget_exceeded' },
+      resources: { llmRequests: { used: 1, limit: 1 } },
+    });
+    // The child lease rejects the second attempt before the provider is invoked.
+    expect(model.preflightCalls).toBe(2);
     expect(outcome.receipt).toBeDefined();
     const childStore = new ThreadEventStore(join(root, 'children'), outcome.receipt!.childThreadId);
     expect(childStore.loadProjection().turns[outcome.receipt!.childTurnId]).toMatchObject({

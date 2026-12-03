@@ -96,8 +96,6 @@ describe('query generator', () => {
         providerRetryErrorTypes: [],
         providerFallbackCount: 0,
         providerUsingFallback: false,
-        singleReadOnlyStreak: 0,
-        batchReadSuggestionCount: 0,
         localFastPathUsed: false,
         stopDecision: {
           schemaVersion: 1,
@@ -426,6 +424,10 @@ describe('query generator', () => {
             stopDecision: expect.objectContaining({
               disposition: 'pause_scope',
               reason: expect.objectContaining({ code: 'mandatory_context_over_budget' }),
+              resources: expect.objectContaining({
+                llmRequests: { used: 0 },
+                toolCalls: { used: 0 },
+              }),
             }),
           }),
         }),
@@ -864,233 +866,62 @@ describe('query generator', () => {
     expect(complete.stats?.providerFallbackToModel).toBeUndefined();
   });
 
-  test('stops before another model request when LLM request budget is reached', async () => {
-    const llm = makeMockLLM([
-      {
-        content: '',
-        model: 'test-model',
-        usage: { promptTokens: 40, completionTokens: 5 },
-        toolCalls: [
-          {
-            id: 'call-1',
-            type: 'function',
-            function: { name: 'read_file', arguments: '{"path":"/test"}' },
-          },
-        ],
-      },
-      { content: 'should not be requested', model: 'test-model' },
-    ]);
-
-    const events: QueryEvent[] = [];
-    for await (const event of query({
-      messages: [
-        { role: 'system', content: 'You are a bot.' },
-        { role: 'user', content: 'Read repeatedly' },
-      ],
-      tools: [mockTool],
-      toolExecutor: async () => JSON.stringify({ success: true, output: 'file content' }),
-      llm,
-      // Deprecated callers remain safe: maxTurns is treated as a request resource cap,
-      // never as evidence that the parent task completed.
-      maxTurns: 1,
-    })) {
-      events.push(event);
-    }
-
-    const complete = events[events.length - 1] as Extract<QueryEvent, { type: 'complete' }>;
-    expect(llm.chatStream).toHaveBeenCalledTimes(1);
-    expect(complete).toMatchObject({
-      type: 'complete',
-      stats: {
-        finishReason: 'budget_exceeded',
-        stopDecision: {
-          scope: 'request',
-          status: 'stopped',
-          disposition: 'resume_allowed',
-          reason: { code: 'llm_request_budget' },
-          resources: {
-            llmRequests: { used: 1, limit: 1 },
-          },
-        },
-        budgetExceededReason: 'LLM request budget 1 reached',
-        llmRequests: 1,
-        loopBudgetSource: 'config',
-        loopBudgetMaxLlmRequests: 1,
-        loopBudgetMaxToolCalls: DEFAULT_LOOP_BUDGET.maxToolCallsPerUserTurn,
-        loopBudgetConfigOverride: true,
-        continuationActions: [
-          'reply_continue',
-          'narrow_instruction',
-          'inspect_loop_stats',
-          'raise_budget',
-        ],
-        lastToolName: 'read_file',
-        lastToolSuccess: true,
-      },
-    });
-    expect(complete.stats?.continuationHint).toContain('Reply `继续`');
-    expect(complete.usage).toEqual({ promptTokens: 40, completionTokens: 5 });
-    expect(complete.content).toContain('Agent loop budget reached');
-    expect(complete.content).toContain('preserved the current session state');
-    expect(complete.content).toContain('reply `继续`');
-    expect(complete.content).toContain('raise agentLoop.budget');
-  });
-
-  test('stops before executing tools when tool-call budget would be exceeded', async () => {
-    const llm = makeMockLLM([
-      {
-        content: 'Need several files',
-        model: 'test-model',
-        toolCalls: [
-          {
-            id: 'call-1',
-            type: 'function',
-            function: { name: 'read_file', arguments: '{"path":"/one"}' },
-          },
-          {
-            id: 'call-2',
-            type: 'function',
-            function: { name: 'read_file', arguments: '{"path":"/two"}' },
-          },
-        ],
-      },
-    ]);
-    const toolExecutor = jest.fn(async () =>
-      JSON.stringify({ success: true, output: 'file content' })
-    );
-
-    const events: QueryEvent[] = [];
-    for await (const event of query({
-      messages: [
-        { role: 'system', content: 'You are a bot.' },
-        { role: 'user', content: 'Read both files' },
-      ],
-      tools: [mockTool],
-      toolExecutor,
-      llm,
-      loopBudget: { maxToolCallsPerUserTurn: 1 },
-    })) {
-      events.push(event);
-    }
-
-    const complete = events[events.length - 1] as Extract<QueryEvent, { type: 'complete' }>;
-    expect(llm.chatStream).toHaveBeenCalledTimes(1);
-    expect(toolExecutor).not.toHaveBeenCalled();
-    expect(events.some(event => event.type === 'assistant_tool_calls')).toBe(false);
-    expect(events.some(event => event.type === 'tool_call')).toBe(false);
-    expect(complete).toMatchObject({
-      type: 'complete',
-      stats: {
-        finishReason: 'budget_exceeded',
-        budgetExceededReason: 'tool call budget 1 would be exceeded by 2 requested tools',
-        llmRequests: 1,
-        toolCalls: 0,
-        loopBudgetMaxToolCalls: 1,
-        continuationActions: [
-          'reply_continue',
-          'narrow_instruction',
-          'inspect_loop_stats',
-          'raise_budget',
-        ],
-      },
-    });
-    expect(complete.stats?.continuationHint).toContain('Reply `继续`');
-  });
-
-  test('promotes default budget when a task becomes a tool-heavy loop', async () => {
-    const toolResponses: LLMResponse[] = Array.from({ length: 24 }, (_, index) => ({
+  test('continues past 256 requests and reports uncapped tool and request metrics', async () => {
+    const responses: LLMResponse[] = Array.from({ length: 256 }, (_, index) => ({
       content: '',
       model: 'test-model',
       toolCalls: [
         {
-          id: `call-${index}`,
+          id: String(index),
           type: 'function',
-          function: { name: 'read_file', arguments: `{"path":"/test-${index}"}` },
+          function: { name: 'read_file', arguments: '{"path":"repeat.txt"}' },
         },
       ],
     }));
     const llm = makeMockLLM([
-      ...toolResponses,
-      { content: 'Done after promoted budget', model: 'test-model' },
+      ...responses,
+      { content: 'Done after 256 reads', model: 'test-model' },
     ]);
-
+    const toolExecutor = jest.fn(async () =>
+      JSON.stringify({ success: true, output: 'same content' })
+    );
+    const messages: Message[] = [{ role: 'user', content: 'Read as needed' }];
     const events: QueryEvent[] = [];
-    for await (const event of query({
-      messages: [
-        { role: 'system', content: 'You are a bot.' },
-        { role: 'user', content: 'work on it' },
-      ],
-      tools: [mockTool],
-      toolExecutor: async () => JSON.stringify({ success: true, output: 'file content' }),
-      llm,
-    })) {
+    for await (const event of query({ messages, tools: [mockTool], toolExecutor, llm })) {
       events.push(event);
     }
 
-    const complete = events[events.length - 1] as Extract<QueryEvent, { type: 'complete' }>;
-    expect(llm.chatStream).toHaveBeenCalledTimes(25);
-    expect(complete).toMatchObject({
+    expect(toolExecutor).toHaveBeenCalledTimes(256);
+    expect(messages.some(message => message.content.includes('[Orion Code loop]'))).toBe(false);
+    expect(events.at(-1)).toMatchObject({
       type: 'complete',
-      content: 'Done after promoted budget',
+      content: 'Done after 256 reads',
       stats: {
         finishReason: 'completed',
-        llmRequests: 25,
-        toolCalls: 24,
-        loopBudgetSource: 'complex',
-        loopBudgetBaseProfile: 'complex',
-        loopBudgetMaxLlmRequests: 256,
-        loopBudgetMaxToolCalls: 180,
+        toolProgressObservations: 1,
+        stopDecision: {
+          resources: { llmRequests: { used: 257 }, toolCalls: { used: 256 } },
+        },
       },
     });
+    const complete = events.at(-1) as Extract<QueryEvent, { type: 'complete' }>;
+    expect(complete.stats?.stopDecision?.resources.llmRequests?.limit).toBeUndefined();
+    expect(complete.stats?.stopDecision?.resources.toolCalls?.limit).toBeUndefined();
   });
 
   test.each([
+    { name: 'compacts when enabled', disabled: false, otherOwner: false },
+    { name: 'continues without compaction when disabled', disabled: true, otherOwner: false },
     {
-      name: 'continues adaptive work past both old 48- and 64-request limits',
-      responses: 70,
-      limit: 256,
-      requests: 71,
-      reason: 'completed',
-      adaptive: true,
-    },
-    {
-      name: 'preserves the profile ceiling in explicit fixed mode',
-      responses: 49,
-      limit: 48,
-      requests: 48,
-      fixedPolicy: true,
-      reason: 'budget_paused_compact_pending',
-    },
-    {
-      name: 'observes a configured hard cap',
-      responses: 49,
-      limit: 48,
-      requests: 48,
-      configured: true,
-      reason: 'budget_paused_compact_pending',
-    },
-    {
-      name: 'continues useful work if compaction is disabled and context has room',
-      responses: 49,
-      limit: 256,
-      requests: 50,
-      disabled: true,
-      reason: 'completed',
-      adaptive: true,
-    },
-    {
-      name: 'leaves other loop owners unchanged',
-      responses: 49,
-      limit: 48,
-      requests: 48,
+      name: 'continues for owners without proactive tool-pressure compaction',
+      disabled: false,
       otherOwner: true,
-      reason: 'llm_request_budget',
     },
   ])('$name when tool output approaches its allowance', async fixture => {
     const input = 'Review the implementation across 50 files';
     const coordinator = new CompactCoordinator({ modelId: 'test-model' });
     if (fixture.disabled) coordinator.getAutomatic().configure({ enabled: false });
-    const replies: LLMResponse[] = Array.from({ length: fixture.responses }, (_, index) => ({
+    const replies: LLMResponse[] = Array.from({ length: 55 }, (_, index) => ({
       content: '',
       model: 'test-model',
       toolCalls: [
@@ -1126,15 +957,8 @@ describe('query generator', () => {
       llm,
       input,
       compactCoordinator: coordinator,
-      allowBudgetRecovery: !fixture.otherOwner,
-      loopBudget: resolveRuntimeLoopBudget(
-        input,
-        fixture.configured
-          ? { agentLoop: { budget: { maxLlmRequestsPerUserTurn: 48 } } }
-          : fixture.fixedPolicy
-            ? { agentLoop: { budgetPolicy: 'fixed' } }
-            : {}
-      ),
+      allowToolPressureCompaction: !fixture.otherOwner,
+      loopBudget: resolveRuntimeLoopBudget(input, {}),
     })) {
       events.push(event);
     }
@@ -1161,197 +985,13 @@ describe('query generator', () => {
       expect(complete.compact).toBeUndefined();
     }
     expect(llm.chat).not.toHaveBeenCalled();
-    expect(llm.chatStream).toHaveBeenCalledTimes(fixture.requests);
-    const windows = events.filter(event => event.type === 'budget_recovery');
-    expect(windows).toHaveLength(fixture.adaptive ? Math.ceil((fixture.requests - 48) / 8) : 0);
-    expect(windows.every(window => window.reason === 'progress')).toBe(true);
-    expect(complete.stats?.loopBudgetRequestPolicy).toBe(fixture.adaptive ? 'adaptive' : 'fixed');
+    expect(llm.chatStream).toHaveBeenCalledTimes(56);
     expect(complete.stats?.stopDecision).toMatchObject({
-      reason: { code: fixture.reason },
+      reason: { code: 'completed' },
       resources: {
-        llmRequests: { used: fixture.requests, limit: fixture.limit },
-        toolCalls: { used: toolExecutor.mock.calls.length, limit: 180 },
+        llmRequests: { used: 56 },
+        toolCalls: { used: 55 },
         modelVisibleToolBytes: { limit: 98304 },
-      },
-    });
-  });
-
-  test.each([
-    { success: true, expectedRequests: 17 },
-    { success: false, expectedRequests: 16 },
-  ])('stops after one corrective step for stagnant tool responses ($success)', async fixture => {
-    const responses: LLMResponse[] = Array.from({ length: 25 }, (_, index) => ({
-      content: `I am making progress, attempt ${index}`,
-      model: 'test-model',
-      toolCalls: [
-        {
-          id: `read-${index}`,
-          type: 'function',
-          function: {
-            name: 'read_file',
-            arguments: JSON.stringify({ path: index % 2 ? './file.ts' : 'file.ts' }),
-          },
-        },
-      ],
-    }));
-    const llm = makeMockLLM(responses);
-    const events: QueryEvent[] = [];
-    for await (const event of query({
-      messages: [{ role: 'user', content: 'Implement the requested change' }],
-      tools: [mockTool],
-      toolExecutor: async () =>
-        JSON.stringify({
-          success: fixture.success,
-          output: fixture.success ? 'unchanged file' : '',
-          ...(fixture.success ? {} : { error: 'path not found' }),
-        }),
-      llm,
-    }))
-      events.push(event);
-
-    expect(llm.chatStream).toHaveBeenCalledTimes(fixture.expectedRequests);
-    expect(events.filter(event => event.type === 'budget_recovery')).toEqual([
-      { type: 'budget_recovery', additionalRequests: 8, reason: 'recovery' },
-    ]);
-    expect(events.at(-1)).toMatchObject({
-      type: 'complete',
-      stats: {
-        finishReason: 'budget_exceeded',
-        stopDecision: { status: 'failed', reason: { code: 'no_progress_after_recovery' } },
-      },
-    });
-  });
-
-  test('resets the stall window after fresh tool evidence and reaches a verified completion', async () => {
-    const freshPath = 'verified.ts';
-    const responses: LLMResponse[] = Array.from({ length: 14 }, (_, index) => ({
-      content: '',
-      model: 'test-model',
-      toolCalls: [
-        {
-          id: `read-${index}`,
-          type: 'function',
-          function: {
-            name: 'read_file',
-            arguments: JSON.stringify({ path: index === 11 ? freshPath : 'existing.ts' }),
-          },
-        },
-      ],
-    }));
-    const llm = makeMockLLM([...responses, { content: 'Complete', model: 'test-model' }]);
-    let verified = false;
-    const harness = {
-      assembleMessages: jest.fn((messages: Message[]) => messages),
-      getCapsule: jest.fn(),
-      toJSON: jest.fn(() => ({})),
-      beforeToolUse: jest.fn(),
-      recordAssistantResponse: jest.fn(),
-      beforeComplete: jest.fn(() => ({ canComplete: verified })),
-      recordToolResult: jest.fn(),
-    } as unknown as NonNullable<Parameters<typeof query>[0]['harness']>;
-    const events: QueryEvent[] = [];
-    for await (const event of query({
-      messages: [{ role: 'user', content: 'Verify the change' }],
-      tools: [mockTool],
-      toolExecutor: async (_name, args) => {
-        if (args.path === freshPath) verified = true;
-        return JSON.stringify({ success: true, output: 'observed tool result' });
-      },
-      llm,
-      harness,
-    }))
-      events.push(event);
-
-    expect(llm.chatStream).toHaveBeenCalledTimes(15);
-    expect(events.filter(event => event.type === 'budget_recovery')).toEqual([
-      { type: 'budget_recovery', additionalRequests: 8, reason: 'recovery' },
-    ]);
-    expect(harness.beforeComplete).toHaveBeenCalledTimes(1);
-    expect(events.at(-1)).toMatchObject({
-      type: 'complete',
-      stats: { stopDecision: { status: 'completed', reason: { code: 'completed' } } },
-    });
-  });
-
-  test('keeps an emergency safety ceiling when real progress continues', async () => {
-    const responses: LLMResponse[] = Array.from({ length: 257 }, (_, index) => ({
-      content: '',
-      model: 'test-model',
-      toolCalls: [
-        {
-          id: `read-${index}`,
-          type: 'function',
-          function: {
-            name: 'read_file',
-            arguments: JSON.stringify({ path: `fixture-${index}.ts` }),
-          },
-        },
-      ],
-    }));
-    const llm = makeMockLLM(responses);
-    let complete: QueryEvent | undefined;
-    for await (const event of query({
-      messages: [{ role: 'user', content: 'Inspect the fixture files' }],
-      tools: [mockTool],
-      toolExecutor: async () => JSON.stringify({ success: true, output: 'file contents' }),
-      llm,
-      loopBudget: { maxToolCallsPerUserTurn: 300 },
-    })) {
-      if (event.type === 'complete') complete = event;
-    }
-    expect(llm.chatStream).toHaveBeenCalledTimes(256);
-    expect(complete).toMatchObject({
-      type: 'complete',
-      stats: {
-        loopBudgetRequestPolicy: 'adaptive',
-        stopDecision: { status: 'stopped', reason: { code: 'request_safety_limit' } },
-      },
-    });
-  });
-
-  test('does not promote direct custom LLM request caps', async () => {
-    const toolResponses: LLMResponse[] = Array.from({ length: 8 }, (_, index) => ({
-      content: '',
-      model: 'test-model',
-      toolCalls: [
-        {
-          id: `call-${index}`,
-          type: 'function',
-          function: { name: 'read_file', arguments: `{"path":"/test-${index}"}` },
-        },
-      ],
-    }));
-    const llm = makeMockLLM([
-      ...toolResponses,
-      { content: 'should not be requested', model: 'test-model' },
-    ]);
-
-    const events: QueryEvent[] = [];
-    for await (const event of query({
-      messages: [
-        { role: 'system', content: 'You are a bot.' },
-        { role: 'user', content: 'work on it' },
-      ],
-      tools: [mockTool],
-      toolExecutor: async () => JSON.stringify({ success: true, output: 'file content' }),
-      llm,
-      loopBudget: { maxLlmRequestsPerUserTurn: 8 },
-    })) {
-      events.push(event);
-    }
-
-    const complete = events[events.length - 1] as Extract<QueryEvent, { type: 'complete' }>;
-    expect(llm.chatStream).toHaveBeenCalledTimes(8);
-    expect(complete).toMatchObject({
-      type: 'complete',
-      stats: {
-        finishReason: 'budget_exceeded',
-        budgetExceededReason: 'LLM request budget 8 reached',
-        llmRequests: 8,
-        toolCalls: 8,
-        loopBudgetSource: 'config',
-        loopBudgetMaxLlmRequests: 8,
-        loopBudgetConfigOverride: true,
       },
     });
   });
@@ -1368,7 +1008,20 @@ describe('query generator', () => {
       assembleMessages: jest.fn((inputMessages: Message[]) => inputMessages),
       getCapsule: jest.fn(() => ({ summary: '' })),
       recordAssistantResponse: jest.fn(),
-      beforeComplete: jest.fn(() => ({ canComplete: false, reason: 'needs verification' })),
+      beforeComplete: jest.fn(() => ({
+        canComplete: false,
+        missing: ['Passing npm test'],
+        stopDecision: {
+          schemaVersion: 1,
+          scope: 'request',
+          status: 'stopped',
+          disposition: 'resume_allowed',
+          reason: { code: 'completion_gate', message: 'Passing npm test is required.' },
+          evidence: [],
+          nextActions: [],
+          resources: {},
+        },
+      })),
       asCompletionBlockedMessage: jest.fn(() => ({
         role: 'user' as const,
         content: 'Continue until verified.',
@@ -1400,14 +1053,13 @@ describe('query generator', () => {
         toolCalls: 0,
         loopBudgetSource: 'default',
         loopBudgetBaseProfile: 'default',
-        loopBudgetRequestPolicy: 'adaptive',
-        loopBudgetMaxLlmRequests: 256,
+        stopDecision: { resources: { llmRequests: { used: 2 }, toolCalls: { used: 0 } } },
       },
     });
     expect(complete.content).toContain('Completion gate stopped this turn');
   });
 
-  test('records fragmented single read-only turns and injects batch_read guidance', async () => {
+  test('observes single reads without injecting tool-choice guidance', async () => {
     const llm = makeMockLLM([
       {
         content: '',
@@ -1444,13 +1096,12 @@ describe('query generator', () => {
       toolExecutor: async (_name, args) =>
         JSON.stringify({ success: true, output: `content:${args.path}` }),
       llm,
-      loopBudget: { maxReadOnlyFragmentation: 2 },
     })) {
       events.push(event);
     }
 
     const thirdRequestMessages = (llm.chatStream as jest.Mock).mock.calls[2][0] as Message[];
-    expect(thirdRequestMessages.map(message => message.content).join('\n')).toContain(
+    expect(thirdRequestMessages.map(message => message.content).join('\n')).not.toContain(
       'prefer batch_read'
     );
     const complete = events.find(event => event.type === 'complete') as Extract<
@@ -1458,9 +1109,7 @@ describe('query generator', () => {
       { type: 'complete' }
     >;
     expect(complete.stats).toMatchObject({
-      singleReadOnlyStreak: 0,
-      batchReadSuggestionCount: 1,
-      loopBudgetMaxReadOnlyFragmentation: 2,
+      toolProgressObservations: 2,
     });
   });
 
@@ -2117,11 +1766,12 @@ describe('query generator', () => {
     expect(messages).toHaveLength(2);
   });
 
-  test('uses a resumable resource decision instead of a fixed turn completion', async () => {
+  test('stops on remaining Goal tokens before admitting tools from the crossing response', async () => {
     const llm = makeMockLLM([
       {
         content: '',
         model: 'test-model',
+        usage: { promptTokens: 40, completionTokens: 5 },
         toolCalls: [
           {
             id: 'call-1',
@@ -2130,48 +1780,116 @@ describe('query generator', () => {
           },
         ],
       },
-      {
-        content: '',
-        model: 'test-model',
-        toolCalls: [
-          {
-            id: 'call-2',
-            type: 'function',
-            function: { name: 'read_file', arguments: '{"path":"/2"}' },
-          },
-        ],
-      },
     ]);
-
-    const messages: Message[] = [
-      { role: 'system', content: 'You are a bot.' },
-      { role: 'user', content: 'Go' },
-    ];
-
+    const toolExecutor = jest.fn(async () => 'result');
     const events: QueryEvent[] = [];
     for await (const event of query({
-      messages,
+      messages: [{ role: 'user', content: 'Go' }],
       tools: [mockTool],
-      toolExecutor: async () => 'result',
+      toolExecutor,
       llm,
-      loopBudget: { maxLlmRequestsPerUserTurn: 1 },
+      remainingGoalTokens: 45,
     })) {
       events.push(event);
     }
 
-    const complete = events.find(e => e.type === 'complete');
-    expect(complete).toBeDefined();
+    expect(llm.chatStream).toHaveBeenCalledTimes(1);
+    expect(toolExecutor).not.toHaveBeenCalled();
+    expect(events.at(-1)).toMatchObject({
+      type: 'complete',
+      usage: { promptTokens: 40, completionTokens: 5 },
+      stats: {
+        finishReason: 'budget_exceeded',
+        stopDecision: {
+          status: 'stopped',
+          reason: { code: 'goal_token_budget' },
+          resources: { llmRequests: { used: 1 }, toolCalls: { used: 0 } },
+        },
+      },
+    });
+  });
 
-    expect((complete as any).content).toContain('Agent loop budget reached');
-    expect(events.filter(e => e.type === 'request_start')).toHaveLength(1);
-    expect((complete as Extract<QueryEvent, { type: 'complete' }>).stats).toMatchObject({
-      finishReason: 'budget_exceeded',
-      turnsStarted: 1,
-      llmRequests: 1,
-      stopDecision: {
-        scope: 'request',
-        status: 'stopped',
-        disposition: 'resume_allowed',
+  test('enforces the elapsed Goal budget during a provider request', async () => {
+    const llm = makeMockLLM([]);
+    llm.chatStream.mockImplementationOnce(
+      (_messages, _callbacks, _tools, options) =>
+        new Promise((_resolve, reject) => {
+          const signal = options?.abortSignal;
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        })
+    );
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages: [{ role: 'user', content: 'Go' }],
+      tools: [],
+      toolExecutor: async () => 'unused',
+      llm,
+      goalDeadlineAt: Date.now() + 400,
+    }))
+      events.push(event);
+
+    expect(llm.chatStream).toHaveBeenCalledTimes(1);
+    expect(events.at(-1)).toMatchObject({
+      type: 'complete',
+      stats: {
+        finishReason: 'budget_exceeded',
+        stopDecision: { status: 'stopped', reason: { code: 'goal_time_budget' } },
+      },
+    });
+  });
+
+  test('continues on explicit provider signals and pairs tools even when endTurn is true', async () => {
+    const llm = makeMockLLM([
+      { content: '', model: 'test-model', endTurn: false },
+      { content: 'Checkpoint', model: 'test-model', endTurn: false },
+      {
+        content: '',
+        model: 'test-model',
+        endTurn: true,
+        toolCalls: [
+          {
+            id: 'read',
+            type: 'function',
+            function: { name: 'read_file', arguments: '{"path":"a"}' },
+          },
+        ],
+      },
+      { content: 'Final result', model: 'test-model', endTurn: true },
+    ]);
+    const messages: Message[] = [{ role: 'user', content: 'Continue' }];
+    const events: QueryEvent[] = [];
+    const toolExecutor = jest.fn(async () => JSON.stringify({ success: true, output: 'answer' }));
+    for await (const event of query({ messages, tools: [mockTool], toolExecutor, llm })) {
+      events.push(event);
+    }
+    expect(llm.chatStream).toHaveBeenCalledTimes(4);
+    expect(toolExecutor).toHaveBeenCalledTimes(1);
+    expect(messages.filter(message => message.role === 'assistant' && !message.tool_calls)).toEqual(
+      [
+        { role: 'assistant', content: 'Checkpoint' },
+        { role: 'assistant', content: 'Final result' },
+      ]
+    );
+    expect(events.at(-1)).toMatchObject({ type: 'complete', content: 'Final result' });
+  });
+
+  test('reports a provider protocol failure for a tool finish without any calls', async () => {
+    const llm = makeMockLLM([
+      { content: 'An unfinished draft', model: 'test-model', finishReason: 'tool_calls' },
+    ]);
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages: [{ role: 'user', content: 'Do the work' }],
+      tools: [mockTool],
+      toolExecutor: async () => 'unused',
+      llm,
+    }))
+      events.push(event);
+    expect(events.at(-1)).toMatchObject({
+      type: 'complete',
+      stats: {
+        finishReason: 'failed',
+        stopDecision: { reason: { code: 'provider_missing_tool_calls' } },
       },
     });
   });

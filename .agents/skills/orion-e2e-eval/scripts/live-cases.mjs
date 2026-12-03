@@ -114,13 +114,6 @@ function setup(scratch, name, model) {
         { ...model.model, maxOutputTokens: Math.min(model.model.maxOutputTokens ?? 2048, 2048) },
       ],
       defaultModel: model.model.id,
-      agentLoop: {
-        budgetPolicy: 'fixed',
-        budget: {
-          maxLlmRequestsPerUserTurn: REQUEST_LIMIT,
-          maxToolCallsPerUserTurn: TOOL_LIMIT,
-        },
-      },
     }),
     { mode: 0o600 }
   );
@@ -207,13 +200,18 @@ function turns(profile) {
       const final = own.find(event =>
         ['turn.completed', 'turn.failed', 'turn.interrupted'].includes(event.payload.type)
       );
-      const task = JSON.parse(JSON.parse(commit.payload.data.receipt).taskContext);
+      const receipt = JSON.parse(commit.payload.data.receipt);
+      const task = JSON.parse(receipt.taskContext);
+      const decision = receipt.stopDecision
+        ? JSON.parse(receipt.stopDecision)
+        : outcome.stopDecision;
       return {
         turnId: commit.turnId,
         digest: commit.payload.data.digest,
         terminal: commit.payload.data.terminal,
         finishReason: outcome.finishReason ?? null,
-        modelRequests: outcome.stopDecision?.resources?.llmRequests?.used ?? null,
+        modelRequests: decision?.resources?.llmRequests?.used ?? null,
+        toolCalls: decision?.resources?.toolCalls?.used ?? tools.length,
         durationMs: final && own[0] ? final.timestamp - own[0].timestamp : null,
         npmTestEvidence: (task?.ledger ?? []).some(
           ({ metadata }) =>
@@ -231,7 +229,6 @@ function summary(turn) {
   const { toolReceipts, answer, ...observed } = turn;
   return {
     ...observed,
-    toolCalls: toolReceipts.length,
     failedTools: toolReceipts
       .filter(receipt => !receipt.success)
       .map(({ toolName, terminalPhase }) => ({ toolName, terminalPhase })),
@@ -244,6 +241,11 @@ function completed(turn, phase) {
     turn?.terminal === 'completed' && turn.finishReason === 'completed',
     phase + ' did not commit a normal completion.'
   );
+  check(
+    Number.isInteger(turn.modelRequests) && turn.modelRequests <= REQUEST_LIMIT,
+    phase + ' exceeded the model request allowance or did not record request usage.'
+  );
+  check(turn.toolCalls <= TOOL_LIMIT, phase + ' exceeded the tool call allowance.');
 }
 
 function readEvidence(turn, run) {
@@ -515,7 +517,11 @@ export async function liveCases({ scripts, binary, selected, options, python }) 
       tier: 'live-smoke',
       target: 'orion-binary',
       model: model.model.model,
-      budget: { modelRequestsPerTurn: REQUEST_LIMIT, toolsPerTurn: TOOL_LIMIT },
+      budget: {
+        timeoutSeconds: TIMEOUT_SECONDS,
+        acceptedModelRequestsPerTurn: REQUEST_LIMIT,
+        acceptedToolCallsPerTurn: TOOL_LIMIT,
+      },
     };
     try {
       row.evidence = await operation();
