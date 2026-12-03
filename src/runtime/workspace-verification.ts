@@ -14,8 +14,8 @@ const ignoredDirectories = new Set([
 
 /**
  * Observe file identities at verification boundaries without reading file contents.
- * Git supplies the tracked and nonignored file scope when available. Other projects
- * use the same filesystem walk without a Git filter.
+ * Git supplies the tracked and nonignored file scope, plus the staged object
+ * and HEAD identities used by diff checks. Other projects use the filesystem walk.
  */
 export function captureVerificationWorkspace(
   workspace: string,
@@ -30,7 +30,7 @@ export function captureVerificationWorkspace(
         .map(path => path.split(sep).join('/'))
     );
     const gitScope = listGitScope(root);
-    const digest = createHash('sha256').update('workspace-verification-v1\0' + root + '\0');
+    const digest = createHash('sha256').update('workspace-verification-v2\0' + root + '\0');
 
     const visit = (
       directory: string,
@@ -38,6 +38,11 @@ export function captureVerificationWorkspace(
       scope: ReturnType<typeof listGitScope>,
       scopeOffset = 0
     ): void => {
+      if (scope) {
+        digest.update('git\0' + prefix + '\0');
+        digest.update(scope.head + '\0');
+        digest.update(scope.indexDigest + '\0');
+      }
       const entries = readdirSync(directory, { withFileTypes: true }).sort((left, right) =>
         left.name < right.name ? -1 : left.name > right.name ? 1 : 0
       );
@@ -52,7 +57,8 @@ export function captureVerificationWorkspace(
           // A gitlink lists the directory itself only. Inspect its worktree
           // against its own ignore rules rather than hashing the gitlink alone.
           if (scope?.files.has(scopedPath) && !scope.ancestors.has(scopedPath)) {
-            visit(absolute, path + '/', listGitScope(absolute), path.length + 1);
+            const nested = existsSync(join(absolute, '.git')) ? listGitScope(absolute) : undefined;
+            visit(absolute, path + '/', nested, path.length + 1);
           } else {
             visit(absolute, path + '/', scope, scopeOffset);
           }
@@ -73,27 +79,42 @@ export function captureVerificationWorkspace(
   }
 }
 
-function listGitScope(
-  root: string
-): { readonly files: ReadonlySet<string>; readonly ancestors: ReadonlySet<string> } | undefined {
+interface GitScope {
+  readonly files: ReadonlySet<string>;
+  readonly ancestors: ReadonlySet<string>;
+  readonly head: string;
+  readonly indexDigest: string;
+}
+
+function listGitScope(root: string): GitScope | undefined {
   let search = root;
   while (!existsSync(join(search, '.git'))) {
     const parent = dirname(search);
     if (parent === search) return undefined;
     search = parent;
   }
+  const options = { cwd: root, timeout: 2_000, maxBuffer: 8 * 1024 * 1024 };
   const listed = spawnSync(
     'git',
     ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '.'],
-    { cwd: root, encoding: 'utf8', timeout: 2_000, maxBuffer: 8 * 1024 * 1024 }
+    options
   );
-  if (listed.status !== 0) return undefined;
-  const files = new Set(listed.stdout.split('\0').filter(Boolean));
+  const staged = spawnSync('git', ['ls-files', '--stage', '-z', '--', '.'], options);
+  const head = spawnSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], options);
+  if (listed.status !== 0 || staged.status !== 0 || (head.status !== 0 && head.status !== 1)) {
+    throw new Error('Git verification scope could not be observed.');
+  }
+  const files = new Set(listed.stdout.toString('utf8').split('\0').filter(Boolean));
   const ancestors = new Set<string>();
   for (const path of files) {
     for (let slash = path.indexOf('/'); slash >= 0; slash = path.indexOf('/', slash + 1)) {
       ancestors.add(path.slice(0, slash));
     }
   }
-  return { files, ancestors };
+  return {
+    files,
+    ancestors,
+    head: head.stdout.toString('utf8').trim(),
+    indexDigest: createHash('sha256').update(staged.stdout).digest('hex'),
+  };
 }

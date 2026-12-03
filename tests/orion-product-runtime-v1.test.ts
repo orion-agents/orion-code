@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -1627,6 +1628,242 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   );
 
+  test.each([false, true])(
+    'binds a staged check to semantic index entries (stage changed: %s)',
+    async changed => {
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd: projectPath, stdio: 'pipe' });
+      const path = join(projectPath, 'tracked.txt');
+      git('init', '-q');
+      writeFileSync(path, 'base\n');
+      git('add', 'tracked.txt');
+      git(
+        '-c',
+        'user.email=orion@example.invalid',
+        '-c',
+        'user.name=Orion Fixture',
+        'commit',
+        '-qm',
+        'baseline'
+      );
+      writeFileSync(path, 'staged clean\n');
+      git('add', 'tracked.txt');
+      writeFileSync(path, 'worktree trailing space \n');
+      const answer = { content: 'STAGED_CHECK_COMPLETE', model: 'model-test' };
+      const llm = createFakeLlm([
+        terminalTool('initial-staged-check', 'git diff --cached --check'),
+        terminalTool('observe-index', changed ? 'git add -- tracked.txt' : 'git status --short'),
+        answer,
+        answer,
+      ]);
+      const fixture = createProductFixture(llm);
+      const core = createFirstPartyCoreToolProviderV1({
+        context: {
+          cwd: projectPath,
+          config: { name: fixture.config.name, mode: fixture.config.mode },
+        },
+      });
+      const runtime = createProductOrionRuntimeV1(
+        { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true },
+        createSession(projectPath, 'model-test').id
+      );
+      await runtime.start();
+      try {
+        runtime.thread.dispatch({
+          type: 'turn.start',
+          data: {
+            input: 'Run \x60git diff --cached --check\x60 and ensure it passes.',
+            mode: 'build',
+          },
+        });
+        await runtime.thread.waitForIdle();
+        const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
+        const commit = parseTurnCommitV1(turn.commit!.receipt);
+        expect(JSON.parse(commit.outcome!)).toMatchObject({
+          finishReason: changed ? 'completion_gate' : 'completed',
+        });
+        expect(readFileSync(path, 'utf8')).toBe('worktree trailing space \n');
+        if (changed) {
+          expect(() => git('diff', '--cached', '--check')).toThrow();
+          expect(JSON.parse(commit.stopDecision!).reason.message).toContain(
+            'Verification stale for \x60git diff --cached --check\x60 in \x60.\x60'
+          );
+        } else {
+          git('diff', '--cached', '--check');
+          expect(commit.history).toContain(answer.content);
+        }
+      } finally {
+        await runtime.close('staged verification checked');
+      }
+    }
+  );
+
+  test.each([false, true])(
+    'shows the failed selector and deduplicates only identical repair feedback (different failure: %s)',
+    async changedFailure => {
+      const service = join(projectPath, 'service');
+      mkdirSync(service);
+      const diagnostic = join(root, 'verification-failure.txt');
+      writeFileSync(diagnostic, 'AUTH_ASSERTION_MISSING');
+      writeFileSync(
+        join(service, 'package.json'),
+        JSON.stringify({ scripts: { test: 'node verify.cjs' } })
+      );
+      writeFileSync(
+        join(service, 'verify.cjs'),
+        `console.error(require('node:fs').readFileSync(${JSON.stringify(diagnostic)}, 'utf8')); process.exit(1);\n`
+      );
+      const answer = { content: 'AUTH_TESTS_CANNOT_COMPLETE', model: 'model-test' };
+      const llm = createFakeLlm([
+        terminalTool('auth-1', 'npm test -- auth', 'service'),
+        answer,
+        terminalTool('auth-2', 'npm test -- auth', 'service'),
+        answer,
+        answer,
+      ]);
+      const respond = llm.chatStream.getMockImplementation()!;
+      llm.chatStream.mockImplementation(async (...args) => {
+        if (llm.chatStream.mock.calls.length === 3 && changedFailure) {
+          writeFileSync(diagnostic, 'AUTH_UNEXPECTED_RESULT');
+        }
+        return respond(...args);
+      });
+      const fixture = createProductFixture(llm);
+      const core = createFirstPartyCoreToolProviderV1({
+        context: {
+          cwd: projectPath,
+          config: { name: fixture.config.name, mode: fixture.config.mode },
+        },
+      });
+      const runtime = createProductOrionRuntimeV1(
+        { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true },
+        createSession(projectPath, 'model-test').id
+      );
+      await runtime.start();
+      try {
+        runtime.thread.dispatch({
+          type: 'turn.start',
+          data: {
+            input: 'Run \x60npm test -- auth\x60 in \x60service\x60 before finishing.',
+            mode: 'build',
+          },
+        });
+        await runtime.thread.waitForIdle();
+        expect(llm.chatStream).toHaveBeenCalledTimes(changedFailure ? 5 : 4);
+        const feedback =
+          'Verification failed for \x60npm test -- auth\x60 in \x60service\x60 (exit 1).';
+        expect(JSON.stringify(llm.chatStream.mock.calls[2][0])).toContain(feedback);
+        const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
+        const commit = parseTurnCommitV1(turn.commit!.receipt);
+        expect(commit.toolReceiptDigests).toHaveLength(2);
+        expect(JSON.parse(commit.stopDecision!)).toMatchObject({
+          status: 'stopped',
+          reason: { code: 'completion_gate', message: feedback },
+        });
+      } finally {
+        await runtime.close('check feedback verified');
+      }
+    }
+  );
+
+  test('keeps an accepted Goal check replacement across restart and verifies only the new selector', async () => {
+    const session = createSession(projectPath, 'model-test');
+    const script = join(projectPath, 'verify.cjs');
+    writeFileSync(
+      join(projectPath, 'package.json'),
+      JSON.stringify({ scripts: { test: 'node verify.cjs' } })
+    );
+    writeFileSync(script, "process.exit(process.argv[2] === 'beta' ? 1 : 0);\n");
+    const answer = { content: 'GOAL_VERIFICATION_RESULT', model: 'model-test' };
+    const llm = createFakeLlm([
+      terminalTool('try-old-check', 'npm test -- alpha'),
+      terminalTool('try-new-check', 'npm test -- beta'),
+      answer,
+      answer,
+    ]);
+    let providerStarted!: () => void;
+    let releaseProvider!: () => void;
+    const started = new Promise<void>(resolve => {
+      providerStarted = resolve;
+    });
+    const release = new Promise<void>(resolve => {
+      releaseProvider = resolve;
+    });
+    const respond = llm.chatStream.getMockImplementation()!;
+    llm.chatStream.mockImplementation(async (...args) => {
+      if (llm.chatStream.mock.calls.length === 1) {
+        providerStarted();
+        await release;
+      }
+      return respond(...args);
+    });
+    const options = (executor: jest.Mocked<LLMService>) => {
+      const fixture = createProductFixture(executor);
+      fixture.config.agentLoop = { continuation: 'manual' };
+      const core = createFirstPartyCoreToolProviderV1({
+        context: {
+          cwd: projectPath,
+          config: { name: fixture.config.name, mode: fixture.config.mode },
+        },
+      });
+      return { ...fixture, toolCatalog: core.catalog, approvalHandler: async () => true };
+    };
+    const runtime = createProductOrionRuntimeV1(options(llm), session.id);
+    await runtime.start();
+    let goalId: string | undefined;
+    try {
+      const goal = await runtime.controlGoal({
+        action: 'create',
+        objective: 'Run \x60npm test -- alpha\x60 and verify the tests pass.',
+      });
+      goalId = goal.state?.goalId;
+      await started;
+      expect(
+        runtime.thread.dispatch({
+          type: 'turn.steer',
+          data: {
+            input:
+              'Run \x60npm test -- beta\x60 instead of the earlier check and verify it passes.',
+          },
+        })
+      ).toMatchObject({ status: 'steered' });
+      releaseProvider();
+      await runtime.thread.waitForIdle();
+      expect(runtime.graph.goal.state).toMatchObject({ status: 'paused', goalId });
+      expect(runtime.graph.taskContext.getContract()!.criteria).toEqual([
+        expect.objectContaining({
+          statement: expect.stringContaining('npm test -- beta'),
+          status: 'failed',
+        }),
+      ]);
+    } finally {
+      releaseProvider();
+      await runtime.close('corrected Goal stored');
+    }
+    writeFileSync(script, 'process.exit(0);\n');
+    const resumedLlm = createFakeLlm([
+      terminalTool('passing-new-check', 'npm test -- beta'),
+      answer,
+    ]);
+    const reopened = createProductOrionRuntimeV1(options(resumedLlm), session.id);
+    await reopened.start();
+    try {
+      expect(reopened.graph.goal.state).toMatchObject({ status: 'paused', goalId });
+      await reopened.controlGoal({ action: 'resume' });
+      await reopened.thread.waitForIdle();
+      expect(resumedLlm.chatStream).toHaveBeenCalledTimes(2);
+      expect(reopened.graph.goal.state).toMatchObject({ status: 'completed', goalId });
+      expect(reopened.graph.taskContext.getContract()!.criteria).toEqual([
+        expect.objectContaining({
+          statement: expect.stringContaining('npm test -- beta'),
+          status: 'passed',
+        }),
+      ]);
+    } finally {
+      await reopened.close('corrected Goal verified');
+    }
+  });
+
   test('retains a check through no-op work and reruns it after an external edit and restart', async () => {
     const checkedFile = join(projectPath, 'verify.cjs');
     const script = "require('node:assert/strict').equal(100, 100);\n";
@@ -2465,6 +2702,21 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     });
   }
 });
+
+function terminalTool(id: string, command: string, cwd?: string): LLMResponse {
+  return {
+    content: '',
+    model: 'model-test',
+    usage: { promptTokens: 10, completionTokens: 5 },
+    toolCalls: [
+      {
+        id,
+        type: 'function',
+        function: { name: 'exec_command', arguments: JSON.stringify({ command, cwd }) },
+      },
+    ],
+  };
+}
 
 function createFakeLlm(responses: readonly LLMResponse[]): jest.Mocked<LLMService> {
   let index = 0;

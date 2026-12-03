@@ -186,7 +186,7 @@ export function requiredVerificationKinds(statement: string): VerificationKind[]
   return uniqueKinds(kinds);
 }
 
-interface RequestedCheck {
+export interface RequestedCheck {
   readonly kind: VerificationCommandKind;
   readonly command: string;
   readonly cwd?: string;
@@ -194,7 +194,18 @@ interface RequestedCheck {
 
 /** Quoted commands preserve user-specified test selectors and workspace scope. */
 export function requestedLocalChecks(statement: string): RequestedCheck[] {
-  const checks: RequestedCheck[] = [];
+  return locateRequestedChecks(statement).map(({ kind, command, cwd }) => ({ kind, command, cwd }));
+}
+
+interface LocatedCheck extends RequestedCheck {
+  readonly start: number;
+  readonly end: number;
+  readonly cwdStart?: number;
+  readonly cwdEnd?: number;
+}
+
+export function locateRequestedChecks(statement: string): LocatedCheck[] {
+  const checks: LocatedCheck[] = [];
   for (const match of statement.matchAll(/\x60([^\x60\r\n]+)\x60/gu)) {
     const [span, literal] = match;
     const command = literal.trim();
@@ -207,10 +218,61 @@ export function requestedLocalChecks(statement: string): RequestedCheck[] {
     const leading = before.match(
       /(?:\b(?:in|inside|under)\s+|在\s*)\x60([^\x60\r\n]+)\x60\s*(?:中|内|下)?\s*[,，]?\s*(?:run|execute|运行|执行)\s*$/iu
     );
-    const cwd = (trailing?.[1] ?? leading?.[1])?.trim();
-    checks.push({ kind, command, cwd });
+    const cwdMatch = trailing ?? leading;
+    const cwd = cwdMatch?.[1].trim();
+    const cwdStart = cwdMatch
+      ? (trailing ? index + span.length : (leading?.index ?? 0)) + cwdMatch[0].indexOf('`') + 1
+      : undefined;
+    checks.push({
+      kind,
+      command,
+      cwd,
+      start: index,
+      end: index + span.length,
+      ...(cwdStart === undefined
+        ? {}
+        : { cwdStart, cwdEnd: cwdStart + (cwdMatch?.[1].length ?? 0) }),
+    });
   }
   return checks;
+}
+
+export function equalRequestedChecks(
+  left: RequestedCheck,
+  right: RequestedCheck,
+  workspace: string
+): boolean {
+  return (
+    left.kind === right.kind &&
+    left.command === right.command &&
+    resolve(workspace, left.cwd ?? '.') === resolve(workspace, right.cwd ?? '.')
+  );
+}
+
+/** Rewrite only the selected command and its own directory literal. */
+export function replaceRequestedCheck(
+  statement: string,
+  previous: RequestedCheck,
+  next: RequestedCheck,
+  workspace: string
+): string {
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  for (const check of locateRequestedChecks(statement)) {
+    if (!equalRequestedChecks(check, previous, workspace)) continue;
+    const needsDirectory = next.cwd && !check.cwd && resolve(workspace, next.cwd) !== workspace;
+    edits.push({
+      start: check.start,
+      end: check.end,
+      text: '\x60' + next.command + '\x60' + (needsDirectory ? ' in \x60' + next.cwd + '\x60' : ''),
+    });
+    if (check.cwdStart !== undefined && check.cwdEnd !== undefined && next.cwd !== check.cwd) {
+      edits.push({ start: check.cwdStart, end: check.cwdEnd, text: next.cwd ?? '.' });
+    }
+  }
+  for (const { start, end, text } of edits.sort((left, right) => right.start - left.start)) {
+    statement = statement.slice(0, start) + text + statement.slice(end);
+  }
+  return statement;
 }
 
 export function matchesRequestedCheck(

@@ -114,6 +114,9 @@ export function upgradeHarnessState(
       : {}),
     ...(state?.taskChecklistTargets ? { taskChecklistTargets: state.taskChecklistTargets } : {}),
     ...(state?.goalTaskId ? { goalTaskId: state.goalTaskId } : {}),
+    ...(state?.goalVerificationBlocker
+      ? { goalVerificationBlocker: state.goalVerificationBlocker }
+      : {}),
     ...(state?.taskTodos ? { taskTodos: state.taskTodos } : {}),
     ...(state?.taskTodoReceipts ? { taskTodoReceipts: state.taskTodoReceipts } : {}),
     rootObjective,

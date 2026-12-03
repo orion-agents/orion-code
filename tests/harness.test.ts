@@ -411,7 +411,7 @@ describe('Context Harness', () => {
       }).beforeComplete()
     ).toMatchObject({
       canComplete: false,
-      missing: ['Required verification has not passed yet.'],
+      missing: ['Verification missing for Please run npm test and ensure the tests pass.'],
     });
   });
 

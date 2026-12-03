@@ -4,6 +4,7 @@ import type { LLMResponse, Message } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
 import type { TodoItem } from '../framework/tool-state';
 import { parseToolResultEnvelope } from '../framework/tool-serializer';
+import { createStopDecision } from '../framework/stop-decision';
 import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
@@ -15,6 +16,7 @@ import { createContextCapsule } from './capsule';
 import { createTaskContract, updateTaskContract } from './contract';
 import { checkToolDrift, evaluateCompletionGate, hasExplicitVerificationNeed } from './drift-guard';
 import { buildEvidenceIndex, bumpIncludedEvidence } from './evidence';
+import { goalVerificationCorrection } from './goal-verification';
 import { classifyIntent, shouldReplaceActiveInstruction } from './intent';
 import { ContextLedger } from './ledger';
 import { ProgressController } from './progress-controller';
@@ -33,6 +35,7 @@ import {
   isTrustedEvidence,
   latestArtifactWrite,
   matchesRequestedCheck,
+  replaceRequestedCheck,
   requestedFileArtifact,
   requestedLocalChecks,
   requiredVerificationKinds,
@@ -105,6 +108,7 @@ export class HarnessKernel {
   private taskChecklistTargets: string[];
   private verificationWorkspace?: string;
   private goalTaskId?: string;
+  private goalVerificationBlocker?: string;
   private taskTodos: TaskTodoItem[];
   private reportedTaskBlocker?: TaskPlanStop;
   private readonly taskTodoReceipts: TaskTodoReceipt[];
@@ -138,6 +142,7 @@ export class HarnessKernel {
     this.completionBlockCount = state.completionBlockCount ?? 0;
     this.taskEpoch = state.taskEpoch ?? 1;
     this.goalTaskId = state.goalTaskId;
+    this.goalVerificationBlocker = state.goalVerificationBlocker;
     const restoredChanges = requestedWorkspaceChanges(
       state.activeInstruction ?? this.contract?.userIntent ?? ''
     );
@@ -211,6 +216,7 @@ export class HarnessKernel {
       this.taskChecklistTargets = [];
       this.taskTodos = [];
       this.taskTodoReceipts.length = 0;
+      this.goalVerificationBlocker = undefined;
       this.completionBlockCount = 0;
       this.activeConstraints = [];
       this.nonGoals = [];
@@ -254,6 +260,60 @@ export class HarnessKernel {
 
   classifyIntent(input: string): IntentUpdate {
     return classifyIntent(input, this.toJSON());
+  }
+
+  observeGoalSteering(input: string, goalId: string): void {
+    const contract = this.contract;
+    if (!contract || this.goalTaskId !== goalId || this.config.enabled === false) return;
+    const correction = goalVerificationCorrection(contract, input);
+    if (!correction) return;
+    this.ledger.recordUserRequirement(input);
+    if ('blocker' in correction) {
+      this.goalVerificationBlocker = correction.blocker;
+      this.touch();
+      return;
+    }
+    const { previous, next } = correction;
+    const rewrite = (statement: string) =>
+      replaceRequestedCheck(statement, previous, next, contract.allowedScope.cwd);
+    const priorEvidence = new Set(
+      this.ledger
+        .getEntries()
+        .filter(entry => matchesRequestedCheck(entry, previous, contract.allowedScope.cwd))
+        .flatMap(entry => [entry.id, `ledger:${entry.id}`])
+    );
+    this.contract = {
+      ...contract,
+      objective: rewrite(contract.objective),
+      userIntent: input.trim(),
+      requirements: contract.requirements.map(rewrite),
+      successCriteria: contract.successCriteria.map(rewrite),
+      criteria: contract.criteria?.map(item => {
+        const statement = rewrite(item.statement);
+        if (statement === item.statement) return item;
+        return {
+          ...item,
+          statement,
+          status: 'pending',
+          waiver: undefined,
+          evidenceRefs: item.evidenceRefs.filter(ref => !priorEvidence.has(ref)),
+        };
+      }),
+      updatedAt: Math.max(Date.now(), contract.updatedAt + 1),
+    };
+    this.taskTodos = this.taskTodos.map(todo => {
+      const content = rewrite(todo.content);
+      if (content === todo.content) return todo;
+      return {
+        ...todo,
+        content,
+        status: todo.status === 'completed' ? 'pending' : todo.status,
+      };
+    });
+    this.activeInstruction = input.trim();
+    this.goalVerificationBlocker = undefined;
+    this.refreshCapsule();
+    this.touch();
   }
 
   activeTaskTodo(): string | undefined {
@@ -772,9 +832,28 @@ export class HarnessKernel {
       }
       if (result.missing.length > 0) result.canComplete = false;
     }
+    const goalBlocker = requireEveryCriterion ? this.goalVerificationBlocker : undefined;
+    if (goalBlocker) {
+      result.missing.push(goalBlocker);
+      result.canComplete = false;
+    }
     const progressDelta = this.recordProgress();
     result.progressDelta = progressDelta;
-    result.stopDecision = this.stopController.decideCompletion(result, progressDelta);
+    const completion = this.stopController.decideCompletion(result, progressDelta);
+    result.stopDecision = goalBlocker
+      ? createStopDecision({
+          ...completion,
+          status: 'blocked',
+          reason: { code: 'task_step_blocked', message: goalBlocker },
+          nextActions: [
+            {
+              kind: 'resume',
+              label: 'Resume and send the exact replacement check.',
+              command: '/goal resume',
+            },
+          ],
+        })
+      : completion;
 
     const mode =
       this.config.completionGate === true
@@ -933,6 +1012,9 @@ export class HarnessKernel {
         ? { taskChecklistTargets: this.taskChecklistTargets }
         : {}),
       ...(this.goalTaskId ? { goalTaskId: this.goalTaskId } : {}),
+      ...(this.goalVerificationBlocker
+        ? { goalVerificationBlocker: this.goalVerificationBlocker }
+        : {}),
       ...(this.taskTodos.length ? { taskTodos: this.taskTodos } : {}),
       ...(this.taskTodoReceipts.length ? { taskTodoReceipts: [...this.taskTodoReceipts] } : {}),
       rootObjective: this.rootObjective,

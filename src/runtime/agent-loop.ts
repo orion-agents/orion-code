@@ -307,7 +307,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
           const inputs = context.takePendingSteering?.(closeIfEmpty) ?? [];
           for (const input of inputs) {
             taskContextCompletion = undefined;
-            this.options.taskContext.observeUserInput(input, goal?.goalId);
+            if (goal) this.options.taskContext.observeGoalSteering(input, goal.goalId);
+            else this.options.taskContext.observeUserInput(input);
           }
           return inputs;
         },

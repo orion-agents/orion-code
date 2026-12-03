@@ -1938,8 +1938,12 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     if (completionGate && !completionGate.canComplete) {
       const rejectedState = JSON.stringify([
         completionGate.missing,
-        completionGate.stopDecision?.criterionStates,
-        completionGate.stopDecision?.evidenceRefs,
+        completionGate.progressDelta?.workspaceStateHash,
+        completionGate.criterionResults?.map(result => [
+          result.criterionId,
+          result.status,
+          result.verificationProblems,
+        ]),
       ]);
       if (rejectedCompletionStates.has(rejectedState)) {
         const missing = completionGate.missing?.length

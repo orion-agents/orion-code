@@ -1,10 +1,13 @@
 import { isAbsolute, join, relative, resolve, sep } from 'path';
+import { redactTraceText } from '../services/redaction';
+import { sanitizeTerminalText } from '../utils/terminal-text';
 import type {
   CapabilityProfile,
   CompletionGateResult,
   ContextLedgerEntry,
   DriftCheckResult,
   TaskContract,
+  VerificationProblem,
 } from './types';
 import { normalizeTaskContract } from './contract';
 import {
@@ -394,12 +397,14 @@ export function evaluateCompletionGate(params: {
       : undefined;
     if (artifact) requiredKinds.push('file');
     const applicable = requiredKinds.length > 0;
-    const linked = criterion.evidenceRefs
+    const allLinked = criterion.evidenceRefs
       .map(ref => ({ ref, entry: byEvidenceRef.get(ref) }))
       .filter(
-        (item): item is { ref: string; entry: ContextLedgerEntry } =>
-          item.entry !== undefined && isFreshVerification(item.entry, params.workspaceRevision)
+        (item): item is { ref: string; entry: ContextLedgerEntry } => item.entry !== undefined
       );
+    const linked = allLinked.filter(item =>
+      isFreshVerification(item.entry, params.workspaceRevision)
+    );
 
     if (criterionHasAuthorizedWaiver(criterion)) {
       return {
@@ -414,13 +419,14 @@ export function evaluateCompletionGate(params: {
       };
     }
 
-    const trusted = linked
+    const trusted = allLinked
       .map(item => item.entry)
       .filter(isTrustedEvidence)
       .sort((left, right) => position.get(right.id)! - position.get(left.id)!);
     const checks = requestedLocalChecks(criterion.statement);
     const failedKinds: typeof requiredKinds = [];
     const missingKinds: typeof requiredKinds = [];
+    const verificationProblems: VerificationProblem[] = [];
     for (const kind of requiredKinds) {
       if (kind === 'file' && artifact) {
         const write = latestArtifactWrite(
@@ -455,20 +461,27 @@ export function evaluateCompletionGate(params: {
             (entry.type === 'verification' &&
               typeof entry.metadata?.toolReceiptDigest === 'string'))
       );
+      const workspace = contract!.allowedScope.cwd;
       const expected = checks.filter(check => check.kind === kind);
-      const latest = expected.length
-        ? expected.map(check =>
-            candidates.find(entry =>
-              matchesRequestedCheck(entry, check, contract!.allowedScope.cwd)
-            )
-          )
-        : [candidates[0]];
-      if (latest.some(entry => entry?.metadata?.success !== true)) missingKinds.push(kind);
-      if (latest.some(entry => entry?.metadata?.success === false)) failedKinds.push(kind);
-      for (const entry of latest) {
-        if (entry?.metadata?.success === true && !evidence.includes(entry.content)) {
-          evidence.push(entry.content);
+      const selectors = expected.length ? expected : [undefined];
+      for (const selector of selectors) {
+        const matching = selector
+          ? candidates.filter(entry => matchesRequestedCheck(entry, selector, workspace))
+          : candidates;
+        const current = matching.find(entry =>
+          isFreshVerification(entry, params.workspaceRevision)
+        );
+        if (current?.metadata?.success === true) {
+          if (!evidence.includes(current.content)) evidence.push(current.content);
+          continue;
         }
+        if (!missingKinds.includes(kind)) missingKinds.push(kind);
+        const status = current ? 'failed' : matching[0] ? 'stale' : 'missing';
+        if (status === 'failed' && !failedKinds.includes(kind)) failedKinds.push(kind);
+        const last = current ?? matching[0];
+        verificationProblems.push(
+          verificationProblem(kind, status, workspace, selector, last?.metadata)
+        );
       }
     }
     const status = !applicable
@@ -490,6 +503,7 @@ export function evaluateCompletionGate(params: {
       requiredKinds,
       missingKinds,
       failedKinds,
+      ...(verificationProblems.length ? { verificationProblems } : {}),
     };
   });
 
@@ -503,10 +517,18 @@ export function evaluateCompletionGate(params: {
     unsatisfied.length > 0 ||
     (criterionResults.length === 0 && hasExplicitVerificationNeed(contract))
   ) {
-    if (params.requireEveryCriterion) {
-      for (const result of unsatisfied)
-        missing.push(`Verify the Goal criterion: ${result.statement}`);
-    } else {
+    for (const result of unsatisfied) {
+      if (result.verificationProblems?.length) {
+        missing.push(
+          ...result.verificationProblems.map(problem =>
+            describeVerificationProblem(problem, result.statement)
+          )
+        );
+      } else if (params.requireEveryCriterion) {
+        missing.push(`Verify the Goal criterion: ${safeFeedback(result.statement)}`);
+      }
+    }
+    if (!missing.length && !params.requireEveryCriterion) {
       missing.push('Required verification has not passed yet.');
     }
   }
@@ -520,4 +542,47 @@ export function evaluateCompletionGate(params: {
     evidence,
     criterionResults,
   };
+}
+
+function safeFeedback(text: string, limit = 240): string {
+  return sanitizeTerminalText(redactTraceText(text)).replace(/\s+/gu, ' ').trim().slice(0, limit);
+}
+
+function verificationProblem(
+  kind: VerificationProblem['kind'],
+  status: VerificationProblem['status'],
+  workspace: string,
+  selector?: ReturnType<typeof requestedLocalChecks>[number],
+  metadata?: ContextLedgerEntry['metadata']
+): VerificationProblem {
+  const command = selector?.command ?? metadata?.command;
+  const cwd = selector?.cwd ?? metadata?.cwd;
+  const scoped = typeof cwd === 'string' ? relative(workspace, resolve(workspace, cwd)) : '';
+  return {
+    kind,
+    status,
+    ...(typeof command === 'string'
+      ? {
+          command: safeFeedback(command),
+          cwd:
+            scoped === '..' || isAbsolute(scoped) || scoped.startsWith(`..${sep}`)
+              ? '(outside workspace)'
+              : safeFeedback(scoped || '.'),
+        }
+      : {}),
+    ...(status === 'failed' && typeof metadata?.exitCode === 'number'
+      ? { exitCode: metadata.exitCode }
+      : {}),
+    ...(status === 'failed' && typeof metadata?.verificationFailureFingerprint === 'string'
+      ? { failureFingerprint: metadata.verificationFailureFingerprint }
+      : {}),
+  };
+}
+
+function describeVerificationProblem(problem: VerificationProblem, statement: string): string {
+  const subject = problem.command
+    ? `\`${problem.command}\` in \`${problem.cwd}\``
+    : safeFeedback(statement);
+  const exit = problem.exitCode === undefined ? '' : ` (exit ${problem.exitCode})`;
+  return `Verification ${problem.status} for ${subject}${exit}.`;
 }

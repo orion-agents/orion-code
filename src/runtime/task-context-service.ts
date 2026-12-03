@@ -94,6 +94,7 @@ export interface TaskContextService {
   readonly serviceId: 'task-context';
   readonly revision: number;
   observeUserInput(input: string, goalTaskId?: string): DeepReadonly<IntentUpdate> | undefined;
+  observeGoalSteering(input: string, goalId: string): void;
   classifyIntent(input: string): DeepReadonly<IntentUpdate>;
   observeCapability(input: CapabilityProfileInput): DeepReadonly<HarnessState['capabilityProfile']>;
   assembleMessages(messages: Message[], options?: PromptAssemblyOptions): Message[];
@@ -183,6 +184,10 @@ class HarnessKernelTaskContextService implements TaskContextService {
     const result = this.mutate(() => this.kernel.updateContractFromUserInput(input, goalTaskId));
     this.refreshVerificationWorkspace();
     return result ? immutableClone(result) : undefined;
+  }
+
+  observeGoalSteering(input: string, goalId: string): void {
+    this.mutate(() => this.kernel.observeGoalSteering(input, goalId));
   }
 
   classifyIntent(input: string): DeepReadonly<IntentUpdate> {
