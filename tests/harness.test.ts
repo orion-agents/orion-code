@@ -92,6 +92,39 @@ describe('Context Harness', () => {
     expect(original[0].content).toBe('base system');
   });
 
+  test('changes only the explicitly scoped Goal selector and blocks ambiguous substitutions', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
+    const objective = [
+      'In `service-a`, run `npm test -- auth`.',
+      'Run `npm test -- auth` in `service-b`.',
+    ].join('\n');
+    harness.updateContractFromUserInput(objective, 'goal-fixture');
+    const before = harness.getContract()!;
+    harness.observeGoalSteering(
+      'Replace the file and then run `npm test -- other`.',
+      'goal-fixture'
+    );
+    expect(harness.getContract()).toEqual(before);
+    harness.observeGoalSteering(
+      'Replace `npm test -- auth` with `npm test -- beta`.',
+      'goal-fixture'
+    );
+    expect(harness.toJSON().goalVerificationBlocker).toContain('could not be identified');
+    expect(harness.getContract()).toEqual(before);
+    harness.observeGoalSteering(
+      '把 `npm test -- auth` in `service-a` 替换成 `npm test -- beta`。',
+      'goal-fixture'
+    );
+    expect(harness.toJSON().goalVerificationBlocker).toBeUndefined();
+    expect(harness.getContract()?.criteria).toEqual([
+      expect.objectContaining({
+        id: before.criteria?.[0].id,
+        statement: 'In `service-a`, run `npm test -- beta`.',
+      }),
+      before.criteria?.[1],
+    ]);
+  });
+
   test('query uses assembled messages and records tool results', async () => {
     const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
     harness.updateContractFromUserInput('请运行测试验证');

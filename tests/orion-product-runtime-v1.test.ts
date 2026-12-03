@@ -1628,16 +1628,21 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   );
 
-  test.each([false, true])(
-    'binds a staged check to semantic index entries (stage changed: %s)',
-    async changed => {
+  test.each(['status', 'same-stage', 'changed-stage', 'worktree'] as const)(
+    'binds a staged check to semantic index entries (%s)',
+    async scenario => {
       const git = (...args: string[]) =>
         execFileSync('git', args, { cwd: projectPath, stdio: 'pipe' });
       const path = join(projectPath, 'tracked.txt');
-      git('init', '-q');
-      writeFileSync(path, 'base\n');
-      git('add', 'tracked.txt');
-      git(
+      const changed = scenario === 'changed-stage' || scenario === 'worktree';
+      const repository = scenario === 'worktree' ? join(root, 'worktree-repository') : projectPath;
+      mkdirSync(repository, { recursive: true });
+      const repoGit = (...args: string[]) =>
+        execFileSync('git', args, { cwd: repository, stdio: 'pipe' });
+      repoGit('init', '-q');
+      writeFileSync(join(repository, 'tracked.txt'), 'base\n');
+      repoGit('add', 'tracked.txt');
+      repoGit(
         '-c',
         'user.email=orion@example.invalid',
         '-c',
@@ -1646,13 +1651,19 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         '-qm',
         'baseline'
       );
+      if (scenario === 'worktree') repoGit('worktree', 'add', '--detach', '-q', projectPath);
       writeFileSync(path, 'staged clean\n');
       git('add', 'tracked.txt');
-      writeFileSync(path, 'worktree trailing space \n');
+      const worktreeContent =
+        scenario === 'same-stage' ? 'staged clean\n' : 'worktree trailing space \n';
+      writeFileSync(path, worktreeContent);
       const answer = { content: 'STAGED_CHECK_COMPLETE', model: 'model-test' };
       const llm = createFakeLlm([
         terminalTool('initial-staged-check', 'git diff --cached --check'),
-        terminalTool('observe-index', changed ? 'git add -- tracked.txt' : 'git status --short'),
+        terminalTool(
+          'observe-index',
+          scenario === 'status' ? 'git status --short' : 'git add -- tracked.txt'
+        ),
         answer,
         answer,
       ]);
@@ -1682,7 +1693,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         expect(JSON.parse(commit.outcome!)).toMatchObject({
           finishReason: changed ? 'completion_gate' : 'completed',
         });
-        expect(readFileSync(path, 'utf8')).toBe('worktree trailing space \n');
+        expect(readFileSync(path, 'utf8')).toBe(worktreeContent);
         if (changed) {
           expect(() => git('diff', '--cached', '--check')).toThrow();
           expect(JSON.parse(commit.stopDecision!).reason.message).toContain(

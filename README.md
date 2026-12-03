@@ -2,7 +2,7 @@
 
 Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
-> v0.4.4 is a candidate for Goal recovery and Harness evidence fixes.
+> v0.4.5 is a candidate for checklist, verification, and tool reliability fixes.
 > Web Workbench and desktop product surfaces are retired. Configuration is `orion.yaml`;
 > old-version data compatibility and migration are not part of this release.
 > A version number or local installation is not proof of release qualification or npm publication.
@@ -30,7 +30,7 @@ The exact package qualification floors are 22.12.0 / 24.0.0 / 26.0.0.
 Install a local candidate from the exact tested tarball, substituting its actual path:
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.4.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.4.5.tgz
 orion --version
 orion doctor
 ```
@@ -38,7 +38,7 @@ orion doctor
 Only after npm publication has been separately verified, use the pinned registry install:
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.4
+npm install -g @orion-agents/orion-code@0.4.5
 ```
 
 From a checkout of the candidate branch:
@@ -108,7 +108,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.4.4
+npm run release:check -- --expected-version 0.4.5
 ```
 
 Qualification binds one exact tarball's SHA-256 and source identity to installed CLI, TUI, terminal,

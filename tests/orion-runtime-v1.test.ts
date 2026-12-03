@@ -106,106 +106,142 @@ describe('OrionRuntimeV1 production composition root', () => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
-  test('keeps a Goal interrupted before its first tool paused across two reopens', async () => {
-    const llm = createLoopLlm([
-      {
-        content: 'Resumed by the user.',
-        model: 'model-test',
-        usage: { promptTokens: 100, completionTokens: 1 },
-      },
-    ]);
-    const fixture = createFixture(roots, runtimes, undefined, { modelExecutor: llm });
-    await fixture.runtime.start();
-    const { eventStore, taskContext } = fixture.runtime.graph;
-    taskContext.observeUserInput('Keep the prior task context markers.');
-    const lifecycle = new GoalLifecycleServiceV2({
-      objective: 'Finish the existing Goal after verification',
-      budget: { maxTokens: 100, maxElapsedMs: 100_000 },
-    });
-    const priorGoal = lifecycle.finalizeTurn({
-      madeProgress: true,
-      tokenDelta: 42,
-      elapsedMs: 10,
-    }).state;
-    const priorTurnId = randomUUID();
-    eventStore.appendDurable({
-      turnId: priorTurnId,
-      payload: { type: 'turn.started', data: { input: 'Prior Goal turn', mode: 'goal' } },
-    });
-    const priorCommit = fixture.runtime.services.events.turnCommits.commit({
-      turnId: priorTurnId,
-      history: [
-        { role: 'user', content: 'Prior Goal turn' },
-        { role: 'assistant', content: 'Prior durable model response.' },
-      ],
-      taskContextState: taskContext.exportState(),
-      taskContextRevision: taskContext.revision,
-      terminal: { status: 'completed' },
-      goalState: priorGoal,
-    });
-    eventStore.appendDurable({
-      turnId: priorTurnId,
-      payload: { type: 'turn.completed', data: {} },
-    });
-    await fixture.runtime.close('saved_goal_fixture');
+  test.each([false, true])(
+    'keeps a Goal interrupted before its first tool paused across two reopens (accepted correction: %s)',
+    async corrected => {
+      const llm = createLoopLlm([
+        {
+          content: 'Resumed by the user.',
+          model: 'model-test',
+          usage: { promptTokens: 100, completionTokens: 1 },
+        },
+      ]);
+      const fixture = createFixture(roots, runtimes, undefined, { modelExecutor: llm });
+      await fixture.runtime.start();
+      const { eventStore, taskContext } = fixture.runtime.graph;
+      const objective = 'Run `npm test -- alpha` and verify the tests pass.';
+      const correction = 'Run `npm test -- beta` instead of the earlier check.';
+      const lifecycle = new GoalLifecycleServiceV2({
+        objective,
+        budget: { maxTokens: 100, maxElapsedMs: 100_000 },
+      });
+      const priorGoal = lifecycle.finalizeTurn({
+        madeProgress: true,
+        tokenDelta: 42,
+        elapsedMs: 10,
+      }).state;
+      taskContext.observeUserInput(objective, priorGoal.goalId);
+      const priorTurnId = randomUUID();
+      eventStore.appendDurable({
+        turnId: priorTurnId,
+        payload: { type: 'turn.started', data: { input: 'Prior Goal turn', mode: 'goal' } },
+      });
+      const priorCommit = fixture.runtime.services.events.turnCommits.commit({
+        turnId: priorTurnId,
+        history: [
+          { role: 'user', content: 'Prior Goal turn' },
+          { role: 'assistant', content: 'Prior durable model response.' },
+        ],
+        taskContextState: taskContext.exportState(),
+        taskContextRevision: taskContext.revision,
+        terminal: { status: 'completed' },
+        goalState: priorGoal,
+      });
+      eventStore.appendDurable({
+        turnId: priorTurnId,
+        payload: { type: 'turn.completed', data: {} },
+      });
+      await fixture.runtime.close('saved_goal_fixture');
 
-    const interruptedTurnId = randomUUID();
-    const openReasoningId = randomUUID();
-    eventStore.appendDurableBatch([
-      {
-        turnId: interruptedTurnId,
-        payload: { type: 'turn.started', data: { input: 'New Goal request', mode: 'goal' } },
-      },
-      {
-        turnId: interruptedTurnId,
-        stepId: randomUUID(),
-        itemId: openReasoningId,
-        payload: { type: 'item.started', data: { kind: 'reasoning' } },
-      },
-    ]);
-    const reuse = {
-      root: dirname(fixture.eventRoot),
-      eventRoot: fixture.eventRoot,
-      threadId: fixture.threadId,
-    };
-    let recoveryCommitId: string | undefined;
-    for (let reopen = 0; reopen < 2; reopen++) {
-      const opened = createFixture(roots, runtimes, reuse, { modelExecutor: llm });
-      await opened.runtime.start();
-      await opened.runtime.thread.waitForIdle();
-      const projection = opened.runtime.thread.getProjection();
-      const interrupted = projection.turns[interruptedTurnId];
-      expect(interrupted.status).toBe('interrupted');
-      expect(projection.items[openReasoningId].status).toBe('indeterminate');
-      const recovered = parseTurnCommitV1(interrupted.commit!.receipt);
-      recoveryCommitId ??= recovered.commitId;
-      expect(recovered).toMatchObject({
-        commitId: recoveryCommitId,
-        terminal: 'interrupted',
-        taskContext: priorCommit.taskContext,
-        taskContextRevision: priorCommit.taskContextRevision,
-        history: priorCommit.history,
-        toolReceiptDigests: [],
-      });
-      expect(opened.runtime.graph.goal.state).toMatchObject({
-        goalId: priorGoal.goalId,
-        status: 'paused',
-        tokensUsed: priorGoal.tokensUsed,
-        elapsedMs: priorGoal.elapsedMs,
-        lastStopDecision: { reason: { code: 'runtime_restarted_before_terminal_commit' } },
-      });
-      expect(llm.chatStream).not.toHaveBeenCalled();
-      if (reopen === 1) {
-        await expect(opened.runtime.controlGoal({ action: 'resume' })).resolves.toMatchObject({
-          accepted: true,
-          scheduleContinuation: true,
-        });
-        await opened.runtime.thread.waitForIdle();
-        expect(llm.chatStream).toHaveBeenCalledTimes(1);
+      const interruptedTurnId = randomUUID();
+      const openReasoningId = randomUUID();
+      eventStore.appendDurableBatch([
+        {
+          turnId: interruptedTurnId,
+          payload: { type: 'turn.started', data: { input: 'New Goal request', mode: 'goal' } },
+        },
+        {
+          turnId: interruptedTurnId,
+          stepId: randomUUID(),
+          itemId: openReasoningId,
+          payload: { type: 'item.started', data: { kind: 'reasoning' } },
+        },
+      ]);
+      if (corrected) {
+        const itemId = randomUUID();
+        const stepId = randomUUID();
+        eventStore.appendDurableBatch([
+          {
+            turnId: interruptedTurnId,
+            payload: { type: 'turn.steered', data: { itemId, input: correction } },
+          },
+          {
+            turnId: interruptedTurnId,
+            itemId,
+            stepId,
+            payload: { type: 'item.started', data: { kind: 'message', role: 'user' } },
+          },
+          {
+            turnId: interruptedTurnId,
+            itemId,
+            stepId,
+            payload: { type: 'item.completed', data: { content: correction } },
+          },
+        ]);
       }
-      await opened.runtime.close('goal_reopen_fixture');
+      const reuse = {
+        root: dirname(fixture.eventRoot),
+        eventRoot: fixture.eventRoot,
+        threadId: fixture.threadId,
+      };
+      let recoveryCommitId: string | undefined;
+      for (let reopen = 0; reopen < 2; reopen++) {
+        const opened = createFixture(roots, runtimes, reuse, { modelExecutor: llm });
+        await opened.runtime.start();
+        await opened.runtime.thread.waitForIdle();
+        const projection = opened.runtime.thread.getProjection();
+        const interrupted = projection.turns[interruptedTurnId];
+        expect(interrupted.status).toBe('interrupted');
+        expect(projection.items[openReasoningId].status).toBe('indeterminate');
+        const recovered = parseTurnCommitV1(interrupted.commit!.receipt);
+        recoveryCommitId ??= recovered.commitId;
+        expect(recovered).toMatchObject({
+          commitId: recoveryCommitId,
+          terminal: 'interrupted',
+          history: priorCommit.history,
+          toolReceiptDigests: [],
+        });
+        if (corrected) {
+          const contract = JSON.parse(recovered.taskContext!).contract;
+          expect(contract.id).toBe(JSON.parse(priorCommit.taskContext!).contract.id);
+          expect(contract.successCriteria).toEqual([
+            'Run `npm test -- beta` and verify the tests pass.',
+          ]);
+          expect(recovered.taskContextRevision).toBeGreaterThan(priorCommit.taskContextRevision!);
+        } else {
+          expect(recovered.taskContext).toBe(priorCommit.taskContext);
+          expect(recovered.taskContextRevision).toBe(priorCommit.taskContextRevision);
+        }
+        expect(opened.runtime.graph.goal.state).toMatchObject({
+          goalId: priorGoal.goalId,
+          status: 'paused',
+          tokensUsed: priorGoal.tokensUsed,
+          elapsedMs: priorGoal.elapsedMs,
+          lastStopDecision: { reason: { code: 'runtime_restarted_before_terminal_commit' } },
+        });
+        expect(llm.chatStream).not.toHaveBeenCalled();
+        if (reopen === 1) {
+          await expect(opened.runtime.controlGoal({ action: 'resume' })).resolves.toMatchObject({
+            accepted: true,
+            scheduleContinuation: true,
+          });
+          await opened.runtime.thread.waitForIdle();
+          expect(llm.chatStream).toHaveBeenCalledTimes(1);
+        }
+        await opened.runtime.close('goal_reopen_fixture');
+      }
     }
-  });
+  );
 
   test('starts one explicit frozen service graph without eager Skill or MCP IO', async () => {
     const fixture = createFixture(roots, runtimes);
