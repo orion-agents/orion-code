@@ -374,6 +374,7 @@ export class ToolGateway {
               context: invocation.context,
               enforcement: sandbox.enforcement,
               abortSignal: invocation.abortSignal,
+              verificationCommand: invocation.taskRecovery?.args.command,
             });
     } catch (error) {
       executed = {

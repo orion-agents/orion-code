@@ -1210,12 +1210,21 @@ export class HarnessKernel {
   private autoLinkVerificationEvidence(entry: ReturnType<ContextLedger['recordToolResult']>): void {
     if (!this.contract?.criteria || !isTrustedEvidence(entry)) return;
     const kind = verificationKindForEntry(entry, this.requireLocalVerificationReceipt);
-    if (kind === 'generic' && entry.type !== 'verification') return;
+    if (
+      kind === 'generic' &&
+      (entry.type !== 'verification' ||
+        (this.requireLocalVerificationReceipt && !entry.metadata?.toolReceiptDigest))
+    ) {
+      return;
+    }
     const workspace = this.contract.allowedScope.cwd;
     for (const criterion of this.contract.criteria) {
       if (!requiredVerificationKinds(criterion.statement).includes(kind)) continue;
       const checks = requestedLocalChecks(criterion.statement).filter(check => check.kind === kind);
-      if (checks.length && !checks.some(check => matchesRequestedCheck(entry, check, workspace)))
+      if (
+        (kind === 'generic' || checks.length) &&
+        !checks.some(check => matchesRequestedCheck(entry, check, workspace))
+      )
         continue;
       this.updateCriterionEvidence(criterion.id, entry.id);
     }

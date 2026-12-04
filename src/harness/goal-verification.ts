@@ -1,9 +1,11 @@
 import { isAbsolute, relative, resolve, sep } from 'path';
 import type { TaskContract } from './types';
 import {
+  criterionHasAuthorizedWaiver,
   equalRequestedChecks,
   locateRequestedChecks,
   requestedLocalChecks,
+  requiredVerificationKinds,
   type RequestedCheck,
 } from './verification';
 
@@ -13,6 +15,64 @@ export type GoalVerificationCorrection =
 
 const clarification =
   'The Goal check could not be identified. Specify “Replace `old command` with `new command`”, with each workspace directory if needed.';
+
+/** An explicit user correction can give one unresolved verification its missing selector. */
+export function bindUnspecifiedVerification(
+  contract: TaskContract,
+  input: string
+): TaskContract | undefined {
+  const prose = input.replace(/\x60[^\x60]+\x60/gu, ' ').trim();
+  const replacement =
+    /^(?:please\s+)?(?:replace|change|switch)\s+(?:(?:the|previous|old|current|required|generic|unbound|unspecified|workflow)\s+)*(?:verification|check)\s+(?:with|to)\b/iu.test(
+      prose
+    ) ||
+    /^(?:请\s*)?(?:(?:把|将)\s*)?(?:原来的?|之前的?|前面的?|当前的?|通用的?|未指定的?|工作流的?)*(?:验证|检查)\s*(?:改为|改成|换成|换为|替换为|指定为|绑定到)/u.test(
+      prose
+    );
+  if (!replacement) return undefined;
+
+  const checks = locateRequestedChecks(input);
+  if (checks.length !== 1) return undefined;
+  const [check] = checks;
+  const workspace = contract.allowedScope.cwd;
+  const scoped = relative(workspace, resolve(workspace, check.cwd ?? '.'));
+  if (scoped === '..' || isAbsolute(scoped) || scoped.startsWith(`..${sep}`)) return undefined;
+
+  const verification = (contract.criteria ?? []).filter(
+    criterion =>
+      requiredVerificationKinds(criterion.statement).length > 0 &&
+      !criterionHasAuthorizedWaiver(criterion)
+  );
+  if (verification.length !== 1 && !/\b(?:generic|unbound|unspecified)\b|通用|未指定/iu.test(prose))
+    return undefined;
+  const unbound = verification.filter(criterion => {
+    const kinds = requiredVerificationKinds(criterion.statement);
+    return (
+      kinds.length === 1 &&
+      kinds[0] === 'generic' &&
+      !requestedLocalChecks(criterion.statement).length
+    );
+  });
+  if (unbound.length !== 1) return undefined;
+
+  const [criterion] = unbound;
+  const line = input
+    .slice(input.lastIndexOf('\n', check.start) + 1)
+    .split('\n', 1)[0]
+    .trim();
+  const statement = requiredVerificationKinds(line).includes(check.kind)
+    ? line
+    : `Run \`${check.command}\` in \`${check.cwd ?? '.'}\` to verify the workflow.`;
+  const replace = (previous: string) => (previous === criterion.statement ? statement : previous);
+  return {
+    ...contract,
+    requirements: contract.requirements.map(replace),
+    successCriteria: contract.successCriteria.map(replace),
+    criteria: contract.criteria?.map(item =>
+      item.id === criterion.id ? { ...item, statement, evidenceRefs: [], status: 'pending' } : item
+    ),
+  };
+}
 
 /** Only explicit user correction can supersede a required verification selector. */
 export function goalVerificationCorrection(

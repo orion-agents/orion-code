@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep } from 'path';
 import {
   classifyDirectVerificationCommand,
+  classifyVerificationSelector,
   isLocalVerificationKind,
   SHELL_CONTROL_OPERATOR,
   type VerificationCommandKind,
@@ -209,7 +210,7 @@ export function locateRequestedChecks(statement: string): LocatedCheck[] {
   for (const match of statement.matchAll(/\x60([^\x60\r\n]+)\x60/gu)) {
     const [span, literal] = match;
     const command = literal.trim();
-    const kind = classifyDirectVerificationCommand(command);
+    const kind = classifyVerificationSelector(command);
     if (!kind) continue;
     const index = match.index ?? 0;
     const before = statement.slice(0, index);
@@ -283,9 +284,26 @@ export function matchesRequestedCheck(
   const { command, cwd } = entry.metadata ?? {};
   return (
     typeof command === 'string' &&
+    matchesRequestedCheckInvocation(
+      command,
+      typeof cwd === 'string' ? cwd : undefined,
+      check,
+      workspace
+    )
+  );
+}
+
+export function matchesRequestedCheckInvocation(
+  command: string,
+  cwd: string | undefined,
+  check: RequestedCheck,
+  workspace: string
+): boolean {
+  return (
     command.trim() === check.command &&
-    (!check.cwd ||
-      resolve(workspace, typeof cwd === 'string' ? cwd : '.') === resolve(workspace, check.cwd))
+    (check.kind === 'generic'
+      ? cwd !== undefined && resolve(workspace, cwd) === resolve(workspace, check.cwd ?? '.')
+      : !check.cwd || resolve(workspace, cwd ?? '.') === resolve(workspace, check.cwd))
   );
 }
 

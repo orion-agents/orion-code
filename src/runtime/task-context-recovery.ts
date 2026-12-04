@@ -5,11 +5,17 @@ import { serializeToolResult } from '../framework/tool-serializer';
 import type { TodoItem } from '../framework/tool-state';
 import {
   classifyDirectVerificationCommand,
+  classifyVerificationSelector,
   isLocalVerificationKind,
   type LocalVerificationReceipt,
 } from '../framework/verification-command';
 import type { HarnessProgressState, HarnessState } from '../harness/types';
-import { workspaceArtifactPath } from '../harness/verification';
+import {
+  matchesRequestedCheckInvocation,
+  requestedLocalChecks,
+  requiredVerificationKinds,
+  workspaceArtifactPath,
+} from '../harness/verification';
 import type { Message } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
 import { normalizeToolPath } from '../tools/core/common';
@@ -88,12 +94,30 @@ export function createTaskRecoveryBinder(
       };
       checkpoint = { digest: digestRuntimeValue(seed), epoch: state.taskEpoch ?? 1 };
     }
+    const invocation =
+      name === 'exec_command' && typeof args.command === 'string' ? args.command : undefined;
+    const commandCwd = typeof args.cwd === 'string' ? normalizeToolPath(args.cwd) : '.';
+    const contract = taskContext.getContract();
     const command =
-      name === 'exec_command' &&
-      typeof args.command === 'string' &&
-      classifyDirectVerificationCommand(args.command) &&
-      redactTraceText(args.command) === args.command
-        ? args.command
+      invocation &&
+      redactTraceText(invocation) === invocation &&
+      (classifyDirectVerificationCommand(invocation) ||
+        (classifyVerificationSelector(invocation) === 'generic' &&
+          contract?.criteria?.some(
+            criterion =>
+              requiredVerificationKinds(criterion.statement).includes('generic') &&
+              requestedLocalChecks(criterion.statement).some(
+                check =>
+                  check.kind === 'generic' &&
+                  matchesRequestedCheckInvocation(
+                    invocation,
+                    resolve(cwd, commandCwd),
+                    check,
+                    contract.allowedScope.cwd
+                  )
+              )
+          )))
+        ? invocation
         : undefined;
     const path =
       typeof args.path === 'string'
@@ -113,7 +137,7 @@ export function createTaskRecoveryBinder(
       args: {
         path,
         command,
-        cwd: command && typeof args.cwd === 'string' ? normalizeToolPath(args.cwd) : undefined,
+        cwd: command && typeof args.cwd === 'string' ? commandCwd : undefined,
       },
     };
   };
@@ -137,7 +161,10 @@ export function projectTaskToolEvidence(
     receipt.toolName === 'exec_command' && typeof args.command === 'string'
       ? args.command
       : undefined;
-  const kind = command && classifyDirectVerificationCommand(command);
+  const kind =
+    command &&
+    (classifyDirectVerificationCommand(command) ??
+      (receipt.verificationWorkspace !== undefined && classifyVerificationSelector(command)));
   const verification =
     command && kind
       ? {

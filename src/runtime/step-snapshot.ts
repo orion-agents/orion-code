@@ -267,6 +267,7 @@ export interface BoundToolExecutionRequestV1 {
   readonly context: ToolContext;
   readonly enforcement: 'full' | 'partial' | 'none';
   readonly abortSignal?: AbortSignal;
+  readonly verificationCommand?: string;
 }
 
 export interface WorkspaceMutationCoordinatorV1 {
@@ -354,7 +355,8 @@ export class ExecutionService {
       const verificationWorkspace =
         descriptor?.executorId === 'builtin:exec_command:v1' &&
         typeof request.args.command === 'string' &&
-        classifyDirectVerificationCommand(request.args.command)
+        (classifyDirectVerificationCommand(request.args.command) ||
+          request.verificationCommand === request.args.command)
           ? this.captureVerificationWorkspace?.()
           : undefined;
       return {
