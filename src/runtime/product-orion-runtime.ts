@@ -1181,8 +1181,12 @@ function createPlanStopDecision(
           progressDelta: structuredClone(completion.progressDelta) as StopDecision['progressDelta'],
         }
       : {}),
-    ...(completion?.stopDecision?.evidenceRefs
-      ? { evidenceRefs: [...completion.stopDecision.evidenceRefs] }
+    ...(completion?.criterionResults
+      ? {
+          evidenceRefs: [
+            ...new Set(completion.criterionResults.flatMap(result => result.evidenceRefs)),
+          ],
+        }
       : {}),
     resumable: false,
   });

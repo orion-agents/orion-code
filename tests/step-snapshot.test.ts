@@ -103,6 +103,79 @@ function createSnapshot(bindings: readonly ToolBindingV1[]) {
 }
 
 describe('StepSnapshotV1', () => {
+  test.each([
+    {
+      scenario: 'the direct check passes',
+      result: { success: true, output: '1 passed' },
+      verification: { status: 'passed' },
+      workspace: 'fresh-workspace',
+      exitCode: 0,
+    },
+    {
+      scenario: 'the direct check exits nonzero',
+      result: { success: false, output: '1 failed', metadata: { exitCode: 1 } },
+      verification: { status: 'failed' },
+      workspace: 'fresh-workspace',
+      exitCode: 1,
+    },
+    {
+      scenario: 'the pipeline masks the check exit',
+      pipeline: ' 2>&1 | tail -5',
+      result: { success: true, output: '1 failed' },
+      verification: { status: 'unverified', reason: 'shell_pipeline' },
+      workspace: undefined,
+      exitCode: 0,
+    },
+    {
+      scenario: 'the tool times out before the check exits',
+      result: { success: false, output: '', error: 'Command timed out after 1ms' },
+      verification: { status: 'unverified', reason: 'process_did_not_exit' },
+      workspace: 'fresh-workspace',
+      exitCode: undefined,
+    },
+    {
+      scenario: 'the direct check passes and the workspace cannot be captured',
+      result: { success: true, output: '1 passed' },
+      verification: { status: 'unverified', reason: 'workspace_unavailable' },
+      workspace: null,
+      exitCode: 0,
+    },
+  ])('projects the shell and verification results separately when $scenario', async testCase => {
+    const capture = jest.fn(() => testCase.workspace ?? null);
+    const snapshot = createSnapshot([createBinding('exec_command', async () => testCase.result)]);
+    const execution = await new ExecutionService(undefined, capture).run({
+      invocationId: randomUUID(),
+      snapshot,
+      toolName: 'exec_command',
+      args: {
+        command: `python3 -m pytest tests/test_fixture.py -q${testCase.pipeline ?? ''}`,
+        cwd: 'suite',
+      },
+      context: { cwd: '/workspace', config: { name: 'test', mode: 'build' } },
+      enforcement: 'full',
+    });
+    expect(execution.result).toMatchObject(testCase.result);
+    expect(execution.result.metadata?.exitCode).toBe(testCase.exitCode);
+    expect(execution.result.metadata?.verification).toMatchObject({
+      kind: 'test',
+      ...testCase.verification,
+    });
+    expect(execution.verificationWorkspace).toBe(testCase.workspace);
+    expect(capture).toHaveBeenCalledTimes(testCase.pipeline ? 0 : 1);
+    if (testCase.pipeline) {
+      expect(execution.result.metadata?.verification).toMatchObject({
+        retry: {
+          tool: 'exec_command',
+          args: {
+            command: 'python3 -m pytest tests/test_fixture.py -q',
+            cwd: 'suite',
+            maxOutput: 4096,
+          },
+        },
+      });
+    }
+  });
+
   test('freezes model-visible schema and its exact executor binding together', async () => {
     const schema: ToolInputJSONSchema = {
       type: 'object',

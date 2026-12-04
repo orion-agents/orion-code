@@ -370,7 +370,12 @@ export class GoalRuntimeCoordinatorV2 {
     });
     const observation = this.observeTurn(turn, requestDecision);
     const resolution = candidate.finalizeTurn(observation);
-    const stopDecision = resolution.decision ?? requestDecision;
+    // The Goal keeps its own resumable state. Its open criteria do not turn
+    // the model's normal reply into a refused request.
+    const stopDecision =
+      resolution.decision?.reason.code === 'goal_verification_pending'
+        ? requestDecision
+        : (resolution.decision ?? requestDecision);
     const receipt = persist({
       goalState: resolution.state,
       ...(stopDecision ? { stopDecision } : {}),
@@ -806,7 +811,7 @@ function defaultContinuationInput(state: GoalLifecycleStateV2): string {
     'Continue the active Goal using saved state and receipts.',
     `Objective: ${objective}`,
     'Use the current TaskContext verification requirements when the user has corrected a check.',
-    'Do not claim completion unless the TaskContext completion gate verifies every criterion.',
+    'Report which checks passed and which remain unverified. End the turn when you have an answer for the user.',
   ].join('\n');
 }
 

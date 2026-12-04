@@ -1001,14 +1001,9 @@ describe('query generator', () => {
     });
   });
 
-  test('stops repeated model-only completion-gate loops after one corrective retry', async () => {
-    const llm = makeMockLLM([
-      ...Array.from({ length: 24 }, (_, index) => ({
-        content: `pass ${index}`,
-        model: 'test-model',
-      })),
-      { content: 'should not be requested', model: 'test-model' },
-    ]);
+  test('delivers the model answer once even when the evidence audit is incomplete', async () => {
+    const answer = 'The change is ready to inspect. I could not run npm test.';
+    const llm = makeMockLLM([{ content: answer, model: 'test-model', endTurn: true }]);
     const harness = {
       assembleMessages: jest.fn((inputMessages: Message[]) => inputMessages),
       getCapsule: jest.fn(() => ({ summary: '' })),
@@ -1016,20 +1011,6 @@ describe('query generator', () => {
       beforeComplete: jest.fn(() => ({
         canComplete: false,
         missing: ['Passing npm test'],
-        stopDecision: {
-          schemaVersion: 1,
-          scope: 'request',
-          status: 'stopped',
-          disposition: 'resume_allowed',
-          reason: { code: 'completion_gate', message: 'Passing npm test is required.' },
-          evidence: [],
-          nextActions: [],
-          resources: {},
-        },
-      })),
-      asCompletionBlockedMessage: jest.fn(() => ({
-        role: 'user' as const,
-        content: 'Continue until verified.',
       })),
       toJSON: jest.fn(() => ({})),
     };
@@ -1049,19 +1030,23 @@ describe('query generator', () => {
     }
 
     const complete = events[events.length - 1] as Extract<QueryEvent, { type: 'complete' }>;
-    expect(llm.chatStream).toHaveBeenCalledTimes(2);
+    expect(llm.chatStream).toHaveBeenCalledTimes(1);
+    expect(harness.beforeComplete).toHaveBeenCalledTimes(1);
     expect(complete).toMatchObject({
       type: 'complete',
+      content: answer,
       stats: {
-        finishReason: 'completion_gate',
-        llmRequests: 2,
+        finishReason: 'completed',
+        llmRequests: 1,
         toolCalls: 0,
         loopBudgetSource: 'default',
         loopBudgetBaseProfile: 'default',
-        stopDecision: { resources: { llmRequests: { used: 2 }, toolCalls: { used: 0 } } },
+        stopDecision: { resources: { llmRequests: { used: 1 }, toolCalls: { used: 0 } } },
       },
     });
-    expect(complete.content).toContain('Completion gate stopped this turn');
+    expect(events.filter(event => event.type === 'message')).toEqual([
+      { type: 'message', role: 'assistant', content: answer },
+    ]);
   });
 
   test('observes single reads without injecting tool-choice guidance', async () => {
@@ -1188,6 +1173,68 @@ describe('query generator', () => {
     );
     expect(complete.stats?.summarizedBytes).toBeGreaterThan(0);
   });
+
+  test.each([512, 2048])(
+    'retains shell verification feedback with a %i-byte result budget',
+    async maxBytes => {
+      const command = 'python3 -m pytest tests/test_fixture.py -q';
+      const verification = {
+        kind: 'test',
+        status: 'unverified',
+        reason: 'shell_pipeline',
+        message: 'The shell status can come from the final pipeline command.',
+        retry: { tool: 'exec_command', args: { command, cwd: 'suite', maxOutput: 4096 } },
+      };
+      const llm = makeMockLLM([
+        {
+          content: '',
+          model: 'test-model',
+          toolCalls: [
+            {
+              id: 'pytest-pipe',
+              type: 'function',
+              function: {
+                name: 'exec_command',
+                arguments: JSON.stringify({ command: `${command} | tail` }),
+              },
+            },
+          ],
+        },
+        { content: 'The pipeline result was unverified.', model: 'test-model' },
+      ]);
+      const events: QueryEvent[] = [];
+      for await (const event of query({
+        messages: [{ role: 'user', content: 'Check the fixture' }],
+        tools: [{ ...mockTool, name: 'exec_command' }],
+        toolExecutor: async () =>
+          JSON.stringify({
+            schemaVersion: 1,
+            success: true,
+            output: 'Pytest output\n'.repeat(3000),
+            metadata: { exitCode: 0, verification },
+          }),
+        llm,
+        maxModelVisibleToolResultBytes: maxBytes,
+      })) {
+        events.push(event);
+      }
+      const toolResult = events.find(event => event.type === 'tool_result');
+      if (!toolResult) throw new Error('Expected the exec_command result.');
+      expect(Buffer.byteLength(toolResult.modelVisibleResult, 'utf8')).toBeLessThanOrEqual(
+        maxBytes
+      );
+      const preview = JSON.parse(toolResult.modelVisibleResult);
+      expect(preview).toMatchObject({
+        success: true,
+        metadata: {
+          exitCode: 0,
+          verification: { kind: 'test', status: 'unverified', reason: 'shell_pipeline' },
+        },
+      });
+      if (maxBytes === 2048)
+        expect(preview.metadata.verification.retry).toEqual(verification.retry);
+    }
+  );
 
   test('caps aggregate model-visible tool result bytes while preserving full event results', async () => {
     const largeOutput = 'line with details\n'.repeat(1000);
@@ -1602,7 +1649,6 @@ describe('query generator', () => {
       beforeToolUse: jest.fn(() => undefined),
       asToolBlockedResult: jest.fn(),
       beforeComplete: jest.fn(() => ({ canComplete: true })),
-      asCompletionBlockedMessage: jest.fn(),
       recordToolResult: jest.fn(),
     };
     const batchPayload = {
@@ -1878,9 +1924,12 @@ describe('query generator', () => {
   });
 
   test('stops on remaining Goal tokens before admitting tools from the crossing response', async () => {
-    const llm = makeMockLLM([
-      {
-        content: '',
+    const llm = makeMockLLM([]);
+    const crossingText = 'This response exceeds the remaining Goal allowance.';
+    llm.chatStream.mockImplementationOnce(async (_messages, callbacks) => {
+      if (callbacks && typeof callbacks !== 'function') callbacks.onChunk?.(crossingText);
+      return {
+        content: crossingText,
         model: 'test-model',
         usage: { promptTokens: 40, completionTokens: 5 },
         toolCalls: [
@@ -1890,15 +1939,18 @@ describe('query generator', () => {
             function: { name: 'read_file', arguments: '{"path":"/1"}' },
           },
         ],
-      },
-    ]);
+      };
+    });
     const toolExecutor = jest.fn(async () => 'result');
+    const onChunk = jest.fn();
+    const messages: Message[] = [{ role: 'user', content: 'Go' }];
     const events: QueryEvent[] = [];
     for await (const event of query({
-      messages: [{ role: 'user', content: 'Go' }],
+      messages,
       tools: [mockTool],
       toolExecutor,
       llm,
+      streamCallbacks: { onChunk },
       remainingGoalTokens: 45,
     })) {
       events.push(event);
@@ -1906,6 +1958,8 @@ describe('query generator', () => {
 
     expect(llm.chatStream).toHaveBeenCalledTimes(1);
     expect(toolExecutor).not.toHaveBeenCalled();
+    expect(onChunk).not.toHaveBeenCalled();
+    expect(messages).toEqual([{ role: 'user', content: 'Go' }]);
     expect(events.at(-1)).toMatchObject({
       type: 'complete',
       usage: { promptTokens: 40, completionTokens: 5 },
@@ -2292,7 +2346,6 @@ describe('query generator', () => {
         JSON.stringify({ success: false, error: 'blocked by Context Harness' })
       ),
       beforeComplete: jest.fn(() => ({ canComplete: true })),
-      asCompletionBlockedMessage: jest.fn(),
       recordToolResult: jest.fn(),
     };
     const events: QueryEvent[] = [];

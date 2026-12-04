@@ -1,7 +1,33 @@
+import { literalShellWords, scanShellCommand } from '../utils/shell-command';
+
 export const LOCAL_VERIFICATION_KINDS = ['test', 'build', 'lint', 'typecheck', 'diff'] as const;
 
 export type LocalVerificationKind = (typeof LOCAL_VERIFICATION_KINDS)[number];
 export type VerificationCommandKind = LocalVerificationKind | 'generic';
+
+/** Model-visible diagnostic. Evidence is derived independently from executor receipts. */
+export interface VerificationToolFeedback {
+  readonly kind: VerificationCommandKind;
+  readonly status: 'passed' | 'failed' | 'unverified';
+  readonly reason?:
+    | 'shell_pipeline'
+    | 'compound_shell'
+    | 'workspace_unavailable'
+    | 'interrupted'
+    | 'process_did_not_exit';
+  readonly message?: string;
+  readonly retry?: {
+    readonly tool: 'exec_command';
+    readonly args: {
+      readonly command: string;
+      readonly cwd: string;
+      readonly maxOutput: number;
+      readonly timeout?: number;
+    };
+  };
+}
+
+export type VerificationToolStatus = Pick<VerificationToolFeedback, 'kind' | 'status' | 'reason'>;
 
 /** Projected by the authoritative executor, outside of model-visible tool output. */
 export interface LocalVerificationReceipt {
@@ -14,6 +40,32 @@ export interface LocalVerificationReceipt {
 
 export function isLocalVerificationKind(value: unknown): value is LocalVerificationKind {
   return LOCAL_VERIFICATION_KINDS.some(kind => kind === value);
+}
+
+export function verificationToolStatus(value: unknown): VerificationToolStatus | undefined {
+  if (!value || typeof value !== 'object') return;
+  const { kind, status, reason } = value as Partial<VerificationToolFeedback>;
+  if (
+    (kind === 'generic' || isLocalVerificationKind(kind)) &&
+    (status === 'passed' || status === 'failed' || status === 'unverified')
+  ) {
+    return {
+      kind,
+      status,
+      ...(reason === 'shell_pipeline' ||
+      reason === 'compound_shell' ||
+      reason === 'workspace_unavailable' ||
+      reason === 'interrupted' ||
+      reason === 'process_did_not_exit'
+        ? { reason }
+        : {}),
+    };
+  }
+}
+
+export function hasNonzeroShellExitCode(metadata: Record<string, unknown> | undefined): boolean {
+  const exitCode = metadata?.exitCode;
+  return typeof exitCode === 'number' && Number.isSafeInteger(exitCode) && exitCode > 0;
 }
 
 export const SHELL_CONTROL_OPERATOR = /[;&|\x60\n\r]|\$\(/u;
@@ -29,18 +81,40 @@ const directChecks: Record<LocalVerificationKind, RegExp> = {
 
 // These calls can return zero without running a check.
 const nonCheckingOption =
-  /(?:^|[\s'"])(?:-h|--help|--version|--listTests|--listFilesOnly|--showConfig|--collect-only|--dry-run|--no-run|--passWithNoTests|--pass-with-no-tests|--if-present|-list)(?=[\s'"=]|$)/u;
+  /^(?:-h|--help|--version|--listTests|--listFilesOnly|--showConfig|--collect-only|--dry-run|--no-run|--passWithNoTests|--pass-with-no-tests|--if-present|-list)(?==|$)/u;
+const pytestInvocation = /^(?:(?:python3?\s+-m\s+)?pytest)(?=\s|$)/u;
+const pytestListingOption =
+  /^(?:-[qvsxlf]*[Vh][qvsxlf]*|--co|--collectonly|--cache-show|--fixtures|--fixtures-per-test|--markers|--setup-plan|--setup-only)(?==|$)/u;
 const nonCheckingInvocation = /^(?:npx\s+)?(?:vitest\s+list|tsc\s+(?:-v|--init))(?=\s|$)/u;
 const fileAssertion = /^test\s+-(?:e|f|d|s)\s+(?:"[^"]+"|'[^']+'|[^\s'"<>]+)$/u;
 const customCheck =
   /^(?:(?:python3?|node)\s+(?:"[^"]+\.(?:py|[cm]?js)"|'[^']+\.(?:py|[cm]?js)'|[^\s'"<>]+\.(?:py|[cm]?js))|\.\/[^\s'"<>]+|(?:npm|pnpm|yarn|bun)\s+run\s+[\w:.-]+)(?=\s|$)/u;
 
-function isCheckingInvocation(command: string): boolean {
+function isCheckingArguments(command: string, words: string[]): boolean {
   return (
-    !SHELL_CONTROL_OPERATOR.test(command) &&
-    !nonCheckingOption.test(command) &&
-    !nonCheckingInvocation.test(command)
+    !words.some(word => nonCheckingOption.test(word)) &&
+    !(pytestInvocation.test(command) && words.some(word => pytestListingOption.test(word))) &&
+    !nonCheckingInvocation.test(words.join(' '))
   );
+}
+
+function isCheckingInvocation(command: string): boolean {
+  let compound = false;
+  const scan = scanShellCommand(command, () => {
+    compound = true;
+  });
+  if (compound || !scan.supported || scan.segments.length !== 1) return false;
+  const words = literalShellWords(scan.segments[0]);
+  if (!words?.length) return false;
+  return isCheckingArguments(command, words);
+}
+
+/** Identify a runner for diagnostics when shell composition prevents a receipt. */
+export function identifyVerificationRunner(command: string): LocalVerificationKind | undefined {
+  const normalized = command.trim();
+  const words = literalShellWords(normalized);
+  if (words && !isCheckingArguments(normalized, words)) return;
+  return LOCAL_VERIFICATION_KINDS.find(kind => directChecks[kind].test(normalized));
 }
 
 export function classifyDirectVerificationCommand(

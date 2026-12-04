@@ -2,8 +2,8 @@
 
 面向终端、本地优先的目标驱动 Coding Agent（CLI/TUI）。
 
-> v0.4.7 是修复说明问答与工作流验证的候选版本。
-> Web Workbench 与桌面产品链已退役，全局配置统一为 `orion.yaml`。
+> v0.4.8 候选版让模型决定回合结束，并单独报告命令验证结果。
+> 全局配置使用 `orion.yaml`，可恢复 v0.4.7 创建的会话。
 > 源码版本号、本地可运行、候选包验收与 npm 发布分别记录，不互相替代。
 
 [English](README.md) · [CLI 使用与验收](docs/cli-guide.md) ·
@@ -14,9 +14,9 @@
 - 通过共享 Agent Runtime 与 ToolGateway 理解、修改和验证本地仓库。
 - 默认 TUI 承载输入、流式活动、审批、审查和任务接管。
 - 通过 `orion acp` 让 [ACP v1 客户端](docs/cli-guide.md#acp-接入) 驱动编码任务。
-- 保存本版创建的 Session、Plan 与 Goal，重启后恢复，不自动重放已完成副作用。
+- 保存 Session、Plan 与 Goal，重启后可继续原会话。
 - 按需使用模型、Skills 与 MCP，通过 `orion doctor` 检查配置。
-- 区分停止执行与真实完成，保留计划、工具结果和验证证据。
+- 交付模型的最终答复，并独立呈现工具和验证证据。
 
 本产品不是通用 IDE 或插件市场；支持某个模型，不代表任意编码任务已通过质量评测。
 
@@ -28,15 +28,15 @@
 用构建产出的候选包安装，请替换为实际路径。
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.7.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.4.8.tgz
 orion --version
 orion doctor
 ```
 
-确认 npm 已有 0.4.7 后，可按固定版本安装。
+确认 npm 已有 0.4.8 后，可按固定版本安装。
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.7
+npm install -g @orion-agents/orion-code@0.4.8
 ```
 
 从源码运行：
@@ -104,7 +104,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.4.7
+npm run release:check -- --expected-version 0.4.8
 ```
 
 准出需绑定同一 tarball 的 SHA-256 与源码身份，在三个 Node floor 验证安装后的 CLI、TUI、

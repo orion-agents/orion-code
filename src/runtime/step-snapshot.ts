@@ -1,8 +1,14 @@
 import type { ToolContext, ToolInputJSONSchema, ToolResult } from '../framework/tool';
-import { classifyDirectVerificationCommand } from '../framework/verification-command';
+import {
+  classifyDirectVerificationCommand,
+  classifyVerificationSelector,
+  hasNonzeroShellExitCode,
+  type VerificationToolFeedback,
+} from '../framework/verification-command';
 import { ARTIFACT_THRESHOLD, storeArtifact, truncateForContext } from '../core/tool-artifacts';
 import { digestRuntimeValue } from './protocol/canonical';
 import { isRuntimeId } from './protocol/runtime-protocol-v1';
+import { describeCompoundVerification } from './verification-feedback';
 
 export type AgentBaseModeV1 = 'build' | 'plan' | 'auto';
 export type ToolEffectV1 = 'none' | 'workspace_read' | 'workspace_write' | 'external_write';
@@ -350,22 +356,68 @@ export class ExecutionService {
             )
           : await execute();
       const presented = persistLargeToolOutput(request.context.cwd, request.toolName, result);
+      const terminal = timeoutController.signal.aborted
+        ? 'interrupted'
+        : presented.success
+          ? 'completed'
+          : 'failed';
+      const command =
+        descriptor?.executorId === 'builtin:exec_command:v1' &&
+        typeof request.args.command === 'string'
+          ? request.args.command
+          : undefined;
+      const directKind = command ? classifyDirectVerificationCommand(command) : undefined;
+      const verificationKind =
+        directKind ??
+        (command && request.verificationCommand === command
+          ? classifyVerificationSelector(command)
+          : undefined);
       // Capture the completed check's actual workspace, after any
       // test-generated files have been written and before committing its receipt.
       const verificationWorkspace =
-        descriptor?.executorId === 'builtin:exec_command:v1' &&
-        typeof request.args.command === 'string' &&
-        (classifyDirectVerificationCommand(request.args.command) ||
-          request.verificationCommand === request.args.command)
+        verificationKind && terminal !== 'interrupted'
           ? this.captureVerificationWorkspace?.()
           : undefined;
+      let verification: VerificationToolFeedback | undefined;
+      if (verificationKind) {
+        if (terminal === 'interrupted') {
+          verification = { kind: verificationKind, status: 'unverified', reason: 'interrupted' };
+        } else if (terminal === 'failed' && !hasNonzeroShellExitCode(presented.metadata)) {
+          verification = {
+            kind: verificationKind,
+            status: 'unverified',
+            reason: 'process_did_not_exit',
+          };
+        } else if (
+          verificationWorkspace === null ||
+          (!directKind && verificationWorkspace === undefined)
+        ) {
+          verification = {
+            kind: verificationKind,
+            status: 'unverified',
+            reason: 'workspace_unavailable',
+          };
+        } else {
+          verification = {
+            kind: verificationKind,
+            status: terminal === 'completed' ? 'passed' : 'failed',
+          };
+        }
+      } else if (command && terminal !== 'interrupted') {
+        verification = describeCompoundVerification(command, request.args);
+      }
       return {
-        terminal: timeoutController.signal.aborted
-          ? 'interrupted'
-          : presented.success
-            ? 'completed'
-            : 'failed',
-        result: presented,
+        terminal,
+        result: verification
+          ? {
+              ...presented,
+              metadata: {
+                ...(terminal === 'completed' ? { exitCode: 0 } : {}),
+                ...presented.metadata,
+                verification,
+              },
+            }
+          : presented,
         durationMs: Date.now() - startedAt,
         ...(verificationWorkspace !== undefined ? { verificationWorkspace } : {}),
       };

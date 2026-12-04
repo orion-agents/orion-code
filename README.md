@@ -2,9 +2,8 @@
 
 Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
-> v0.4.7 is a candidate for clarification and workflow verification fixes.
-> Web Workbench and desktop product surfaces are retired. Configuration is `orion.yaml`;
-> old-version data compatibility and migration are not part of this release.
+> v0.4.8 is a candidate for model-driven turn completion and clearer command verification.
+> Orion uses `orion.yaml` and can resume sessions created by v0.4.7.
 > A version number or local installation is not proof of release qualification or npm publication.
 
 [中文说明](README.zh-CN.md) · [CLI guide](docs/cli-guide.md) ·
@@ -15,9 +14,9 @@ Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 - Explore and change local repositories through a shared Agent Runtime and ToolGateway.
 - Use the default TUI for input, streaming activity, approvals and review.
 - Drive Orion from an [ACP v1 client](docs/cli-guide.md#acp-接入) with `orion acp`.
-- Save sessions, plans and Goals; recover data created by this version after restart.
+- Save sessions, plans and Goals and recover them after restart.
 - Load Model, Skills and MCP capabilities on demand; inspect configuration with `orion doctor`.
-- Distinguish execution stopping from evidence-backed completion.
+- Deliver the model's final reply and report verification evidence separately.
 
 This is a coding agent, not a general-purpose IDE or plugin marketplace. Supporting a provider
 does not prove that a particular model or coding task passed quality evaluation.
@@ -30,15 +29,15 @@ The exact package qualification floors are 22.12.0 / 24.0.0 / 26.0.0.
 Install the exact candidate tarball from the path where it was built.
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.7.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.4.8.tgz
 orion --version
 orion doctor
 ```
 
-Use the following command once version 0.4.7 is available on npm.
+Use the following command once version 0.4.8 is available on npm.
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.7
+npm install -g @orion-agents/orion-code@0.4.8
 ```
 
 From a source checkout:
@@ -108,7 +107,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.4.7
+npm run release:check -- --expected-version 0.4.8
 ```
 
 Qualification binds one exact tarball's SHA-256 and source identity to installed CLI, TUI, terminal,

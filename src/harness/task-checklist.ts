@@ -16,7 +16,7 @@ const sameFileScope =
   /^(?:(?:edit|modify|change|update)\s+(?:only\s+)?(?:this|that|the same)\s+file(?:\s+only)?|(?:只)?(?:修改|编辑|更新)(?:这个|该|同一)文件)[.,，。]?$/iu;
 
 export const TASK_CHECKLIST_REQUIRED =
-  'Create an execution checklist with todo_write before changing the workspace. Include the implementation work and a verification check. You can inspect files first.';
+  'Consider using todo_write to track implementation paths and verification for this multi-step task.';
 
 export function supportsExecutionChecklist(mode: string): boolean {
   return mode === 'build' || mode === 'auto' || mode === 'goal';

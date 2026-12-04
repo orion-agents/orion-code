@@ -14,6 +14,7 @@ import type { GoalRuntimeEvent } from './goals/types';
 import type { McpServerDescriptorInputV1 } from './mcp';
 import type { SkillDescriptorV1 } from './skills';
 import type { ToolExternalAssertion } from '../framework/external-assertion';
+import type { VerificationToolStatus } from '../framework/verification-command';
 import type { EffortLevel, EffortPreference, EffortScope } from '../services/effort';
 import type { AgentRuntimeRunnerV1 } from './agent-runtime-runner';
 import type { FirstPartyApprovalHandlerV1 } from './first-party-tool-services';
@@ -309,6 +310,8 @@ export interface RuntimeToolFinishedEvent {
   artifactRef?: { id: string; outputBytes: number };
   /** Runtime-produced external assertion; never inferred from display text. */
   externalAssertion?: ToolExternalAssertion;
+  /** Verification status from the validated command receipt. */
+  verification?: VerificationToolStatus;
   /** Authorization provenance carried to every renderer and protocol consumer. */
   authorization?: ToolAuthorizationView;
   /** Exact ExecutionPolicy digest embedded in the validated durable ToolInvocationReceipt. */

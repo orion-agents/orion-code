@@ -1,3 +1,4 @@
+import { verificationToolStatus } from '../framework/verification-command';
 import type { AgentRuntimeRunnerV1, AgentRuntimeRunInputOptionsV1 } from './agent-runtime-runner';
 import {
   createAgentRuntimeEventSinkFromUiEvents,
@@ -577,6 +578,14 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
       }
       this.toolReceiptFacts.delete(presentation.itemId);
       const success = receipt?.success ?? event.payload.type === 'item.completed';
+      const verification =
+        receipt?.toolName === 'exec_command'
+          ? verificationToolStatus(receipt.result.metadata?.verification)
+          : undefined;
+      const verificationNote =
+        verification?.status === 'unverified'
+          ? `Verification unavailable (${verification.reason?.replace(/_/gu, ' ') ?? 'missing evidence'}).`
+          : undefined;
       this.emit({
         type: 'tool_finished',
         event: {
@@ -589,6 +598,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
           sequence: presentation.sequence,
           ...(terminal.summary ? { summary: terminal.summary } : {}),
           ...(terminal.error ? { error: terminal.error } : {}),
+          ...(verification ? { verification } : {}),
           ...(presentation.content
             ? { outputBytes: Buffer.byteLength(presentation.content, 'utf8') }
             : {}),
@@ -610,7 +620,11 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
             name: presentation.name,
             success,
             command: presentation.command,
-            output: presentation.content || terminal.error,
+            output: verificationNote
+              ? [presentation.content || terminal.error, verificationNote]
+                  .filter(Boolean)
+                  .join('\n')
+              : presentation.content || terminal.error,
           }),
           live: false,
         },

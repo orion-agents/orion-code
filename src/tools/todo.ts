@@ -18,15 +18,13 @@ const TODO_PROMPT = `Use this tool to create and manage a structured task list f
 
 ## When to Use This Tool
 
-If the task context requires a checklist, create it before changing the workspace. Name the exact target paths in the implementation steps and include verification.
+For multi-step work, a checklist can track implementation paths and planned checks.
 
 1. Complex multi-step tasks - When a task requires 3 or more distinct steps
 2. Non-trivial tasks - Tasks that require careful planning or multiple operations
 3. User explicitly requests todo list
 4. User provides multiple tasks (numbered or comma-separated)
 5. After receiving new instructions - Immediately capture user requirements
-6. When you start working on a task - Mark it as in_progress BEFORE beginning
-7. After completing a task - Mark it completed immediately
 
 ## When NOT to Use
 
@@ -38,7 +36,7 @@ If the task context requires a checklist, create it before changing the workspac
 
 - pending: Task not yet started
 - in_progress: Currently working on (limit to ONE task at a time)
-- completed: Task finished successfully
+- completed: You consider this step finished. Verification evidence is tracked separately.
 
 ## Task Format
 
@@ -47,16 +45,14 @@ Each todo must have:
 - activeForm: Present continuous form ("Running tests")
 - status: pending | in_progress | completed
 
-For verification steps, also include verification with the required check kinds (${LOCAL_VERIFICATION_KINDS.join(', ')}).
+For verification steps, you can include expected check kinds (${LOCAL_VERIFICATION_KINDS.join(', ')}).
 
 ## Rules
 
 - Keep at most ONE task in_progress at a time
-- Mark tasks complete IMMEDIATELY after finishing
-- Keep descriptions stable. To clarify an unfinished step, replace its bare filename with the exact workspace-relative path.
-- Only mark a step completed after running its work and checks while it is in progress.
-- An implementation step with verification requires both a file change and a passing check.
-- Run each verification command directly with exec_command and use its cwd argument for the project directory. If a check fails, retry that check successfully before completing the step.`;
+- Keep descriptions stable when possible so evidence can stay linked to the same step.
+- An update can succeed while verification is missing. Report any unverified work in your answer.
+- Use tool results and the user's instructions to decide whether to verify, change approach, ask, or finish. Repeating an unchanged checklist update does not add evidence.`;
 
 export const MAX_TODOS = 8;
 export const MAX_TODO_TEXT = 120;
@@ -74,8 +70,7 @@ ${TODO_PROMPT}`,
       properties: {
         blockedReason: {
           type: 'string',
-          description:
-            'Report a concrete blocker and finish the current turn with the active step open.',
+          description: 'Record a concrete blocker on the active step.',
         },
         todos: {
           type: 'array',
@@ -89,7 +84,7 @@ ${TODO_PROMPT}`,
               activeForm: { type: 'string', description: 'Step in present continuous form.' },
               verification: {
                 type: 'array',
-                description: 'Check kinds that must pass before completing this step.',
+                description: 'Expected verification kinds for this step.',
                 minItems: 1,
                 maxItems: LOCAL_VERIFICATION_KINDS.length,
                 items: { type: 'string', enum: [...LOCAL_VERIFICATION_KINDS] },
@@ -185,7 +180,7 @@ ${TODO_PROMPT}`,
       return {
         success: true,
         output,
-        summary: `${completed}/${applied.length} complete${current ? ` · ${current.activeForm}` : ''}`,
+        summary: `${completed}/${applied.length} marked complete${current ? ` · ${current.activeForm}` : ''}`,
         metadata: { taskTodos: applied },
       };
     },

@@ -253,6 +253,18 @@ export class GoalLifecycleServiceV2 {
         nextActions: [{ kind: 'inspect', label: 'Inspect the durable completion receipt.' }],
         resources: resourceSnapshot,
       });
+    } else if (
+      observation.requestDecision?.status === 'completed' &&
+      observation.taskContextCompletion
+    ) {
+      status = 'paused';
+      decision = goalDecision(
+        'stopped',
+        'pause_scope',
+        'goal_verification_pending',
+        'The model ended the turn. Goal verification is still pending.',
+        resourceSnapshot
+      );
     } else if (observation.continuationMode === 'manual') {
       status = 'paused';
       decision = goalDecision(

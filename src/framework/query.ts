@@ -36,7 +36,7 @@ import { pendingToolCalls } from '../services/compact/tool-call-groups';
 import type { CompactCoordinator } from '../services/compact/coordinator';
 import type { CompactPrepareSourceReceipt } from '../services/session-storage';
 import type { ContextHarness, HarnessState } from '../harness';
-import type { PromptAssemblyStats, TaskPlanStop } from '../harness/types';
+import type { PromptAssemblyStats } from '../harness/types';
 import {
   prepareToolCalls,
   executeToolCalls,
@@ -47,6 +47,7 @@ import {
 import { estimateMessagesTokens } from '../utils/token-estimate';
 import { hasVisibleAssistantText } from '../utils/terminal-text';
 import { parseToolResultEnvelope, serializeToolResult } from './tool-serializer';
+import { verificationToolStatus } from './verification-command';
 import {
   createContextUsageSnapshot,
   getModelContextWindow,
@@ -831,6 +832,13 @@ function summarizeModelVisibleToolResult(
 
   // Keep a real excerpt, status and a budget signal even after exhaustion. An
   // untrusted tool's arbitrarily large metadata must not displace the excerpt.
+  const shellMetadata =
+    executed.prepared.tc.function.name === 'exec_command' ? envelope.metadata : undefined;
+  const feedback = shellMetadata?.verification;
+  const exitCode = shellMetadata?.exitCode;
+  const verification = verificationToolStatus(feedback);
+  const detailedVerification =
+    verification && byteLength(JSON.stringify(feedback)) <= 1024 ? feedback : verification;
   const compactError = rawError ? truncateModelField(rawError, 192) : undefined;
   const minimalError = rawError ? truncateModelField(rawError, 64) : undefined;
   const compactSummary = summary ? truncateModelField(summary, 192) : undefined;
@@ -846,6 +854,10 @@ function summarizeModelVisibleToolResult(
         modelVisibleCompressed: true,
         originalResultBytes: rawBytes,
         ...budgetMetadata,
+        ...(verification
+          ? { verification: includeDetails ? detailedVerification : verification }
+          : {}),
+        ...(typeof exitCode === 'number' && Number.isSafeInteger(exitCode) ? { exitCode } : {}),
       },
     });
 
@@ -1054,17 +1066,13 @@ export interface QueryParams {
   abortSignal?: AbortSignal;
   /** Streaming callbacks (onChunk writes to stdout, etc.) */
   streamCallbacks?: StreamCallbacks;
-  /** Stage answer text for checklist-driven work until the completion gate passes. */
-  holdAssistantUntilCompletionCheck?: () => boolean;
-  /** Check a persisted checklist's step recovery or explicit deferral before sampling. */
-  checkTaskPlanStop?: () => TaskPlanStop | undefined;
   /** Tool execution context */
   toolContext?: ToolContext;
   /** Cost tracker for recording usage */
   costTracker?: CostTracker;
   /** Strategy tracker for alternative approaches */
   strategyTracker?: StrategyTracker;
-  /** Optional Context Harness for turn-level context, ledger, and completion gates */
+  /** Optional Context Harness for turn-level context and evidence. */
   harness?: QueryTaskContext;
   /** Current user input, used by Context Harness for evidence ranking */
   input?: string;
@@ -1135,7 +1143,6 @@ export type QueryTaskContext = Pick<
   | 'asToolBlockedResult'
   | 'recordToolResult'
   | 'beforeComplete'
-  | 'asCompletionBlockedMessage'
 >;
 
 export interface AutoCompactNotice {
@@ -1304,7 +1311,6 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
   let input = params.input;
   let turn = 0;
-  const rejectedCompletionStates = new Set<string>();
   let successfulToolCalls = 0;
   const stats = createLoopStats();
   let pendingCompact: QueryCompactCommit | undefined;
@@ -1382,30 +1388,6 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     }
 
     appendSteering(params.takePendingSteering?.() ?? []);
-    const planStop = params.checkTaskPlanStop?.();
-    if (planStop) {
-      const finish = cloneLoopStats(
-        stats,
-        planStop.code === 'task_step_blocked' ? 'blocked' : 'completion_gate'
-      );
-      const decision = finish.stopDecision!;
-      finish.stopDecision = {
-        ...decision,
-        status: planStop.code === 'task_step_blocked' ? 'blocked' : 'stopped',
-        reason: { code: planStop.code, message: planStop.message },
-        nextActions: [
-          { kind: 'inspect', label: 'Inspect the current checklist', command: '/context explain' },
-          { kind: 'continue', label: 'Continue the current task', command: '继续' },
-        ],
-      };
-      yield attachCompactCommit(
-        { type: 'complete', content: planStop.message, model: llm.getModel(), stats: finish },
-        pendingCompact,
-        messages,
-        aggregateUsage
-      );
-      return;
-    }
 
     const toolOutputPressure =
       params.allowToolPressureCompaction === true &&
@@ -1662,14 +1644,16 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
     let response: Awaited<ReturnType<LLMService['chatStream']>>;
     let sawReasoning = false;
-    const holdAssistant = params.holdAssistantUntilCompletionCheck?.() === true;
+    // A response crossing a configured Goal allowance may be rejected as a whole.
+    const bufferGoalResponse =
+      params.remainingGoalTokens !== undefined || goalDeadlineAt !== undefined;
     try {
       stats.llmRequests++;
       response = await llm.chatStream(
         requestMessages,
         {
           ...streamCallbacks,
-          ...(holdAssistant ? { onChunk: undefined } : {}),
+          ...(bufferGoalResponse ? { onChunk: undefined } : {}),
           onThinkingText: text => {
             sawReasoning ||= text.trim().length > 0;
             streamCallbacks?.onThinkingText?.(text);
@@ -1754,7 +1738,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     ) {
       if (visibleContent) {
         appendMessage({ role: 'assistant', content: visibleContent });
-        if (holdAssistant) streamCallbacks?.onChunk?.(visibleContent);
+        if (bufferGoalResponse) streamCallbacks?.onChunk?.(visibleContent);
         yield { type: 'message', role: 'assistant', content: visibleContent };
       }
       stats.providerStop = {
@@ -1803,7 +1787,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       };
       appendMessage(assistantMsg);
       harness?.recordAssistantResponse({ ...response, content: visibleContent });
-      if (holdAssistant && visibleContent) streamCallbacks?.onChunk?.(visibleContent);
+      if (bufferGoalResponse && visibleContent) streamCallbacks?.onChunk?.(visibleContent);
 
       yield {
         type: 'assistant_tool_calls',
@@ -2071,7 +2055,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       if (visibleContent) {
         appendMessage({ role: 'assistant', content: visibleContent });
         harness?.recordAssistantResponse({ ...response, content: visibleContent });
-        if (holdAssistant) streamCallbacks?.onChunk?.(visibleContent);
+        if (bufferGoalResponse) streamCallbacks?.onChunk?.(visibleContent);
         yield { type: 'message', role: 'assistant', content: visibleContent };
       }
       appendSteering(queuedSteering);
@@ -2079,7 +2063,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     }
 
     // A clean provider stop may consist entirely of reasoning or invisible text.
-    // Do not persist it or hand it to the completion gate as a final answer.
+    // Preserve a typed provider failure instead of emitting a blank final answer.
     if (!visibleContent) {
       stats.missingAssistantOutput =
         response.content.length === 0 && !sawReasoning ? 'empty_output' : 'no_visible_output';
@@ -2097,64 +2081,11 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
 
-    const assistantMsg: Message = {
-      role: 'assistant',
-      content: response.content,
-    };
-    if (!holdAssistant) {
-      appendMessage(assistantMsg);
-      harness?.recordAssistantResponse(response);
-    }
-
-    // No tool calls — done, unless the harness requires one more pass.
-    const completionGate = harness?.beforeComplete();
-    if (completionGate && !completionGate.canComplete) {
-      const rejectedState = JSON.stringify([
-        completionGate.missing,
-        completionGate.progressDelta?.workspaceStateHash,
-        completionGate.criterionResults?.map(result => [
-          result.criterionId,
-          result.status,
-          result.verificationProblems,
-        ]),
-      ]);
-      if (rejectedCompletionStates.has(rejectedState)) {
-        const missing = completionGate.missing?.length
-          ? completionGate.missing.join('; ')
-          : 'required verification evidence is missing';
-        const stoppedStats = cloneLoopStats(stats, 'completion_gate');
-        if (completionGate.stopDecision) {
-          stoppedStats.stopDecision = {
-            ...completionGate.stopDecision,
-            resources: {
-              ...stoppedStats.stopDecision?.resources,
-              ...completionGate.stopDecision.resources,
-            },
-          };
-        }
-        yield attachCompactCommit(
-          {
-            type: 'complete',
-            content: `Completion gate stopped this turn: ${missing}\nRun the required verification, then continue.`,
-            model: response.model || llm.getModel(),
-            stats: stoppedStats,
-          },
-          pendingCompact,
-          messages,
-          aggregateUsage
-        );
-        return;
-      }
-      rejectedCompletionStates.add(rejectedState);
-      appendMessage(harness!.asCompletionBlockedMessage(completionGate));
-      stats.finishReason = 'completion_gate';
-      continue;
-    }
-    if (holdAssistant) {
-      appendMessage(assistantMsg);
-      harness?.recordAssistantResponse(response);
-      streamCallbacks?.onChunk?.(response.content);
-    }
+    appendMessage({ role: 'assistant', content: response.content });
+    harness?.recordAssistantResponse(response);
+    if (bufferGoalResponse) streamCallbacks?.onChunk?.(response.content);
+    // Record verification independently of the model's end-of-turn signal.
+    harness?.beforeComplete();
 
     yield { type: 'message', role: 'assistant', content: response.content };
 
