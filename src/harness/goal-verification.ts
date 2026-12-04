@@ -3,6 +3,7 @@ import type { TaskContract } from './types';
 import {
   criterionHasAuthorizedWaiver,
   equalRequestedChecks,
+  isVerificationReplacement,
   locateRequestedChecks,
   requestedLocalChecks,
   requiredVerificationKinds,
@@ -21,15 +22,8 @@ export function bindUnspecifiedVerification(
   contract: TaskContract,
   input: string
 ): TaskContract | undefined {
+  if (!isVerificationReplacement(input)) return undefined;
   const prose = input.replace(/\x60[^\x60]+\x60/gu, ' ').trim();
-  const replacement =
-    /^(?:please\s+)?(?:replace|change|switch)\s+(?:(?:the|previous|old|current|required|generic|unbound|unspecified|workflow)\s+)*(?:verification|check)\s+(?:with|to)\b/iu.test(
-      prose
-    ) ||
-    /^(?:请\s*)?(?:(?:把|将)\s*)?(?:原来的?|之前的?|前面的?|当前的?|通用的?|未指定的?|工作流的?)*(?:验证|检查)\s*(?:改为|改成|换成|换为|替换为|指定为|绑定到)/u.test(
-      prose
-    );
-  if (!replacement) return undefined;
 
   const checks = locateRequestedChecks(input);
   if (checks.length !== 1) return undefined;

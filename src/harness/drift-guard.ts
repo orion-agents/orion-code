@@ -457,9 +457,9 @@ export function evaluateCompletionGate(params: {
         entry =>
           verificationKindForEntry(entry, params.requireLocalReceipt) === kind &&
           (kind !== 'generic' ||
-            !params.requireLocalReceipt ||
             (entry.type === 'verification' &&
-              typeof entry.metadata?.toolReceiptDigest === 'string'))
+              (!params.requireLocalReceipt ||
+                typeof entry.metadata?.toolReceiptDigest === 'string')))
       );
       const workspace = contract!.allowedScope.cwd;
       const expected = checks.filter(check => check.kind === kind);
@@ -587,7 +587,7 @@ function verificationProblem(
 function describeVerificationProblem(problem: VerificationProblem, statement: string): string {
   const subject = problem.command
     ? `\`${problem.command}\` in \`${problem.cwd}\``
-    : safeFeedback(statement);
+    : safeFeedback(statement).replace(/[.。]+$/u, '');
   const exit = problem.exitCode === undefined ? '' : ` (exit ${problem.exitCode})`;
   const clarification =
     problem.kind === 'generic' && !problem.command

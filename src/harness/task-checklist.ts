@@ -1,7 +1,7 @@
 import { basename, isAbsolute } from 'path';
 import type { TodoItem } from '../framework/tool-state';
 import type { TaskTodoItem } from './types';
-import { workspaceArtifactPath } from './verification';
+import { isVerificationReplacement, workspaceArtifactPath } from './verification';
 
 const writeInstruction =
   /^(?:(?:please|first|then|also)\s+)*(?:implement|add|apply|edit|update|modify|change|adjust|fix|refactor|migrate|remove|rename|replace|rewrite|create|patch|write|wire|introduce|optimi[sz]e)\b|^(?:(?:请|帮我|先|再|同时)\s*)*(?:实现|开发|接入|新增|添加|应用|修改|改动|更新|调整|修复|重构|迁移|移除|删除|替换|重写|创建|编写|优化)/iu;
@@ -60,7 +60,7 @@ function modificationClauses(instruction: string): string[] {
       /\r?\n|[；;]|\b(?:and then|then|and(?=\s+(?:verify|test|run|check|implement|edit|update|modify|fix|refactor|create|write)\b))\b|然后|(?:再|并)(?=实现|修改|更新|修复|新增|添加|重构|删除|运行|验证|测试)/iu
     )
     .map(part => part.trim().replace(/^(?:[-*]|\d+[.、)])\s*/u, ''))
-    .filter(part => writeInstruction.test(part));
+    .filter(part => writeInstruction.test(part) && !isVerificationReplacement(part));
 }
 
 function pathsInActions(actions: readonly string[]): string[] {

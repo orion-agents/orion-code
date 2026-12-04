@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'crypto';
 import { isReadOnlyQuestion } from './clarification';
+import { bindUnspecifiedVerification } from './goal-verification';
 import type { IntentUpdate, TaskContract, TaskCriterion, TaskCriterionStatus } from './types';
 import { requestedLocalChecks, requiredVerificationKinds } from './verification';
 
 function normalizeLine(text: string): string {
-  return text.trim().replace(/\s+/g, ' ');
+  return text
+    .trim()
+    .replace(/\x60[^\x60\r\n]+\x60|\s+/gu, value => (value.startsWith('\x60') ? value : ' '));
 }
 
 function cleanLine(line: string): string {
@@ -32,7 +35,11 @@ function isObjectiveFallback(item: string): boolean {
 }
 
 function stableCriterionId(statement: string): string {
-  const digest = createHash('sha256').update(normalizeLine(statement).toLowerCase()).digest('hex');
+  const normalized = normalizeLine(statement)
+    .split(/(\x60[^\x60\r\n]+\x60)/u)
+    .map((part, index) => (index % 2 === 0 ? part.toLowerCase() : part))
+    .join('');
+  const digest = createHash('sha256').update(normalized).digest('hex');
   return `criterion:harness:${digest.slice(0, 16)}`;
 }
 
@@ -254,14 +261,14 @@ export function updateTaskContract(
     return createTaskContract(input, cwd);
   }
 
-  const normalizedPrevious = normalizeTaskContract(previous);
-  if (intent?.kind === 'clarification' || (!intent && isReadOnlyQuestion(input)))
-    return normalizedPrevious;
+  const original = normalizeTaskContract(previous);
+  if (intent?.kind === 'clarification' || (!intent && isReadOnlyQuestion(input))) return original;
   const next = createTaskContract(input, cwd);
   if (intent?.kind === 'new_task') {
     return { ...next, taskEpoch: intent.taskEpoch };
   }
 
+  const normalizedPrevious = bindUnspecifiedVerification(original, input) ?? original;
   const nextSuccessCriteria = next.successCriteria.filter(item => !isObjectiveFallback(item));
 
   return normalizeTaskContract({

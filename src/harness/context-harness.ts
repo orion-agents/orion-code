@@ -17,7 +17,7 @@ import { isReadOnlyQuestion } from './clarification';
 import { createTaskContract, updateTaskContract } from './contract';
 import { checkToolDrift, evaluateCompletionGate, hasExplicitVerificationNeed } from './drift-guard';
 import { buildEvidenceIndex, bumpIncludedEvidence } from './evidence';
-import { goalVerificationCorrection } from './goal-verification';
+import { bindUnspecifiedVerification, goalVerificationCorrection } from './goal-verification';
 import { classifyIntent, shouldReplaceActiveInstruction } from './intent';
 import { ContextLedger } from './ledger';
 import { ProgressController } from './progress-controller';
@@ -279,6 +279,20 @@ export class HarnessKernel {
       isReadOnlyQuestion(input)
     )
       return;
+    const bound = bindUnspecifiedVerification(contract, input);
+    if (bound) {
+      this.ledger.recordUserRequirement(input);
+      this.contract = {
+        ...bound,
+        userIntent: input.trim(),
+        updatedAt: Math.max(Date.now(), contract.updatedAt + 1),
+      };
+      this.activeInstruction = input.trim();
+      this.goalVerificationBlocker = undefined;
+      this.refreshCapsule();
+      this.touch();
+      return;
+    }
     const correction = goalVerificationCorrection(contract, input);
     if (!correction) return;
     this.ledger.recordUserRequirement(input);
@@ -1225,7 +1239,8 @@ export class HarnessKernel {
     if (
       kind === 'generic' &&
       (entry.type !== 'verification' ||
-        (this.requireLocalVerificationReceipt && !entry.metadata?.toolReceiptDigest))
+        (this.requireLocalVerificationReceipt &&
+          typeof entry.metadata?.toolReceiptDigest !== 'string'))
     ) {
       return;
     }
