@@ -1,5 +1,5 @@
 import stringWidth from 'string-width';
-import { renderFrameRows } from '../src/tui-core/frame';
+import { renderFrameRows, trimFrameRow } from '../src/tui-core/frame';
 import {
   measureTuiLiveFrameHeight,
   renderTuiLiveFrame,
@@ -14,8 +14,8 @@ import {
   resetToolEventSequence,
 } from './test-helpers';
 
-const compactPromptTop = `┌${'─'.repeat(22)}┐`;
-const compactPromptBottom = `└${'─'.repeat(22)}┘`;
+const promptTopRail = '┌─';
+const promptBottomRail = '└─';
 
 function reduce(actions: TuiUiAction[]) {
   return actions.reduce(tuiUiReducer, initialTuiUiState);
@@ -41,9 +41,9 @@ describe('tui-ui layout', () => {
     expect(rows[3]).toContain('收到');
     expect(rows[6]).toContain('BUILD');
     expect(rows[6]).toContain('model=glm-5');
-    expect(rows[7].trimEnd()).toBe(compactPromptTop);
+    expect(rows[7].trimEnd()).toBe(promptTopRail);
     expect(rows[8]).toContain('│ › 开源小？事收到');
-    expect(rows[9].trimEnd()).toBe(compactPromptBottom);
+    expect(rows[9].trimEnd()).toBe(promptBottomRail);
     expect(frame.cursor).toEqual({
       row: 8,
       column: 4 + 8,
@@ -124,7 +124,7 @@ describe('tui-ui layout', () => {
     expect(rows[4]).toContain('BUILD │ Working │ CTX=6%');
     expect(rows[4]).toContain('model=');
     expect(rows[4]).toContain('…');
-    expect(rows[5].trimEnd()).toBe(compactPromptTop);
+    expect(rows[5].trimEnd()).toBe(promptTopRail);
   });
 
   it('keeps compaction visible alongside the live request in a narrow frame', () => {
@@ -155,7 +155,7 @@ describe('tui-ui layout', () => {
 
     expect(prompt).toContain('…');
     expect(prompt).toContain('LEFT👩‍💻右边');
-    expect(prompt.trimEnd()).toMatch(/…\s*│$/u);
+    expect(prompt.trimEnd()).toMatch(/…$/u);
     expect(frame.rows[frame.cursor.row][frame.cursor.column].char).toBe('👩‍💻');
     expect(state.prompt.value).toBe(value);
   });
@@ -165,7 +165,7 @@ describe('tui-ui layout', () => {
     ['plan', 'PLAN', { r: 88, g: 190, b: 255 }],
     ['auto', 'AUTO', { r: 255, g: 189, b: 92 }],
   ] as const)(
-    'renders %s mode badge, border and marker with a transparent input body',
+    'renders %s mode badge, rail and marker over the prompt background',
     (mode, label, rgb) => {
       const state = reduce([
         { type: 'agentModeChanged', snapshot: { baseMode: mode, pendingBaseMode: null } },
@@ -180,7 +180,8 @@ describe('tui-ui layout', () => {
       expect(frame.rows[5][0].style.foreground).toEqual(expected);
       expect(frame.rows[6][0].style.foreground).toEqual(expected);
       expect(frame.rows[6][2].style.foreground).toEqual(expected);
-      expect(frame.rows[6][4].style.background).toBeUndefined();
+      expect(frame.rows[6][4].style.background).toEqual(frame.rows[6][39].style.background);
+      expect(frame.rows[6][39].style.background).toBeDefined();
     }
   );
 
@@ -432,9 +433,9 @@ describe('tui-ui layout', () => {
     const rows = renderFrameRows(frame);
     expect(rows).toHaveLength(8);
     // Prompt box must occupy the bottom 3 rows
-    expect(rows[5]).toBe(compactPromptTop);
+    expect(rows[5].trimEnd()).toBe(promptTopRail);
     expect(rows[6]).toContain('│ ›');
-    expect(rows[7]).toBe(compactPromptBottom);
+    expect(rows[7].trimEnd()).toBe(promptBottomRail);
     // Status row is above prompt (height=8 → status row = 4)
     expect(rows[4]).toContain('BUILD');
   });
@@ -460,8 +461,8 @@ describe('tui-ui layout', () => {
       const rows = renderFrameRows(frame);
       expect(rows).toHaveLength(12);
       expect(rows.every(row => stringWidth(row) === width)).toBe(true);
-      expect(rows.at(-4)?.trimEnd()).toBe(compactPromptTop);
-      expect(rows.at(-1)?.trimEnd()).toBe(compactPromptBottom);
+      expect(rows.at(-4)?.trimEnd()).toBe(promptTopRail);
+      expect(rows.at(-1)?.trimEnd()).toBe(promptBottomRail);
       expect(frame.cursor.visible).toBe(true);
       expect(frame.cursor.row).toBeGreaterThanOrEqual(0);
       expect(frame.cursor.row).toBeLessThan(frame.height);
@@ -717,9 +718,9 @@ describe('tui-ui layout', () => {
     const rows = renderFrameRows(frame);
 
     expect(rows[4]).toContain('goal:paused');
-    expect(rows[5].trimEnd()).toBe(compactPromptTop);
+    expect(rows[5].trimEnd()).toBe(promptTopRail);
     expect(rows[6]).toContain('│ › 继续验证');
-    expect(rows[7].trimEnd()).toBe(compactPromptBottom);
+    expect(rows[7].trimEnd()).toBe(promptBottomRail);
     expect(frame.cursor.visible).toBe(true);
   });
 
@@ -828,11 +829,11 @@ describe('tui-ui layout', () => {
     expect(rows[0]).toContain('BUILD');
     expect(rows.filter(row => row.startsWith('┌'))).toHaveLength(1);
     expect(rows.filter(row => row.startsWith('└'))).toHaveLength(1);
-    expect(rows[1].trimEnd()).toBe(compactPromptTop);
-    expect(rows[7].trimEnd()).toBe(compactPromptBottom);
+    expect(rows[1].trimEnd()).toBe(promptTopRail);
+    expect(rows[7].trimEnd()).toBe(promptBottomRail);
     for (const row of rows.slice(2, 7)) {
       expect(row.startsWith('│')).toBe(true);
-      expect(row.trimEnd().endsWith('│')).toBe(true);
+      expect(row.trimEnd().endsWith('│')).toBe(false);
     }
     expect(rows.join('\n')).toContain('line-19');
     expect(frame.cursor.row).toBeGreaterThanOrEqual(2);
@@ -848,9 +849,9 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width: 30, height: 10 });
     const rows = renderFrameRows(frame);
     // Prompt box must be at fixed offset from bottom
-    expect(rows[7].trimEnd()).toBe(compactPromptTop);
+    expect(rows[7].trimEnd()).toBe(promptTopRail);
     expect(rows[8]).toContain('│ ›');
-    expect(rows[9].trimEnd()).toBe(compactPromptBottom);
+    expect(rows[9].trimEnd()).toBe(promptBottomRail);
     // Status row must be above prompt
     expect(rows[6]).toContain('BUILD');
     expect(rows[6]).toContain('model=gpt-4o');
@@ -921,6 +922,23 @@ describe('tui-ui layout', () => {
     expect(frame2.cursor.row).toBe(22); // 24 - 2
   });
 
+  it.each([24, 62, 154])(
+    'fills an empty composer to %i columns without printable padding',
+    width => {
+      const frame = renderTuiLiveFrame(initialTuiUiState, { width, height: 8 });
+      const promptRows = frame.rows.slice(-3);
+      const background = promptRows[0][width - 1].style.background;
+
+      expect(background).toBeDefined();
+      expect(promptRows.map(row => row[width - 1].style.background)).toEqual([
+        background,
+        background,
+        background,
+      ]);
+      expect(promptRows.map(row => trimFrameRow(row).length)).toEqual([2, 3, 2]);
+    }
+  );
+
   // --- v0.2.19 completion: long status truncation ---
 
   it('truncates super-long status text to fit the frame width', () => {
@@ -940,8 +958,8 @@ describe('tui-ui layout', () => {
     // Status row must still contain the key prefix
     expect(statusRow).toContain('model=');
     // Prompt box must be intact
-    expect(rows[7].trimEnd()).toBe(compactPromptTop);
-    expect(rows[9].trimEnd()).toBe(compactPromptBottom);
+    expect(rows[7].trimEnd()).toBe(promptTopRail);
+    expect(rows[9].trimEnd()).toBe(promptBottomRail);
   });
 
   // --- v0.2.19 completion: rapid consecutive resize ---
@@ -979,9 +997,9 @@ describe('tui-ui layout', () => {
 
     expect(frame.height).toBe(bandRows);
     // prompt at bandRows-3 = 15
-    expect(rows[15].trimEnd()).toBe(compactPromptTop);
+    expect(rows[15].trimEnd()).toBe(promptTopRail);
     expect(rows[16]).toContain('│ › test');
-    expect(rows[17].trimEnd()).toBe(compactPromptBottom);
+    expect(rows[17].trimEnd()).toBe(promptBottomRail);
     // status at bandRows-4 = 14
     expect(rows[14]).toContain('BUILD');
     expect(rows[14]).toContain('model=glm-5');

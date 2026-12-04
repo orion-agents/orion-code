@@ -8,6 +8,7 @@
  *
  * Control sequences used (relative addressing only):
  *   CR       \r             return to column 0
+ *   EL0      \x1b[K         paint the remaining line with empty cells
  *   EL2      \x1b[2K        erase current line
  *   ED0      \x1b[J         erase from cursor to end of the visible screen
  *   CUU(n)   \x1b[<n>A      cursor up (relative)
@@ -94,6 +95,7 @@ export interface TuiTerminalRenderResult {
 export type LiveFrameProvider = () => TuiFrame | null;
 
 const CR = '\r';
+const ERASE_TO_LINE_END = '\x1b[K';
 const EL2 = '\x1b[2K';
 const ERASE_TO_SCREEN_END = '\x1b[J';
 const ENABLE_BRACKETED_PASTE = '\x1b[?2004h';
@@ -428,7 +430,8 @@ export class InlineTerminalSurface {
   /** Render a single styled frame row to ANSI chunks (text + SGR + reset). */
   private renderRowChunks(row: TuiFrame['rows'][number]): string[] {
     const chunks: string[] = [];
-    const spans = renderStyledFrameRow(trimFrameRow(row));
+    const printed = trimFrameRow(row);
+    const spans = renderStyledFrameRow(printed);
     let emittedSgr = false;
     for (const [index, span] of spans.entries()) {
       if (index > 0) chunks.push(SGR_RESET);
@@ -440,6 +443,13 @@ export class InlineTerminalSurface {
       chunks.push(span.text);
     }
     if (emittedSgr || spans.length > 1) chunks.push(SGR_RESET);
+    const padding = row[printed.length];
+    if (padding?.style.background) {
+      const sgr = encodeStyleToSgr(padding.style, this.suppressColor);
+      // Empty colored cells preserve the surface width without turning
+      // its padding into wrapped text when the terminal shrinks.
+      if (sgr) chunks.push(sgr, ERASE_TO_LINE_END, SGR_RESET);
+    }
     return chunks;
   }
 

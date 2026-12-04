@@ -152,8 +152,13 @@ export class TerminalStateModel {
         this.pendingWrap = false;
         return;
       case 'K':
-        if (parameters !== '2') throw new Error(`unsupported EL mode: ${parameters}`);
-        this.screen[this.cursorRow] = blankRow(this.width);
+        if (parameters === '' || parameters === '0') {
+          this.screen[this.cursorRow].fill(' ', this.cursorColumn);
+        } else if (parameters === '2') {
+          this.screen[this.cursorRow] = blankRow(this.width);
+        } else {
+          throw new Error(`unsupported EL mode: ${parameters}`);
+        }
         this.pendingWrap = false;
         return;
       case 'J':

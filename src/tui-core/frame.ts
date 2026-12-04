@@ -85,12 +85,18 @@ export function renderFrameRows(frame: TuiFrame): string[] {
   return frame.rows.map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''));
 }
 
-/** Match the emitted row, retaining space cells that carry terminal styling. */
+/** Match printed cells. A uniform background suffix can be painted with erase-to-line-end. */
 export function trimFrameRow(row: TuiCell[]): TuiCell[] {
+  const last = row.at(-1);
+  if (!last || last.char !== ' ') return row;
+  const suffixKey = styleKey(last.style);
+  const backgroundKey = styleKey({ background: last.style.background });
+  if (suffixKey !== backgroundKey) return row;
+
   let end = row.length;
   while (end > 0) {
     const cell = row[end - 1];
-    if (cell.char !== ' ' || styleKey(cell.style) !== '') break;
+    if (cell.char !== ' ' || styleKey(cell.style) !== suffixKey) break;
     end -= 1;
   }
   return row.slice(0, end);

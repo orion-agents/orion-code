@@ -1,3 +1,4 @@
+import { Terminal } from '@xterm/headless';
 import {
   InlineTerminalSurface,
   MemoryOutput,
@@ -10,6 +11,8 @@ import {
   setFrameCursor,
   type TuiFrame,
 } from '../src/tui-core/frame';
+import { renderTuiLiveFrame } from '../src/tui-ui/layout';
+import { initialTuiUiState, tuiUiReducer } from '../src/tui-ui/state';
 import {
   BackpressureOutput,
   TerminalModelOutput,
@@ -353,6 +356,13 @@ describe('inline surface: commit', () => {
       const committed = output.text();
       expect(committed).toContain('\x1b[1m› question\x1b[0m\n');
       expect(committed).not.toMatch(/\x1b\[[0-9;]*(?:3[0-9]|4[0-9]|38|48)(?:;|m)/);
+
+      output.chunks = [];
+      await surface.renderLive(renderTuiLiveFrame(initialTuiUiState, { width: 40, height: 8 }));
+      expect(output.text()).toContain('┌─');
+      expect(output.text()).toContain('›');
+      expect(output.text()).not.toContain('\x1b[K');
+      expect(output.text()).not.toMatch(/\x1b\[[0-9;]*(?:3[0-9]|4[0-9]|38|48)(?:;|m)/);
     } finally {
       if (previousNoColor === undefined) delete process.env.NO_COLOR;
       else process.env.NO_COLOR = previousNoColor;
@@ -437,6 +447,99 @@ describe('inline surface: live render', () => {
 // ============================================================================
 
 describe('inline surface: resize', () => {
+  it('fills the composer to the right edge without putting its padding in scrollback', async () => {
+    const previousNoColor = process.env.NO_COLOR;
+    const previousForceColor = process.env.FORCE_COLOR;
+    delete process.env.NO_COLOR;
+    process.env.FORCE_COLOR = '1';
+    const terminal = new Terminal({ cols: 110, rows: 24, allowProposedApi: true });
+    const write = (text: string) => new Promise<void>(resolve => terminal.write(text, resolve));
+    const output = new MemoryOutput();
+    jest.spyOn(output, 'write').mockImplementation(chunk => {
+      terminal.write(chunk);
+      return true;
+    });
+    const surface = new InlineTerminalSurface({ output });
+    const history = Array.from({ length: 20 }, (_, index) => `prior-shell-${index}`);
+    let draft = tuiUiReducer(initialTuiUiState, {
+      type: 'setPrompt',
+      value: '你好 DRAFT',
+      cursor: '你好 '.length,
+    });
+    const frameAt = (width: number) =>
+      renderTuiLiveFrame(draft, { width, height: surface.getLiveBandRows(), terminalRows: 24 });
+    const readRows = () => {
+      const buffer = terminal.buffer.active;
+      return Array.from(
+        { length: buffer.length },
+        (_, index) => buffer.getLine(index)?.translateToString(true) ?? ''
+      );
+    };
+
+    try {
+      await write(`${history.join('\r\n')}\r\n`);
+      await surface.mount(110, 24);
+      await surface.renderLive(frameAt(110));
+      for (const width of [110, 34, 96, 24, 154, 41, 110]) {
+        if (terminal.cols !== width) {
+          terminal.resize(width, 24);
+          await surface.resize(width, 24, () => frameAt(width));
+        }
+        await write('');
+
+        const buffer = terminal.buffer.active;
+        const promptRow = buffer.baseY + buffer.cursorY;
+        expect(buffer.cursorX).toBe(9);
+        expect(buffer.getLine(promptRow)?.translateToString(true)).toBe('│ › 你好 DRAFT');
+        for (const row of [promptRow - 1, promptRow, promptRow + 1]) {
+          const edge = buffer.getLine(row)?.getCell(width - 1);
+          expect(edge?.getChars()).toBe('');
+          expect(edge?.getBgColor()).toBe(0x2b3444);
+        }
+
+        const lines = readRows();
+        expect(lines).toEqual(expect.arrayContaining(history));
+        expect(lines.slice(0, buffer.baseY).join('\n')).not.toMatch(/┌─|└─|│ ›/u);
+        expect(lines.filter(line => line === '┌─')).toHaveLength(1);
+        expect(lines.filter(line => line === '└─')).toHaveLength(1);
+      }
+
+      const multiline = Array.from(
+        { length: 12 },
+        (_, index) => `DRAFT-${index} ${'中'.repeat(42)} 行尾-${index}`
+      );
+      const value = multiline.join('\n');
+      for (const focused of [5, 11]) {
+        const cursor = multiline.slice(0, focused + 1).join('\n').length;
+        draft = tuiUiReducer(draft, { type: 'setPrompt', value, cursor });
+        await surface.renderLive(frameAt(110));
+        await write('');
+        expect(readRows()).toContain(`│   ${multiline[focused]}`);
+        expect(readRows().some(line => line.includes('DRAFT-0') && line.endsWith('…'))).toBe(true);
+        for (const width of [24, 154, 34, 110]) {
+          terminal.resize(width, 24);
+          await surface.resize(width, 24, () => frameAt(width));
+          await write('');
+
+          const { baseY, cursorY, cursorX } = terminal.buffer.active;
+          const lines = readRows();
+          expect(lines[baseY + cursorY]).toContain(`行尾-${focused}`);
+          expect(cursorX).toBe(frameAt(width).cursor.column);
+          expect(lines.slice(0, baseY).join('\n')).not.toMatch(/DRAFT-|┌─|└─|│ ›/u);
+          expect(lines).toEqual(expect.arrayContaining(history));
+          expect(draft.prompt).toEqual({ value, cursor });
+        }
+      }
+    } finally {
+      await surface.unmount();
+      terminal.dispose();
+      if (previousNoColor === undefined) delete process.env.NO_COLOR;
+      else process.env.NO_COLOR = previousNoColor;
+      if (previousForceColor === undefined) delete process.env.FORCE_COLOR;
+      else process.env.FORCE_COLOR = previousForceColor;
+    }
+  });
+
   it('resizes without rewriting committed history', async () => {
     const output = new MemoryOutput();
     const surface = new InlineTerminalSurface({ output });

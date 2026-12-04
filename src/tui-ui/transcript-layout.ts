@@ -29,6 +29,7 @@ export interface TranscriptLayoutOptions {
   theme?: TuiTheme;
   toolOutputMode?: 'adaptive' | 'collapsed' | 'full';
   nativeWrap?: boolean;
+  thinkingShortcut?: string;
 }
 
 interface StyledUnit {
@@ -52,11 +53,10 @@ export function layoutTranscriptEntry(
   if (entry.budgetStop) {
     rows = layoutLiteralRole(entry.content, width, '⏸ ', theme.warning, theme.warning);
   } else if (entry.role === 'assistant' && entry.title === 'reasoning') {
-    const content = sanitizeTerminalText(entry.content, 2).trim();
-    if (!content || content === 'Model reasoning started') return [];
-    const label = '· Thinking';
+    const content = recordedThinking(entry);
+    if (!content) return [];
     if (entry.finalized === false) {
-      const preview = `${label}  ${sanitizeInlineText(content.slice(0, 512))}`;
+      const preview = `· Thinking  ${sanitizeInlineText(content.slice(0, 512))}`;
       const clipped = content.length > 512 || stringWidth(preview) > width;
       rows = [
         [
@@ -67,10 +67,11 @@ export function layoutTranscriptEntry(
         ],
       ];
     } else {
-      rows = [
-        [{ text: label, style: theme.toolMeta }],
-        ...layoutLiteralRole(content, width, '  ', theme.toolMeta, theme.toolMeta),
-      ];
+      // Native scrollback keeps the marker. Only the interactive history pane
+      // renders the body, where changing width or expansion can replace it.
+      const label = '▸ Thinking';
+      const hint = `${label}  ${options.thinkingShortcut ?? 'Ctrl+O'} → Tab`;
+      rows = [[{ text: stringWidth(hint) <= width ? hint : label, style: theme.toolMeta }]];
     }
   } else if (isToolEntry(entry)) {
     rows = layoutToolEntry(entry, width, theme, options.toolOutputMode ?? 'adaptive');
@@ -116,6 +117,14 @@ export function layoutTranscriptEntry(
 
   const spacedRows = entry.role === 'user' && !isToolEntry(entry) ? [[], ...rows, []] : rows;
   return spacedRows.map(row => normalizeOutputRow(row, options.nativeWrap ? undefined : width));
+}
+
+export function recordedThinking(
+  entry: Pick<TranscriptEntry, 'role' | 'title' | 'content'>
+): string | undefined {
+  if (entry.role !== 'assistant' || entry.title !== 'reasoning') return undefined;
+  const content = entry.content.trim();
+  return content && content !== 'Model reasoning started' ? content : undefined;
 }
 
 function layoutAssistantEntry(
@@ -570,7 +579,7 @@ function skipControlString(text: string, start: number): number {
   return index;
 }
 
-function truncateText(text: string, width: number): string {
+export function truncateText(text: string, width: number): string {
   let result = '';
   for (const grapheme of segmentGraphemes(text)) {
     if (stringWidth(result + grapheme.segment) > width) break;

@@ -153,7 +153,7 @@ def send(output: PtyOutput, value: str, key: bytes = b"\r") -> None:
         if (
             not flags & (termios.ICANON | termios.ECHO)
             and any(mode in plain for mode in ("BUILD", "PLAN", "AUTO"))
-            and "│ › " in plain
+            and "│ ›" in plain
         ):
             break
     else:

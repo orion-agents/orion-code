@@ -41,6 +41,7 @@ import { TranscriptInspectorController } from './transcript-inspector';
 import { renderTranscriptInspectorFrame } from './transcript-inspector-layout';
 import { TranscriptInspectorSurface } from './transcript-inspector-surface';
 import { TranscriptLayoutCache } from './transcript-cache';
+import { ThinkingHistory } from './thinking-history';
 import { layoutTranscriptEntry } from './transcript-layout';
 import { DEFAULT_TUI_THEME_ID, resolveTuiTheme, type ResolvedTuiTheme } from './theme';
 import {
@@ -135,6 +136,8 @@ export class TuiRunner {
   private surfaceFailed = false;
   private inspectorReady = false;
   private inspectorSearchActive = false;
+  private showingThinking = false;
+  private readonly thinkingHistory = new ThinkingHistory();
   private modalTransition: Promise<void> = Promise.resolve();
   private commitSequence = 0;
   private commitInFlight = false;
@@ -261,6 +264,9 @@ export class TuiRunner {
     const prevState = this.state;
     this.state = tuiUiReducer(this.state, action);
     if (action.type === 'replaceTranscript') this.inspectorController?.reset();
+    if (this.state.transcriptGeneration !== prevState.transcriptGeneration) {
+      this.thinkingHistory.reset();
+    }
     if (action.type === 'setProcessing') {
       if (action.processing) this.startAnimation();
       else this.stopAnimation();
@@ -400,6 +406,7 @@ export class TuiRunner {
         theme: this.theme,
         toolOutputMode: this.state.toolOutputViewMode,
         nativeWrap: true,
+        thinkingShortcut: this.thinkingShortcut,
       }),
     }));
 
@@ -474,6 +481,7 @@ export class TuiRunner {
           void this.surface?.forceRedraw(this.buildLiveFrame(this.width));
           return;
         }
+        this.thinkingHistory.retain(this.state.transcript.slice(0, entriesToCommit.length));
         this.state = acknowledgement.state;
         this.commitMismatchRetries = 0;
         this.counters.commitCount += 1;
@@ -500,6 +508,7 @@ export class TuiRunner {
       width,
       theme: this.theme,
       toolOutputMode: this.state.toolOutputViewMode,
+      thinkingShortcut: this.thinkingShortcut,
     });
     this.transcriptCache.set(
       entry.id,
@@ -514,6 +523,17 @@ export class TuiRunner {
 
   private get transcriptWidth(): number {
     return this.surface ? Math.max(1, this.width - 1) : Math.max(1, this.width);
+  }
+
+  private get thinkingShortcut(): string {
+    return (this.options.keymap?.transcript?.[0] ?? 'ctrl+o')
+      .split('+')
+      .map(part => part.charAt(0).toUpperCase() + part.slice(1))
+      .join('+');
+  }
+
+  private get thinkingGeometry() {
+    return { width: Math.max(1, this.width - 1), height: this.height, theme: this.theme };
   }
 
   private transcriptLayoutOptions() {
@@ -1214,7 +1234,7 @@ export class TuiRunner {
   }
 
   private openToolInspector(): void {
-    if (this.state.inspector || !this.inspectorController || !this.inspectorSurface) return;
+    if (this.state.inspector || !this.inspectorSurface) return;
     this.inputOwnership.capture('inspector', {
       value: this.state.prompt.value,
       cursor: this.state.prompt.cursor,
@@ -1223,6 +1243,8 @@ export class TuiRunner {
     this.state = tuiUiReducer(this.state, { type: 'openToolInspector' });
     this.inspectorReady = false;
     this.inspectorSearchActive = false;
+    this.showingThinking = false;
+    this.thinkingHistory.resetSelection();
     this.modalTransition = this.modalTransition
       .then(async () => {
         await this.surface?.suspend();
@@ -1265,6 +1287,30 @@ export class TuiRunner {
 
   private applyInspectorInput(event: TuiInputEvent): void {
     if (event.type === 'paste') return;
+    if (
+      (event.type === 'key' && ['ctrl+o', 'escape', 'ctrl+c'].includes(event.key)) ||
+      (event.type === 'text' &&
+        !this.inspectorSearchActive &&
+        (event.value === 'q' || event.value === 'Q'))
+    ) {
+      this.closeToolInspector();
+      return;
+    }
+    if (
+      event.type === 'key' &&
+      (event.key === 'tab' || event.key === 'shift+tab') &&
+      !this.inspectorSearchActive
+    ) {
+      this.showingThinking = !this.showingThinking;
+      this.paintInspector();
+      return;
+    }
+    if (this.showingThinking) {
+      if (this.thinkingHistory.handle(event, this.state.transcript, this.thinkingGeometry)) {
+        this.paintInspector();
+      }
+      return;
+    }
     if (event.type === 'text') {
       if (!this.inspectorSearchActive) {
         if (event.value === 'j') {
@@ -1300,10 +1346,6 @@ export class TuiRunner {
           return;
         }
       }
-      if (!this.inspectorSearchActive && (event.value === 'q' || event.value === 'Q')) {
-        this.closeToolInspector();
-        return;
-      }
       if (!this.inspectorSearchActive && event.value === '/') {
         this.inspectorSearchActive = true;
         this.state = tuiUiReducer(this.state, { type: 'setToolInspectorSearch', query: '' });
@@ -1323,13 +1365,6 @@ export class TuiRunner {
     }
 
     switch (event.key) {
-      case 'ctrl+o':
-      case 'escape':
-        this.closeToolInspector();
-        return;
-      case 'ctrl+c':
-        this.closeToolInspector();
-        return;
       case 'up':
         this.moveInspectorSelection(-1);
         return;
@@ -1536,19 +1571,16 @@ export class TuiRunner {
   }
 
   private paintInspector(): void {
-    if (
-      !this.state.inspector ||
-      !this.inspectorController ||
-      !this.inspectorSurface ||
-      !this.inspectorReady
-    )
-      return;
+    if (!this.state.inspector || !this.inspectorSurface || !this.inspectorReady) return;
     const frame = this.buildInspectorFrame();
     this.lastFrame = frame;
     void this.inspectorSurface.paint(frame).catch(error => this.handleSurfaceError(error));
   }
 
   private buildInspectorFrame(): TuiFrame {
+    if (this.showingThinking) {
+      return this.thinkingHistory.render(this.state.transcript, this.thinkingGeometry);
+    }
     const inspector = this.state.inspector;
     const view =
       inspector && this.inspectorController

@@ -41,7 +41,7 @@ describe('tui transcript layout', () => {
     expect(history.map(rowText)).toEqual([`• ${paragraph}`, '', '  ts', `  ${code}`]);
   });
 
-  it('shows a one-row preview while reasoning streams and the full wrapped block after finalization', () => {
+  it('shows a live preview and commits only a collapsed Thinking marker', () => {
     const entry = {
       role: 'assistant' as const,
       title: 'reasoning',
@@ -50,7 +50,10 @@ describe('tui transcript layout', () => {
     const reasoning = layoutTranscriptEntry({ ...entry, finalized: false }, { width: 32 }).filter(
       row => rowText(row).trim()
     );
-    const finalized = layoutTranscriptEntry({ ...entry, finalized: true }, { width: 24 });
+    const finalized = layoutTranscriptEntry(
+      { ...entry, finalized: true },
+      { width: 32, nativeWrap: true }
+    );
     const answer = layoutTranscriptEntry(
       { role: 'assistant', content: '**Final answer**' },
       { width: 32 }
@@ -59,10 +62,7 @@ describe('tui transcript layout', () => {
     expect(rowText(reasoning[0])).toMatch(/^· Thinking.*…$/u);
     expect(rowText(reasoning[0])).not.toContain('\x1b');
     expect(stringWidth(rowText(reasoning[0]))).toBeLessThanOrEqual(32);
-    expect(rowText(finalized[0])).toBe('· Thinking');
-    expect(allText(finalized)).toContain('摘要末尾');
-    expect(allText(finalized)).not.toContain('\x1b');
-    expect(finalized.every(row => stringWidth(rowText(row)) <= 24)).toBe(true);
+    expect(finalized.map(rowText)).toEqual(['▸ Thinking  Ctrl+O → Tab']);
     expect(allText(answer)).toBe('• Final answer');
     expect(allText(answer)).not.toContain('Thinking');
   });

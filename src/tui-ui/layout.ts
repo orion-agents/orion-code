@@ -69,6 +69,7 @@ export interface TuiLiveLayoutOptions extends TuiTranscriptLayoutOptions {
 const MIN_WIDTH = 24;
 const MIN_HEIGHT = 8;
 const PROMPT_BORDER_ROWS = 2;
+const PROMPT_TEXT_START = 4;
 const MAX_TIMELINE_ROWS = 6;
 const MAX_COMPOSER_PICKER_ROWS = 6;
 const STATUS_ROWS = 1;
@@ -176,7 +177,7 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
   if (budget.timelineRows > 0)
     renderTimeline(frame, state, timelineTop, budget.timelineRows, options.theme);
   renderStatus(frame, state, statusRow, options);
-  renderPrompt(frame, state, promptTop, width, budget.promptLineCount, options.theme);
+  renderPrompt(frame, state, promptTop, budget.promptLineCount, options.theme);
   renderOverlay(frame, state.overlay, activityRow, timelineTop, options.theme ?? DEFAULT_THEME);
   if (budget.activityRows) renderActivity(frame, state, activityRow, options);
 
@@ -207,7 +208,7 @@ export function renderTuiLiveFrame(state: TuiUiState, options: TuiLiveLayoutOpti
   if (budget.timelineRows > 0)
     renderTimeline(frame, state, timelineTop, budget.timelineRows, options.theme);
   renderStatus(frame, state, statusRow, options);
-  renderPrompt(frame, state, promptTop, width, budget.promptLineCount, options.theme);
+  renderPrompt(frame, state, promptTop, budget.promptLineCount, options.theme, MIN_WIDTH);
   renderOverlay(frame, state.overlay, activityRow, timelineTop, options.theme ?? DEFAULT_THEME);
   if (budget.activityRows) renderActivity(frame, state, activityRow, options);
 
@@ -394,9 +395,9 @@ function renderPrompt(
   frame: TuiFrame,
   state: TuiUiState,
   top: number,
-  width: number,
   visibleLineCount: number,
-  theme?: TuiTheme
+  theme?: TuiTheme,
+  previewWidth = frame.width
 ): void {
   const value = state.prompt.value;
   const lines = value.split('\n');
@@ -406,19 +407,24 @@ function renderPrompt(
     Math.min(cursorLine - Math.floor((visibleLineCount - 1) / 2), lines.length - visibleLineCount)
   );
   const viewportLines = lines.slice(viewportStart, viewportStart + visibleLineCount);
-  // A full-width box makes a terminal insert extra physical rows when it
-  // narrows, even for an empty composer. Fit the box to the visible draft.
-  const draftWidth = Math.max(0, ...viewportLines.map(line => stringWidth(line)));
-  const boxWidth = Math.min(width, Math.max(MIN_WIDTH, draftWidth + 6));
-  const innerWidth = boxWidth - 2;
-
   const resolvedTheme = theme ?? DEFAULT_THEME;
-  const borderStyle = promptModeStyle(state, resolvedTheme);
-  // The frame reserves four cells for the border and prompt marker, and one
-  // trailing blank cell so the cursor can sit after the last painted grapheme.
-  const bodyWidth = Math.max(0, innerWidth - 4);
-  let cursorColumn = 4;
-  writeFrameText(frame, top, 0, `┌${'─'.repeat(innerWidth)}┐`, borderStyle);
+  const background = resolvedTheme.userBackground?.background;
+  const borderStyle = { ...promptModeStyle(state, resolvedTheme), background };
+  const inputStyle = { ...resolvedTheme.userText, background };
+  const fillStyle = { background };
+  const bottom = top + 1 + viewportLines.length;
+  for (let row = top; row <= bottom; row += 1) {
+    for (const cell of frame.rows[row]) cell.style = fillStyle;
+  }
+
+  // The prompt rail is short. Its blank background, which the inline
+  // surface erases into place, reaches the full width without reflowing.
+  const bodyWidth = Math.max(0, frame.width - PROMPT_TEXT_START - 1);
+  // The active line gets the whole viewport. Keep other live draft lines
+  // short enough to survive a shrink without reflowing around the cursor.
+  const previewBodyWidth = Math.max(0, previewWidth - PROMPT_TEXT_START - 1);
+  let cursorColumn = PROMPT_TEXT_START;
+  writeFrameText(frame, top, 0, '┌─', borderStyle);
   for (let i = 0; i < viewportLines.length; i++) {
     const absoluteLine = viewportStart + i;
     let text: string;
@@ -427,23 +433,14 @@ function renderPrompt(
       text = viewport.text;
       cursorColumn += viewport.cursorCells;
     } else {
-      text = ellipsizeCells(viewportLines[i], bodyWidth);
+      text = ellipsizeCells(viewportLines[i], previewBodyWidth);
     }
     const contentRow = top + 1 + i;
     writeFrameText(frame, contentRow, 0, '│', borderStyle);
-    writeFrameText(frame, contentRow, 1, ' ');
     if (absoluteLine === 0) writeFrameText(frame, contentRow, 2, '›', borderStyle);
-    writeFrameText(frame, contentRow, 3, ' ');
-    writeFrameText(frame, contentRow, 4, text, resolvedTheme.userText);
-    writeFrameText(frame, contentRow, boxWidth - 1, '│', borderStyle);
+    writeFrameText(frame, contentRow, PROMPT_TEXT_START, text, inputStyle);
   }
-  writeFrameText(
-    frame,
-    top + 1 + viewportLines.length,
-    0,
-    `└${'─'.repeat(innerWidth)}┘`,
-    borderStyle
-  );
+  writeFrameText(frame, bottom, 0, '└─', borderStyle);
 
   setFrameCursor(frame, top + 1 + cursorLine - viewportStart, cursorColumn, true);
 }
@@ -654,9 +651,9 @@ function renderOverlay(
   if (overlay.type === 'shortcuts') {
     const rows = [
       'Orion Pixel · Shortcuts',
-      '/ commands   @ files   ? help   Ctrl+O tools',
+      '/ commands   @ files   ? help   Ctrl+O inspector',
       'Enter send/steer   Tab complete/queue   Shift+Tab cycle mode',
-      'Esc cancel/stop    Ctrl+O tools          Ctrl+R history',
+      'Esc cancel/stop    Ctrl+O then Tab  Thinking',
       'Ctrl+R history   Ctrl+E editor   Ctrl+L redraw   Ctrl+D exit',
       'Ctrl+C interrupt / twice exits   /goal clear leaves Goal mode',
     ].map(row => truncateCells(row, frame.width));

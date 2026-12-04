@@ -1459,22 +1459,83 @@ describe('tui-ui runner', () => {
     await surface.unmount();
   });
 
-  it('invalidates a streamed reasoning preview on finalization without a content patch', async () => {
+  it('folds finalized Thinking and reflows its selectable history after resizing', async () => {
     const out = new MemoryOutput();
     const surface = new InlineTerminalSurface({ output: out });
     await surface.mount(80, 24);
-    const runner = new TuiRunner({ output: out, width: 80, height: 24, surface });
+    const inspectorSurface = new TranscriptInspectorSurface(out);
+    const runner = new TuiRunner({ output: out, width: 80, height: 24, surface, inspectorSurface });
+    runner.events.append({ role: 'user', content: 'Earlier turn' });
+    runner.events.append({ role: 'assistant', title: 'reasoning', content: 'EARLIER-THINKING' });
+    runner.events.append({ role: 'user', content: 'Latest turn' });
     const content =
-      'Check the configuration and test results before answering. '.repeat(12) + 'REASONING-END';
+      'REASONING-START 检查配置和构建结果。\n' +
+      'Check the configuration, dependencies and test results. '.repeat(5) +
+      '\nREASONING-END';
     const id = runner.events.append({ role: 'assistant', title: 'reasoning', content, live: true });
     runner.getScheduler().flush();
     await surface.whenIdle();
     expect(runner.getVisibleRows().join('\n')).not.toContain('REASONING-END');
-    out.chunks = [];
     runner.events.finalize(id);
+    runner.events.append({ role: 'assistant', content: 'Final answer' });
     runner.getScheduler().flush();
-    await surface.whenIdle();
-    expect(out.text()).toContain('REASONING-END');
+    await runner.flushTranscriptCommits();
+    expect(runner.getState().transcript).toHaveLength(0);
+    expect(out.text()).toContain('▸ Thinking');
+    expect(out.text()).not.toContain('REASONING-END');
+
+    const screen = () => runner.getVisibleRows().join('\n');
+    const measuredLines = () => {
+      const rows = runner.getVisibleRows();
+      return (
+        rows.findIndex(row => row.includes('REASONING-END')) -
+        rows.findIndex(row => row.includes('REASONING-START'))
+      );
+    };
+    runner.feedInput('还未发送🙂');
+    runner.feedInput('\x0f');
+    await runner.waitForModalSurface();
+    runner.feedInput('\t');
+    expect(screen()).toContain('Latest turn');
+    expect(screen()).not.toContain('REASONING-START');
+    runner.feedInput('\r');
+    expect(screen()).toContain('REASONING-END');
+    const wideLines = measuredLines();
+    runner.resize(33, 24);
+    expect(screen()).toContain('REASONING-END');
+    expect(measuredLines()).toBeGreaterThan(wideLines);
+    runner.resize(100, 24);
+    expect(measuredLines()).toBeLessThan(wideLines);
+
+    runner.resize(33, 8);
+    expect(screen()).not.toContain('REASONING-END');
+    for (let index = 0; index < 12; index += 1) runner.feedInput('\x1b[6~');
+    expect(screen()).toContain('REASONING-END');
+    runner.feedInput('\r');
+    expect(screen()).not.toContain('REASONING-END');
+    runner.feedInput('\x1b[A\r');
+    expect(screen()).toContain('EARLIER-THINKING');
+    runner.feedInput('q');
+    await runner.waitForModalSurface();
+    expect(runner.getState().prompt.value).toBe('还未发送🙂');
+
+    runner.events.replaceTranscript([
+      { id: 'restored-user', role: 'user', content: 'Restored turn' },
+      {
+        id: 'restored-thinking',
+        role: 'assistant',
+        title: 'reasoning',
+        content: 'RESTORED-THINKING',
+      },
+    ]);
+    await runner.flushTranscriptCommits();
+    runner.feedInput('\x0f');
+    await runner.waitForModalSurface();
+    runner.feedInput('\t\r');
+    expect(screen()).toContain('RESTORED-THINKING');
+    expect(screen()).not.toContain('Latest turn');
+    runner.feedInput('q');
+    await runner.waitForModalSurface();
     runner.stop();
     await surface.unmount();
   });

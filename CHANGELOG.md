@@ -25,6 +25,7 @@ which is **not** a pass.
 ## [0.4.9] — UNRELEASED
 
 - Preserve one copy of completed TUI replies during terminal resizing. Reflow finalized text in native scrollback and redraw the active composer at the new width.
+- Keep the TUI composer full-width and let users expand individually wrapped Thinking entries from transcript history.
 - Let an agent write to, poll, or cancel the same shell process within a turn and report its actual exit independently of interactive tool receipts (#410).
 - Let Print validate the final reply against a JSON Schema and atomically save it with `--output-last-message` or `-o` (#411).
 

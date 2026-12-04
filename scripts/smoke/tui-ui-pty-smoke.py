@@ -45,6 +45,7 @@ class TerminalModel:
         self.pending_escape = ""
         self.scrollback: list[list[str]] = []
         self.screen = [[" "] * cols for _ in range(rows)]
+        self.primary: TerminalModel | None = None
 
     def feed(self, data: bytes) -> None:
         text = self.pending_escape + self.decoder.decode(data)
@@ -80,6 +81,8 @@ class TerminalModel:
         return [*self.scrollback_lines(), *self.lines()]
 
     def resize(self, rows: int, cols: int) -> None:
+        if self.primary:
+            self.primary.resize(rows, cols)
         old_lines = self.lines()
         old_rows = self.rows
         self.rows = rows
@@ -147,6 +150,19 @@ class TerminalModel:
             self.pending_wrap = False
         elif final in ("h", "l") and text[index + 2:end] == "?7":
             self.autowrap = final == "h"
+            self.pending_wrap = False
+        elif final in ("h", "l") and text[index + 2:end] == "?1049":
+            if final == "h" and self.primary is None:
+                self.primary = TerminalModel(self.rows, self.cols)
+                self.primary.screen, self.primary.scrollback = self.screen, self.scrollback
+                self.primary.row, self.primary.col = self.row, self.col
+                self.screen = [[" "] * self.cols for _ in range(self.rows)]
+                self.scrollback = []
+                self.row = self.col = 0
+            elif final == "l" and self.primary:
+                self.screen, self.scrollback = self.primary.screen, self.primary.scrollback
+                self.row, self.col = self.primary.row, self.primary.col
+                self.primary = None
             self.pending_wrap = False
         elif final == "J":
             if first in (2, 3):
@@ -280,12 +296,12 @@ def prompt_frame_rows(visible: str) -> tuple[list[int], list[int], list[int]]:
     lines = visible.splitlines()
     top_rows = [
         index for index, line in enumerate(lines)
-        if line.rstrip().startswith("┌") and line.rstrip().endswith("┐") and "─" in line
+        if line.rstrip() == "┌─"
     ]
     input_rows = [index for index, line in enumerate(lines) if "│ ›" in line]
     bottom_rows = [
         index for index, line in enumerate(lines)
-        if line.rstrip().startswith("└") and line.rstrip().endswith("┘") and "─" in line
+        if line.rstrip() == "└─"
     ]
     return top_rows, input_rows, bottom_rows
 
@@ -391,6 +407,13 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_chunk({"content": "slash-menu-stream-first"})
                 self.slash_stream_continue.wait(10)
                 self.write_text_stream(["\nslash-menu-stream-final"], delay=0)
+            elif last_user == "thinking history resize":
+                self.write_chunk({
+                    "reasoning_content": "THINKING-REFLOW-START 对话布局检查\n"
+                    + "The history detail should follow the current terminal width. " * 6
+                    + "\nTHINKING-REFLOW-END"
+                })
+                self.write_text_stream(["thinking-history-final-answer"], delay=0.1)
             elif last_user == "escape interrupt test":
                 self.write_text_stream(["escape-turn-started ", "escape-turn-finished"], delay=1.0)
             elif "修正目标" in last_user:
@@ -737,7 +760,7 @@ def main() -> int:
             status = lines[max(0, top_rows[0] - 2):top_rows[0]]
             is_working = any("Working" in line or "Esc to interrupt" in line for line in status)
             if (
-                lines[input_rows[0]].rstrip()[3:-1].strip() == draft
+                lines[input_rows[0]].rstrip()[3:].strip() == draft
                 and len(lines[top_rows[0]].rstrip()) == len(lines[bottom_rows[0]].rstrip())
                 and (candidate in names if candidate else not names)
                 and working == is_working
@@ -1131,6 +1154,56 @@ def main() -> int:
         os.write(master, b"q")
         wait_for(master, output, "BUILD", timeout=8, start_offset=inspector_start)
         expect_prompt_frame("after tool final response")
+
+        # Resize an expanded Thinking record in the app-owned history view.
+        thinking_start = len(b"".join(output))
+        os.write(master, b"thinking history resize\r")
+        wait_for(master, output, "thinking-history-final-answer", timeout=8, start_offset=thinking_start)
+        wait_for_retained("thinking-history-final-answer", "Thinking turn did not finish")
+        if any("THINKING-REFLOW-END" in row for row in model.all_lines()):
+            raise AssertionError("Finalized Thinking body escaped its collapsed marker")
+        os.write(master, "中文草稿".encode("utf-8"))
+        expect_prompt_frame("Thinking history draft", "中文草稿")
+        os.write(master, b"\x0f\t")
+        wait_for(master, output, "Orion Code Thinking", start_offset=thinking_start)
+        if "THINKING-REFLOW-END" in sync_screen():
+            raise AssertionError("Thinking history should open collapsed")
+
+        def thinking_span(stage: str) -> int:
+            visible = sync_screen()
+            lines = visible.splitlines()
+            first = next(i for i, row in enumerate(lines) if "THINKING-REFLOW-START" in row)
+            last = next(i for i, row in enumerate(lines) if "THINKING-REFLOW-END" in row)
+            if screen_dir:
+                (Path(screen_dir) / f"thinking-{stage}.txt").write_text(visible, encoding="utf-8")
+            return last - first
+
+        def inspect_thinking_resize(cols: int) -> None:
+            offset = len(b"".join(output))
+            model.resize(rows=24, cols=cols)
+            set_window_size(slave, rows=24, cols=cols)
+            os.killpg(process.pid, signal.SIGWINCH)
+            wait_for(master, output, "THINKING-REFLOW-END", timeout=8, start_offset=offset)
+
+        os.write(master, b"\r")
+        wait_for(master, output, "THINKING-REFLOW-END", start_offset=thinking_start)
+        wide_span = thinking_span("expanded-100-columns")
+        inspect_thinking_resize(41)
+        if thinking_span("expanded-41-columns") <= wide_span:
+            raise AssertionError("Thinking body did not wrap at the narrower terminal width")
+        inspect_thinking_resize(100)
+        if thinking_span("expanded-restored") != wide_span:
+            raise AssertionError("Thinking body did not recover its layout at the original width")
+        offset = len(b"".join(output))
+        os.write(master, b"\r")
+        wait_for(master, output, "▸ Thinking #", timeout=8, start_offset=offset)
+        if "THINKING-REFLOW-END" in sync_screen():
+            raise AssertionError("Closing the Thinking detail did not hide its body")
+        os.write(master, b"q")
+        expect_prompt_frame("after Thinking history", "中文草稿")
+        assert_retained("thinking-history-final-answer", "Thinking view altered normal scrollback", model)
+        os.write(master, b"\x15")
+        print("THINKING_HISTORY_RESIZE_OK", flush=True)
 
         # --- v0.2.22 Markdown semantic rendering ---
         markdown_start = len(b"".join(output))

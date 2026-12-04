@@ -16,8 +16,8 @@ export function renderTranscriptInspectorFrame(
   writeFrameText(frame, 0, 0, ' Orion Code Tool Inspector', theme.heading);
   const search = view.searchQuery
     ? `search: ${sanitizeInlineIdentifier(view.searchQuery)}`
-    : `${view.entries.length} tools`;
-  writeFrameText(frame, 1, 1, search, theme.toolMeta);
+    : `Tab Thinking · ${view.entries.length} tools`;
+  if (height > 1) writeFrameText(frame, 1, 1, truncateWidth(search, width - 1), theme.toolMeta);
 
   if (width < 60) {
     const listRows = Math.max(2, Math.min(6, Math.floor((height - 4) / 3)));
