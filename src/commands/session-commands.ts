@@ -2,6 +2,8 @@
 
 import type { SlashCommand } from './types';
 import {
+  handleNewSession,
+  handleCurrentSessionRename,
   handleResume,
   handleSessions,
   handleSessionInfo,
@@ -10,6 +12,16 @@ import {
 } from './session-command-handlers';
 
 export const SESSION_COMMANDS: SlashCommand[] = [
+  {
+    name: 'new',
+    description: 'Start an independent session',
+    category: 'session',
+    priority: 5,
+    type: 'builtin',
+    execution: 'builtin',
+    risk: 'state-write',
+    execute: handleNewSession,
+  },
   {
     name: 'resume',
     description: 'Resume a previous session',
@@ -20,6 +32,17 @@ export const SESSION_COMMANDS: SlashCommand[] = [
     execution: 'builtin',
     risk: 'state-write',
     execute: (ctx, args) => handleResume(ctx, args),
+  },
+  {
+    name: 'rename',
+    description: 'Rename the current session',
+    argumentHint: '<name>',
+    category: 'session',
+    priority: 12,
+    type: 'builtin',
+    execution: 'builtin',
+    risk: 'state-write',
+    execute: handleCurrentSessionRename,
   },
   {
     name: 'session',

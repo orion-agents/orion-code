@@ -1,7 +1,7 @@
 /** Command definitions extracted from the stable slash-command registry. */
 
 import type { SlashCommand } from './types';
-import { handleTools, handleMcp, showSafety } from './context-tool-command-handlers';
+import { handleTools, handleMcp } from './context-tool-command-handlers';
 
 export const TOOL_COMMANDS: SlashCommand[] = [
   {
@@ -24,15 +24,5 @@ export const TOOL_COMMANDS: SlashCommand[] = [
     execution: 'builtin',
     risk: 'read-only',
     execute: ctx => handleMcp(ctx),
-  },
-  {
-    name: 'safety',
-    description: 'Show safety checker status and audit summary',
-    category: 'tools',
-    priority: 30,
-    type: 'builtin',
-    execution: 'builtin',
-    risk: 'read-only',
-    execute: () => showSafety(),
   },
 ];

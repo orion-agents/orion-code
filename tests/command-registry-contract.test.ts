@@ -137,8 +137,7 @@ describe('Command registry contract', () => {
     it('destructive commands are explicitly marked', () => {
       const destructive = all.filter(c => c.risk === 'destructive');
       const names = new Set(destructive.map(c => c.name));
-      // context clear, storage (repair/cleanup), rewind restore
-      expect(names.has('context')).toBe(true);
+      expect(names.has('context')).toBe(false);
       expect(names.has('storage')).toBe(true);
       expect(names.has('rewind')).toBe(true);
     });
@@ -241,23 +240,26 @@ describe('Command registry contract', () => {
       expect(names.has('diff')).toBe(true);
       expect(names.has('commit-plan')).toBe(true);
       expect(names.has('review')).toBe(true);
-      expect(names.has('security')).toBe(true);
-      expect(names.has('test-gen')).toBe(true);
+      expect(names.has('research')).toBe(true);
+      expect(names.has('todos')).toBe(true);
     });
 
     it('session palette contains session lifecycle commands', () => {
       const names = new Set(visible.filter(c => c.category === 'session').map(c => c.name));
+      expect(names.has('new')).toBe(true);
       expect(names.has('resume')).toBe(true);
+      expect(names.has('rename')).toBe(true);
       expect(names.has('sessions')).toBe(false);
       expect(names.has('compact')).toBe(true);
     });
 
-    it('context palette contains harness/skills/memory commands', () => {
+    it('context palette contains context, skills, and memories commands', () => {
       const names = new Set(visible.filter(c => c.category === 'context').map(c => c.name));
-      expect(names.has('harness')).toBe(true);
+      expect(names.has('context')).toBe(true);
       expect(names.has('skills')).toBe(true);
       expect(names.has('skill')).toBe(true);
-      expect(names.has('memory')).toBe(true);
+      expect(names.has('memories')).toBe(true);
+      expect(names.has('memory')).toBe(false);
       expect(findCommand('memory')?.argumentHint).toBe('[validate|reindex]');
     });
 
@@ -274,12 +276,12 @@ describe('Command registry contract', () => {
       expect(toolNames.has('mcp')).toBe(true);
     });
 
-    it('system palette contains help/status/clear/exit', () => {
+    it('system palette contains help, status, and quit', () => {
       const names = new Set(visible.filter(c => c.category === 'system').map(c => c.name));
       expect(names.has('help')).toBe(true);
       expect(names.has('status')).toBe(true);
-      expect(names.has('clear')).toBe(true);
-      expect(names.has('exit')).toBe(true);
+      expect(names.has('quit')).toBe(true);
+      expect(names.has('exit')).toBe(false);
     });
   });
 
@@ -299,13 +301,6 @@ describe('Command registry contract', () => {
       }
     });
 
-    it('/clear is scoped to terminal-capable renderers', () => {
-      const clear = findCommand('clear');
-      expect(clear?.rendererScope).toBeDefined();
-      expect(clear?.rendererScope).toContain('tui');
-      expect(clear?.rendererScope).toContain('terminal');
-    });
-
     it('TUI-local commands are registered once with TUI scope', () => {
       for (const name of ['tool-output']) {
         const command = findCommand(name);
@@ -314,14 +309,13 @@ describe('Command registry contract', () => {
         expect(getVisibleCommands('tui').filter(item => item.name === name)).toHaveLength(1);
         expect(getVisibleCommands('terminal').some(item => item.name === name)).toBe(false);
       }
-      expect(findCommand('redraw')?.audience).toBe('internal');
       expect(getVisibleCommands('tui').some(item => item.name === 'redraw')).toBe(false);
     });
 
     it('renderer-aware visible commands exclude commands outside the active renderer', () => {
-      expect(getVisibleCommands('tui').some(command => command.name === 'clear')).toBe(true);
-      expect(getVisibleCommands('terminal').some(command => command.name === 'clear')).toBe(true);
-      expect(getVisibleCommands('print').some(command => command.name === 'clear')).toBe(false);
+      expect(getVisibleCommands('tui').some(command => command.name === 'theme')).toBe(true);
+      expect(getVisibleCommands('terminal').some(command => command.name === 'theme')).toBe(false);
+      expect(getVisibleCommands('print').some(command => command.name === 'theme')).toBe(false);
     });
   });
 

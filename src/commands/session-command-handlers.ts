@@ -129,38 +129,6 @@ function commandUICapabilities(ctx: CommandContext) {
   }).renderer.capabilities;
 }
 
-function hasCommandFlag(args: string, flag: string): boolean {
-  return args.trim().split(/\s+/u).includes(flag);
-}
-
-function handleContextClear(ctx: CommandContext, args: string): CommandResult {
-  const history = ctx.store.getSnapshot().conversationHistory;
-
-  if (history.length === 0) {
-    return { success: true, output: 'Current in-memory model context is already empty.' };
-  }
-
-  if (!hasCommandFlag(args, '--yes')) {
-    return {
-      success: false,
-      error: [
-        `This will clear ${history.length} message(s) from the current in-memory model context.`,
-        'Saved session history will not be deleted and can still be restored with /resume.',
-        'Run /context clear --yes to continue.',
-      ].join('\n'),
-    };
-  }
-
-  ctx.store.resetConversation();
-  return {
-    success: true,
-    output: [
-      `Cleared ${history.length} messages from current model context.`,
-      'Saved session history, configuration, and system state were preserved.',
-    ].join('\n'),
-  };
-}
-
 async function handleCompact(ctx: CommandContext, args: string): Promise<CommandResult> {
   const trimmedArgs = args.trim();
   const match = trimmedArgs.match(/^(?:(\d+)(?:\s+|$))?([\s\S]*)$/u);
@@ -454,6 +422,18 @@ function handleSessionInfo(ctx: CommandContext, args: string = ''): CommandResul
   };
 }
 
+async function handleNewSession(ctx: CommandContext, args: string): Promise<CommandResult> {
+  if (args.trim()) return { success: false, error: 'Usage: /new' };
+  if (!ctx.startNewSession) {
+    return { success: false, error: 'The current runtime cannot start a new session.' };
+  }
+
+  const session = await ctx.startNewSession();
+  return ctx.uiRenderer === 'tui' || ctx.uiRenderer === 'terminal'
+    ? { success: true }
+    : { success: true, output: 'New session ' + session.id };
+}
+
 async function handleResume(ctx: CommandContext, args: string): Promise<CommandResult> {
   const lines: string[] = [];
   const write: SessionLineWriter = (text = '') => lines.push(text);
@@ -741,12 +721,33 @@ function handleSessionRename(ctx: CommandContext, args: string): CommandResult {
     session = result.session;
   }
 
-  const duplicate = scopedSessions.find(s => s.id !== session!.id && s.name === newName);
+  return renameResolvedSession(ctx, session, newName, scopedSessions);
+}
+
+function handleCurrentSessionRename(ctx: CommandContext, args: string): CommandResult {
+  const name = args.trim();
+  if (!name) return { success: false, error: 'Usage: /rename <name>' };
+
+  const session = ctx.getSession?.() ?? (ctx.sessionId ? loadSessionMeta(ctx.sessionId) : null);
+  if (!session) {
+    return { success: false, error: 'No current session. Use /new or /resume first.' };
+  }
+
+  return renameResolvedSession(ctx, session, name, listProjectSessions(session.projectPath));
+}
+
+function renameResolvedSession(
+  ctx: CommandContext,
+  session: SessionMeta,
+  newName: string,
+  scopedSessions: readonly SessionMeta[]
+): CommandResult {
+  const duplicate = scopedSessions.find(
+    candidate => candidate.id !== session.id && candidate.name === newName
+  );
   const renamed = renameSession(session.id, newName);
   if (!renamed) {
-    console.log(ERROR(`Session not found: ${ref}`));
-    console.log();
-    return { success: false };
+    return { success: false, error: 'Session not found: ' + session.id };
   }
 
   if (ctx.getSession?.()?.id === renamed.id) {
@@ -836,5 +837,6 @@ export {
   handleSessionInfo,
   handleSessionRename,
   handleCompact,
-  handleContextClear,
+  handleNewSession,
+  handleCurrentSessionRename,
 };

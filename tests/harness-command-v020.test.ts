@@ -94,10 +94,10 @@ function context(getHarnessDiagnostics: CommandContext['getHarnessDiagnostics'])
   };
 }
 
-describe('/harness explain v0.2 diagnostics', () => {
+describe('/context explain v0.2 diagnostics', () => {
   test('renders the live runtime graph and lean capability facts', async () => {
     const getHarnessDiagnostics = jest.fn(async () => DIAGNOSTICS);
-    const result = await findCommand('harness')!.execute(
+    const result = await findCommand('context')!.execute(
       context(getHarnessDiagnostics),
       'explain'
     );
@@ -115,14 +115,14 @@ describe('/harness explain v0.2 diagnostics', () => {
   test('emits the exact machine-readable receipt without reading legacy Store state', async () => {
     const getHarnessDiagnostics = jest.fn(async () => DIAGNOSTICS);
     const ctx = context(getHarnessDiagnostics);
-    const result = await findCommand('harness')!.execute(ctx, 'explain --json');
+    const result = await findCommand('context')!.execute(ctx, 'explain --json');
 
     expect(result).toEqual({ success: true, output: JSON.stringify(DIAGNOSTICS, null, 2) });
     expect(ctx.store.getSnapshot).not.toHaveBeenCalled();
   });
 
   test('fails closed when the durable diagnostic projection cannot be verified', async () => {
-    const result = await findCommand('harness')!.execute(
+    const result = await findCommand('context')!.execute(
       context(async () => {
         throw new Error('capability receipt digest mismatch');
       }),

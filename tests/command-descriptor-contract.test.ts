@@ -68,8 +68,8 @@ describe('v0.1.5 command descriptor contract', () => {
     expect(empty.totalItems).toBeLessThanOrEqual(12);
     expect(empty.visibleItems.every(item => item.command.audience === 'primary')).toBe(true);
 
-    const searched = createCommandPickerState({ input: '/secur', commands });
-    expect(searched.visibleItems.some(item => item.value === 'security')).toBe(true);
+    const searched = createCommandPickerState({ input: '/memory', commands });
+    expect(searched.visibleItems.map(item => item.value)).toEqual(['memories']);
     expect(searched.visibleItems.some(item => item.command.audience === 'internal')).toBe(false);
   });
 

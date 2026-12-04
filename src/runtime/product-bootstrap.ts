@@ -281,21 +281,23 @@ export async function createProductUiRuntime(
         overridesProjectEffort: currentSession.effortPreference !== undefined,
       } as const;
     };
+    const createFreshSession = (): SessionMeta => {
+      defaultModelSelector =
+        settingsCoordinator.describe().sections.defaults.model.effectiveValue ??
+        defaultModelSelector;
+      const created = createSession(
+        cwd,
+        defaultModelSelector,
+        options.sessionSource ? { source: options.sessionSource } : undefined
+      );
+      incrementSessionCount();
+      return created;
+    };
     const ensureSession = (): SessionMeta => {
-      if (!currentSession) {
-        defaultModelSelector =
-          settingsCoordinator?.describe().sections.defaults.model.effectiveValue ??
-          defaultModelSelector;
-        const created = createSession(
-          cwd,
-          defaultModelSelector,
-          options.sessionSource ? { source: options.sessionSource } : undefined
-        );
-        incrementSessionCount();
-        setSession(created);
-        return created;
-      }
-      return currentSession;
+      if (currentSession) return currentSession;
+      const created = createFreshSession();
+      setSession(created);
+      return created;
     };
     const getSession = (): SessionMeta | null => currentSession;
 
@@ -558,6 +560,7 @@ export async function createProductUiRuntime(
       synchronizeSettings,
       bindSettingsRuntimeIdleProbe,
       isConfigured: isConfigured(config),
+      createFreshSession,
       ensureSession,
       setSession,
       getSession,

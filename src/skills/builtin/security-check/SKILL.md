@@ -1,7 +1,7 @@
 ---
 name: security-check
 description: Scan code for security vulnerabilities
-trigger: /security
+trigger: /skill security-check
 tools:
   - read_file
   - glob
@@ -17,7 +17,7 @@ Identify potential security vulnerabilities in code.
 
 ## Usage
 
-Trigger: `/security [path]`
+Run `/skill security-check <task>` with the code or dependencies to review.
 
 ## Security Patterns to Check
 

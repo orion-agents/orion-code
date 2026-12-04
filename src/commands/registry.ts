@@ -26,7 +26,6 @@ const raw = (subcommands?: string[]): CommandArgumentSchema => ({
 });
 const none = (): CommandArgumentSchema => ({ kind: 'none', opaqueTail: false });
 const stable = (since: string = 'v0.1.5'): CommandLifecycle => ({ status: 'stable', since });
-const internal = (): CommandLifecycle => ({ status: 'internal', since: 'v0.1.5' });
 
 /**
  * Explicit migration manifest for every built-in root. Adding a command without
@@ -88,24 +87,6 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
     lifecycle: stable(),
     argumentSchema: raw(['local', 'web', 'mixed']),
   },
-  security: {
-    id: 'builtin.workflow.security',
-    audience: 'advanced',
-    sideEffects: ['agent-request'],
-    busyPolicy: 'queue-next',
-    defaultAction: 'execute',
-    lifecycle: stable(),
-    argumentSchema: raw(),
-  },
-  'test-gen': {
-    id: 'builtin.workflow.test-gen',
-    audience: 'advanced',
-    sideEffects: ['agent-request', 'workspace-write'],
-    busyPolicy: 'queue-next',
-    defaultAction: 'execute',
-    lifecycle: stable(),
-    argumentSchema: raw(),
-  },
   todos: {
     id: 'builtin.workflow.todos',
     audience: 'advanced',
@@ -114,6 +95,24 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
     defaultAction: 'show-status',
     lifecycle: stable(),
     argumentSchema: none(),
+  },
+  new: {
+    id: 'builtin.session.new',
+    audience: 'primary',
+    sideEffects: ['session-state'],
+    busyPolicy: 'reject-busy',
+    defaultAction: 'execute',
+    lifecycle: stable('v0.4.6'),
+    argumentSchema: none(),
+  },
+  rename: {
+    id: 'builtin.session.rename',
+    audience: 'primary',
+    sideEffects: ['session-state'],
+    busyPolicy: 'reject-busy',
+    defaultAction: 'execute',
+    lifecycle: stable('v0.4.6'),
+    argumentSchema: raw(),
   },
   resume: {
     id: 'builtin.session.resume',
@@ -145,11 +144,11 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
   context: {
     id: 'builtin.context.context',
     audience: 'primary',
-    sideEffects: ['session-state'],
+    sideEffects: ['none'],
     busyPolicy: 'reject-busy',
     defaultAction: 'show-status',
     lifecycle: stable(),
-    argumentSchema: raw(['show', 'clear', 'harness', 'explain']),
+    argumentSchema: raw(['show', 'explain']),
   },
   rewind: {
     id: 'builtin.session.rewind',
@@ -159,15 +158,6 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
     defaultAction: 'show-status',
     lifecycle: stable(),
     argumentSchema: raw(['list', 'restore']),
-  },
-  harness: {
-    id: 'builtin.context.harness',
-    audience: 'advanced',
-    sideEffects: ['none'],
-    busyPolicy: 'immediate',
-    defaultAction: 'show-status',
-    lifecycle: stable(),
-    argumentSchema: raw(),
   },
   skills: {
     id: 'builtin.extension.skills',
@@ -187,7 +177,7 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
     lifecycle: stable(),
     argumentSchema: raw(),
   },
-  memory: {
+  memories: {
     id: 'builtin.context.memory',
     audience: 'advanced',
     sideEffects: ['session-state'],
@@ -210,15 +200,6 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
     audience: 'advanced',
     sideEffects: ['none'],
     busyPolicy: 'queue-next',
-    defaultAction: 'show-status',
-    lifecycle: stable(),
-    argumentSchema: raw(),
-  },
-  safety: {
-    id: 'builtin.tool.safety',
-    audience: 'advanced',
-    sideEffects: ['none'],
-    busyPolicy: 'immediate',
     defaultAction: 'show-status',
     lifecycle: stable(),
     argumentSchema: raw(),
@@ -278,15 +259,6 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
     lifecycle: stable(),
     argumentSchema: none(),
   },
-  clear: {
-    id: 'builtin.renderer.clear',
-    audience: 'advanced',
-    sideEffects: ['renderer-view'],
-    busyPolicy: 'immediate',
-    defaultAction: 'execute',
-    lifecycle: stable(),
-    argumentSchema: none(),
-  },
   'tool-output': {
     id: 'builtin.renderer.tool-output',
     audience: 'advanced',
@@ -332,20 +304,11 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
     lifecycle: stable(),
     argumentSchema: raw(['clear']),
   },
-  redraw: {
-    id: 'builtin.renderer.redraw',
-    audience: 'internal',
-    sideEffects: ['renderer-view'],
-    busyPolicy: 'immediate',
-    defaultAction: 'execute',
-    lifecycle: internal(),
-    argumentSchema: none(),
-  },
-  exit: {
+  quit: {
     id: 'builtin.system.exit',
-    audience: 'advanced',
+    audience: 'primary',
     sideEffects: ['process-lifecycle'],
-    busyPolicy: 'reject-busy',
+    busyPolicy: 'immediate',
     defaultAction: 'execute',
     lifecycle: stable(),
     argumentSchema: none(),

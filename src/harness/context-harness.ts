@@ -1077,7 +1077,7 @@ export class HarnessKernel {
   }
 
   /**
-   * Generate a structured diagnostic summary for /harness explain
+   * Generate a structured diagnostic summary for /context explain
    */
   explain(): {
     contract: HarnessState['contract'];

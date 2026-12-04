@@ -14,7 +14,7 @@ describe('v0.1.5 command migration roots', () => {
       id: 'builtin.context.context',
       argumentSchema: {
         kind: 'subcommands',
-        subcommands: ['show', 'clear', 'harness', 'explain'],
+        subcommands: ['show', 'explain'],
       },
     });
     expect(findCommand('rewind')?.id).toBe('builtin.session.rewind');
@@ -46,6 +46,32 @@ describe('v0.1.5 command migration roots', () => {
     expect(visible.has('checkpoint')).toBe(false);
   });
 
+  it('keeps retired roots out of the catalog and aliases scoped to canonical descriptors', () => {
+    for (const retired of [
+      'clear',
+      'harness',
+      'safety',
+      'redraw',
+      'security',
+      'audit',
+      'test-gen',
+      'tests',
+    ]) {
+      expect(findCommand(retired)).toBeUndefined();
+    }
+    expect(findCommand('exit')).toBe(findCommand('quit'));
+    expect(findCommand('q')).toBe(findCommand('quit'));
+    expect(findCommand('memory')).toBe(findCommand('memories'));
+    expect(findCommand('new')).toMatchObject({
+      id: 'builtin.session.new',
+      busyPolicy: 'reject-busy',
+    });
+    expect(findCommand('rename')).toMatchObject({
+      id: 'builtin.session.rename',
+      busyPolicy: 'reject-busy',
+    });
+  });
+
   it('lists the stable primary TUI commands', () => {
     const primary = getVisibleCommands('tui').filter(command => command.audience === 'primary');
     expect(primary.map(command => command.name)).toEqual([
@@ -53,7 +79,9 @@ describe('v0.1.5 command migration roots', () => {
       'plan',
       'diff',
       'review',
+      'new',
       'resume',
+      'rename',
       'compact',
       'context',
       'model',
@@ -63,6 +91,7 @@ describe('v0.1.5 command migration roots', () => {
       'theme',
       'keymap',
       'queue',
+      'quit',
     ]);
   });
 

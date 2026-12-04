@@ -110,7 +110,7 @@ describe('buildCommandSuggestions', () => {
     expect(suggestions.length).toBeGreaterThan(0);
     expect(suggestions).toContain('help');
     expect(suggestions).toContain('status');
-    expect(suggestions).toContain('exit');
+    expect(suggestions).toContain('quit');
   });
 
   test('filters by partial match', () => {

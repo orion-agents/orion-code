@@ -51,6 +51,8 @@ export interface CommandContext {
   sessionId?: string;
   /** Lazily create or return the active session. */
   ensureSession?: () => SessionMeta;
+  /** Start an independent durable session and activate its runtime. */
+  startNewSession?: () => Promise<SessionMeta>;
   /** Switch the active session after /resume. */
   setSession?: (session: SessionMeta) => void;
   /** Rebind the product runtime and replay the selected durable Thread after /resume. */
@@ -71,8 +73,6 @@ export interface CommandContext {
   writeOutput?: (text: string) => void;
   /** Write one line while preserving the live input frame, when supported by the UI. */
   writeLine?: (text?: string) => void;
-  /** Ask the active renderer to clear its viewport without deleting session data. */
-  clearView?: () => void;
   /** Ask the active renderer to begin graceful shutdown. */
   requestShutdown?: (reason?: string) => void;
   /** Active renderer adapter identity, including non-config renderers such as print mode. */

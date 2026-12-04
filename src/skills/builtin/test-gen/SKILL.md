@@ -1,7 +1,7 @@
 ---
 name: test-gen
 description: Generate test cases for existing code
-trigger: /test-gen
+trigger: /skill test-gen
 tools:
   - read_file
   - write_file
@@ -17,7 +17,7 @@ Generate test cases for existing functions and modules.
 
 ## Usage
 
-Trigger: `/test-gen [path]` or `/test-gen [function]`
+Run `/skill test-gen <task>` with the file, function, or behavior to test.
 
 ## Test Generation Strategy
 

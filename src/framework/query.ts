@@ -1394,7 +1394,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         status: planStop.code === 'task_step_blocked' ? 'blocked' : 'stopped',
         reason: { code: planStop.code, message: planStop.message },
         nextActions: [
-          { kind: 'inspect', label: 'Inspect the current checklist', command: '/harness explain' },
+          { kind: 'inspect', label: 'Inspect the current checklist', command: '/context explain' },
           { kind: 'continue', label: 'Continue the current task', command: '继续' },
         ],
       };

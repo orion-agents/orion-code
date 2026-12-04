@@ -764,6 +764,13 @@ export function createSessionRestoredView(event: RuntimeSessionRestoredEvent): S
   const summary = event.summary ? normalizeSingleLineText(event.summary) : undefined;
   const hasDetailedCounts = typeof event.transcriptMessages === 'number';
   const total = typeof event.messageCount === 'number' ? `/${event.messageCount}` : '';
+  const counts = hasDetailedCounts
+    ? `${event.restoredMessages} model-context / ${event.transcriptMessages} transcript messages`
+    : `${event.restoredMessages}${total} messages`;
+  const headline =
+    event.reason === 'new'
+      ? `New session ${shortId}`
+      : `Resumed session ${shortId} · restored ${counts}`;
   const view: SessionRestoredView = {
     sessionId: event.sessionId,
     shortId,
@@ -772,9 +779,7 @@ export function createSessionRestoredView(event: RuntimeSessionRestoredEvent): S
     restoredMessages: event.restoredMessages,
     messageCount: event.messageCount,
     summary: summary || undefined,
-    headline: hasDetailedCounts
-      ? `Resumed session ${shortId} · restored ${event.restoredMessages} model-context / ${event.transcriptMessages} transcript messages`
-      : `Resumed session ${shortId} · restored ${event.restoredMessages}${total} messages`,
+    headline,
   };
   if (event.summaryGeneratedAt !== undefined) view.summaryGeneratedAt = event.summaryGeneratedAt;
   if (event.summarySource !== undefined) view.summarySource = event.summarySource;

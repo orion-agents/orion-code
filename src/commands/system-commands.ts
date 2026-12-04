@@ -38,20 +38,6 @@ export function createSystemCommands(
       execute: ctx => showStatus(ctx),
     },
     {
-      name: 'clear',
-      description: 'Clear the current view without deleting session data',
-      category: 'system',
-      priority: 30,
-      type: 'builtin',
-      execution: 'renderer-local',
-      risk: 'read-only',
-      rendererScope: ['tui', 'terminal'],
-      execute: ctx => {
-        ctx.clearView?.();
-        return { success: true };
-      },
-    },
-    {
       name: 'theme',
       description: 'Choose the TUI theme',
       argumentHint: '[orion-pixel|classic|high-contrast|auto]',
@@ -137,19 +123,8 @@ export function createSystemCommands(
       execute: () => ({ success: true }),
     },
     {
-      name: 'redraw',
-      description: 'Redraw the TUI-owned live region',
-      category: 'system',
-      priority: 36,
-      type: 'builtin',
-      execution: 'renderer-local',
-      risk: 'read-only',
-      rendererScope: ['tui'],
-      execute: () => ({ success: true }),
-    },
-    {
-      name: 'exit',
-      aliases: ['quit', 'q'],
+      name: 'quit',
+      aliases: ['exit', 'q'],
       description: 'Shutdown and exit',
       category: 'system',
       priority: 40,

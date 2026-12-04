@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { findCommand, getVisibleCommands } from '../commands';
 import { parseInput } from '../commands/parser';
+import { retiredCommandNotice } from '../commands/retired-commands';
 import type {
   AgentMode,
   CommandContext,
@@ -41,6 +42,7 @@ import {
   type AgentModeSnapshot,
 } from '../framework/agent-mode';
 import { isSensitiveFieldName, redactTraceText } from '../services/redaction';
+import { resumeSession, type SessionMeta } from '../services/session-storage';
 import { sanitizeTerminalText } from '../tui-core/style';
 import {
   FOLLOWUP_INPUT_BYTES,
@@ -118,11 +120,6 @@ export interface AgentRuntimeControllerOptions extends TurnControllerOptions {
   agentModeLifecycle?: AgentModeLifecycleController;
 }
 
-function isExitInput(input: string): boolean {
-  const parsed = parseInput(input.trim());
-  return parsed.isCommand && ['exit', 'quit', 'q'].includes(parsed.name);
-}
-
 function submittedEntry(input: string): TranscriptAppendEntry {
   const parsed = parseInput(input.trim());
   return {
@@ -167,6 +164,7 @@ export class AgentRuntimeController {
     }
   >();
   private activeRun: Promise<void> | null = null;
+  private sessionChange?: string;
   private activeReview?: AbortController;
   private pendingAgentMode: AgentMode | null = null;
   private readonly goalControlRuns = new Set<Promise<void>>();
@@ -319,6 +317,9 @@ export class AgentRuntimeController {
     statusText?: string;
     runtimeResult: AgentRuntimeSubmitResult;
   } {
+    if (this.sessionChange) {
+      return { handled: true, runtimeResult: this.rejectDuringSessionChange() };
+    }
     const parsed = parseTargetCommand(rawInput);
     if (!parsed.ok) {
       this.emitAppend({
@@ -348,11 +349,6 @@ export class AgentRuntimeController {
     return ['status', 'pause', 'clear'].includes(parsed.input.action);
   }
 
-  /** v0.1.1: emit clear_view event through the renderer protocol. */
-  emitClearView(): void {
-    this.eventSink.emit({ type: 'clear_view' });
-  }
-
   /** v0.1.1: emit shutdown_requested event through the renderer protocol. */
   emitShutdownRequested(reason?: string): void {
     this.runner.interrupt?.(reason ?? 'shutdown requested');
@@ -378,7 +374,9 @@ export class AgentRuntimeController {
       case 'queue_followup':
         return this.queueFollowup(input.text, input.resolvedText);
       case 'manage_followup_queue':
-        return this.manageFollowupQueue(input.action, input.itemId);
+        return this.sessionChange
+          ? this.rejectDuringSessionChange()
+          : this.manageFollowupQueue(input.action, input.itemId);
       case 'select_session':
         return this.submit(resumeSessionInput(input.sessionId, input.allProjects));
       case 'permission_decision':
@@ -391,7 +389,7 @@ export class AgentRuntimeController {
       case 'goal_control':
         return this.startGoalControl(input);
       case 'cycle_agent_mode':
-        return this.cycleAgentMode();
+        return this.sessionChange ? this.rejectDuringSessionChange() : this.cycleAgentMode();
       case 'set_agent_mode':
         return this.setAgentMode(input.mode);
     }
@@ -399,6 +397,7 @@ export class AgentRuntimeController {
 
   /** Set an exact mode immediately while idle, or at the next logical-request boundary. */
   setAgentMode(mode: AgentMode): AgentRuntimeInputResult {
+    if (this.sessionChange) return this.rejectDuringSessionChange();
     const deferred = this.turnController.hasActiveTurn();
     if (!deferred) {
       this.pendingAgentMode = null;
@@ -564,34 +563,44 @@ export class AgentRuntimeController {
     const submitted = input.trim();
     if (!submitted) return { type: 'empty' };
 
-    if (isExitInput(submitted)) {
+    const parsedInput = parseInput(submitted);
+    const command = parsedInput.canonicalName ? findCommand(parsedInput.canonicalName) : undefined;
+    if (command?.name === 'quit') {
       this.emitShutdownRequested('user request');
       return { type: 'exit_requested' };
     }
+
+    if (parsedInput.isCommand) {
+      const retired = retiredCommandNotice(parsedInput.name, parsedInput.args);
+      if (retired || !command) {
+        const message =
+          retired ?? `Unknown command /${parsedInput.name}. Use /help to list supported commands.`;
+        this.emitAppend({
+          role: 'error',
+          title: retired ? 'retired command' : 'unknown command',
+          content: message,
+        });
+        this.emitStatus(message);
+        return { type: 'command_handled' };
+      }
+    }
+
+    if (this.sessionChange) return this.rejectDuringSessionChange(command);
 
     if (isTargetCommand(submitted)) {
       return this.handleTargetInput(submitted).runtimeResult;
     }
 
-    const parsedInput = parseInput(submitted);
-    if (parsedInput.isCommand && parsedInput.name === 'clear') {
-      this.emitClearView();
-      this.emitStatus('View cleared. Conversation context is preserved.');
-      return { type: 'command_handled' };
-    }
-
-    if (parsedInput.isCommand && !findCommand(parsedInput.name)) {
-      const message = `Unknown command /${parsedInput.name}. Use /help to list supported commands.`;
-      this.emitAppend({ role: 'error', title: 'unknown command', content: message });
-      this.emitStatus(message);
-      return { type: 'command_handled' };
-    }
-
-    if (parsedInput.isCommand) {
-      const command = findCommand(parsedInput.name) as RegisteredSlashCommand;
+    if (command) {
       const isReview = command.name === 'review';
-      if (isReview && (this.activeRun || this.goalControlRuns.size > 0 || this.goalRuntimeActive)) {
-        this.emitStatus('/review rejected: an agent operation is active.');
+      const changesSession =
+        ['new', 'rename', 'resume'].includes(command.name) ||
+        (command.name === 'session' && /^rename(?:\s|$)/u.test(parsedInput.args));
+      if (
+        (isReview || changesSession) &&
+        (this.activeRun || this.goalControlRuns.size > 0 || this.goalRuntimeActive || this.stopping)
+      ) {
+        this.emitStatus(`/${command.name} rejected: an agent operation is active.`);
         return { type: 'command_rejected_busy', commandId: command.id };
       }
       if (this.hasActiveTurn()) {
@@ -616,6 +625,7 @@ export class AgentRuntimeController {
         return { type: 'command_queued', commandId: command.id };
       }
 
+      if (changesSession) this.sessionChange = command.name;
       const run = (
         isReview
           ? this.runTrackedReview(command, parsedInput.args)
@@ -623,6 +633,7 @@ export class AgentRuntimeController {
       )
         .catch(error => this.handleCommandError(command, error))
         .finally(() => {
+          if (changesSession) this.sessionChange = undefined;
           if (this.activeRun === run) this.activeRun = null;
         });
       this.activeRun = run;
@@ -655,6 +666,13 @@ export class AgentRuntimeController {
       generation: 0,
     };
     return this.submitTurnRequest(request);
+  }
+
+  private rejectDuringSessionChange(command?: RegisteredSlashCommand): AgentRuntimeSubmitResult {
+    this.emitStatus(`Wait for /${this.sessionChange} to finish changing the session.`);
+    return command
+      ? { type: 'command_rejected_busy', commandId: command.id }
+      : { type: 'command_ignored' };
   }
 
   private emitImmediateCommandSnapshot(name: string): void {
@@ -789,7 +807,72 @@ export class AgentRuntimeController {
     }
   }
 
+  private async startNewSession(createSession: () => SessionMeta): Promise<SessionMeta> {
+    if (this.stopping) throw new Error('The runtime is shutting down.');
+
+    const { runtime } = this.options;
+    const previous = runtime.getSession();
+    const snapshot = runtime.store.getSnapshot();
+    const created = createSession();
+    try {
+      runtime.setSession(created);
+      runtime.store.setState({
+        conversationHistory: [],
+        tokenUsage: null,
+        contextUsage: null,
+        harnessState: undefined,
+        lastLoopStats: undefined,
+        currentPlan: null,
+        todos: [],
+      });
+      await this.runner.restoreSession?.();
+    } catch (error) {
+      runtime.setSession(previous);
+      runtime.store.setState({
+        conversationHistory: snapshot.conversationHistory,
+        tokenUsage: snapshot.tokenUsage,
+        contextUsage: snapshot.contextUsage,
+        harnessState: snapshot.harnessState,
+        lastLoopStats: snapshot.lastLoopStats,
+        currentPlan: snapshot.currentPlan,
+        todos: snapshot.todos,
+      });
+      if (previous) {
+        resumeSession(previous.id);
+        try {
+          await this.runner.restoreSession?.();
+        } catch (restoreError) {
+          const startFailure = error instanceof Error ? error.message : String(error);
+          const rollbackFailure =
+            restoreError instanceof Error ? restoreError.message : String(restoreError);
+          throw new Error(
+            `Could not start the new session (${startFailure}) or reopen the previous runtime (${rollbackFailure}).`
+          );
+        }
+      }
+      throw error;
+    }
+
+    this.queuedCommands.length = 0;
+    this.turnController.clearExitIntent();
+    this.agentModeLifecycle.setMode('interactive');
+    this.eventSink.emit({ type: 'transcript_replace', entries: [] });
+    this.eventSink.emit({
+      type: 'session_restored',
+      event: {
+        reason: 'new',
+        sessionId: created.id,
+        projectPath: created.projectPath,
+        model: created.model,
+        restoredMessages: 0,
+        messageCount: 0,
+      },
+    });
+    return created;
+  }
+
   private createCommandContext(abortSignal?: AbortSignal): CommandContext {
+    const createFreshSession = this.options.runtime.createFreshSession;
     const renderer =
       this.options.uiRenderer ?? this.options.runtime.config.ui?.renderer ?? 'terminal';
     return {
@@ -803,6 +886,9 @@ export class AgentRuntimeController {
       sessionComposerControls: this.options.runtime.sessionComposerControls,
       sessionId: this.options.runtime.getSession()?.id,
       ensureSession: this.options.runtime.ensureSession,
+      startNewSession: createFreshSession
+        ? () => this.startNewSession(createFreshSession)
+        : undefined,
       setSession: session => this.options.runtime.setSession(session),
       restoreSessionRuntime: this.runner.restoreSession
         ? activation => this.runner.restoreSession!(activation)
@@ -819,7 +905,6 @@ export class AgentRuntimeController {
       writeLine: text => {
         if (text?.trim()) this.emitAppend({ role: 'system', content: text });
       },
-      clearView: () => this.emitClearView(),
       requestShutdown: reason => this.emitShutdownRequested(reason),
       uiRenderer: renderer,
       uiCapabilities: resolveUiRendererCapabilities(this.options.uiCapabilities, renderer),
@@ -1264,6 +1349,7 @@ export class AgentRuntimeController {
   }
 
   private startGoalControl(control: GoalRuntimeControlV2): AgentRuntimeSubmitResult {
+    if (this.sessionChange) return this.rejectDuringSessionChange();
     const goalControl = normalizeGoalRuntimeControl(control);
     if (!this.runner.controlGoal) {
       const message = 'Goal runtime is unavailable for the active product session.';
