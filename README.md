@@ -2,7 +2,7 @@
 
 Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
-> v0.4.6 improves TUI command navigation and session commands and is available on npm.
+> v0.4.7 is a candidate for clarification and workflow verification fixes.
 > Web Workbench and desktop product surfaces are retired. Configuration is `orion.yaml`;
 > old-version data compatibility and migration are not part of this release.
 > A version number or local installation is not proof of release qualification or npm publication.
@@ -27,18 +27,18 @@ does not prove that a particular model or coding task passed quality evaluation.
 Supported Node.js: **22.x (22.12+), 24.x or 26.x**.
 The exact package qualification floors are 22.12.0 / 24.0.0 / 26.0.0.
 
-Install the published version from npm:
+Install the exact candidate tarball from the path where it was built.
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.6
+npm install -g /absolute/path/orion-agents-orion-code-0.4.7.tgz
 orion --version
 orion doctor
 ```
 
-To install from the release tarball, substitute the path to the downloaded package:
+Use the following command once version 0.4.7 is available on npm.
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.6.tgz
+npm install -g @orion-agents/orion-code@0.4.7
 ```
 
 From a source checkout:
@@ -108,7 +108,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.4.6
+npm run release:check -- --expected-version 0.4.7
 ```
 
 Qualification binds one exact tarball's SHA-256 and source identity to installed CLI, TUI, terminal,

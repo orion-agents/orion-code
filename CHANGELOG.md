@@ -22,6 +22,11 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.7] — UNRELEASED
+
+- Answer read-only explanations and status questions within existing sessions while retaining their task checklists and verification requirements (#405).
+- Match custom workflow verification against the requested command, working directory, and fresh executor receipt. Ask for an exact check when a requirement lacks one (#406).
+
 ## [0.4.6] — 2026-12-04 (Published)
 
 The npm package was built from `878a8424d3775654521a6dcbd101aa0a6891a758` and published by
