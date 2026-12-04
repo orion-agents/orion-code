@@ -6,6 +6,7 @@ export type FirstPartyCoreToolNameV1 =
   | 'glob'
   | 'grep'
   | 'list_files'
+  | 'process_session'
   | 'read_file'
   | 'write_file';
 
@@ -90,7 +91,8 @@ export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV
   {
     name: 'exec_command',
     aliases: [],
-    description: '执行一个 shell 命令。返回 stdout 和 stderr。输出超过 maxOutput 会自动截断。',
+    description:
+      '执行一个 shell 命令并返回输出。默认关闭 stdin 并等待退出。设置 interactive: true 可提前返回仍在运行的 processId，再用 process_session 读取输出、写 stdin 或取消。',
     parameters: {
       type: 'object',
       properties: {
@@ -108,6 +110,16 @@ export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV
           minimum: 1024,
           maximum: 10485760,
         },
+        interactive: {
+          type: 'boolean',
+          description: '保留 stdin 并允许同一回合内继续交互（默认 false）',
+        },
+        yieldMs: {
+          type: 'number',
+          description: '仅交互模式，首次等输出或退出的时长 ms（默认 500）',
+          minimum: 0,
+          maximum: 5000,
+        },
       },
       required: ['command'],
     },
@@ -116,6 +128,35 @@ export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV
     readOnly: false,
     concurrencySafe: false,
     destructive: true,
+    fileEdit: false,
+  },
+  {
+    name: 'process_session',
+    aliases: [],
+    description:
+      '操作本回合由 exec_command 启动的交互进程。poll 读取新增输出，write 发送原样输入，cancel 终止进程。最后一段输出和退出状态可读取一次。此工具不用于交付验证通过的证据。',
+    parameters: {
+      type: 'object',
+      properties: {
+        processId: { type: 'string', description: 'exec_command 返回的 metadata.processId' },
+        action: { type: 'string', enum: ['poll', 'write', 'cancel'] },
+        input: {
+          type: 'string',
+          description: 'write 时必填，不自动追加换行，最多 65536 UTF-8 字节',
+        },
+        yieldMs: {
+          type: 'number',
+          description: '等新增输出或退出的最长时长 ms（默认 500）',
+          minimum: 0,
+          maximum: 5000,
+        },
+      },
+      required: ['processId', 'action'],
+    },
+    permission: 'allow',
+    readOnly: false,
+    concurrencySafe: false,
+    destructive: false,
     fileEdit: false,
   },
   {

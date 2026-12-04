@@ -26,6 +26,7 @@ import {
 import { sanitizeTerminalText } from '../tui-core/style';
 import { GlobalConfigDocumentValidationError, type UIRenderer } from '../services/global-config';
 import { PrintEventStreamV1, type PrintOutcome } from './event-stream';
+import { preparePrintDelivery, PrintDeliveryError, type PrintDelivery } from './delivery';
 
 export type PrintOutputFormat = 'text' | 'json' | 'jsonl';
 
@@ -33,6 +34,7 @@ export interface PrintModeOptions {
   outputFormat?: PrintOutputFormat;
   resumeSessionId?: string;
   eventStream?: PrintEventStreamV1;
+  delivery?: PrintDelivery;
 }
 
 export interface PrintModeResult {
@@ -452,6 +454,32 @@ export async function launchPrintMode(
     }
   }
 
+  let deliveryError: PrintDeliveryError | undefined;
+  const completed: PrintOutcome = {
+    status: 'completed',
+    reasonCode: 'completed',
+    resumable: false,
+  };
+  const observedOutcome = options.eventStream?.resolveOutcome(completed);
+  if (
+    options.delivery &&
+    !cancelled &&
+    !hasLifecycleError &&
+    !failureReason &&
+    requestedExitCode !== 1 &&
+    !events.hasErrors() &&
+    observedOutcome?.status === 'completed'
+  ) {
+    try {
+      options.delivery.deliver(options.eventStream?.finalReply());
+    } catch (error) {
+      if (!(error instanceof PrintDeliveryError)) throw error;
+      deliveryError = error;
+      events.append({ role: 'error', content: error.message });
+      if (outputFormat !== 'text') stderrLine(error.message);
+    }
+  }
+
   let outputError: unknown;
   let hasOutputError = false;
   try {
@@ -483,13 +511,16 @@ export async function launchPrintMode(
   if (hasLifecycleError && !options.eventStream) throw lifecycleError;
   if (hasOutputError) throw outputError;
   if (options.eventStream) {
-    let fallback: PrintOutcome = {
-      status: 'completed',
-      reasonCode: 'completed',
-      resumable: false,
-    };
+    let fallback = completed;
     if (cancelled) {
       fallback = { status: 'cancelled', reasonCode: 'cancelled', resumable: true };
+    } else if (deliveryError) {
+      fallback = {
+        status: 'failed',
+        reasonCode: deliveryError.reasonCode,
+        reasonMessage: sanitizeTerminalText(deliveryError.message),
+        resumable: false,
+      };
     } else if (
       hasLifecycleError ||
       failureReason ||
@@ -502,7 +533,16 @@ export async function launchPrintMode(
         resumable: false,
       };
     }
-    return options.eventStream.finish(fallback, cancelled || hasLifecycleError || !!failureReason);
+    return options.eventStream.finish(
+      fallback,
+      cancelled ||
+        hasLifecycleError ||
+        !!failureReason ||
+        !!deliveryError ||
+        (options.delivery !== undefined &&
+          observedOutcome?.status === 'completed' &&
+          (events.hasErrors() || requestedExitCode === 1))
+    );
   }
   if (failureReason || events.hasErrors()) return 1;
   return requestedExitCode ?? 0;
@@ -516,21 +556,43 @@ export async function runPrintCommand(
     outputFormat: PrintOutputFormat;
     strictExit: boolean;
     resumeSessionId?: string;
+    outputSchemaPath?: string;
+    lastMessagePath?: string;
+    outputOptionError?: string;
   }
 ): Promise<number> {
   const jsonl = options.outputFormat === 'jsonl';
   const stdout = process.stdout;
   const originalWrite = stdout.write;
   const write = originalWrite.bind(stdout);
+  const deliveryRequested =
+    options.outputSchemaPath !== undefined ||
+    options.lastMessagePath !== undefined ||
+    options.outputOptionError !== undefined;
   const stream =
-    jsonl || options.strictExit
-      ? new PrintEventStreamV1(jsonl ? line => write(line) : undefined)
+    jsonl || options.strictExit || deliveryRequested
+      ? new PrintEventStreamV1(jsonl ? line => write(line) : undefined, deliveryRequested)
       : undefined;
-  const fail = (reasonCode: string) =>
-    stream?.finish({ status: 'failed', reasonCode, resumable: false }, true) ?? 1;
+  const fail = (reasonCode: string, message?: string) => {
+    if (message) stderrLine(message);
+    return (
+      stream?.finish(
+        {
+          status: 'failed',
+          reasonCode,
+          ...(message ? { reasonMessage: sanitizeTerminalText(message) } : {}),
+          resumable: false,
+        },
+        true
+      ) ?? 1
+    );
+  };
 
   if (jsonl) stdout.write = process.stderr.write.bind(process.stderr);
   try {
+    if (options.outputOptionError) {
+      return fail('invalid_output_option', options.outputOptionError);
+    }
     const prompt = promptArgs.join(' ').trim() || (await readPromptFromStdinIfAvailable());
     if (!prompt) {
       stderrLine('Print mode requires a prompt argument or piped stdin.');
@@ -541,11 +603,13 @@ export async function runPrintCommand(
       return fail('invalid_session_id');
     }
 
+    const delivery = await preparePrintDelivery(options);
     const { createProductUiRuntime } = await import('../runtime/product-bootstrap');
     const runtime = await createProductUiRuntime({
       cwd: process.cwd(),
       uiRenderer: options.uiRenderer,
       shutdownReason: 'Orion CLI shutdown',
+      outputSchema: delivery?.schema,
       ...(stream && {
         onActiveSessionRuntime: (active, sessionId) =>
           stream.attach(active.thread, sessionId, sessionId === options.resumeSessionId),
@@ -555,8 +619,10 @@ export async function runPrintCommand(
       outputFormat: options.outputFormat,
       resumeSessionId: options.resumeSessionId,
       eventStream: stream,
+      delivery,
     });
   } catch (error) {
+    if (error instanceof PrintDeliveryError) return fail(error.reasonCode, error.message);
     if (!jsonl) throw error;
     if (error instanceof GlobalConfigDocumentValidationError) {
       stderrLine(error.message);

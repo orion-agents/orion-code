@@ -2277,6 +2277,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       'glob',
       'grep',
       'list_files',
+      'process_session',
       'read_file',
       'subtask',
       'write_file',

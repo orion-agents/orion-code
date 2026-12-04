@@ -71,6 +71,7 @@ export interface SandboxServiceV1 {
     readonly snapshot: StepSnapshotV1;
     readonly descriptor: ToolBindingDescriptorV1;
     readonly args: Readonly<Record<string, unknown>>;
+    readonly context?: ToolContext;
     readonly abortSignal?: AbortSignal;
   }): Promise<SandboxPreparationV1> | SandboxPreparationV1;
 }
@@ -334,6 +335,7 @@ export class ToolGateway {
           snapshot: invocation.snapshot,
           descriptor,
           args: invocation.args,
+          context: invocation.context,
           abortSignal: invocation.abortSignal,
         })
       );

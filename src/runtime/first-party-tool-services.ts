@@ -152,6 +152,16 @@ export class FirstPartySandboxServiceV1 implements SandboxServiceV1 {
     }
     const descriptor = input.descriptor;
     if (descriptor.name === 'exec_command') return this.prepareCommand(input);
+    if (descriptor.name === 'process_session') {
+      const id = typeof input.args.processId === 'string' ? input.args.processId : '';
+      const backend = input.context?.shellProcesses?.backendFor(
+        id,
+        input.snapshot.authority.projectRoot
+      );
+      return backend && backend !== 'none'
+        ? sandbox(backend, 'full', 'Process I/O inherits the sandbox of its authorized launch.')
+        : sandbox('unavailable', 'partial', 'No sandboxed process is bound to this handle.');
+    }
     if (
       descriptor.risk.network === 'none' &&
       (descriptor.risk.effect === 'none' ||
@@ -188,6 +198,13 @@ export class FirstPartySandboxServiceV1 implements SandboxServiceV1 {
       settings: resolveSandboxSettings(projectRoot),
     });
     if (!plan.ok) return sandbox('unavailable', 'partial', plan.reason);
+    if (plan.backend === 'docker' && input.args.interactive === true) {
+      return sandbox(
+        'docker',
+        'partial',
+        'The Docker sandbox does not support interactive process sessions.'
+      );
+    }
     if (plan.backend === 'none') {
       return sandbox('none', 'none', 'Configured shell execution has no sandbox backend.');
     }

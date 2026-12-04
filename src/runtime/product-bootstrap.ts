@@ -10,7 +10,7 @@ import {
   incrementSessionCount,
   loadGlobalConfig,
 } from '../services/global-config';
-import { LLMService } from '../services/llm';
+import { LLMService, type StructuredOutputSchema } from '../services/llm';
 import { resolveProfileEffort, type ResolvedEffort } from '../services/effort';
 import { discoverModelContexts } from '../services/model-context';
 import { lookupProfile, type ResolvedModelProfile } from '../services/model-registry';
@@ -100,6 +100,7 @@ export function createWorkspaceRuntimeKernelV1(
 export interface ProductUiRuntimeBootstrapOptions {
   readonly cwd: string;
   readonly uiRenderer?: UIRenderer;
+  readonly outputSchema?: StructuredOutputSchema;
   readonly sessionSource?: SessionMeta['source'];
   readonly sessionMcpServers?: Readonly<Record<string, FirstPartyMcpServerConfigV1>>;
   /** Renderer-specific shutdown label used in durable diagnostics. */
@@ -489,6 +490,7 @@ export async function createProductUiRuntime(
                   config,
                   store,
                   llm: llm as LLMService,
+                  outputSchema: options.outputSchema,
                   compactCoordinator,
                   toolCatalog,
                   skillProviders: [skillProvider],

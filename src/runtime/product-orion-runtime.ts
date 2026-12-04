@@ -11,7 +11,7 @@ import { buildMemoryPromptContext } from '../memory/prompt-context';
 import type { HarnessState } from '../harness';
 import { buildReferencedFilesPrompt } from '../services/file-context';
 import { loadGoal } from '../services/goal-storage';
-import { LLMService, type Message } from '../services/llm';
+import { LLMService, type Message, type StructuredOutputSchema } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
 import {
   loadSessionHarnessState,
@@ -107,6 +107,7 @@ export interface ProductOrionRuntimeOptionsV1 {
   readonly config: OrionCodeCLIConfig;
   readonly store: Store;
   readonly llm: LLMService;
+  readonly outputSchema?: StructuredOutputSchema;
   /** Runtime-owned coordinator used by automatic and explicit maintenance compaction. */
   readonly compactCoordinator?: CompactCoordinator;
   readonly toolCatalog: BuiltinToolCatalogV1;
@@ -264,6 +265,7 @@ export function createProductOrionRuntimeV1(
       return assembled.messages;
     },
     loop: {
+      outputSchema: options.outputSchema,
       resolveLoopBudget: (context, goal) =>
         resolveRuntimeLoopBudget(
           context.mode === 'goal' ? (goal.state?.objective ?? '') : context.input,

@@ -35,6 +35,7 @@ const CORE = new Set([
   'glob',
   'grep',
   'list_files',
+  'process_session',
   'read_file',
   'subtask',
   'todo_write',
@@ -46,7 +47,8 @@ const LONG_TAIL = new Set(['web_fetch', 'web_search']);
 const EXCLUDED_LEGACY_TOOLS = new Set(['mcp_call', 'mcp_list']);
 
 const NETWORK_READ = new Set(['web_fetch', 'web_search']);
-const NETWORK_WRITE = new Set(['git_push']);
+const EXTERNAL_WRITES = new Set(['git_push']);
+const NETWORK_WRITE = new Set([...EXTERNAL_WRITES, 'exec_command', 'process_session']);
 const WORKSPACE_WRITES = new Set([
   'edit_file',
   'exec_command',
@@ -54,6 +56,7 @@ const WORKSPACE_WRITES = new Set([
   'git_commit',
   'memory_forget',
   'memory_save',
+  'process_session',
   'write_file',
 ]);
 const FILE_EDITS = new Set(['edit_file', 'write_file']);
@@ -225,10 +228,8 @@ function policyFor(name: string): BuiltinToolPolicyV1 {
     ? 'write'
     : NETWORK_READ.has(name)
       ? 'read'
-      : name === 'exec_command'
-        ? 'write'
-        : 'none';
-  const effect: ToolEffectV1 = NETWORK_WRITE.has(name)
+      : 'none';
+  const effect: ToolEffectV1 = EXTERNAL_WRITES.has(name)
     ? 'external_write'
     : WORKSPACE_WRITES.has(name)
       ? 'workspace_write'

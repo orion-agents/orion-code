@@ -181,7 +181,9 @@ export class ContextLedger {
     const cwd = receipt?.cwd ?? cwdFromArgs(params.args);
     // Use summary when available to reduce evidence size
     const output = params.summary || parsed.error || params.error || parsed.output || params.result;
-    const shell = params.name === 'exec_command' || params.name === 'bash';
+    const shell =
+      (params.name === 'exec_command' || params.name === 'bash') &&
+      params.args.interactive !== true;
     // A production shell descriptor is conservatively write-capable. Its
     // individual invocation can still be a recognized read for task progress.
     const readOnly = params.readOnly === true || (shell && !!command && isReadOnlyCommand(command));

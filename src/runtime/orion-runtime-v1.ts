@@ -7,7 +7,7 @@ import type { HarnessState } from '../harness/types';
 import { isLegacyCompletionFeedback, withoutLegacyGoalGate } from '../harness/state';
 import { getConfigDir } from '../product/paths';
 import { supportsExecutionChecklist } from '../harness/task-checklist';
-import type { LLMService, Message, StreamCallbacks } from '../services/llm';
+import type { LLMService, Message, StreamCallbacks, StructuredOutputSchema } from '../services/llm';
 import { acquireFileLockSync, FileLockBusyError } from '../services/file-lock';
 import {
   AgentLoopV1,
@@ -183,6 +183,7 @@ export interface OrionSubagentCompositionV1 extends RuntimeServicePort {
 
 export interface OrionRuntimeLoopOptionsV1 {
   readonly streamCallbacks?: StreamCallbacks;
+  readonly outputSchema?: StructuredOutputSchema;
   readonly loopBudget?: ConstructorParameters<typeof AgentLoopV1>[0]['loopBudget'];
   /** Resolve each turn from trusted product input, not a model-authored continuation prompt. */
   readonly resolveLoopBudget?: (
@@ -1034,6 +1035,7 @@ export class OrionRuntimeV1 {
       const loopOptions = this.options.loop;
       const agentLoop = new AgentLoopV1({
         llm: this.options.modelExecutor,
+        outputSchema: loopOptions?.outputSchema,
         taskContext,
         steps: stepFactory,
         gateway,

@@ -103,6 +103,32 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 在原工作目录和 profile 下传入 `--resume`，通过新提示继续已保存的会话。新进程使用之前的
 历史与工具回执，JSONL 流只发出本次请求的事件。也可通过 stdin 管道传入新提示。
 
+### 按 JSON Schema 校验并保存最终回复
+
+```bash
+orion -p --output-format jsonl --output-schema ./report.schema.json -o ./report.json -- "输出本次审查结果"
+orion -p --output-last-message ./summary.txt -- "用三句话总结当前计划"
+```
+
+- `--output-schema` 支持 JSON Schema Draft 7 和 2020-12，可使用同一文件内的引用。CLI 在请求模型前编译
+  Schema，并在当前回合完成后校验最终回复。兼容路由在 Provider 明确拒绝原生结构化输出时改用提示指引，始终执行本地校验。
+- `-o` 和 `--output-last-message` 含义相同，只保存本回合最终模型回复。路径相对当前目录，目标父目录须已存在。
+  文件通过原子替换写入，正文以换行结尾。旧文件在失败或中断时保留。
+- 使用任一交付参数即启用严格退出状态。JSONL 会返回单一的 `result`，例如
+  `invalid_output_schema`、`invalid_final_json`、`output_schema_mismatch` 或 `output_write_failed`。
+  text 和 JSON 模式维持原有 stdout 格式，交付错误写入 stderr。
+
+### 在回合内继续操作 Shell 进程
+
+Agent 可以用 `exec_command` 的 `interactive: true` 启动需要 stdin 或持续输出的命令。
+`yieldMs` 控制单次等待，`timeout` 控制进程总时限。工具通过 `processId` 返回句柄。
+后续调用 `process_session`，以 `poll` 读新增输出、以 `write` 向 stdin 写入 `input`、以
+`cancel` 停止进程。需要换行的命令须在 `input` 中包含换行。交互进程由当前回合持有，回合结束或中断会回收。
+
+JSONL 的交互工具终态会带上 `processId`、`processStatus` 和 `outputTruncated`，
+实际退出时可带 `exitCode`。默认一次性命令继续在完成后返回输出，并在启动时关闭 stdin。
+交互方式使用管道，适用于行式程序，当前不支持 Docker sandbox 或要求 PTY 的程序。
+
 ## ACP 接入
 
 在 ACP 客户端中将 Agent 启动命令配置为 `orion`，参数设为 `["acp"]`。如果客户端进程的 PATH

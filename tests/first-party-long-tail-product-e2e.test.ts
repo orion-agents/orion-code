@@ -97,6 +97,7 @@ describe('first-party long-tail production composition', () => {
       'glob',
       'grep',
       'list_files',
+      'process_session',
       'read_file',
       'todo_write',
       'write_file',

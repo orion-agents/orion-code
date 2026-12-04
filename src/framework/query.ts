@@ -14,6 +14,7 @@ import type {
   LLMService,
   Message,
   StreamCallbacks,
+  StructuredOutputSchema,
   Tool,
 } from '../services/llm';
 import { ProviderRequestPreflightError } from '../services/llm';
@@ -46,7 +47,11 @@ import {
 } from './tool-call-orchestrator';
 import { estimateMessagesTokens } from '../utils/token-estimate';
 import { hasVisibleAssistantText } from '../utils/terminal-text';
-import { parseToolResultEnvelope, serializeToolResult } from './tool-serializer';
+import {
+  parseToolResultEnvelope,
+  projectProcessMetadata,
+  serializeToolResult,
+} from './tool-serializer';
 import { verificationToolStatus } from './verification-command';
 import {
   createContextUsageSnapshot,
@@ -832,10 +837,12 @@ function summarizeModelVisibleToolResult(
 
   // Keep a real excerpt, status and a budget signal even after exhaustion. An
   // untrusted tool's arbitrarily large metadata must not displace the excerpt.
+  const toolName = executed.prepared.tc.function.name;
   const shellMetadata =
-    executed.prepared.tc.function.name === 'exec_command' ? envelope.metadata : undefined;
+    toolName === 'exec_command' || toolName === 'process_session' ? envelope.metadata : undefined;
   const feedback = shellMetadata?.verification;
   const exitCode = shellMetadata?.exitCode;
+  const processMetadata = projectProcessMetadata(shellMetadata);
   const verification = verificationToolStatus(feedback);
   const detailedVerification =
     verification && byteLength(JSON.stringify(feedback)) <= 1024 ? feedback : verification;
@@ -854,6 +861,7 @@ function summarizeModelVisibleToolResult(
         modelVisibleCompressed: true,
         originalResultBytes: rawBytes,
         ...budgetMetadata,
+        ...processMetadata,
         ...(verification
           ? { verification: includeDetails ? detailedVerification : verification }
           : {}),
@@ -1062,6 +1070,8 @@ export interface QueryParams {
   resolveStep?: (input: QueryStepResolveInput) => QueryStepRuntime | Promise<QueryStepRuntime>;
   /** LLM service instance */
   llm: LLMService;
+  /** Request-local format of the final model reply for Print. */
+  outputSchema?: StructuredOutputSchema;
   /** Abort signal for cancellation */
   abortSignal?: AbortSignal;
   /** Streaming callbacks (onChunk writes to stdout, etc.) */
@@ -1444,8 +1454,20 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       name: tool.name,
       description: tool.description,
     }));
-    const assembleRequest = (): Message[] =>
-      harness?.assembleMessages(messages, { input, tools: compactToolDescriptions }) ?? messages;
+    const outputSchema = params.outputSchema;
+    const assembleRequest = (): Message[] => {
+      const assembled =
+        harness?.assembleMessages(messages, { input, tools: compactToolDescriptions }) ?? messages;
+      if (outputSchema === undefined) return assembled;
+      const instruction =
+        'Return the final answer as one JSON value matching the following JSON Schema. ' +
+        'Do not wrap the final JSON in Markdown or include prose with it. Use tools normally.\n' +
+        JSON.stringify(outputSchema);
+      const [system, ...rest] = assembled;
+      return system?.role === 'system'
+        ? [{ ...system, content: `${system.content}\n\n${instruction}` }, ...rest]
+        : [{ role: 'system', content: instruction }, ...assembled];
+    };
     let requestMessages = assembleRequest();
     let requestEstimatedTokens = estimateMessagesTokens(requestMessages);
     const predictedTokens = autoCompact.adjustTokenEstimate(requestEstimatedTokens, llm.getModel());
@@ -1660,7 +1682,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           },
         },
         openaiTools,
-        { abortSignal }
+        { abortSignal, ...(outputSchema === undefined ? {} : { outputSchema }) }
       );
       applyLlmRequestDiagnostics(stats, getLlmRequestDiagnostics(llm));
       if (response.usage) {

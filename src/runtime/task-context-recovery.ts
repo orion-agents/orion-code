@@ -76,6 +76,9 @@ export function createTaskRecoveryBinder(
   }): TaskToolRecoveryBindingV1 | undefined => {
     const { descriptor, name, args, cwd, activeTodoId } = input;
     if (descriptor?.executorId !== `builtin:${name}:v1`) return undefined;
+    if (name === 'process_session' || (name === 'exec_command' && args.interactive === true)) {
+      return undefined;
+    }
     if (
       !activeTodoId &&
       !['write_file', 'edit_file', 'read_file', 'todo_write', 'exec_command'].includes(name)
@@ -160,6 +163,7 @@ export function projectTaskToolEvidence(
       : undefined;
   const command =
     receipt.toolName === 'exec_command' &&
+    args.interactive !== true &&
     (receipt.terminal === 'completed' ||
       (receipt.terminal === 'failed' && hasNonzeroShellExitCode(receipt.result.metadata))) &&
     receipt.verificationWorkspace !== null &&
@@ -189,6 +193,11 @@ export function recordTaskTodoToolReceipt(
   receipt: ToolInvocationReceiptV1,
   { changedFile, verification }: ReturnType<typeof projectTaskToolEvidence>
 ): void {
+  if (
+    receipt.toolName === 'process_session' ||
+    (receipt.toolName === 'exec_command' && receipt.result.metadata?.processId !== undefined)
+  )
+    return;
   if (receipt.verificationWorkspace !== undefined) {
     taskContext.observeVerificationWorkspace(receipt.verificationWorkspace);
   }

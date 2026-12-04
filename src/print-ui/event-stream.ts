@@ -1,6 +1,8 @@
 import type { StopDecision } from '../framework/stop-decision';
+import { projectProcessMetadata, type ProcessToolMetadata } from '../framework/tool-serializer';
 import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
 import type { ThreadRuntimeV1 } from '../runtime/thread-runtime';
+import { validateDurableToolInvocationReceiptV1 } from '../runtime/tool-receipt-validator';
 import { isToolTranscriptItem } from '../runtime/tool-transcript-entry';
 import { parseTurnCommitV1 } from '../runtime/turn-commit';
 import type { ToolPermissionRequest } from '../runtime/ui-events';
@@ -26,6 +28,7 @@ interface PrintItem {
   role?: 'assistant';
   tool?: string;
   receiptDigest?: string;
+  processReceiptEvent?: RuntimeEventEnvelopeV1;
 }
 
 type PrintEvent =
@@ -35,13 +38,13 @@ type PrintEvent =
   | { type: 'item.delta'; itemId: string; delta: string }
   | { type: 'item.completed'; itemId: string; content?: string }
   | { type: 'tool.started'; itemId: string; name: string }
-  | {
+  | ({
       type: 'tool.finished';
       itemId: string;
       name: string;
       status: 'completed' | 'failed' | 'interrupted' | 'indeterminate';
       receiptDigest?: string;
-    }
+    } & Partial<ProcessToolMetadata>)
   | { type: 'approval.requested'; requestId: string; name: string }
   | { type: 'output'; content: string }
   | ({ type: 'result'; exitCode: number } & PrintOutcome);
@@ -77,11 +80,16 @@ export class PrintEventStreamV1 {
   private readonly items = new Map<string, PrintItem>();
   private committedOutcome?: PrintOutcome;
   private terminalOutcome?: PrintOutcome;
+  private lastAssistantReply?: string;
+  private committedReply?: string;
   private approvalRequired = false;
   private projectionFailed = false;
   private exitCode?: number;
 
-  constructor(private readonly writeLine?: (line: string) => void) {}
+  constructor(
+    private readonly writeLine?: (line: string) => void,
+    private readonly captureFinalReply = false
+  ) {}
 
   attach(thread: ThreadRuntimeV1, sessionId: string, resumed: boolean): () => void {
     if (this.threadId !== thread.threadId) {
@@ -91,6 +99,8 @@ export class PrintEventStreamV1 {
       this.items.clear();
       this.committedOutcome = undefined;
       this.terminalOutcome = undefined;
+      this.lastAssistantReply = undefined;
+      this.committedReply = undefined;
       this.emit({ type: 'thread.ready', resumed });
     }
     return thread.observeLiveEvents(events => {
@@ -111,21 +121,31 @@ export class PrintEventStreamV1 {
     this.emit({ type: 'approval.requested', requestId: request.id, name: request.name });
   }
 
+  finalReply(): string | undefined {
+    return this.terminalOutcome?.status === 'completed' ? this.committedReply : undefined;
+  }
+
+  resolveOutcome(fallback: PrintOutcome, forced = false): PrintOutcome {
+    if (forced) return fallback;
+    if (this.approvalRequired) {
+      return { status: 'approval_required', reasonCode: 'approval_required', resumable: true };
+    }
+    if (this.projectionFailed) {
+      return { status: 'failed', reasonCode: 'event_projection_failed', resumable: false };
+    }
+    return this.terminalOutcome ?? fallback;
+  }
+
   /** Terminate an invocation once, after all live events have drained. */
   finish(fallback: PrintOutcome, forced = false): number {
     if (this.exitCode !== undefined) return this.exitCode;
-    const outcome = forced
-      ? fallback
-      : this.approvalRequired
-        ? { status: 'approval_required' as const, reasonCode: 'approval_required', resumable: true }
-        : this.projectionFailed
-          ? { status: 'failed' as const, reasonCode: 'event_projection_failed', resumable: false }
-          : (this.terminalOutcome ?? fallback);
+    const outcome = this.resolveOutcome(fallback, forced);
     const exitCode = EXIT_CODES[outcome.status];
     const committed = this.committedOutcome;
     const metrics = committed?.metrics;
     const reasonMessage =
-      committed?.reasonCode === outcome.reasonCode ? committed.reasonMessage : undefined;
+      outcome.reasonMessage ??
+      (committed?.reasonCode === outcome.reasonCode ? committed.reasonMessage : undefined);
     this.emit({
       type: 'result',
       ...outcome,
@@ -158,6 +178,8 @@ export class PrintEventStreamV1 {
       this.turnId = turnId;
       this.committedOutcome = undefined;
       this.terminalOutcome = undefined;
+      this.lastAssistantReply = undefined;
+      this.committedReply = undefined;
       this.items.clear();
       this.emit({ type: 'turn.started', mode: payload.data.mode });
       return;
@@ -169,8 +191,14 @@ export class PrintEventStreamV1 {
         if (commit.stopDecision) {
           this.committedOutcome = decisionOutcome(JSON.parse(commit.stopDecision) as StopDecision);
         }
+        if (this.captureFinalReply && commit.terminal === 'completed') {
+          this.committedReply = this.lastAssistantReply;
+        }
         return;
       }
+      case 'step.snapshot':
+        this.lastAssistantReply = undefined;
+        return;
       case 'turn.completed':
         this.terminalOutcome = this.committedOutcome ?? {
           status: 'completed',
@@ -179,6 +207,7 @@ export class PrintEventStreamV1 {
         };
         return;
       case 'turn.failed':
+        this.committedReply = undefined;
         this.terminalOutcome = this.committedOutcome ?? {
           status: 'failed',
           reasonCode: 'runtime_failure',
@@ -186,6 +215,7 @@ export class PrintEventStreamV1 {
         };
         return;
       case 'turn.interrupted':
+        this.committedReply = undefined;
         this.terminalOutcome = this.committedOutcome ?? {
           status: 'cancelled',
           reasonCode: 'cancelled',
@@ -193,12 +223,13 @@ export class PrintEventStreamV1 {
         };
         return;
     }
-    if (!this.writeLine || !itemId) return;
+    if ((!this.writeLine && !this.captureFinalReply) || !itemId) return;
     if (payload.type === 'item.started') {
       if (payload.data.kind === 'message' && payload.data.role === 'assistant') {
         this.items.set(itemId, { role: 'assistant' });
         this.emit({ type: 'item.started', itemId, role: 'assistant' });
       } else if (isToolTranscriptItem(payload.data.kind)) {
+        this.lastAssistantReply = undefined;
         const name = payload.data.name ?? payload.data.kind;
         this.items.set(itemId, { tool: name });
         this.emit({ type: 'tool.started', itemId, name });
@@ -211,6 +242,9 @@ export class PrintEventStreamV1 {
       this.emit({ type: 'item.delta', itemId, delta: payload.data.delta });
     } else if (payload.type === 'tool.receipt' && item.tool) {
       item.receiptDigest = payload.data.receiptDigest;
+      if (item.tool === 'exec_command' || item.tool === 'process_session') {
+        item.processReceiptEvent = event;
+      }
     } else if (
       payload.type === 'item.completed' ||
       payload.type === 'item.failed' ||
@@ -230,11 +264,31 @@ export class PrintEventStreamV1 {
           name: item.tool,
           status: status[payload.type],
           ...(item.receiptDigest ? { receiptDigest: item.receiptDigest } : {}),
+          ...readProcessMetadata(item, itemId, event),
         });
       } else if (payload.type === 'item.completed') {
+        if (this.captureFinalReply) this.lastAssistantReply = payload.data.content;
         this.emit({ type: 'item.completed', itemId, content: payload.data.content });
       }
       this.items.delete(itemId);
     }
+  }
+}
+
+function readProcessMetadata(
+  item: PrintItem,
+  itemId: string,
+  event: RuntimeEventEnvelopeV1
+): ProcessToolMetadata | undefined {
+  if (!item.tool || !item.processReceiptEvent) return undefined;
+  try {
+    const receipt = validateDurableToolInvocationReceiptV1({
+      item: { itemId, toolName: item.tool },
+      terminalEvent: event,
+      factEvent: item.processReceiptEvent,
+    });
+    return projectProcessMetadata(receipt.result.metadata);
+  } catch {
+    return undefined;
   }
 }

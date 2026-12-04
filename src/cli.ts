@@ -49,6 +49,8 @@ function showCliHelp(): void {
   console.log('  --output-format <text|json|jsonl>  Print-mode output format');
   console.log('  --strict-exit  Use the JSONL exit-code contract with text or JSON');
   console.log('  --resume <session-id>  Load a saved session before the print prompt');
+  console.log('  --output-schema <file>  Validate the final Print reply against a JSON Schema');
+  console.log('  -o, --output-last-message <file>  Write the final Print reply to a file');
   console.log();
   console.log(DIM('tui is the default product UI. terminal is the technical fallback.'));
   console.log();
@@ -60,6 +62,9 @@ interface CliOptions {
   outputFormat: PrintOutputFormat;
   strictExit: boolean;
   resumeSessionId?: string;
+  outputSchemaPath?: string;
+  lastMessagePath?: string;
+  outputOptionError?: string;
   promptArgs: string[];
 }
 
@@ -69,6 +74,9 @@ function parseCliOptions(args: string[]): CliOptions {
   let outputFormat: PrintOutputFormat = 'text';
   let strictExit = false;
   let resumeSessionId: string | undefined;
+  let outputSchemaPath: string | undefined;
+  let lastMessagePath: string | undefined;
+  let outputOptionError: string | undefined;
   const promptArgs: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -88,6 +96,22 @@ function parseCliOptions(args: string[]): CliOptions {
     }
     if (arg === '--resume' || arg.startsWith('--resume=')) {
       resumeSessionId = arg === '--resume' ? (args[++i] ?? '') : arg.slice('--resume='.length);
+      continue;
+    }
+
+    const equals = arg.indexOf('=');
+    const flag = equals === -1 ? arg : arg.slice(0, equals);
+    if (flag === '--output-schema' || flag === '--output-last-message' || flag === '-o') {
+      const next = args[i + 1];
+      const path =
+        equals >= 0 ? arg.slice(equals + 1) : next && !next.startsWith('-') ? args[++i] : '';
+      if (!path.trim()) {
+        outputOptionError ??= `Specify a file path for ${flag}.`;
+      } else if (flag === '--output-schema') {
+        outputSchemaPath = path;
+      } else {
+        lastMessagePath = path;
+      }
       continue;
     }
 
@@ -137,7 +161,17 @@ function parseCliOptions(args: string[]): CliOptions {
     promptArgs.push(arg);
   }
 
-  return { uiRenderer, printMode, outputFormat, strictExit, resumeSessionId, promptArgs };
+  return {
+    uiRenderer,
+    printMode,
+    outputFormat,
+    strictExit,
+    resumeSessionId,
+    outputSchemaPath,
+    lastMessagePath,
+    outputOptionError,
+    promptArgs,
+  };
 }
 
 async function bootstrapRuntime(uiRenderer: UIRenderer): Promise<OrionCodeUiRuntime> {
@@ -171,11 +205,13 @@ async function main(): Promise<void> {
     }
     return;
   }
-  if (args.includes('--help') || args.includes('-h')) {
+  const separator = args.indexOf('--');
+  const optionArgs = separator === -1 ? args : args.slice(0, separator);
+  if (optionArgs.includes('--help') || optionArgs.includes('-h')) {
     showCliHelp();
     process.exit(0);
   }
-  if (args.includes('--version') || args.includes('-v')) {
+  if (optionArgs.includes('--version') || optionArgs.includes('-v')) {
     console.log(`orion v${VERSION}`);
     process.exit(0);
   }
@@ -192,6 +228,14 @@ async function main(): Promise<void> {
 
   const options = parseCliOptions(args);
   const command = options.printMode ? undefined : options.promptArgs[0];
+  if (
+    !options.printMode &&
+    (options.outputSchemaPath || options.lastMessagePath || options.outputOptionError)
+  ) {
+    console.error(ERROR('Final output options require --print.'));
+    process.exitCode = 1;
+    return;
+  }
   if (
     !options.printMode &&
     (options.outputFormat === 'jsonl' ||

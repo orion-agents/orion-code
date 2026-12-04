@@ -13,6 +13,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import type { ToolResult } from '../src/framework/tool';
 
 jest.setTimeout(40_000);
 
@@ -27,9 +28,17 @@ const blockerFixtureSecret = 'sk-blocker-fixture-placeholder';
 const python = ['python3', 'python'].find(
   command => spawnSync(command, ['--version'], { timeout: 3000 }).status === 0
 );
+const pytestAvailable =
+  python && spawnSync(python, ['-m', 'pytest', '--version'], { timeout: 3000 }).status === 0;
 
 type Message = { role: string; content: string | null; tool_call_id?: string };
-type WireRequest = { stream?: boolean; model: string; messages: Message[] };
+type WireRequest = {
+  stream?: boolean;
+  model: string;
+  messages: Message[];
+  tools?: Array<{ function: { name: string } }>;
+};
+type FixtureTool = { id: string; name: string; args: Record<string, unknown> };
 type Frame = {
   schemaVersion: number;
   sequence: number;
@@ -69,6 +78,52 @@ function finishText(response: ServerResponse, content: string): void {
   response.end('data: [DONE]\n\n');
 }
 
+function fixtureReceipt(body: WireRequest, id: string): ToolResult | undefined {
+  const content = body.messages.find(message => message.tool_call_id === id)?.content;
+  return content ? (JSON.parse(content) as ToolResult) : undefined;
+}
+
+function pytestFixtureTool(body: WireRequest): FixtureTool | undefined {
+  const fixtures = [
+    {
+      id: 'passed',
+      args: 'test_pass.py',
+      success: true,
+      exitCode: 0,
+      verification: { status: 'passed' },
+    },
+    {
+      id: 'failed',
+      args: 'test_fail.py',
+      success: false,
+      exitCode: 1,
+      verification: { status: 'failed' },
+    },
+    {
+      id: 'pipeline',
+      args: 'test_fail.py | tail -5',
+      success: true,
+      exitCode: 0,
+      verification: { status: 'unverified', reason: 'shell_pipeline' },
+    },
+  ];
+  for (const { id, args, success, exitCode, verification } of fixtures) {
+    const receipt = fixtureReceipt(body, `fixture-pytest-${id}`);
+    if (!receipt) {
+      return {
+        id: `fixture-pytest-${id}`,
+        name: 'exec_command',
+        args: { command: `${python} -m pytest -q ${args}` },
+      };
+    }
+    expect(receipt).toMatchObject({
+      success,
+      metadata: { exitCode, verification: { kind: 'test', ...verification } },
+    });
+  }
+  return undefined;
+}
+
 async function waitFor(predicate: () => boolean): Promise<void> {
   const deadline = Date.now() + 12_000;
   while (!predicate()) {
@@ -86,6 +141,7 @@ describe('CLI automation events and model-only setup', () => {
   let releaseStream: (() => void) | undefined;
   let cancelling: boolean;
   let resumeSawTool: boolean;
+  let priorProcessId: string | undefined;
   let setupRequests: Array<{ model: string; authorization?: string }>;
   let setupResponse: (() => void) | undefined;
   let nextEndpointError: unknown;
@@ -150,8 +206,16 @@ describe('CLI automation events and model-only setup', () => {
       return;
     }
     const priorTool = body.messages.some(message => message.tool_call_id === 'fixture-call');
-    let tool: { id: string; name: string; args: Record<string, unknown> } | undefined;
-    if (prompt === 'BLOCKED_READ' && !priorTool) {
+    let tool: FixtureTool | undefined;
+    if (prompt === 'VERIFY_PYTEST') {
+      tool = pytestFixtureTool(body);
+    } else if (prompt.startsWith('PROCESS_')) {
+      tool = processFixtureTool(body, prompt);
+      if (prompt === 'PROCESS_INTERRUPT' && !tool) {
+        cancelling = true;
+        return;
+      }
+    } else if (prompt === 'BLOCKED_READ' && !priorTool) {
       tool = {
         id: 'fixture-call',
         name: 'exec_command',
@@ -206,6 +270,77 @@ describe('CLI automation events and model-only setup', () => {
       return;
     }
     finishText(response, 'Done');
+  }
+
+  function processFixtureTool(body: WireRequest, prompt: string): FixtureTool | undefined {
+    if (prompt === 'PROCESS_RESUME') {
+      const rejected = fixtureReceipt(body, 'fixture-foreign');
+      if (rejected) {
+        expect(rejected).toMatchObject({
+          success: false,
+          error: expect.stringContaining('expired'),
+        });
+        return undefined;
+      }
+      return {
+        id: 'fixture-foreign',
+        name: 'process_session',
+        args: { processId: priorProcessId, action: 'poll' },
+      };
+    }
+    const launched = fixtureReceipt(body, 'fixture-process');
+    if (!launched) {
+      expect(body.tools?.map(tool => tool.function.name)).toContain('process_session');
+      return {
+        id: 'fixture-process',
+        name: 'exec_command',
+        args: {
+          command:
+            prompt === 'PROCESS_DIALOGUE'
+              ? 'npm test --silent'
+              : `exec '${process.execPath}' process-fixture.cjs`,
+          interactive: true,
+          yieldMs: 2_000,
+        },
+      };
+    }
+    expect(launched).toMatchObject({
+      success: true,
+      output: expect.stringContaining('READY'),
+      metadata: { processId: expect.any(String), processStatus: 'running' },
+    });
+    expect(launched.metadata?.exitCode).toBeUndefined();
+    expect(launched.metadata?.verification).toBeUndefined();
+    priorProcessId = launched.metadata?.processId as string;
+    if (prompt !== 'PROCESS_DIALOGUE') return undefined;
+    expect(launched.metadata?.modelVisibleCompressed).toBe(true);
+    const written = fixtureReceipt(body, 'fixture-input');
+    if (!written) {
+      return {
+        id: 'fixture-input',
+        name: 'process_session',
+        args: { processId: priorProcessId, action: 'write', input: 'ping\n', yieldMs: 2_000 },
+      };
+    }
+    expect(written).toMatchObject({ success: true, output: expect.stringContaining('GOT:ping') });
+    if (written.metadata?.processStatus === 'exited') {
+      expect(written.metadata?.exitCode).toBe(0);
+      return undefined;
+    }
+    const terminal = fixtureReceipt(body, 'fixture-exit');
+    if (!terminal) {
+      return {
+        id: 'fixture-exit',
+        name: 'process_session',
+        args: { processId: priorProcessId, action: 'poll', yieldMs: 2_000 },
+      };
+    }
+    expect(terminal).toMatchObject({
+      success: true,
+      metadata: { processStatus: 'exited', exitCode: 0 },
+    });
+    expect(terminal.metadata?.verification).toBeUndefined();
+    return undefined;
   }
 
   function start(command: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
@@ -317,6 +452,7 @@ describe('CLI automation events and model-only setup', () => {
     releaseStream = undefined;
     cancelling = false;
     resumeSawTool = false;
+    priorProcessId = undefined;
     setupRequests = [];
     setupResponse = undefined;
     nextEndpointError = undefined;
@@ -390,6 +526,103 @@ describe('CLI automation events and model-only setup', () => {
     expect(resumeSawTool).toBe(true);
     expect(statSync(note).mtimeMs).toBe(writtenAt);
   });
+
+  test('keeps the same process handle through tool-result compaction and Print JSONL', async () => {
+    configure();
+    writeFileSync(
+      join(cwd, 'package.json'),
+      JSON.stringify({ scripts: { test: 'node process-fixture.cjs' } })
+    );
+    writeFileSync(
+      join(cwd, 'process-fixture.cjs'),
+      `
+      const input = require('node:readline').createInterface({ input: process.stdin });
+      process.stdout.write('READY\\n' + 'x'.repeat(12_288));
+      input.once('line', line => {
+        input.close();
+        process.stdin.destroy();
+        process.stdout.write('GOT:' + line + '\\n');
+      });
+    `
+    );
+    const run = await jsonLines(['PROCESS_DIALOGUE']);
+    expect(run.code).toBe(0);
+    expect(run.frames).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.finished',
+        name: 'exec_command',
+        processId: priorProcessId,
+        processStatus: 'running',
+      })
+    );
+    expect(run.frames).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.finished',
+        name: 'process_session',
+        processId: priorProcessId,
+        processStatus: 'exited',
+        exitCode: 0,
+      })
+    );
+  });
+
+  (pytestAvailable ? test : test.skip)(
+    'preserves direct pytest evidence and rejects a masked pipeline',
+    async () => {
+      configure();
+      env.PYTEST_DISABLE_PLUGIN_AUTOLOAD = '1';
+      writeFileSync(join(cwd, 'test_pass.py'), 'def test_ok():\n    assert 2 + 2 == 4\n');
+      writeFileSync(join(cwd, 'test_fail.py'), 'def test_mismatch():\n    assert 2 + 2 == 5\n');
+      const run = await jsonLines(['VERIFY_PYTEST']);
+      expect(run.code).toBe(0);
+      expect(run.terminal.metrics?.toolCalls).toBe(3);
+    }
+  );
+
+  test.each(['PROCESS_IDLE', 'PROCESS_INTERRUPT'])(
+    'reaps children after %s and rejects handles on resume',
+    async prompt => {
+      configure();
+      writeFileSync(
+        join(cwd, 'process-fixture.cjs'),
+        `
+      require('node:fs').writeFileSync('fixture.pid', String(process.pid));
+      process.stdout.write('READY\\n');
+      process.stdin.resume();
+    `
+      );
+      const run = orion(['-p', '--output-format=jsonl', prompt]);
+      if (prompt === 'PROCESS_INTERRUPT') {
+        await waitFor(() => cancelling);
+        run.child.kill('SIGINT');
+      }
+      const ended = await run.done;
+      const first = parseProtocol(ended.stdout);
+      expect(ended.code).toBe(prompt === 'PROCESS_INTERRUPT' ? 130 : 0);
+      expect(first.frames).toContainEqual(
+        expect.objectContaining({
+          type: 'tool.finished',
+          processId: priorProcessId,
+          processStatus: 'running',
+        })
+      );
+      expect(() => process.kill(Number(readFileSync(join(cwd, 'fixture.pid'), 'utf8')), 0)).toThrow(
+        /ESRCH/u
+      );
+      if (prompt === 'PROCESS_IDLE') {
+        const resumed = await jsonLines(['--resume', first.terminal.sessionId!, 'PROCESS_RESUME']);
+        expect(resumed.code).toBe(0);
+        expect(resumed.terminal.turnId).not.toBe(first.terminal.turnId);
+        expect(resumed.frames).toContainEqual(
+          expect.objectContaining({
+            type: 'tool.finished',
+            name: 'process_session',
+            status: 'failed',
+          })
+        );
+      }
+    }
+  );
 
   test('uses strict incomplete exits for a blocked tool and preserves legacy JSON status', async () => {
     configure();

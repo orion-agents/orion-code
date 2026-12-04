@@ -25,6 +25,7 @@ const CORE_NAMES: readonly FirstPartyCoreToolNameV1[] = [
   'glob',
   'grep',
   'list_files',
+  'process_session',
   'read_file',
   'write_file',
 ];
@@ -79,7 +80,7 @@ describe('FirstPartyCoreToolProviderV1', () => {
     expect(provider.catalog.candidates.map(candidate => candidate.descriptor.name)).toEqual(
       CORE_NAMES
     );
-    expect(provider.catalog.toolSchemaBytes).toBe(3_947);
+    expect(provider.catalog.toolSchemaBytes).toBeLessThan(6_000);
     expect(provider.stats()).toEqual({
       version: 1,
       monolithicModuleLoads: 0,

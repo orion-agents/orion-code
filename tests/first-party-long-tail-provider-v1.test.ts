@@ -52,6 +52,7 @@ const CORE_NAMES = [
   'glob',
   'grep',
   'list_files',
+  'process_session',
   'read_file',
   'write_file',
 ];

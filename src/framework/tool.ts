@@ -55,6 +55,8 @@ export interface ToolContext {
   cwd: string;
   config: ToolConfig;
   abortSignal?: AbortSignal;
+  /** Pipe-backed command handles owned by the active runtime turn. */
+  shellProcesses?: import('../runtime/shell-process-sessions').TurnShellProcesses;
   /** Optional current session id for turn-level tool state tracking */
   sessionId?: string;
   /** Optional turn identifier for per-turn tool bookkeeping */
