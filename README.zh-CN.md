@@ -2,7 +2,7 @@
 
 面向终端、本地优先的目标驱动 Coding Agent（CLI/TUI）。
 
-> v0.4.6 是优化 TUI 命令导航与会话操作的候选版本。
+> v0.4.6 优化了 TUI 命令导航与会话操作，已在 npm 发布。
 > Web Workbench 与桌面产品链已退役，全局配置统一为 `orion.yaml`。
 > 源码版本号、本地可运行、候选包验收与 npm 发布分别记录，不互相替代。
 
@@ -25,21 +25,21 @@
 支持 **Node.js 22.x（至少 22.12）、24.x 或 26.x**。
 精确候选包的验收 floor 为 22.12.0 / 24.0.0 / 26.0.0。
 
-本地候选使用实际被测的同一包安装，请替换为实际路径：
+从 npm 安装已发布的版本：
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.6.tgz
+npm install -g @orion-agents/orion-code@0.4.6
 orion --version
 orion doctor
 ```
 
-仅在另行确认 npm 已发布后，固定 registry 版本安装：
+也可使用 Release 中下载的包，替换为实际路径：
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.6
+npm install -g /absolute/path/orion-agents-orion-code-0.4.6.tgz
 ```
 
-从候选分支源码运行：
+从源码运行：
 
 ```bash
 npm ci

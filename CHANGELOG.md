@@ -22,7 +22,10 @@ which is **not** a pass.
 
 ## [Unreleased]
 
-## [0.4.6] — UNRELEASED
+## [0.4.6] — 2026-12-04 (Published)
+
+The npm package was built from `878a8424d3775654521a6dcbd101aa0a6891a758` and published by
+[GitHub Actions](https://github.com/orion-agents/orion-code/actions/runs/47271619041).
 
 - Keep the transcript, status, and composer in place when opening or closing slash command and file suggestions in the TUI.
 - Match slash commands by name or alias. Tab completes the name while preserving arguments, and Esc closes the picker without clearing the draft.

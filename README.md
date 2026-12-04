@@ -2,7 +2,7 @@
 
 Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
-> v0.4.6 is a candidate for faster TUI command navigation and clearer session commands.
+> v0.4.6 improves TUI command navigation and session commands and is available on npm.
 > Web Workbench and desktop product surfaces are retired. Configuration is `orion.yaml`;
 > old-version data compatibility and migration are not part of this release.
 > A version number or local installation is not proof of release qualification or npm publication.
@@ -27,21 +27,21 @@ does not prove that a particular model or coding task passed quality evaluation.
 Supported Node.js: **22.x (22.12+), 24.x or 26.x**.
 The exact package qualification floors are 22.12.0 / 24.0.0 / 26.0.0.
 
-Install a local candidate from the exact tested tarball, substituting its actual path:
+Install the published version from npm:
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.6.tgz
+npm install -g @orion-agents/orion-code@0.4.6
 orion --version
 orion doctor
 ```
 
-Only after npm publication has been separately verified, use the pinned registry install:
+To install from the release tarball, substitute the path to the downloaded package:
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.6
+npm install -g /absolute/path/orion-agents-orion-code-0.4.6.tgz
 ```
 
-From a checkout of the candidate branch:
+From a source checkout:
 
 ```bash
 npm ci
