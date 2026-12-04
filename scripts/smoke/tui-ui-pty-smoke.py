@@ -1309,7 +1309,7 @@ def main() -> int:
         # A visible answer can precede turn settlement. Retry only an explicit
         # busy rejection and let any other failure surface immediately.
         deadline = time.monotonic() + 10
-        busy = "/resume rejected: an agent turn is active."
+        busy = "/resume rejected: an agent operation is active."
         resume_input = b"\x15/resume " + resume_session_ids[0].encode("ascii") + b"\r"
         while time.monotonic() < deadline:
             switch_start = len(b"".join(output))
