@@ -5,7 +5,7 @@
  * 非 `/` 前缀的输入直接作为 chat 消息处理。
  */
 
-import type { Store } from '../framework/store';
+import type { AppState, Store } from '../framework/store';
 import type { LLMService } from '../services/llm';
 import type { OrionCodeCLIConfig, UIRenderer } from '../services/config';
 import type { SessionMeta } from '../services/session-storage';
@@ -55,7 +55,13 @@ export interface CommandContext {
   startNewSession?: () => Promise<SessionMeta>;
   /** Switch the active session after /resume. */
   setSession?: (session: SessionMeta) => void;
-  /** Rebind the product runtime and replay the selected durable Thread after /resume. */
+  /** Activate a verified Session/Thread and its read-side projection as one transition. */
+  activateSessionRuntime?: (
+    session: SessionMeta,
+    activation: ThreadSessionRuntimeActivationV1 | undefined,
+    projection: Pick<AppState, 'conversationHistory' | 'harnessState'>
+  ) => Promise<void>;
+  /** Rebind an external runtime after selecting a Session. */
   restoreSessionRuntime?: (activation?: ThreadSessionRuntimeActivationV1) => Promise<void>;
   /** Notify renderer-independent runtime protocol consumers after /resume. */
   sessionRestored?: (event: RuntimeSessionRestoredEvent) => void;

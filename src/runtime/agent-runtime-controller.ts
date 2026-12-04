@@ -9,6 +9,7 @@ import type {
   RegisteredSlashCommand,
 } from '../commands/types';
 import { isTargetCommand, parseTargetCommand } from '../commands/target-command';
+import type { AppState } from '../framework/store';
 import type {
   AgentRuntimeEventSink,
   AgentRuntimeInput,
@@ -22,6 +23,7 @@ import {
 } from './agent-runtime-protocol';
 import { permissionPendingStatus } from './agent-status';
 import type { AgentRuntimeRunnerV1, AgentRuntimeRunInputOptionsV1 } from './agent-runtime-runner';
+import type { ThreadSessionRuntimeActivationV1 } from './thread-session-view';
 import type {
   OrionCodeUiRuntime,
   FollowupQueueItem,
@@ -807,27 +809,22 @@ export class AgentRuntimeController {
     }
   }
 
-  private async startNewSession(createSession: () => SessionMeta): Promise<SessionMeta> {
-    if (this.stopping) throw new Error('The runtime is shutting down.');
-
+  private async activateSessionRuntime(
+    selected: SessionMeta,
+    activation?: ThreadSessionRuntimeActivationV1,
+    projection?: Pick<AppState, 'conversationHistory' | 'harnessState'>
+  ): Promise<void> {
     const { runtime } = this.options;
     const previous = runtime.getSession();
     const snapshot = runtime.store.getSnapshot();
-    const created = createSession();
+    const previousGoalActive = this.goalRuntimeActive;
     try {
-      runtime.setSession(created);
-      runtime.store.setState({
-        conversationHistory: [],
-        tokenUsage: null,
-        contextUsage: null,
-        harnessState: undefined,
-        lastLoopStats: undefined,
-        currentPlan: null,
-        todos: [],
-      });
-      await this.runner.restoreSession?.();
+      runtime.setSession(selected);
+      if (projection) runtime.store.setState(projection);
+      await this.runner.restoreSession?.(activation);
     } catch (error) {
       runtime.setSession(previous);
+      this.goalRuntimeActive = previousGoalActive;
       runtime.store.setState({
         conversationHistory: snapshot.conversationHistory,
         tokenUsage: snapshot.tokenUsage,
@@ -836,23 +833,32 @@ export class AgentRuntimeController {
         lastLoopStats: snapshot.lastLoopStats,
         currentPlan: snapshot.currentPlan,
         todos: snapshot.todos,
+        agentMode: snapshot.agentMode,
+        planMode: snapshot.planMode,
+        planReturnMode: snapshot.planReturnMode,
       });
       if (previous) {
-        resumeSession(previous.id);
         try {
+          resumeSession(previous.id);
           await this.runner.restoreSession?.();
         } catch (restoreError) {
           const startFailure = error instanceof Error ? error.message : String(error);
           const rollbackFailure =
             restoreError instanceof Error ? restoreError.message : String(restoreError);
           throw new Error(
-            `Could not start the new session (${startFailure}) or reopen the previous runtime (${rollbackFailure}).`
+            `Could not switch sessions (${startFailure}) or reopen the previous runtime (${rollbackFailure}).`
           );
         }
       }
       throw error;
     }
+  }
 
+  private async startNewSession(createSession: () => SessionMeta): Promise<SessionMeta> {
+    if (this.stopping) throw new Error('The runtime is shutting down.');
+
+    const created = createSession();
+    await this.activateSessionRuntime(created);
     this.queuedCommands.length = 0;
     this.turnController.clearExitIntent();
     this.agentModeLifecycle.setMode('interactive');
@@ -890,8 +896,9 @@ export class AgentRuntimeController {
         ? () => this.startNewSession(createFreshSession)
         : undefined,
       setSession: session => this.options.runtime.setSession(session),
-      restoreSessionRuntime: this.runner.restoreSession
-        ? activation => this.runner.restoreSession!(activation)
+      activateSessionRuntime: this.runner.restoreSession
+        ? (session, activation, projection) =>
+            this.activateSessionRuntime(session, activation, projection)
         : undefined,
       sessionRestored: event => this.eventSink.emit({ type: 'session_restored', event }),
       ...((renderer === 'terminal' || renderer === 'tui') && {

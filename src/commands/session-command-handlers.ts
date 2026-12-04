@@ -551,7 +551,7 @@ async function restoreSession(
   const checkpoint = restoredView.checkpoint;
   const restoredHarnessState = restoredView.harnessState;
   let runtimeActivation = restoredView.runtimeActivation;
-  if (ctx.restoreSessionRuntime && !runtimeActivation) {
+  if ((ctx.activateSessionRuntime || ctx.restoreSessionRuntime) && !runtimeActivation) {
     // A legacy target is cut over and verified while the healthy current
     // Runtime still owns the foreground. The same verified Store is then
     // handed to the replacement Runtime, so failure cannot tear down the
@@ -564,11 +564,6 @@ async function restoreSession(
   }
   const selected = loadSessionMeta(session.id) ?? { ...session };
 
-  // Swap in the resumed session's transcript BEFORE emitting any command output,
-  // so the output is appended after the history rather than wiped by the
-  // transcript replacement below.
-  ctx.setSession?.(selected);
-
   // Notify runtime/TUI consumers only after the target view is validated.
   const resumeGeneratedAt = Date.now();
   const summary =
@@ -577,13 +572,17 @@ async function restoreSession(
   const summarySource = checkpoint?.summary.source ?? 'resume_heuristic';
   const summaryCoveredMessages =
     checkpoint?.summary.sourceMessageCount ?? restoredView.sourceMessageCount;
-  if (restoredHarnessState) {
-    ctx.store.setState({ harnessState: restoredHarnessState });
+  if (ctx.activateSessionRuntime) {
+    await ctx.activateSessionRuntime(selected, runtimeActivation, {
+      conversationHistory: history,
+      harnessState: restoredHarnessState,
+    });
+  } else {
+    ctx.setSession?.(selected);
+    if (restoredHarnessState) ctx.store.setState({ harnessState: restoredHarnessState });
+    if (history.length > 0) ctx.store.setState({ conversationHistory: history });
+    await ctx.restoreSessionRuntime?.(runtimeActivation);
   }
-  if (history.length > 0) {
-    ctx.store.setState({ conversationHistory: history });
-  }
-  await ctx.restoreSessionRuntime?.(runtimeActivation);
 
   // The runner needs the selected ID before it can acquire Thread ownership.
   // A rejected activation leaves the saved session's lifecycle and recent hint intact.

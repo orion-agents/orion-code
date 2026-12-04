@@ -268,7 +268,16 @@ export async function createProductUiRuntime(
     const setSession = (session: SessionMeta | null): void => {
       if (currentSession?.id !== session?.id) {
         compactCoordinator.cancelBackground('session_changed');
-        store.setState({ backgroundCompact: undefined });
+        store.setState({
+          conversationHistory: [],
+          tokenUsage: null,
+          contextUsage: null,
+          backgroundCompact: undefined,
+          harnessState: undefined,
+          lastLoopStats: undefined,
+          currentPlan: null,
+          todos: [],
+        });
       }
       applySessionState(session);
       currentSession = session;

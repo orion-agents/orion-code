@@ -78,10 +78,15 @@ describe('durable session navigation commands', () => {
         })
       );
       const owners: string[] = [];
+      let rejectNextOwner = false;
       runtime = await createProductUiRuntime({
         cwd: root,
         uiRenderer: 'tui',
         onActiveSessionRuntime: (_owner, sessionId) => {
+          if (rejectNextOwner) {
+            rejectNextOwner = false;
+            throw new Error('fixture owner activation failed');
+          }
           owners.push(sessionId);
         },
       });
@@ -206,6 +211,52 @@ describe('durable session navigation commands', () => {
       await controller.waitForIdle();
       expect(requests[2].join(' ')).toContain('ORION_ORIGINAL');
       expect(requests[2].join(' ')).not.toContain('ORION_NEW');
+
+      controller.submit('/new');
+      await controller.waitForIdle();
+      const empty = runtime.getSession()!;
+      controller.submit(`/resume ${original.id}`);
+      await controller.waitForIdle();
+      const previousHistory = runtime.store.getSnapshot().conversationHistory;
+      expect(previousHistory.length).toBeGreaterThan(0);
+      for (const input of ['/new', `/resume ${empty.id}`]) {
+        rejectNextOwner = true;
+        const eventCursor = events.length;
+        expect(controller.submit(input)).toEqual({ type: 'command_handled' });
+        await controller.waitForIdle();
+        expect(runtime.getSession()?.id).toBe(original.id);
+        expect(owners.at(-1)).toBe(original.id);
+        expect(runtime.store.getSnapshot().conversationHistory).toEqual(previousHistory);
+        expect(controller.getFollowupQueue()).toMatchObject([{ id: queued.id }]);
+        const emitted = events.slice(eventCursor);
+        expect(emitted).toContainEqual(
+          expect.objectContaining({
+            type: 'transcript_append',
+            entry: expect.objectContaining({
+              role: 'error',
+              content: expect.stringContaining('fixture owner activation failed'),
+            }),
+          })
+        );
+        expect(
+          emitted.some(
+            event =>
+              event.type === 'transcript_replace' ||
+              event.type === 'transcript_clear' ||
+              event.type === 'session_restored'
+          )
+        ).toBe(false);
+      }
+      controller.submit(`/resume ${empty.id}`);
+      await controller.waitForIdle();
+      expect(runtime.getSession()?.id).toBe(empty.id);
+      expect(runtime.store.getSnapshot()).toMatchObject({
+        conversationHistory: [],
+        harnessState: undefined,
+        lastLoopStats: undefined,
+        currentPlan: null,
+      });
+      expect(requests).toHaveLength(3);
     } finally {
       await runtime?.shutdown();
       server.closeAllConnections();
