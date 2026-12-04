@@ -1,9 +1,5 @@
-import { getCommandCategoryLabel, getVisibleCommands } from '../commands';
-import {
-  createCommandPickerState,
-  createFilePickerState,
-  getFileMentionQuery,
-} from '../runtime/ui-view-model';
+import { findCommand, getVisibleCommands } from '../commands';
+import { createFilePickerState, getFileMentionQuery } from '../runtime/ui-view-model';
 import { matchFiles } from '../services/file-glob';
 
 export interface TuiPickerItem {
@@ -17,17 +13,25 @@ export interface TuiFileQuery {
   query: string;
 }
 
-export function visibleCommandItems(input: string): TuiPickerItem[] {
-  const commandToken = input.match(/^\/([^\s]*)/u)?.[1] ?? '';
-  return createCommandPickerState({
-    input: `/${commandToken}`,
-    commands: getVisibleCommands('tui'),
-    maxVisibleItems: 10,
-    categoryLabel: getCommandCategoryLabel,
-  }).visibleItems.map(item => ({
-    value: item.value,
-    label: item.label,
-    description: item.description,
+/** Only the first slash token belongs to the root command picker. */
+export function getCommandToken(input: string): string | undefined {
+  return /^\/[A-Za-z0-9-]*(?=\s|$)/u.exec(input)?.[0];
+}
+
+export function visibleCommandItems(query: string): TuiPickerItem[] {
+  const prefix = query.toLowerCase();
+  const exact = findCommand(prefix);
+  const commands = getVisibleCommands('tui').filter(command =>
+    [command.name, ...(command.aliases ?? [])].some(name => name.toLowerCase().startsWith(prefix))
+  );
+  if (exact && commands.includes(exact)) {
+    commands.splice(commands.indexOf(exact), 1);
+    commands.unshift(exact);
+  }
+  return commands.map(command => ({
+    value: command.name,
+    label: `/${command.name}`,
+    description: command.description,
   }));
 }
 

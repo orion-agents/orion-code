@@ -322,6 +322,7 @@ export interface RuntimeToolFinishedEvent {
 }
 
 export interface RuntimeSessionRestoredEvent {
+  reason?: 'new';
   sessionId: string;
   projectPath: string;
   model: string;
@@ -390,6 +391,8 @@ export interface RuntimeSettingsMutationV1 {
 }
 
 export interface OrionCodeUiRuntime extends RuntimeSessionAccessors {
+  /** Allocate an independent Session using the workspace default without switching owners. */
+  createFreshSession?: () => SessionMeta;
   cwd: string;
   version: string;
   config: OrionCodeCLIConfig;
@@ -411,7 +414,7 @@ export interface OrionCodeUiRuntime extends RuntimeSessionAccessors {
       readonly replayHistoryOnRestore?: boolean;
     }
   ) => AgentRuntimeRunnerV1;
-  /** Read-only v0.2 runtime diagnostics for `/harness explain`; never activates lazy providers. */
+  /** Read-only v0.2 runtime diagnostics for `/context explain`; never activates lazy providers. */
   getHarnessDiagnostics?: () => Promise<OrionRuntimeDiagnosticsV1 | undefined>;
   /** Descriptor-only Skill catalog for trusted product surfaces; never loads Skill bodies. */
   inspectSkills?: () => Promise<readonly SkillDescriptorV1[]>;

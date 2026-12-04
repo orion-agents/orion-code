@@ -143,20 +143,6 @@ async function handleMemory(ctx: CommandContext, args: string): Promise<CommandR
   return showMemory(ctx);
 }
 
-function showSafety(): CommandResult {
-  console.log();
-  console.log(HEADER('Safety Checker'));
-  console.log(DIM('─'.repeat(40)));
-
-  console.log();
-  console.log(`  Boundary   ${SUCCESS('ToolGateway')}`);
-  console.log('  Tools      enabled by default');
-  console.log(`  Approval   independent from sandbox enforcement`);
-  console.log(`  Mode       BUILD / PLAN / AUTO never changes containment`);
-  console.log();
-  return { success: true };
-}
-
 interface HarnessDiagnosticsWriter {
   log(...values: unknown[]): void;
 }
@@ -267,7 +253,11 @@ function renderRuntimeHarnessDiagnostics(
   output.log();
 }
 
-async function showHarness(ctx: CommandContext, args: string = ''): Promise<CommandResult> {
+async function showHarness(
+  ctx: CommandContext,
+  mode: 'show' | 'explain',
+  json = false
+): Promise<CommandResult> {
   const lines: string[] = [];
   const console = {
     log: (...values: unknown[]): void => {
@@ -275,12 +265,7 @@ async function showHarness(ctx: CommandContext, args: string = ''): Promise<Comm
     },
   };
   const result = (): CommandResult => ({ success: true, output: lines.join('\n') });
-  const tokens = args.trim().toLowerCase().split(/\s+/u).filter(Boolean);
-  const explain = tokens[0] === 'explain';
-  const json = tokens.includes('--json');
-  if (tokens.some(token => token !== 'explain' && token !== '--json')) {
-    return { success: false, error: 'Usage: /harness [explain [--json]]' };
-  }
+  const explain = mode === 'explain';
 
   if (explain && ctx.getHarnessDiagnostics) {
     try {
@@ -750,5 +735,4 @@ export {
   handleMemory,
   handleTools,
   handleMcp,
-  showSafety,
 };

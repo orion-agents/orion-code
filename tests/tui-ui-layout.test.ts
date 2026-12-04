@@ -289,8 +289,8 @@ describe('tui-ui layout', () => {
       { width: 72, height: 10 }
     );
     const commandRows = renderFrameRows(commandFrame);
-    expect(commandRows[0]).toContain('Commands "s"');
-    expect(commandRows[1]).toContain('› /status');
+    expect(commandRows[5]).toContain('› /status');
+    expect(commandRows[6]).toContain('BUILD');
 
     const fileFrame = renderTuiUiFrame(
       reduce([
@@ -312,6 +312,42 @@ describe('tui-ui layout', () => {
     });
     expect(renderFrameRows(shortcutFrame).join('\n')).toContain('/ commands');
     expect(renderFrameRows(shortcutFrame).join('\n')).toContain('Ctrl+C interrupt');
+  });
+
+  it('overwrites only the rows occupied by a composer picker and restores the live transcript', () => {
+    const state = reduce([
+      {
+        type: 'appendTranscript',
+        entry: { id: 'a1', role: 'assistant', content: 'Earlier reply' },
+      },
+      { type: 'setPrompt', value: '/resum', cursor: '/resum'.length },
+    ]);
+    const opened = tuiUiReducer(state, {
+      type: 'showCommandPalette',
+      query: 'resum',
+      items: [{ value: 'resume', label: '/resume', description: 'Resume a saved session' }],
+    });
+    const width = 48;
+    const layoutTranscriptRecord = () =>
+      Array.from({ length: 7 }, (_, index) => [
+        { text: `Earlier row ${index} ${'历史'.repeat(8)}`, style: {} },
+      ]);
+    const height = measureTuiLiveFrameHeight(state, width, 20, { layoutTranscriptRecord });
+    expect(measureTuiLiveFrameHeight(opened, width, 20, { layoutTranscriptRecord })).toBe(height);
+    const options = { width, height, layoutTranscriptRecord };
+    const base = renderTuiLiveFrame(state, options);
+    const menu = renderTuiLiveFrame(opened, options);
+    const menuRow = height - 5;
+    const menuRows = renderFrameRows(menu);
+    expect(menuRows[menuRow]).toMatch(/^› \/resume +Resume a saved session/u);
+    expect(menuRows[menuRow]).not.toContain('历史');
+    expect(menu.rows.filter((row, index) => index !== menuRow)).toEqual(
+      base.rows.filter((row, index) => index !== menuRow)
+    );
+    expect(menu.cursor).toEqual(base.cursor);
+    expect(renderTuiLiveFrame(tuiUiReducer(opened, { type: 'closeOverlay' }), options)).toEqual(
+      base
+    );
   });
 
   it('keeps only the visible transcript tail above the prompt', () => {

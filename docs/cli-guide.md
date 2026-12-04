@@ -43,9 +43,28 @@ orion doctor
 `orion commit` 是只读提交计划，不是执行本地提交。阶段完成不隐含授权 push、发布或删除。
 模型切换、权限、工具和会话帮助以安装版本内 `/help` 为准。
 
-多步骤修改会在首次写入前建立清单。`/harness explain` 可查看当前步骤、已验证的回执、失败次数和剩余工作。
+多步骤修改会在首次写入前建立清单。`/context explain` 可查看当前步骤、已验证的回执、失败次数和剩余工作。
 审批 PLAN 时，`## Execution checklist` 下的未勾选项可直接进入同一执行清单。实际改动和检查的回执决定
 步骤能否完成。输入“先把第一步做完，其他之后再说”可以限制当前任务的范围，输入“继续”恢复已延期的步骤。
+
+## TUI 命令与会话
+
+从 v0.4.6 起，在输入框开头键入 `/` 可查看命令。候选根据命令名和别名筛选，并贴近输入框显示。
+用方向键选中候选，Tab 补全命令名并保留已经输入的参数，Enter 执行。Esc 关闭候选并保留草稿。
+光标进入参数区后，可以继续编辑并直接提交。
+
+- `/new` 创建独立会话，`/resume` 可回到原会话。进行中的回合结束后即可切换。
+- `/rename <name>` 重命名当前会话，`/session rename` 仍支持指定其他会话。
+- `/quit` 退出，`/memories` 查看本地记忆状态。旧拼写 `/exit` 和 `/memory` 仍可输入。
+
+| 旧入口                     | 当前入口                       |
+| -------------------------- | ------------------------------ |
+| `/clear`、`/context clear` | `/new`                         |
+| `/redraw`                  | Ctrl+L                         |
+| `/harness`                 | `/context explain`             |
+| `/safety`                  | `/doctor`                      |
+| `/security`、`/audit`      | `/skill security-check <task>` |
+| `/test-gen`、`/tests`      | `/skill test-gen <task>`       |
 
 ## 非交互任务与 JSONL 事件
 

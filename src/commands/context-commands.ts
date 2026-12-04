@@ -1,52 +1,40 @@
 /** Command definitions extracted from the stable slash-command registry. */
 
 import type { SlashCommand } from './types';
+import { retiredCommandNotice } from './retired-commands';
 import {
   showHarness,
   handleSkills,
   handleSkill,
   handleMemory,
 } from './context-tool-command-handlers';
-import { handleContextClear } from './session-command-handlers';
 
 export const CONTEXT_COMMANDS: SlashCommand[] = [
   {
     name: 'context',
-    description: 'Show diagnostics or clear only in-memory model context with confirmation',
-    argumentHint: '[show|harness|explain [--json]|clear --yes]',
+    description: 'Show context usage or explain harness diagnostics',
+    argumentHint: '[show|explain [--json]]',
     category: 'context',
     priority: 5,
     type: 'builtin',
     execution: 'builtin',
-    risk: 'destructive',
+    risk: 'read-only',
     execute: (ctx, args) => {
-      const trimmed = args.trim();
-      if (!trimmed || trimmed === 'show' || trimmed === 'harness') return showHarness(ctx, '');
-      if (trimmed === 'explain' || trimmed.startsWith('explain ')) {
-        return showHarness(ctx, trimmed);
-      }
-      if (trimmed === 'harness explain' || trimmed.startsWith('harness explain ')) {
-        return showHarness(ctx, trimmed.slice('harness '.length));
-      }
-      if (trimmed.startsWith('clear')) {
-        return handleContextClear(ctx, trimmed.slice('clear'.length).trim());
+      const [subcommand = 'show', ...options] = args
+        .trim()
+        .toLowerCase()
+        .split(/\s+/u)
+        .filter(Boolean);
+      if (subcommand === 'show' && options.length === 0) return showHarness(ctx, 'show');
+      if (subcommand === 'explain' && (options.length === 0 || options.join(' ') === '--json')) {
+        return showHarness(ctx, 'explain', options.length > 0);
       }
       return {
         success: false,
-        error: 'Usage: /context [show|harness|explain [--json]|clear --yes]',
+        error:
+          retiredCommandNotice('context', args.trim()) ?? 'Usage: /context [show|explain [--json]]',
       };
     },
-  },
-  {
-    name: 'harness',
-    description: 'Explain the live v0.2 runtime, capability, Skill, MCP, and compact state',
-    argumentHint: '[explain [--json]]',
-    category: 'context',
-    priority: 10,
-    type: 'builtin',
-    execution: 'builtin',
-    risk: 'read-only',
-    execute: (ctx, args) => showHarness(ctx, args),
   },
   {
     name: 'skills',
@@ -71,7 +59,8 @@ export const CONTEXT_COMMANDS: SlashCommand[] = [
     execute: (ctx, args) => handleSkill(ctx, args),
   },
   {
-    name: 'memory',
+    name: 'memories',
+    aliases: ['memory'],
     description: 'Show memory status, validate references, or rebuild the semantic index',
     argumentHint: '[validate|reindex]',
     category: 'context',

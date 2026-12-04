@@ -129,11 +129,9 @@ export class OrionSessionRunnerV1 implements AgentRuntimeRunnerV1 {
     } finally {
       if (this.transition === transition) this.transition = undefined;
     }
-    // A typed activation denotes an actual Session selection and is followed
-    // by a bounded transcript replacement from the command surface. A same-
-    // Session runtime rebind (for example after Settings changes) has no such
-    // replacement and must preserve the current renderer window.
-    if (activation || this.options.replayHistoryOnRestore !== false) {
+    // Interactive commands publish their bounded replacement only after the
+    // new owner starts. A runner that replays from the beginning owns its view.
+    if (this.options.replayHistoryOnRestore !== false) {
       this.options.eventSink.clearTranscript();
     }
     active.adapter.flush();

@@ -5,7 +5,7 @@
  * 非 `/` 前缀的输入直接作为 chat 消息处理。
  */
 
-import type { Store } from '../framework/store';
+import type { AppState, Store } from '../framework/store';
 import type { LLMService } from '../services/llm';
 import type { OrionCodeCLIConfig, UIRenderer } from '../services/config';
 import type { SessionMeta } from '../services/session-storage';
@@ -51,9 +51,17 @@ export interface CommandContext {
   sessionId?: string;
   /** Lazily create or return the active session. */
   ensureSession?: () => SessionMeta;
+  /** Start an independent durable session and activate its runtime. */
+  startNewSession?: () => Promise<SessionMeta>;
   /** Switch the active session after /resume. */
   setSession?: (session: SessionMeta) => void;
-  /** Rebind the product runtime and replay the selected durable Thread after /resume. */
+  /** Activate a verified Session/Thread and its read-side projection as one transition. */
+  activateSessionRuntime?: (
+    session: SessionMeta,
+    activation: ThreadSessionRuntimeActivationV1 | undefined,
+    projection: Pick<AppState, 'conversationHistory' | 'harnessState'>
+  ) => Promise<void>;
+  /** Rebind an external runtime after selecting a Session. */
   restoreSessionRuntime?: (activation?: ThreadSessionRuntimeActivationV1) => Promise<void>;
   /** Notify renderer-independent runtime protocol consumers after /resume. */
   sessionRestored?: (event: RuntimeSessionRestoredEvent) => void;
@@ -71,8 +79,6 @@ export interface CommandContext {
   writeOutput?: (text: string) => void;
   /** Write one line while preserving the live input frame, when supported by the UI. */
   writeLine?: (text?: string) => void;
-  /** Ask the active renderer to clear its viewport without deleting session data. */
-  clearView?: () => void;
   /** Ask the active renderer to begin graceful shutdown. */
   requestShutdown?: (reason?: string) => void;
   /** Active renderer adapter identity, including non-config renderers such as print mode. */

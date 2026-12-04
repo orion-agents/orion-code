@@ -345,7 +345,12 @@ export async function launchTuiUI(
     if (result.type === 'exit_requested') {
       void stop();
     }
-    if (result.type === 'followup_queue_full' || result.type === 'followup_queue_rejected') {
+    if (
+      result.type === 'followup_queue_full' ||
+      result.type === 'followup_queue_rejected' ||
+      result.type === 'command_rejected_busy' ||
+      result.type === 'command_ignored'
+    ) {
       return false;
     }
   };

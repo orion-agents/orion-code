@@ -129,38 +129,6 @@ function commandUICapabilities(ctx: CommandContext) {
   }).renderer.capabilities;
 }
 
-function hasCommandFlag(args: string, flag: string): boolean {
-  return args.trim().split(/\s+/u).includes(flag);
-}
-
-function handleContextClear(ctx: CommandContext, args: string): CommandResult {
-  const history = ctx.store.getSnapshot().conversationHistory;
-
-  if (history.length === 0) {
-    return { success: true, output: 'Current in-memory model context is already empty.' };
-  }
-
-  if (!hasCommandFlag(args, '--yes')) {
-    return {
-      success: false,
-      error: [
-        `This will clear ${history.length} message(s) from the current in-memory model context.`,
-        'Saved session history will not be deleted and can still be restored with /resume.',
-        'Run /context clear --yes to continue.',
-      ].join('\n'),
-    };
-  }
-
-  ctx.store.resetConversation();
-  return {
-    success: true,
-    output: [
-      `Cleared ${history.length} messages from current model context.`,
-      'Saved session history, configuration, and system state were preserved.',
-    ].join('\n'),
-  };
-}
-
 async function handleCompact(ctx: CommandContext, args: string): Promise<CommandResult> {
   const trimmedArgs = args.trim();
   const match = trimmedArgs.match(/^(?:(\d+)(?:\s+|$))?([\s\S]*)$/u);
@@ -454,6 +422,18 @@ function handleSessionInfo(ctx: CommandContext, args: string = ''): CommandResul
   };
 }
 
+async function handleNewSession(ctx: CommandContext, args: string): Promise<CommandResult> {
+  if (args.trim()) return { success: false, error: 'Usage: /new' };
+  if (!ctx.startNewSession) {
+    return { success: false, error: 'The current runtime cannot start a new session.' };
+  }
+
+  const session = await ctx.startNewSession();
+  return ctx.uiRenderer === 'tui' || ctx.uiRenderer === 'terminal'
+    ? { success: true }
+    : { success: true, output: 'New session ' + session.id };
+}
+
 async function handleResume(ctx: CommandContext, args: string): Promise<CommandResult> {
   const lines: string[] = [];
   const write: SessionLineWriter = (text = '') => lines.push(text);
@@ -571,7 +551,7 @@ async function restoreSession(
   const checkpoint = restoredView.checkpoint;
   const restoredHarnessState = restoredView.harnessState;
   let runtimeActivation = restoredView.runtimeActivation;
-  if (ctx.restoreSessionRuntime && !runtimeActivation) {
+  if ((ctx.activateSessionRuntime || ctx.restoreSessionRuntime) && !runtimeActivation) {
     // A legacy target is cut over and verified while the healthy current
     // Runtime still owns the foreground. The same verified Store is then
     // handed to the replacement Runtime, so failure cannot tear down the
@@ -584,11 +564,6 @@ async function restoreSession(
   }
   const selected = loadSessionMeta(session.id) ?? { ...session };
 
-  // Swap in the resumed session's transcript BEFORE emitting any command output,
-  // so the output is appended after the history rather than wiped by the
-  // transcript replacement below.
-  ctx.setSession?.(selected);
-
   // Notify runtime/TUI consumers only after the target view is validated.
   const resumeGeneratedAt = Date.now();
   const summary =
@@ -597,13 +572,17 @@ async function restoreSession(
   const summarySource = checkpoint?.summary.source ?? 'resume_heuristic';
   const summaryCoveredMessages =
     checkpoint?.summary.sourceMessageCount ?? restoredView.sourceMessageCount;
-  if (restoredHarnessState) {
-    ctx.store.setState({ harnessState: restoredHarnessState });
+  if (ctx.activateSessionRuntime) {
+    await ctx.activateSessionRuntime(selected, runtimeActivation, {
+      conversationHistory: history,
+      harnessState: restoredHarnessState,
+    });
+  } else {
+    ctx.setSession?.(selected);
+    if (restoredHarnessState) ctx.store.setState({ harnessState: restoredHarnessState });
+    if (history.length > 0) ctx.store.setState({ conversationHistory: history });
+    await ctx.restoreSessionRuntime?.(runtimeActivation);
   }
-  if (history.length > 0) {
-    ctx.store.setState({ conversationHistory: history });
-  }
-  await ctx.restoreSessionRuntime?.(runtimeActivation);
 
   // The runner needs the selected ID before it can acquire Thread ownership.
   // A rejected activation leaves the saved session's lifecycle and recent hint intact.
@@ -741,12 +720,33 @@ function handleSessionRename(ctx: CommandContext, args: string): CommandResult {
     session = result.session;
   }
 
-  const duplicate = scopedSessions.find(s => s.id !== session!.id && s.name === newName);
+  return renameResolvedSession(ctx, session, newName, scopedSessions);
+}
+
+function handleCurrentSessionRename(ctx: CommandContext, args: string): CommandResult {
+  const name = args.trim();
+  if (!name) return { success: false, error: 'Usage: /rename <name>' };
+
+  const session = ctx.getSession?.() ?? (ctx.sessionId ? loadSessionMeta(ctx.sessionId) : null);
+  if (!session) {
+    return { success: false, error: 'No current session. Use /new or /resume first.' };
+  }
+
+  return renameResolvedSession(ctx, session, name, listProjectSessions(session.projectPath));
+}
+
+function renameResolvedSession(
+  ctx: CommandContext,
+  session: SessionMeta,
+  newName: string,
+  scopedSessions: readonly SessionMeta[]
+): CommandResult {
+  const duplicate = scopedSessions.find(
+    candidate => candidate.id !== session.id && candidate.name === newName
+  );
   const renamed = renameSession(session.id, newName);
   if (!renamed) {
-    console.log(ERROR(`Session not found: ${ref}`));
-    console.log();
-    return { success: false };
+    return { success: false, error: 'Session not found: ' + session.id };
   }
 
   if (ctx.getSession?.()?.id === renamed.id) {
@@ -836,5 +836,6 @@ export {
   handleSessionInfo,
   handleSessionRename,
   handleCompact,
-  handleContextClear,
+  handleNewSession,
+  handleCurrentSessionRename,
 };

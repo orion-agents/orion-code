@@ -130,12 +130,12 @@ describe('command index branch coverage', () => {
     expect(getCommandCategoryLabel('workflow')).toBe('Workflow');
     expect(findCommand('goal')?.name).toBe('goal');
     expect(findCommand('TARGET')).toBeUndefined();
-    expect(findCommand('audit')?.name).toBe('security');
+    expect(findCommand('exit')?.name).toBe('quit');
     expect(findCommand('missing')).toBeUndefined();
     expect(getCommandNames()).toContain('help');
     expect(getCommandNames()).not.toContain('chat');
     expect(getCommands().some(command => command.name === 'chat')).toBe(false);
-    expect(getVisibleCommands('tui').some(command => command.name === 'clear')).toBe(true);
+    expect(getVisibleCommands('tui').some(command => command.name === 'theme')).toBe(true);
     expect(getVisibleCommands('terminal').some(command => command.name === 'tool-output')).toBe(
       false
     );
@@ -167,27 +167,26 @@ describe('command index branch coverage', () => {
       success: false,
       error: 'Code review needs a configured model. Run /model first, then retry /review.',
     });
-    await expect(execute(ctx, 'audit', ' src')).resolves.toMatchObject({
-      chatInput: '/security src',
+    await expect(execute(ctx, 'skill', ' security-check src')).resolves.toMatchObject({
+      chatInput: '/skill security-check src',
     });
-    await expect(execute(ctx, 'tests', ' unit')).resolves.toMatchObject({
-      chatInput: '/test-gen unit',
+    await expect(execute(ctx, 'skill', ' test-gen unit')).resolves.toMatchObject({
+      chatInput: '/skill test-gen unit',
     });
   });
 
-  it('prints memory, safety, and configuration from explicit runtime state', async () => {
+  it('prints memory and configuration from explicit runtime state', async () => {
     const llm = {
       getModel: jest.fn(() => 'gpt-4o'),
       getConfigSummary: jest.fn(() => ({ provider: 'test', retries: 2 })),
     };
     const ctx = makeContext(root, { llm: llm as never });
-    for (const command of ['memory', 'safety', 'config']) {
+    for (const command of ['memories', 'config']) {
       expect((await execute(ctx, command)).success).toBe(true);
     }
 
     const output = stripAnsi([...logs, ...commandOutputs].join('\n'));
     expect(output).toContain('Prompt Memory');
-    expect(output).toContain('ToolGateway');
     expect(output).toContain('provider');
   });
 
@@ -200,7 +199,7 @@ describe('command index branch coverage', () => {
         }) as never,
     });
 
-    expect((await execute(ctx, 'harness')).success).toBe(true);
+    expect((await execute(ctx, 'context')).success).toBe(true);
     ctx.store.setState({
       harnessState: {
         version: 2,
@@ -268,8 +267,8 @@ describe('command index branch coverage', () => {
       } as never,
     });
 
-    expect((await execute(ctx, 'harness')).success).toBe(true);
-    expect((await execute(ctx, 'harness', 'explain')).success).toBe(true);
+    expect((await execute(ctx, 'context')).success).toBe(true);
+    expect((await execute(ctx, 'context', 'explain')).success).toBe(true);
 
     const output = stripAnsi([...logs, ...commandOutputs].join('\n'));
     expect(output).toContain('Context State');
@@ -295,7 +294,7 @@ describe('command index branch coverage', () => {
       } as never,
     });
 
-    expect((await execute(ctx, 'harness', 'explain')).success).toBe(true);
+    expect((await execute(ctx, 'context', 'explain')).success).toBe(true);
     const output = stripAnsi([...logs, ...commandOutputs].join('\n'));
     expect(output).toContain('(no contract established)');
     expect(output).toContain('(no evidence records yet)');
@@ -350,16 +349,11 @@ describe('command index branch coverage', () => {
     expect(output).toContain('active-model');
   });
 
-  it('guards and confirms context clearing', async () => {
+  it('validates the new context subcommands', async () => {
     const ctx = makeContext(root);
-    expect((await execute(ctx, 'context', 'clear')).success).toBe(true);
-    ctx.store.setState({ conversationHistory: [{ role: 'user', content: 'keep me' }] as never });
-
-    const preview = await execute(ctx, 'context', 'clear --force');
-    expect(preview.success).toBe(false);
-    expect(ctx.store.getSnapshot().conversationHistory).toHaveLength(1);
-    expect((await execute(ctx, 'context', 'clear --yes')).success).toBe(true);
-    expect(ctx.store.getSnapshot().conversationHistory).toEqual([]);
+    expect((await execute(ctx, 'context', 'show')).success).toBe(true);
+    expect((await execute(ctx, 'context', 'explain --bogus')).error).toContain('Usage: /context');
+    expect((await execute(ctx, 'context', 'harness explain')).error).toContain('Use /context explain');
   });
 
   it('routes compact through the runtime maintenance owner and reports every terminal path', async () => {
@@ -425,9 +419,8 @@ describe('command index branch coverage', () => {
     expect((await execute(ctx, 'session', 'rename missing new-name --all')).success).toBe(false);
   });
 
-  it('covers diff, commit, clear, and exit error or fallback paths', async () => {
+  it('covers diff, commit, new-session usage, and quit fallback paths', async () => {
     const ctx = makeContext(root, {
-      clearView: jest.fn(),
       requestShutdown: jest.fn(),
     });
 
@@ -435,7 +428,10 @@ describe('command index branch coverage', () => {
     expect((await execute(ctx, 'diff', '--max-files=3')).success).toBe(false);
     expect((await execute(ctx, 'commit-plan')).success).toBe(false);
     expect((await execute(ctx, 'commit-plan', '--max-files 2')).success).toBe(false);
-    expect((await execute(ctx, 'clear')).success).toBe(true);
+    expect((await execute(ctx, 'new', 'unexpected')).error).toBe('Usage: /new');
+    expect((await execute(ctx, 'new')).error).toContain('runtime cannot start');
+    expect((await execute(ctx, 'rename')).error).toBe('Usage: /rename <name>');
+    expect((await execute(ctx, 'rename', 'fresh')).error).toContain('No current session');
     expect((await execute(ctx, 'exit')).success).toBe(true);
     expect(ctx.requestShutdown).toHaveBeenCalledWith('user request');
   });

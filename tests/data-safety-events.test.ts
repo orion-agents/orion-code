@@ -4,7 +4,7 @@
  * Validates:
  *  - clear_view and shutdown_requested events are protocol-complete
  *  - Destructive commands produce correct events (no direct process.exit/clear)
- *  - TUI and terminal-ui produce equivalent runtime events for clear/exit/storage
+ *  - TUI and terminal-ui produce equivalent runtime events for shutdown and storage
  *  - Preview → confirm → execute protocol is followed for destructive ops
  *  - Permission states carry real status (deny/cancel/fail/success)
  */
@@ -57,30 +57,6 @@ describe('System event types', () => {
 // ---------------------------------------------------------------------------
 
 describe('Destructive command safety', () => {
-  // /clear must not call process.exit or directly write escape sequences.
-  it('/clear command handler does not call process.exit', () => {
-    const cmd = findCommand('clear');
-    expect(cmd).toBeDefined();
-    // The execute function should not reference process.exit directly.
-    const source = cmd!.execute.toString();
-    // It may write escape codes for terminal but should not exit the process.
-    expect(source).not.toContain('process.exit');
-    expect(source).not.toContain('process.kill');
-  });
-
-  it('/clear invokes the renderer callback instead of writing raw ANSI', async () => {
-    const clearView = jest.fn();
-    const write = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    try {
-      const result = await findCommand('clear')!.execute({ clearView } as any, '');
-      expect(result).toEqual({ success: true });
-      expect(clearView).toHaveBeenCalledTimes(1);
-      expect(write).not.toHaveBeenCalled();
-    } finally {
-      write.mockRestore();
-    }
-  });
-
   it('/exit command handler triggers shutdown protocol, not raw process.exit', () => {
     const cmd = findCommand('exit');
     expect(cmd).toBeDefined();
@@ -116,7 +92,7 @@ describe('Destructive command safety', () => {
     const commands = getCommands();
     const destructive = commands.filter(c => c.risk === 'destructive' && !c.isHidden);
     expect(destructive.map(command => command.name)).toEqual(
-      expect.arrayContaining(['context', 'storage', 'rewind'])
+      expect.arrayContaining(['storage', 'rewind'])
     );
     // Every destructive command must have a clear argument hint or description.
     for (const cmd of destructive) {
@@ -135,27 +111,7 @@ describe('Destructive command safety', () => {
 // ---------------------------------------------------------------------------
 
 describe('Context clear vs session delete separation', () => {
-  it('/clear command is renderer-local execution', () => {
-    const cmd = findCommand('clear');
-    expect(cmd?.execution).toBe('renderer-local');
-    expect(cmd?.risk).toBe('read-only');
-  });
-
-  it('/context clear is destructive and explicitly scoped to in-memory context', () => {
-    const cmd = findCommand('context');
-    expect(cmd?.risk).toBe('destructive');
-    expect(cmd?.argumentHint).toContain('clear --yes');
-    expect(cmd?.description).toContain('in-memory');
-  });
-
-  it('context clear (/clear) does not delete sessions', () => {
-    // /clear only clears the terminal view; session data should be untouched.
-    const cmd = findCommand('clear');
-    // The command should not import session-storage for deletion purposes.
-    expect(cmd?.risk).toBe('read-only');
-  });
-
-  it('/context clear previews without --yes and only then clears in-memory context', async () => {
+  it('returns a migration hint for /context clear without wiping context', async () => {
     const resetConversation = jest.fn();
     const ctx = {
       store: {
@@ -166,15 +122,14 @@ describe('Context clear vs session delete separation', () => {
       },
     } as any;
     const command = findCommand('context')!;
-
-    const preview = await command.execute(ctx, 'clear');
-    expect(preview.success).toBe(false);
-    expect(preview.error).toContain('Saved session history will not be deleted');
+    expect(command.risk).toBe('read-only');
+    for (const args of ['clear', 'clear --yes']) {
+      await expect(Promise.resolve(command.execute(ctx, args))).resolves.toMatchObject({
+        success: false,
+        error: expect.stringContaining('/new'),
+      });
+    }
     expect(resetConversation).not.toHaveBeenCalled();
-
-    const confirmed = await command.execute(ctx, 'clear --yes');
-    expect(confirmed.success).toBe(true);
-    expect(resetConversation).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -228,16 +183,6 @@ describe('Permission state fidelity', () => {
 // ---------------------------------------------------------------------------
 
 describe('Renderer event parity for system commands', () => {
-  it('/clear command is available in TUI and terminal only', () => {
-    const cmd = findCommand('clear');
-    expect(cmd?.rendererScope).toBeDefined();
-    expect(cmd?.rendererScope).toContain('tui');
-    expect(cmd?.rendererScope).toContain('terminal');
-    // Not available in print or ink.
-    expect(cmd?.rendererScope).not.toContain('print');
-    expect(cmd?.rendererScope).not.toContain('ink');
-  });
-
   it('/exit command is available in all renderers', () => {
     const cmd = findCommand('exit');
     expect(cmd?.rendererScope).toBeUndefined(); // all-renderer

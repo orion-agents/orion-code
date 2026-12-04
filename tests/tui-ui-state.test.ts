@@ -515,6 +515,37 @@ describe('v0.1.2 Goal projection', () => {
     nextAction: 'Run the remaining test',
   };
 
+  it('starts a new session without carrying its previous Goal or activity into the TUI', () => {
+    let state = reduce([
+      { type: 'goalEvent', event: { type: 'goal_restored', goal } },
+      {
+        type: 'subtaskEvent',
+        event: { batchId: 'b', taskId: 't', role: 'research', state: 'running', objective: 'a' },
+      },
+    ]);
+    const sink = createTuiUiEventSink(action => {
+      state = tuiUiReducer(state, action);
+    });
+
+    sink.replaceTranscript?.([]);
+    sink.sessionRestored?.({
+      reason: 'new',
+      sessionId: 'another-session',
+      projectPath: '/fixture',
+      model: 'fixture-model',
+      restoredMessages: 0,
+    });
+
+    expect(state.goal).toBeNull();
+    expect(state.subtaskTimeline).toEqual([]);
+    expect(state.statusState.activeSubtasks).toBe(0);
+    expect(state.statusState.snapshot).toMatchObject({
+      sessionId: 'another-session',
+      model: 'fixture-model',
+    });
+    expect(state.transcript.map(item => item.content)).toEqual(['New session another-']);
+  });
+
   it('projects restored and updated Goal events into TUI state', () => {
     const restored = tuiUiReducer(initialTuiUiState, {
       type: 'goalEvent',

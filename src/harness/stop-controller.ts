@@ -52,7 +52,7 @@ export class StopController {
         {
           kind: 'inspect',
           label: 'Inspect missing criterion evidence',
-          command: '/harness explain',
+          command: '/context explain',
         },
       ],
       resources: {},

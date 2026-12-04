@@ -353,7 +353,7 @@ describe('runtime/UI renderer parity contract', () => {
     ]);
   });
 
-  it('routes clear and shutdown system events through both adapters identically', () => {
+  it('routes command retirement and shutdown through both adapters identically', () => {
     const ui = createRecordingController('ui-events');
     const runtime = createRecordingController('runtime-events');
 
@@ -373,8 +373,8 @@ describe('runtime/UI renderer parity contract', () => {
     expect(ui.events).toEqual(runtime.events);
     expect(ui.events).toEqual([
       'agent_mode:interactive:',
-      'clear_view',
-      'status:View cleared. Conversation context is preserved.',
+      'append:error:/clear was retired in v0.4.6. Use /new to start another session. Use /resume to reopen saved conversations.',
+      'status:/clear was retired in v0.4.6. Use /new to start another session. Use /resume to reopen saved conversations.',
       'shutdown_requested:user request',
     ]);
   });
