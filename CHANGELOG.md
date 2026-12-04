@@ -22,6 +22,13 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.6] — UNRELEASED
+
+- Keep the transcript, status, and composer in place when opening or closing slash command and file suggestions in the TUI.
+- Match slash commands by name or alias. Tab completes the name while preserving arguments, and Esc closes the picker without clearing the draft.
+- Add `/new` for a separate session and `/rename` for the active session. Use `/resume` to reopen saved sessions.
+- Use `/quit` and `/memories` in the command picker. Consolidate retired commands into existing shortcuts, diagnostics, and skill entry points.
+
 ## [0.4.5] — UNRELEASED
 
 - Recover stale checklist entries and keep path-scoped writes and verification separately accountable (#388, #389, #391, #392).
