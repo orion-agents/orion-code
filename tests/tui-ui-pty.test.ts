@@ -20,7 +20,7 @@ describe('Default renderer-owned TUI PTY smoke', () => {
       : it.skip;
 
   maybeIt(
-    'keeps the prompt, CJK input, Backspace, and terminal restoration stable by default',
+    'keeps the prompt, slash menu, CJK editing, and terminal restoration stable',
     () => {
       const result = spawnSync(python as string, [smokeScript], {
         cwd: join(__dirname, '..'),

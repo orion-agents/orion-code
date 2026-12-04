@@ -15,6 +15,7 @@ import select
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -29,6 +30,7 @@ from pty_runner_identity import resolve_orion_command
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]")
+SLASH_CANDIDATE_RE = re.compile(r"^\s*(?:›\s*)?(/[a-z][a-z0-9-]*)(?:\s|$)")
 
 
 class TerminalModel:
@@ -288,6 +290,14 @@ def prompt_frame_rows(visible: str) -> tuple[list[int], list[int], list[int]]:
     return top_rows, input_rows, bottom_rows
 
 
+def slash_candidate_rows(visible: str) -> list[tuple[int, str]]:
+    return [
+        (row, match.group(1))
+        for row, line in enumerate(visible.splitlines())
+        if (match := SLASH_CANDIDATE_RE.match(line))
+    ]
+
+
 def assert_single_prompt_frame(visible: str, model: TerminalModel, label: str, expected_input: str | None = None) -> None:
     top_rows, input_rows, bottom_rows = prompt_frame_rows(visible)
     if len(top_rows) != 1 or len(input_rows) != 1 or len(bottom_rows) != 1:
@@ -308,6 +318,7 @@ def assert_single_prompt_frame(visible: str, model: TerminalModel, label: str, e
 
 class MockOpenAIHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    slash_stream_continue = threading.Event()
 
     def log_message(self, _format: str, *_args: object) -> None:
         return
@@ -371,6 +382,15 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_chunk({"content": "narrow-status-active "})
                 time.sleep(1.1)
                 self.write_text_stream(["narrow-status-complete"], delay=0.01)
+            elif last_user == "slash menu history probe":
+                self.write_text_stream([
+                    "The earlier answer should stay on its original row.\n"
+                    "slash-menu-history-final"
+                ], delay=0.01)
+            elif last_user == "slash menu streaming probe":
+                self.write_chunk({"content": "slash-menu-stream-first"})
+                self.slash_stream_continue.wait(10)
+                self.write_text_stream(["\nslash-menu-stream-final"], delay=0)
             elif last_user == "escape interrupt test":
                 self.write_text_stream(["escape-turn-started ", "escape-turn-finished"], delay=1.0)
             elif "修正目标" in last_user:
@@ -639,6 +659,9 @@ def main() -> int:
     output: list[bytes] = []
     model = TerminalModel(rows=24, cols=100)
     consumed = 0
+    screen_dir = os.environ.get("ORION_PTY_SCREEN_DIR")
+    if screen_dir:
+        Path(screen_dir).mkdir(parents=True, exist_ok=True)
 
     def sync_screen() -> str:
         nonlocal consumed
@@ -692,7 +715,7 @@ def main() -> int:
         deadline = time.time() + timeout
         while time.time() < deadline:
             visible = sync_screen()
-            if expect_substr in visible:
+            if any(expect_substr in line for line in visible.splitlines() if "│ ›" in line):
                 return
             time.sleep(0.1)
         visible = sync_screen()
@@ -700,12 +723,187 @@ def main() -> int:
             f"TUI {label} Tab completion did not update the prompt:\n{visible}"
         )
 
+    def wait_for_slash_draft(
+        draft: str, candidate: str | None = None, *, working: bool = False
+    ) -> str:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            visible = sync_screen()
+            lines = visible.splitlines()
+            top_rows, input_rows, bottom_rows = prompt_frame_rows(visible)
+            names = [name for _, name in slash_candidate_rows(visible)]
+            if len(top_rows) != 1 or len(input_rows) != 1 or len(bottom_rows) != 1:
+                continue
+            status = lines[max(0, top_rows[0] - 2):top_rows[0]]
+            is_working = any("Working" in line or "Esc to interrupt" in line for line in status)
+            if (
+                lines[input_rows[0]].rstrip()[3:-1].strip() == draft
+                and len(lines[top_rows[0]].rstrip()) in (model.cols - 1, model.cols)
+                and (candidate in names if candidate else not names)
+                and working == is_working
+            ):
+                return visible
+        raise AssertionError(
+            f"Expected draft {draft!r}, candidate {candidate!r}, working={working}:\n{visible}"
+        )
+
+    def record_slash_screen(name: str) -> None:
+        if not screen_dir:
+            return
+        directory = Path(screen_dir)
+        (directory / f"{name}.txt").write_text("\n".join(model.lines()) + "\n", encoding="utf-8")
+        (directory / f"{name}.scrollback.txt").write_text(
+            "\n".join(model.scrollback_lines()) + "\n", encoding="utf-8"
+        )
+
+    def assert_slash_menu_stays_local(label: str) -> None:
+        before = wait_for_slash_draft("")
+        scrollback = model.scrollback_lines()
+        before_frame = prompt_frame_rows(before)
+        before_cursor = (model.row, model.col)
+        record_slash_screen(f"{label}-before")
+
+        os.write(master, b"/resum")
+        opened = wait_for_slash_draft("/resum", "/resume")
+        open_frame = prompt_frame_rows(opened)
+        open_scrollback = model.scrollback_lines()
+        record_slash_screen(f"{label}-open")
+
+        os.write(master, b"\x1b[D")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            sync_screen()
+            if model.col == before_cursor[1] + len("/resum") - 1:
+                cursor_before_escape = (model.row, model.col)
+                break
+        else:
+            raise AssertionError(f"{label}: Left arrow did not move the draft caret")
+        os.write(master, b"\x1b")
+        closed = wait_for_slash_draft("/resum")
+        closed_frame = prompt_frame_rows(closed)
+        closed_cursor = (model.row, model.col)
+        record_slash_screen(f"{label}-escape")
+
+        assert_single_prompt_frame(before, model, f"{label} before slash menu")
+        assert_single_prompt_frame(opened, model, f"{label} with slash menu")
+        assert_single_prompt_frame(closed, model, f"{label} after Esc")
+        expected_row = before_frame[0][0] - 2  # Directly above status, before the prompt box.
+        input_row = before_frame[1][0]
+        candidates = slash_candidate_rows(opened)
+        mismatches = []
+        if open_frame != before_frame or closed_frame != before_frame:
+            mismatches.append(f"prompt rows moved: {before_frame} -> {open_frame} -> {closed_frame}")
+        if candidates != [(expected_row, "/resume")] or 'Commands "resum"' in opened:
+            mismatches.append(f"expected only /resume at row {expected_row}, got {candidates}")
+        if open_scrollback != scrollback or model.scrollback_lines() != scrollback:
+            mismatches.append("opening or dismissing the menu changed native scrollback")
+        for row, (previous, displayed, restored) in enumerate(
+            zip(before.splitlines(), opened.splitlines(), closed.splitlines())
+        ):
+            if row != input_row and (previous != restored or (row != expected_row and previous != displayed)):
+                mismatches.append(f"historical or frame cells changed on row {row}")
+        if cursor_before_escape[0] != before_cursor[0] or closed_cursor != cursor_before_escape:
+            mismatches.append(
+                f"caret moved between rows or on Esc: {before_cursor} -> "
+                f"{cursor_before_escape} -> {closed_cursor}"
+            )
+        if mismatches:
+            raise AssertionError(f"{label}: " + "\n".join(mismatches) + f"\n--- menu ---\n{opened}")
+
+        os.write(master, b"\x1b[Ce")
+        wait_for_slash_draft("/resume", "/resume")
+        os.write(master, b"\x15")
+        wait_for_slash_draft("")
+        print(
+            f"SLASH_MENU_{label.upper()}_OK input_row={input_row + 1} "
+            f"scrollback_rows={len(scrollback)}",
+            flush=True,
+        )
+
+    def check_slash_menu_navigation() -> None:
+        def selected_name(visible: str) -> str | None:
+            lines = visible.splitlines()
+            return next(
+                (name for row, name in slash_candidate_rows(visible)
+                 if lines[row].lstrip().startswith("›")),
+                None,
+            )
+
+        os.write(master, b"/res")
+        original = wait_for_slash_draft("/res", "/resume")
+        allowed = {"/research", "/resume"}
+        names = {name for _, name in slash_candidate_rows(original)}
+        selected = selected_name(original)
+        if names != allowed or selected not in allowed:
+            raise AssertionError(f"Expected only the two /res candidates:\n{original}")
+        record_slash_screen("navigation-prefix")
+        os.write(master, b"\x1b[B")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            visible = sync_screen()
+            next_selected = selected_name(visible)
+            if next_selected in allowed and next_selected != selected:
+                break
+        else:
+            raise AssertionError(f"Down arrow did not select the second command:\n{visible}")
+        changed = [
+            row for row, (before, after) in enumerate(zip(original.splitlines(), visible.splitlines()))
+            if before != after
+        ]
+        candidate_rows = {row for row, _ in slash_candidate_rows(original)}
+        if not set(changed).issubset(candidate_rows):
+            raise AssertionError(f"Down arrow changed rows outside the command menu: {changed}")
+        record_slash_screen("navigation-down")
+        tab_complete("selected slash command", next_selected)
+
+    def check_slash_menu_during_stream() -> None:
+        os.write(master, b"\x15slash menu streaming probe\r")
+        wait_for_retained("slash-menu-stream-first", "streaming slash menu fixture")
+        before = wait_for_slash_draft("", working=True)
+        scrollback = model.scrollback_lines()
+        record_slash_screen("stream-before")
+        try:
+            os.write(master, b"/resum")
+            visible = wait_for_slash_draft("/resum", "/resume", working=True)
+            if prompt_frame_rows(visible) != prompt_frame_rows(before):
+                raise AssertionError("Opening the command menu moved the composer during streaming")
+            if model.scrollback_lines() != scrollback:
+                raise AssertionError("Opening the command menu scrolled history during streaming")
+            record_slash_screen("stream-open")
+        finally:
+            MockOpenAIHandler.slash_stream_continue.set()
+        wait_for_slash_draft("/resum", "/resume")
+        os.write(master, b"\x1b")
+        wait_for_slash_draft("/resum")
+        record_slash_screen("stream-escape")
+        assert_retained("slash-menu-stream-first", "TUI lost the initial streamed output", model)
+        assert_retained("slash-menu-stream-final", "TUI lost the final streamed output", model)
+        os.write(master, b"\x15")
+        wait_for_slash_draft("")
+        print("SLASH_MENU_STREAM_OK", flush=True)
+
     try:
         wait_for(master, output, "ORION CODE | 猎户座", timeout=20)
         wait_for(master, output, "/ commands", timeout=20)
         # v0.2.21: primary-screen inline surface - NO alternate screen.
         if b"\x1b[?1049h" in b"".join(output):
             raise AssertionError("TUI entered alternate screen (should stay on primary screen)")
+
+        wait_for_slash_draft("")
+        os.write(master, b"slash menu history probe\r")
+        wait_for_retained("slash-menu-history-final", "slash menu fixture answer")
+        assert_slash_menu_stays_local("short")
+        check_slash_menu_navigation()
+        for draft in ("/resume older session", "/tmp/orion-pty-note"):
+            os.write(master, b"\x15" + draft.encode("ascii"))
+            visible = wait_for_slash_draft(draft)
+            if "No matching commands" in visible:
+                raise AssertionError(f"Command suggestions reopened for {draft!r}:\n{visible}")
+        os.write(master, b"\x15/no-such-orion-command")
+        wait_for_slash_draft("/no-such-orion-command")
+        check_slash_menu_during_stream()
+        if "--slash-menu-only" in sys.argv[1:]:
+            return 0
 
         # Shift+Tab is a fixed product shortcut. It cycles the base Agent mode
         # without modifying the draft or stealing ordinary Tab completion.
@@ -797,7 +995,7 @@ def main() -> int:
         expect_prompt_frame("after multiline paste submit")
 
         os.write(master, b"\x15/sta")
-        wait_for(master, output, 'Commands "sta"', timeout=5)
+        wait_for_slash_draft("/sta", "/status")
         tab_complete("slash command", "/status")
 
         os.write(master, b"\x15?")
@@ -982,13 +1180,24 @@ def main() -> int:
                 )
         expect_prompt_frame("after Markdown rendering")
 
-        # --- v0.2.19 切片5: rapid resize ---
+        # Resize a command menu in place, then return to normal input without submitting.
+        os.write(master, b"/resum")
+        wait_for_slash_draft("/resum", "/resume")
         for new_rows, new_cols in [(30, 120), (12, 40), (24, 80)]:
             model.resize(rows=new_rows, cols=new_cols)
             set_window_size(slave, rows=new_rows, cols=new_cols)
             os.killpg(process.pid, signal.SIGWINCH)
-            time.sleep(0.35)
-            expect_prompt_frame(f"after resize to {new_rows}x{new_cols}")
+            visible = wait_for_slash_draft("/resum", "/resume")
+            assert_single_prompt_frame(visible, model, f"after resize to {new_rows}x{new_cols}")
+            expected_row = prompt_frame_rows(visible)[0][0] - 2
+            if slash_candidate_rows(visible) != [(expected_row, "/resume")]:
+                raise AssertionError(f"Misplaced command menu at {new_rows}x{new_cols}:\n{visible}")
+            record_slash_screen(f"resize-{new_rows}x{new_cols}")
+        os.write(master, b"\x1b")
+        wait_for_slash_draft("/resum")
+        os.write(master, b"\x15")
+        wait_for_slash_draft("")
+        print("SLASH_MENU_RESIZE_OK", flush=True)
 
         # Restore to standard size
         model.resize(rows=24, cols=100)
@@ -1016,6 +1225,7 @@ def main() -> int:
         expect_prompt_frame("after closing narrow inspector", draft)
         print("NARROW_INSPECTOR_DRAFT_OK", flush=True)
         os.write(master, b"\x15")
+        assert_slash_menu_stays_local("narrow")
         # Resize back to normal
         model.resize(rows=24, cols=100)
         set_window_size(slave, rows=24, cols=100)
@@ -1053,6 +1263,9 @@ def main() -> int:
                 + scrollback_text[-3000:]
             )
         expect_prompt_frame("after long-output scrollback validation")
+        if not model.scrollback_lines():
+            raise AssertionError("Long slash-menu fixture did not populate native scrollback")
+        assert_slash_menu_stays_local("scrollback")
 
         # The initial profile contains only model connection fields.
         exec_start = len(b"".join(output))
