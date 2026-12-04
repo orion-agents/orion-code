@@ -4,7 +4,7 @@ const chineseRequestPrefix = /^(?:(?:请|麻烦你|帮我|先|再|然后|同时)
 const englishQuestion = /^(?:what|why|how|who|when|where|which)\b/iu;
 const chineseQuestion = /^(?:为什么|为何|谁|怎么|如何|哪些|哪个)/u;
 const embeddedQuestion =
-  /^(?:explain|clarify|describe)(?:\s+to me)?\s+(?:what|why|how|who|when|where|which)\b|^(?:解释|说明)(?:一下)?\s*(?:为什么|为何|谁|怎么|如何)/iu;
+  /^(?:explain|clarify|describe)(?:\s+to me)?\s+(?:what|why|how|when|where)\s+(?:i|we|you|they)\s+(?:can|could|should|must|may|would|do)\b|^(?:解释|说明)(?:一下)?\s*(?:怎么|如何|(?:为什么|为何)(?:要|需要|必须|应该|得))/iu;
 const englishExplanation =
   /^(?:explain|clarify|describe)\b|^(?:tell me|show me)\s+(?:what|why|how|who|when|where|which)\b/iu;
 const chineseExplanation = /(?:什么意思|解释(?:一下|说明)?|说明一下|能否说明)/u;

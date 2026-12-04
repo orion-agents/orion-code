@@ -39,9 +39,11 @@ describe('Context Harness v2 intent and assembly', () => {
   test.each([
     'What does this mean? Please run `npm test`.',
     'Explain the failure, then run `npm test`.',
+    'Explain why the test failed and continue with `npm test`.',
     'Can you run `npm test`?',
     '为什么失败？然后请修复 fixture.txt 并运行测试。',
     '先解释原因，再执行测试。',
+    '解释一下为什么检查失败，然后继续跑 npm test。',
   ])('preserves actual execution in mixed requests (%s)', input => {
     expect(classifyIntent(input).kind).not.toBe('clarification');
     expect(createTaskContract(input, '/repo').successCriteria.length).toBeGreaterThan(0);
