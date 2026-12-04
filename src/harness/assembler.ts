@@ -15,6 +15,7 @@ export interface PromptAssemblyOptions {
   input?: string;
   tools?: Array<{ name: string; description?: string }>;
   includeTaskTodos?: boolean;
+  answeringQuestion?: boolean;
 }
 
 export interface HarnessContextBuildResult {
@@ -115,7 +116,8 @@ export function buildHarnessContext(
     state.ledger.length === 0 &&
     !state.capsule &&
     !state.rootObjective &&
-    !state.capabilityProfile
+    !state.capabilityProfile &&
+    !options.answeringQuestion
   ) {
     const emptyStats: PromptAssemblyStats = {
       createdAt: Date.now(),
@@ -222,8 +224,9 @@ export function buildHarnessContext(
     pushList(coreLines, 'Relevant available tools', tools, 8);
   }
 
-  const finalInstruction =
-    'Instruction: preserve the root objective across short feedback or refinements. Do not claim verification unless it is listed above or produced by a tool result in this turn.';
+  const finalInstruction = options.answeringQuestion
+    ? 'Answer the latest question using the task and verification context. Leave execution and checklist changes for a request to continue the work.'
+    : 'Instruction: preserve the root objective across short feedback or refinements. Do not claim verification unless it is listed above or produced by a tool result in this turn.';
   const coreText = coreLines.join('\n');
   const coreTokens = estimateTokens(coreText);
   const instructionTokens = estimateTokens(finalInstruction);

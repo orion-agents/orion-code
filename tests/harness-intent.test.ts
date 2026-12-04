@@ -1,4 +1,12 @@
-import { buildHarnessContext, classifyIntent, createContextHarness, createTurnSummary, rankEvidence } from '../src/harness';
+import { createHash } from 'crypto';
+import {
+  buildHarnessContext,
+  classifyIntent,
+  createContextHarness,
+  createTaskContract,
+  createTurnSummary,
+  rankEvidence,
+} from '../src/harness';
 import type { EvidenceRecord } from '../src/harness/types';
 
 describe('Context Harness v2 intent and assembly', () => {
@@ -7,7 +15,100 @@ describe('Context Harness v2 intent and assembly', () => {
     expect(classifyIntent('继续').kind).toBe('continue_current_task');
     expect(classifyIntent('不对吧').kind).toBe('casual_or_feedback');
     expect(classifyIntent('跑一下 npm test 验证').kind).toBe('verify_or_test');
-    expect(classifyIntent('mcp.json 的内容 agent 可以自主调整吧？').kind).toBe('meta_configuration');
+    expect(classifyIntent('mcp.json 的内容 agent 可以自主调整吧？').kind).toBe(
+      'meta_configuration'
+    );
+  });
+
+  test.each([
+    '什么意思？谁要求先设为 in_progress，再跑检查，再设为 completed？',
+    '当前上下文有多少，报告一下',
+    'Why must we run `npm test` before marking this complete?',
+    'Explain why the workflow says “fix the file, then run the tests”.',
+    'Can you explain how I can fix the issue and run `npm test`?',
+  ])('treats a question about work as clarification (%s)', input => {
+    expect(classifyIntent(input)).toMatchObject({
+      kind: 'clarification',
+      rootObjectiveChanged: false,
+    });
+    const contract = createTaskContract(input, '/repo');
+    expect(contract.requirements).toEqual([]);
+    expect(contract.successCriteria).toEqual([]);
+  });
+
+  test.each([
+    'What does this mean? Please run `npm test`.',
+    'Explain the failure, then run `npm test`.',
+    'Can you run `npm test`?',
+    '为什么失败？然后请修复 fixture.txt 并运行测试。',
+    '先解释原因，再执行测试。',
+  ])('preserves actual execution in mixed requests (%s)', input => {
+    expect(classifyIntent(input).kind).not.toBe('clarification');
+    expect(createTaskContract(input, '/repo').successCriteria.length).toBeGreaterThan(0);
+  });
+
+  test('removes an inferred legacy question while preserving authored criteria and task state', () => {
+    const options = { cwd: '/repo', modelId: 'test' };
+    const check = 'Run `npm test -- expected` and verify the tests pass.';
+    const question = '谁要求先设为 in_progress，再跑检查，再设为 completed？';
+    const source = createContextHarness(options);
+    source.updateContractFromUserInput(check);
+    source.updateTaskTodos([
+      {
+        content: 'Run the expected tests',
+        activeForm: 'Running the expected tests',
+        status: 'in_progress',
+      },
+    ]);
+    const state = source.toJSON();
+    const contract = state.contract!;
+    const inference = {
+      ...contract.criteria![0],
+      id: 'criterion:harness:' + createHash('sha256').update(question).digest('hex').slice(0, 16),
+      statement: question,
+      evidenceRefs: [],
+    };
+    const explicit = { ...inference, id: 'authored-criterion', statement: 'Why must lint pass?' };
+    const restored = createContextHarness({
+      ...options,
+      state: {
+        ...state,
+        contract: {
+          ...contract,
+          userIntent: question,
+          requirements: [...contract.requirements, question],
+          successCriteria: [...contract.successCriteria, question, explicit.statement],
+          criteria: [...contract.criteria!, inference, explicit],
+        },
+        activeInstruction: question,
+        intentHistory: [
+          ...state.intentHistory!,
+          { ...classifyIntent(question), kind: 'verify_or_test' },
+        ],
+      },
+    });
+    const recovered = restored.toJSON();
+    expect(recovered.contract?.criteria).toEqual([...contract.criteria!, explicit]);
+    expect(recovered.contract?.requirements).toEqual(contract.requirements);
+    expect(recovered.activeInstruction).toBe(check);
+    expect(recovered.taskTodos).toEqual(state.taskTodos);
+    restored.updateContractFromUserInput('当前上下文有多少，报告一下');
+    expect(restored.getContract()).toEqual(recovered.contract);
+    expect(restored.toJSON().taskTodos).toEqual(recovered.taskTodos);
+    expect(restored.beforeComplete(true).missing.join('\n')).toContain('npm test -- expected');
+  });
+
+  test('requires an actual correction to replace the Goal check mentioned in a question', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'test' });
+    harness.updateContractFromUserInput('Run `npm test -- alpha`.', 'goal');
+    const before = harness.getContract();
+    harness.observeGoalSteering(
+      'Why should we replace `npm test -- alpha` with `npm test -- beta`?',
+      'goal'
+    );
+    expect(harness.getContract()).toEqual(before);
+    harness.observeGoalSteering('Replace `npm test -- alpha` with `npm test -- beta`.', 'goal');
+    expect(harness.getContract()?.successCriteria).toEqual(['Run `npm test -- beta`.']);
   });
 
   test('keeps root objective stable across short refinements and corrections', () => {

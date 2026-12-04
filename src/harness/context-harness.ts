@@ -13,6 +13,7 @@ import {
 import { buildHarnessContext, type PromptAssemblyOptions } from './assembler';
 import { createCapabilityProfile } from './capability-profile';
 import { createContextCapsule } from './capsule';
+import { isReadOnlyQuestion } from './clarification';
 import { createTaskContract, updateTaskContract } from './contract';
 import { checkToolDrift, evaluateCompletionGate, hasExplicitVerificationNeed } from './drift-guard';
 import { buildEvidenceIndex, bumpIncludedEvidence } from './evidence';
@@ -188,6 +189,12 @@ export class HarnessKernel {
     this.reportedTaskBlocker = undefined;
     if (this.config.enabled === false) return;
     if (goalTaskId && this.goalTaskId === goalTaskId && this.contract) return;
+    const classified = classifyIntent(input, this.toJSON());
+    if (!goalTaskId && classified.kind === 'clarification') {
+      this.intentHistory = [...this.intentHistory, classified].slice(-40);
+      this.touch();
+      return classified;
+    }
     const deferral = requestedTaskDeferral(input);
     if (
       deferral &&
@@ -197,7 +204,6 @@ export class HarnessKernel {
       this.deferTaskTodos(deferral);
       return;
     }
-    const classified = classifyIntent(input, this.toJSON());
     const ownerChanged = this.goalTaskId !== goalTaskId;
     const intent: IntentUpdate = ownerChanged
       ? {
@@ -266,7 +272,13 @@ export class HarnessKernel {
 
   observeGoalSteering(input: string, goalId: string): void {
     const contract = this.contract;
-    if (!contract || this.goalTaskId !== goalId || this.config.enabled === false) return;
+    if (
+      !contract ||
+      this.goalTaskId !== goalId ||
+      this.config.enabled === false ||
+      isReadOnlyQuestion(input)
+    )
+      return;
     const correction = goalVerificationCorrection(contract, input);
     if (!correction) return;
     this.ledger.recordUserRequirement(input);
