@@ -1,6 +1,8 @@
 import { createContextCapsule, normalizeContextCapsule } from './capsule';
+import { isReadOnlyQuestion } from './clarification';
 import { createTaskContract, extractExplicitObjective, normalizeTaskContract } from './contract';
 import { buildEvidenceIndex } from './evidence';
+import { shouldReplaceActiveInstruction } from './intent';
 import type { HarnessState } from './types';
 
 interface TranscriptMessage {
@@ -60,8 +62,24 @@ export function upgradeHarnessState(
     state?.rootObjective ??
     contract?.objective ??
     (firstUser ? firstUser.trim().replace(/\s+/g, ' ') : undefined);
-  const activeInstruction =
+  const storedInstruction =
     state?.activeInstruction ?? contract?.userIntent ?? lastUser ?? rootObjective;
+  const intents = state?.intentHistory ?? [];
+  const matchingIntent = [...intents]
+    .reverse()
+    .find(
+      intent => intent.taskEpoch === taskEpoch && intent.activeInstruction === storedInstruction
+    );
+  const activeInstruction = isReadOnlyQuestion(matchingIntent?.input ?? storedInstruction ?? '')
+    ? ([...intents]
+        .reverse()
+        .find(
+          intent =>
+            intent.taskEpoch === taskEpoch &&
+            shouldReplaceActiveInstruction(intent) &&
+            !isReadOnlyQuestion(intent.input)
+        )?.activeInstruction ?? rootObjective)
+    : storedInstruction;
   const turnSummaries = state?.turnSummaries ?? [];
   const evidenceIndex = buildEvidenceIndex({
     ledger,
@@ -121,7 +139,7 @@ export function upgradeHarnessState(
     ...(state?.taskTodoReceipts ? { taskTodoReceipts: state.taskTodoReceipts } : {}),
     rootObjective,
     activeInstruction,
-    intentHistory: state?.intentHistory ?? [],
+    intentHistory: intents,
     activeConstraints: unique([
       ...(state?.activeConstraints ?? []),
       ...(contract?.constraints ?? []),

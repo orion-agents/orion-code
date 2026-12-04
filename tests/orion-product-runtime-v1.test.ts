@@ -11,7 +11,7 @@ import { createFirstPartyCoreToolProviderV1 } from '../src/runtime/first-party-c
 import { getProjectThreadsV2Dir } from '../src/product/paths';
 import { OrionSessionRunnerV1 } from '../src/runtime/orion-session-runner';
 import { createProductOrionRuntimeV1 } from '../src/runtime/product-orion-runtime';
-import { resolvePlanReviewV1 } from '../src/runtime/plan-review';
+import { isPlanReviewTurnInput, resolvePlanReviewV1 } from '../src/runtime/plan-review';
 import {
   createFilesystemSkillProviderV1,
   type FilesystemSkillProviderV1,
@@ -2151,14 +2151,6 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
             type: 'function',
             function: { name: 'exec_command', arguments: JSON.stringify({ command: 'npm test' }) },
           },
-          {
-            id: 'approved-plan-artifact-check',
-            type: 'function',
-            function: {
-              name: 'exec_command',
-              arguments: JSON.stringify({ command: 'test -f verify.cjs' }),
-            },
-          },
         ],
       },
       { content: 'The approved run is complete.', model: 'model-test' },
@@ -2190,6 +2182,14 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       expect(latest).toMatchObject({ mode: 'build', status: 'completed' });
       expect(JSON.parse(latest.commit!.outcome!)).toMatchObject({ finishReason: 'completed' });
       expect(parseTurnCommitV1(latest.commit!.receipt).planReceipt).toBeUndefined();
+      const previousApproval = latest.input.replace(
+        'Follow its verification steps before finishing.',
+        'Verify the implementation before finishing.'
+      );
+      expect(previousApproval).not.toBe(latest.input);
+      expect(
+        isPlanReviewTurnInput(runtime.thread.getProjection().planReview!, previousApproval)
+      ).toBe(true);
     } finally {
       await runtime.close('Restart after executing the approved plan');
     }

@@ -502,6 +502,125 @@ describe('OrionRuntimeV1 production composition root', () => {
     );
   });
 
+  test('returns a BUILD explanation in a fresh session without creating verification', async () => {
+    const question = '什么意思？谁要求先设为 in_progress，再跑检查，再设为 completed？';
+    const explanation = 'That sequence keeps the result tied to the checklist.';
+    const llm = createLoopLlm([{ content: explanation, model: 'model-test' }]);
+    const { runtime } = createFixture(roots, runtimes, undefined, {
+      modelExecutor: llm,
+      enableTaskTodos: true,
+    });
+    await runtime.start();
+    const started = runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: question, mode: 'build' },
+    });
+    if (started.status !== 'started') throw new Error('Expected a BUILD turn.');
+    await runtime.thread.waitForIdle();
+    const turn = parseTurnCommitV1(
+      runtime.thread.getProjection().turns[started.turnId].commit!.receipt
+    );
+    expect(JSON.parse(turn.outcome ?? '{}')).toMatchObject({ finishReason: 'completed' });
+    expect(turn.history).toContain(explanation);
+    expect(llm.chatStream).toHaveBeenCalledTimes(1);
+    expect(runtime.graph.taskContext.getContract()).toBeUndefined();
+  });
+
+  test('answers after reopening a blocked task, then enforces its checklist on execution', async () => {
+    const task = 'Update fixture.txt with the new value.\nRun `npm test -- expected`.';
+    const todo: TodoItem = {
+      content: 'Update fixture.txt',
+      activeForm: 'Editing the fixture',
+      status: 'in_progress',
+    };
+    const first = createFixture(roots, runtimes, undefined, {
+      modelExecutor: createLoopLlm([
+        todoUpdate('admit-checklist', [todo]),
+        { content: 'Execution attempted.', model: 'model-test' },
+      ]),
+      enableTaskTodos: true,
+    });
+    await first.runtime.start();
+    const start = first.runtime.thread.dispatch({
+      type: 'turn.start',
+      data: { input: task, mode: 'build' },
+    });
+    if (start.status !== 'started') throw new Error('Expected the task to start.');
+    await first.runtime.thread.waitForIdle();
+    const previous = first.runtime.graph.taskContext.exportState();
+    expect(previous.taskTodos).toMatchObject([todo]);
+    expect(previous.completionBlockCount).toBeGreaterThan(0);
+    await first.runtime.close('reopen active task');
+
+    const explanation = 'The check and the file update are still pending.';
+    const llm = createLoopLlm([
+      {
+        content: '',
+        model: 'model-test',
+        toolCalls: [
+          {
+            id: 'unexpected-write-during-question',
+            type: 'function',
+            function: {
+              name: 'write_file',
+              arguments: JSON.stringify({ path: 'fixture.txt', content: 'unsolicited change' }),
+            },
+          },
+        ],
+      },
+      { content: explanation, model: 'model-test' },
+      { content: 'No implementation or check has run.', model: 'model-test' },
+    ]);
+    const root = dirname(first.eventRoot);
+    const { runtime } = createFixture(
+      roots,
+      runtimes,
+      { root, eventRoot: first.eventRoot, threadId: first.threadId },
+      {
+        modelExecutor: llm,
+        enableTaskTodos: true,
+        toolCatalog: createBuiltinToolCatalogV1([readFileTool(), writeFileTool], {
+          context: { cwd: root, config: { name: 'orion-runtime-test', mode: 'build' } },
+        }),
+      }
+    );
+    await runtime.start();
+    const ask = async (input: string) => {
+      const admission = runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input, mode: 'build' },
+      });
+      if (admission.status !== 'started') throw new Error('Expected a resumed BUILD turn.');
+      await runtime.thread.waitForIdle();
+      const turn = runtime.thread.getProjection().turns[admission.turnId];
+      return parseTurnCommitV1(turn.commit!.receipt);
+    };
+    const reply = await ask('当前上下文有多少，报告一下');
+    expect(JSON.parse(reply.outcome ?? '{}')).toMatchObject({ finishReason: 'completed' });
+    expect(reply.history).toContain(explanation);
+    expect(llm.chatStream).toHaveBeenCalledTimes(2);
+    expect(existsSync(join(root, 'fixture.txt'))).toBe(false);
+    expect(JSON.stringify(jest.mocked(llm.chatStream).mock.calls[1][0])).toContain(
+      'Answer the current question without modifying the task or workspace.'
+    );
+    expect(runtime.graph.taskContext.getContract()).toEqual(previous.contract);
+    expect(runtime.graph.taskContext.exportState().taskTodos).toEqual(previous.taskTodos);
+    expect(runtime.graph.taskContext.exportState().completionBlockCount).toBe(
+      previous.completionBlockCount
+    );
+
+    const continued = await ask(
+      'Why is it still pending? Continue and run `npm test -- expected`.'
+    );
+    expect(JSON.parse(continued.outcome ?? '{}')).toMatchObject({
+      finishReason: 'completion_gate',
+      stopDecision: {
+        reason: { message: expect.stringContaining('Unfinished todo: Update fixture.txt') },
+      },
+    });
+    expect(continued.history).not.toContain('No implementation or check has run.');
+  });
+
   test('continues after four failed checks and records the model-reported blocker', async () => {
     const root = mkdtempSync(join(tmpdir(), 'orion-step-retry-'));
     roots.push(root);

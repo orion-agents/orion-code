@@ -32,20 +32,35 @@ const nonCheckingOption =
   /(?:^|[\s'"])(?:-h|--help|--version|--listTests|--listFilesOnly|--showConfig|--collect-only|--dry-run|--no-run|--passWithNoTests|--pass-with-no-tests|--if-present|-list)(?=[\s'"=]|$)/u;
 const nonCheckingInvocation = /^(?:npx\s+)?(?:vitest\s+list|tsc\s+(?:-v|--init))(?=\s|$)/u;
 const fileAssertion = /^test\s+-(?:e|f|d|s)\s+(?:"[^"]+"|'[^']+'|[^\s'"<>]+)$/u;
+const customCheck =
+  /^(?:(?:python3?|node)\s+(?:"[^"]+\.(?:py|[cm]?js)"|'[^']+\.(?:py|[cm]?js)'|[^\s'"<>]+\.(?:py|[cm]?js))|\.\/[^\s'"<>]+|(?:npm|pnpm|yarn|bun)\s+run\s+[\w:.-]+)(?=\s|$)/u;
+
+function isCheckingInvocation(command: string): boolean {
+  return (
+    !SHELL_CONTROL_OPERATOR.test(command) &&
+    !nonCheckingOption.test(command) &&
+    !nonCheckingInvocation.test(command)
+  );
+}
 
 export function classifyDirectVerificationCommand(
   command: string
 ): VerificationCommandKind | undefined {
   const normalized = command.trim();
-  if (
-    SHELL_CONTROL_OPERATOR.test(normalized) ||
-    nonCheckingOption.test(normalized) ||
-    nonCheckingInvocation.test(normalized)
-  ) {
-    return undefined;
-  }
+  if (!isCheckingInvocation(normalized)) return undefined;
   return (
     LOCAL_VERIFICATION_KINDS.find(kind => directChecks[kind].test(normalized)) ??
     (fileAssertion.test(normalized) ? 'generic' : undefined)
+  );
+}
+
+/** Support an explicitly requested script without treating arbitrary script runs as checks. */
+export function classifyVerificationSelector(command: string): VerificationCommandKind | undefined {
+  const normalized = command.trim();
+  return (
+    classifyDirectVerificationCommand(normalized) ??
+    (isCheckingInvocation(normalized) && !/[<>]/u.test(normalized) && customCheck.test(normalized)
+      ? 'generic'
+      : undefined)
   );
 }

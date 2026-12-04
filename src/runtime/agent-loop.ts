@@ -149,7 +149,12 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         )
       : undefined;
     const goal = context.mode === 'goal' ? this.options.resolveGoalTask?.() : undefined;
-    this.options.taskContext.observeUserInput(goal?.objective ?? context.input, goal?.goalId);
+    const intent = this.options.taskContext.observeUserInput(
+      goal?.objective ?? context.input,
+      goal?.goalId
+    );
+    let answeringQuestion =
+      (context.mode === 'build' || context.mode === 'auto') && intent?.kind === 'clarification';
     const messages = (await this.options.loadBaseMessages(context)).map(message => ({
       ...message,
     }));
@@ -226,6 +231,9 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
 
     const executionChecklist =
       this.options.enableTaskTodos === true && supportsExecutionChecklist(context.mode);
+    const checkTaskPlanStop = executionChecklist
+      ? this.options.taskContext.prepareTaskPlanStopCheck()
+      : undefined;
     const harness = createQueryTaskContextAdapter(
       this.options.taskContext,
       decision => {
@@ -233,7 +241,8 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       },
       context.mode === 'plan',
       executionChecklist,
-      context.mode === 'goal'
+      context.mode === 'goal',
+      () => answeringQuestion
     );
     try {
       for await (const event of query({
@@ -270,6 +279,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
                     activeStep!,
                     name,
                     args,
+                    answeringQuestion,
                     bindRecovery,
                     abortSignal,
                     metadata
@@ -282,14 +292,15 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         abortSignal: context.abortSignal,
         streamCallbacks,
         holdAssistantUntilCompletionCheck: () =>
+          !answeringQuestion &&
           context.mode !== 'plan' &&
           (context.mode === 'goal' ||
             this.options.taskContext.requiresVerification() ||
             (executionChecklist &&
               (this.options.taskContext.hasTaskTodos() ||
                 !!this.options.taskContext.missingExecutionChecklist()))),
-        ...(executionChecklist
-          ? { checkTaskPlanStop: this.options.taskContext.prepareTaskPlanStopCheck() }
+        ...(checkTaskPlanStop
+          ? { checkTaskPlanStop: () => (answeringQuestion ? undefined : checkTaskPlanStop()) }
           : {}),
         harness,
         input: context.input,
@@ -307,8 +318,12 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
           const inputs = context.takePendingSteering?.(closeIfEmpty) ?? [];
           for (const input of inputs) {
             taskContextCompletion = undefined;
-            if (goal) this.options.taskContext.observeGoalSteering(input, goal.goalId);
-            else this.options.taskContext.observeUserInput(input);
+            if (goal) {
+              this.options.taskContext.observeGoalSteering(input, goal.goalId);
+            } else {
+              const steering = this.options.taskContext.observeUserInput(input);
+              answeringQuestion &&= steering?.kind === 'clarification';
+            }
           }
           return inputs;
         },
@@ -459,6 +474,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     snapshot: StepSnapshotV1,
     name: string,
     args: Record<string, unknown>,
+    answeringQuestion: boolean,
     bindRecovery: ReturnType<typeof createTaskRecoveryBinder> | undefined,
     abortSignal?: AbortSignal,
     metadata?: ToolExecutionMetadata
@@ -467,20 +483,26 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     const executionChecklist =
       this.options.enableTaskTodos === true && supportsExecutionChecklist(context.mode);
     const descriptor = snapshot.toolRouter.resolveDescriptor(name);
-    const prerequisiteFailure =
-      executionChecklist && mayChangeWorkspace(descriptor, args)
-        ? this.options.taskContext.missingExecutionChecklist({
-            path:
-              (name === 'write_file' || name === 'edit_file') && typeof args.path === 'string'
-                ? args.path
-                : undefined,
-            command:
-              name === 'exec_command' && typeof args.command === 'string'
-                ? args.command
-                : undefined,
-            cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
-          })
-        : undefined;
+    const workspaceWrite = mayChangeWorkspace(descriptor, args);
+    let prerequisiteFailure: string | undefined;
+    if (
+      answeringQuestion &&
+      descriptor &&
+      !descriptor.risk.readOnly &&
+      (descriptor.name !== 'exec_command' || workspaceWrite)
+    ) {
+      prerequisiteFailure = 'Answer the current question without modifying the task or workspace.';
+    } else if (executionChecklist && workspaceWrite) {
+      prerequisiteFailure = this.options.taskContext.missingExecutionChecklist({
+        path:
+          (name === 'write_file' || name === 'edit_file') && typeof args.path === 'string'
+            ? args.path
+            : undefined,
+        command:
+          name === 'exec_command' && typeof args.command === 'string' ? args.command : undefined,
+        cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+      });
+    }
     const invocationId = deterministicRuntimeId([
       context.threadId,
       context.turnId,
@@ -493,7 +515,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       config: { name: 'orion-code', mode: context.mode },
     };
     const activeTodo =
-      executionChecklist && name !== 'todo_write'
+      executionChecklist && !answeringQuestion && name !== 'todo_write'
         ? this.options.taskContext.activeTaskTodo()
         : undefined;
     const invoked = await this.options.gateway.invoke({
@@ -504,13 +526,15 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       context: toolContext,
       abortSignal,
       prerequisiteFailure,
-      taskRecovery: bindRecovery?.({
-        descriptor,
-        name,
-        args,
-        cwd: toolContext.cwd,
-        activeTodoId: activeTodo,
-      }),
+      taskRecovery: answeringQuestion
+        ? undefined
+        : bindRecovery?.({
+            descriptor,
+            name,
+            args,
+            cwd: toolContext.cwd,
+            activeTodoId: activeTodo,
+          }),
     });
     const receipt = invoked.receipt;
     const evidence = projectTaskToolEvidence(receipt, args, toolContext.cwd);
@@ -689,7 +713,8 @@ function createQueryTaskContextAdapter(
   onCompletion: (decision: TaskContextCompletionDecisionV1) => void,
   planningPhase: boolean,
   enforceTaskTodos: boolean,
-  requireEveryCriterion: boolean
+  requireEveryCriterion: boolean,
+  answeringQuestion: () => boolean
 ): QueryTaskContext {
   return {
     updateCapabilityProfile: input =>
@@ -697,7 +722,11 @@ function createQueryTaskContextAdapter(
         QueryTaskContext['updateCapabilityProfile']
       >,
     assembleMessages: (messages, options) =>
-      taskContext.assembleMessages(messages, { ...options, includeTaskTodos: enforceTaskTodos }),
+      taskContext.assembleMessages(messages, {
+        ...options,
+        includeTaskTodos: enforceTaskTodos,
+        answeringQuestion: answeringQuestion(),
+      }),
     getCapsule: () => {
       const capsule = taskContext.getCapsule();
       return capsule
@@ -712,6 +741,7 @@ function createQueryTaskContextAdapter(
       if (input.name !== 'todo_write') taskContext.observeToolResult(input);
     },
     beforeComplete: () => {
+      if (answeringQuestion()) return { canComplete: true, missing: [], evidence: [] };
       const decision = taskContext.auditCompletion(enforceTaskTodos, requireEveryCriterion);
       onCompletion(decision);
       // PLAN completes a planning phase, not the parent implementation task.

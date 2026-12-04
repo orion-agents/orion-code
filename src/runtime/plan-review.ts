@@ -177,8 +177,8 @@ function admitResolvedPlanReviewV1(
   const input = planReviewTurnInput(review);
   const projection = runtime.thread.getProjection();
   if (
-    Object.values(projection.turns).some(turn => turn.input === input) ||
-    projection.queue.some(item => item.input === input)
+    Object.values(projection.turns).some(turn => isPlanReviewTurnInput(review, turn.input)) ||
+    projection.queue.some(item => isPlanReviewTurnInput(review, item.input))
   ) {
     return { status: 'already_admitted' };
   }
@@ -197,6 +197,20 @@ function admitResolvedPlanReviewV1(
   };
 }
 
+const approvedPlanInstruction =
+  'Execute the approved durable plan in BUILD mode. Follow its verification steps before finishing.';
+const priorApprovedPlanInstruction =
+  'Execute the approved durable plan in BUILD mode. Verify the implementation before finishing.';
+
+export function isPlanReviewTurnInput(review: PlanReviewProjectionV1, input: string): boolean {
+  const current = planReviewTurnInput(review);
+  return (
+    input === current ||
+    (review.status === 'approved' &&
+      input === current.slice(0, -approvedPlanInstruction.length) + priorApprovedPlanInstruction)
+  );
+}
+
 export function planReviewTurnInput(review: PlanReviewProjectionV1): string {
   const authority = [
     '[Orion Plan Review V1]',
@@ -204,11 +218,7 @@ export function planReviewTurnInput(review: PlanReviewProjectionV1): string {
     `planDigest=${review.planDigest}`,
   ];
   if (review.status === 'approved') {
-    return [
-      ...authority,
-      'action=approve',
-      'Execute the approved durable plan in BUILD mode. Verify the implementation before finishing.',
-    ].join('\n');
+    return [...authority, 'action=approve', approvedPlanInstruction].join('\n');
   }
   return [
     ...authority,

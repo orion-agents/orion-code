@@ -73,7 +73,7 @@ import type { PlanReviewProjectionV1, ThreadProjectionV1 } from './thread-projec
 import {
   ensurePlanReviewRequestedV1,
   findPlanReceiptForReviewV1,
-  planReviewTurnInput,
+  isPlanReviewTurnInput,
   recoverResolvedPlanReviewV1,
 } from './plan-review';
 import { MAX_TODOS, MAX_TODO_TEXT } from '../tools/todo';
@@ -235,7 +235,7 @@ export function createProductOrionRuntimeV1(
       if (context.mode === 'build' && !composition.taskContext.hasTaskTodos()) {
         const projection = store.loadProjection();
         const review = projection.planReview;
-        if (review?.status === 'approved' && context.input === planReviewTurnInput(review)) {
+        if (review?.status === 'approved' && isPlanReviewTurnInput(review, context.input)) {
           const plan = findPlanReceiptForReviewV1(projection, review).plan;
           const steps = planExecutionChecklist(plan);
           if (steps.length) composition.taskContext.updateTaskTodos(steps);

@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { isReadOnlyQuestion } from './clarification';
 import { requestedWorkspaceChanges, workspaceChangeTargets } from './task-checklist';
 import type { HarnessState, IntentKind, IntentUpdate } from './types';
 
@@ -78,7 +79,7 @@ function extractQuestions(input: string): string[] {
 }
 
 function isGenericContinue(input: string): boolean {
-  return /^(继续|继续吧|继续开发|继续做|接着|接着做|go on|continue|keep going)$/i.test(
+  return /^(?:继续|继续吧|继续开发|继续做|接着|接着做|go on|continue|keep going)[.!。！]?$/i.test(
     input.trim()
   );
 }
@@ -128,6 +129,14 @@ function classifyKind(
       kind: 'casual_or_feedback',
       confidence: 0.72,
       reason: 'short feedback should not replace the root objective',
+    };
+  }
+
+  if (isReadOnlyQuestion(input)) {
+    return {
+      kind: 'clarification',
+      confidence: 0.78,
+      reason: 'read-only explanation or status request',
     };
   }
 
@@ -222,22 +231,6 @@ function classifyKind(
     };
   }
 
-  // Clarification: user is asking for explanation or asking about meaning
-  // Must be checked BEFORE refinement since clarification phrases may contain "这个"
-  if (
-    matches(
-      text,
-      /(什么意思|解释一下|解释说明|clarify|explain to me|what does.*mean|what is.*for|can you explain|meaning of)/
-    ) ||
-    matches(lower, /^(what|why|how|explain|clarify|could you explain|can you explain)\b/)
-  ) {
-    return {
-      kind: 'clarification',
-      confidence: 0.7,
-      reason: 'clarification or explanation request',
-    };
-  }
-
   if (
     matches(
       text,
@@ -265,7 +258,8 @@ export function classifyIntent(input: string, state?: HarnessState): IntentUpdat
   const now = Date.now();
   const baseEpoch = state?.taskEpoch ?? (state?.contract ? 1 : 0);
   const classified = classifyKind(input, state);
-  const rootObjectiveChanged = classified.kind === 'new_task' || !state?.contract;
+  const rootObjectiveChanged =
+    classified.kind !== 'clarification' && (classified.kind === 'new_task' || !state?.contract);
   const taskEpoch = rootObjectiveChanged
     ? Math.max(1, baseEpoch + (state?.contract ? 1 : 0))
     : Math.max(1, baseEpoch || 1);

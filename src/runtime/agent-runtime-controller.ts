@@ -1147,7 +1147,7 @@ export class AgentRuntimeController {
           } else if (completedPlan) {
             nextRequest = {
               inputKind: 'plan_execution',
-              text: `Execute the saved plan now. Continue autonomously from the plan and verify the result.\n\n${completedPlan}`,
+              text: `Execute the saved plan now. Continue autonomously and follow the plan's verification steps.\n\n${completedPlan}`,
               sessionId: this.options.runtime.getSession()?.id ?? request.sessionId,
               persistAsUserMessage: false,
               echoToTranscript: false,

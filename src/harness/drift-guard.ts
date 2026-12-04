@@ -457,12 +457,17 @@ export function evaluateCompletionGate(params: {
         entry =>
           verificationKindForEntry(entry, params.requireLocalReceipt) === kind &&
           (kind !== 'generic' ||
-            !params.requireLocalReceipt ||
             (entry.type === 'verification' &&
-              typeof entry.metadata?.toolReceiptDigest === 'string'))
+              (!params.requireLocalReceipt ||
+                typeof entry.metadata?.toolReceiptDigest === 'string')))
       );
       const workspace = contract!.allowedScope.cwd;
       const expected = checks.filter(check => check.kind === kind);
+      if (kind === 'generic' && !expected.length) {
+        missingKinds.push(kind);
+        verificationProblems.push({ kind, status: 'missing' });
+        continue;
+      }
       const selectors = expected.length ? expected : [undefined];
       for (const selector of selectors) {
         const matching = selector
@@ -582,7 +587,11 @@ function verificationProblem(
 function describeVerificationProblem(problem: VerificationProblem, statement: string): string {
   const subject = problem.command
     ? `\`${problem.command}\` in \`${problem.cwd}\``
-    : safeFeedback(statement);
+    : safeFeedback(statement).replace(/[.。]+$/u, '');
   const exit = problem.exitCode === undefined ? '' : ` (exit ${problem.exitCode})`;
-  return `Verification ${problem.status} for ${subject}${exit}.`;
+  const clarification =
+    problem.kind === 'generic' && !problem.command
+      ? ' Specify the exact checker command and its working directory.'
+      : '';
+  return `Verification ${problem.status} for ${subject}${exit}.${clarification}`;
 }

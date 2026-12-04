@@ -1,9 +1,13 @@
 import { createHash, randomUUID } from 'crypto';
+import { isReadOnlyQuestion } from './clarification';
+import { bindUnspecifiedVerification } from './goal-verification';
 import type { IntentUpdate, TaskContract, TaskCriterion, TaskCriterionStatus } from './types';
 import { requestedLocalChecks, requiredVerificationKinds } from './verification';
 
 function normalizeLine(text: string): string {
-  return text.trim().replace(/\s+/g, ' ');
+  return text
+    .trim()
+    .replace(/\x60[^\x60\r\n]+\x60|\s+/gu, value => (value.startsWith('\x60') ? value : ' '));
 }
 
 function cleanLine(line: string): string {
@@ -31,7 +35,11 @@ function isObjectiveFallback(item: string): boolean {
 }
 
 function stableCriterionId(statement: string): string {
-  const digest = createHash('sha256').update(normalizeLine(statement).toLowerCase()).digest('hex');
+  const normalized = normalizeLine(statement)
+    .split(/(\x60[^\x60\r\n]+\x60)/u)
+    .map((part, index) => (index % 2 === 0 ? part.toLowerCase() : part))
+    .join('');
+  const digest = createHash('sha256').update(normalized).digest('hex');
   return `criterion:harness:${digest.slice(0, 16)}`;
 }
 
@@ -146,8 +154,24 @@ export function extractExplicitObjective(input: string): string | undefined {
 }
 
 export function normalizeTaskContract(contract: TaskContract): TaskContract {
+  const isInferredQuestion = (item: string): boolean => {
+    if (!isReadOnlyQuestion(item)) return false;
+    const statement = normalizeLine(item);
+    return !(contract.criteria ?? []).some(
+      criterion =>
+        typeof criterion?.statement === 'string' &&
+        normalizeLine(criterion.statement) === statement &&
+        (criterion.id !== stableCriterionId(statement) ||
+          criterion.scope !== 'task' ||
+          criterion.source?.kind !== 'user' ||
+          criterion.source.ref ||
+          criterion.waiver)
+    );
+  };
   const requirements = unique(
-    (contract.requirements ?? []).filter(item => !isSectionHeading(item))
+    (contract.requirements ?? []).filter(
+      item => !isSectionHeading(item) && !isInferredQuestion(item)
+    )
   );
   const typedCriterionStatements = (contract.criteria ?? [])
     .map(criterion => criterion?.statement)
@@ -162,7 +186,9 @@ export function normalizeTaskContract(contract: TaskContract): TaskContract {
   const inputSuccessCriteria =
     legacySuccessCriteria.length > 0 ? legacySuccessCriteria : typedCriterionStatements;
   const explicitSuccessCriteria = unique(
-    inputSuccessCriteria.filter(item => !isSectionHeading(item) && !isObjectiveFallback(item))
+    inputSuccessCriteria.filter(
+      item => !isSectionHeading(item) && !isObjectiveFallback(item) && !isInferredQuestion(item)
+    )
   );
   const fallbackCriteria = unique(inputSuccessCriteria.filter(isObjectiveFallback));
   const successCriteria =
@@ -185,24 +211,26 @@ export function normalizeTaskContract(contract: TaskContract): TaskContract {
 export function createTaskContract(input: string, cwd: string): TaskContract {
   const now = Date.now();
   const lines = splitMeaningfulLines(input);
+  const workLines = isReadOnlyQuestion(input)
+    ? []
+    : lines.filter(line => !isReadOnlyQuestion(line));
   const objective =
     extractExplicitObjective(input) ??
-    normalizeLine(lines[0] || input || 'Continue the current task');
+    normalizeLine(workLines[0] || lines[0] || input || 'Continue the current task');
 
   const requirementHints =
     /(must|should|required|require|need|ensure|verify|test|build|run|希望|需要|必须|要求|确保|验证|测试|完成)/i;
   const prohibitionHints = /(do not|don't|never|avoid|without|禁止|不要|不能|不准|避免)/i;
   const verificationHints = /(test|build|tsc|lint|verify|验证|测试|通过|运行|检查)/i;
-
-  const requirements = unique(lines.filter(line => requirementHints.test(line)));
-  const prohibitions = unique(lines.filter(line => prohibitionHints.test(line)));
+  const requirements = unique(workLines.filter(line => requirementHints.test(line)));
+  const prohibitions = unique(workLines.filter(line => prohibitionHints.test(line)));
   const successCriteria = unique([
-    ...lines.filter(
+    ...workLines.filter(
       line =>
         verificationHints.test(line) ||
         (requestedLocalChecks(line).length > 0 && requiredVerificationKinds(line).length > 0)
     ),
-    requirements.length === 0 ? `Address the objective: ${objective}` : '',
+    workLines.length > 0 && requirements.length === 0 ? `Address the objective: ${objective}` : '',
   ]);
 
   return normalizeTaskContract({
@@ -233,12 +261,14 @@ export function updateTaskContract(
     return createTaskContract(input, cwd);
   }
 
-  const normalizedPrevious = normalizeTaskContract(previous);
+  const original = normalizeTaskContract(previous);
+  if (intent?.kind === 'clarification' || (!intent && isReadOnlyQuestion(input))) return original;
   const next = createTaskContract(input, cwd);
   if (intent?.kind === 'new_task') {
     return { ...next, taskEpoch: intent.taskEpoch };
   }
 
+  const normalizedPrevious = bindUnspecifiedVerification(original, input) ?? original;
   const nextSuccessCriteria = next.successCriteria.filter(item => !isObjectiveFallback(item));
 
   return normalizeTaskContract({

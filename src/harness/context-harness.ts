@@ -13,10 +13,11 @@ import {
 import { buildHarnessContext, type PromptAssemblyOptions } from './assembler';
 import { createCapabilityProfile } from './capability-profile';
 import { createContextCapsule } from './capsule';
+import { isReadOnlyQuestion } from './clarification';
 import { createTaskContract, updateTaskContract } from './contract';
 import { checkToolDrift, evaluateCompletionGate, hasExplicitVerificationNeed } from './drift-guard';
 import { buildEvidenceIndex, bumpIncludedEvidence } from './evidence';
-import { goalVerificationCorrection } from './goal-verification';
+import { bindUnspecifiedVerification, goalVerificationCorrection } from './goal-verification';
 import { classifyIntent, shouldReplaceActiveInstruction } from './intent';
 import { ContextLedger } from './ledger';
 import { ProgressController } from './progress-controller';
@@ -188,6 +189,12 @@ export class HarnessKernel {
     this.reportedTaskBlocker = undefined;
     if (this.config.enabled === false) return;
     if (goalTaskId && this.goalTaskId === goalTaskId && this.contract) return;
+    const classified = classifyIntent(input, this.toJSON());
+    if (!goalTaskId && classified.kind === 'clarification') {
+      this.intentHistory = [...this.intentHistory, classified].slice(-40);
+      this.touch();
+      return classified;
+    }
     const deferral = requestedTaskDeferral(input);
     if (
       deferral &&
@@ -197,7 +204,6 @@ export class HarnessKernel {
       this.deferTaskTodos(deferral);
       return;
     }
-    const classified = classifyIntent(input, this.toJSON());
     const ownerChanged = this.goalTaskId !== goalTaskId;
     const intent: IntentUpdate = ownerChanged
       ? {
@@ -266,7 +272,27 @@ export class HarnessKernel {
 
   observeGoalSteering(input: string, goalId: string): void {
     const contract = this.contract;
-    if (!contract || this.goalTaskId !== goalId || this.config.enabled === false) return;
+    if (
+      !contract ||
+      this.goalTaskId !== goalId ||
+      this.config.enabled === false ||
+      isReadOnlyQuestion(input)
+    )
+      return;
+    const bound = bindUnspecifiedVerification(contract, input);
+    if (bound) {
+      this.ledger.recordUserRequirement(input);
+      this.contract = {
+        ...bound,
+        userIntent: input.trim(),
+        updatedAt: Math.max(Date.now(), contract.updatedAt + 1),
+      };
+      this.activeInstruction = input.trim();
+      this.goalVerificationBlocker = undefined;
+      this.refreshCapsule();
+      this.touch();
+      return;
+    }
     const correction = goalVerificationCorrection(contract, input);
     if (!correction) return;
     this.ledger.recordUserRequirement(input);
@@ -1210,12 +1236,22 @@ export class HarnessKernel {
   private autoLinkVerificationEvidence(entry: ReturnType<ContextLedger['recordToolResult']>): void {
     if (!this.contract?.criteria || !isTrustedEvidence(entry)) return;
     const kind = verificationKindForEntry(entry, this.requireLocalVerificationReceipt);
-    if (kind === 'generic' && entry.type !== 'verification') return;
+    if (
+      kind === 'generic' &&
+      (entry.type !== 'verification' ||
+        (this.requireLocalVerificationReceipt &&
+          typeof entry.metadata?.toolReceiptDigest !== 'string'))
+    ) {
+      return;
+    }
     const workspace = this.contract.allowedScope.cwd;
     for (const criterion of this.contract.criteria) {
       if (!requiredVerificationKinds(criterion.statement).includes(kind)) continue;
       const checks = requestedLocalChecks(criterion.statement).filter(check => check.kind === kind);
-      if (checks.length && !checks.some(check => matchesRequestedCheck(entry, check, workspace)))
+      if (
+        (kind === 'generic' || checks.length) &&
+        !checks.some(check => matchesRequestedCheck(entry, check, workspace))
+      )
         continue;
       this.updateCriterionEvidence(criterion.id, entry.id);
     }

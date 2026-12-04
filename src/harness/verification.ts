@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep } from 'path';
 import {
   classifyDirectVerificationCommand,
+  classifyVerificationSelector,
   isLocalVerificationKind,
   SHELL_CONTROL_OPERATOR,
   type VerificationCommandKind,
@@ -98,6 +99,18 @@ export function classifyVerificationCommand(command: string | undefined): Verifi
   return 'generic';
 }
 
+export function isVerificationReplacement(statement: string): boolean {
+  const prose = statement.replace(/\x60[^\x60]+\x60/gu, ' ').trim();
+  return (
+    /^(?:please\s+)?(?:replace|change|switch)\s+(?:(?:the|previous|old|current|required|generic|unbound|unspecified|workflow)\s+)*(?:verification|check)\s+(?:with|to)\b/iu.test(
+      prose
+    ) ||
+    /^(?:请\s*)?(?:(?:把|将)\s*)?(?:原来的?|之前的?|前面的?|当前的?|通用的?|未指定的?|工作流的?)*(?:验证|检查)\s*(?:改为|改成|换成|换为|替换为|指定为|绑定到)/u.test(
+      prose
+    )
+  );
+}
+
 export function requiredVerificationKinds(statement: string): VerificationKind[] {
   const normalized = statement.toLowerCase();
   const englishAction =
@@ -119,7 +132,7 @@ export function requiredVerificationKinds(statement: string): VerificationKind[]
     /(?:测试|验证|构建|编译|检查|发布|提交|推送|流水线).{0,60}(?:必须|需要|要求|确保|通过|成功|(?<!可)(?:运行|执行)|完成)/u.test(
       statement
     );
-  if (!englishAction && !chineseAction) return [];
+  if (!englishAction && !chineseAction && !isVerificationReplacement(statement)) return [];
 
   const checks = requestedLocalChecks(statement);
   const prose = normalized.replace(/\x60[^\x60]+\x60/gu, '');
@@ -209,7 +222,7 @@ export function locateRequestedChecks(statement: string): LocatedCheck[] {
   for (const match of statement.matchAll(/\x60([^\x60\r\n]+)\x60/gu)) {
     const [span, literal] = match;
     const command = literal.trim();
-    const kind = classifyDirectVerificationCommand(command);
+    const kind = classifyVerificationSelector(command);
     if (!kind) continue;
     const index = match.index ?? 0;
     const before = statement.slice(0, index);
@@ -283,9 +296,26 @@ export function matchesRequestedCheck(
   const { command, cwd } = entry.metadata ?? {};
   return (
     typeof command === 'string' &&
+    matchesRequestedCheckInvocation(
+      command,
+      typeof cwd === 'string' ? cwd : undefined,
+      check,
+      workspace
+    )
+  );
+}
+
+export function matchesRequestedCheckInvocation(
+  command: string,
+  cwd: string | undefined,
+  check: RequestedCheck,
+  workspace: string
+): boolean {
+  return (
     command.trim() === check.command &&
-    (!check.cwd ||
-      resolve(workspace, typeof cwd === 'string' ? cwd : '.') === resolve(workspace, check.cwd))
+    (check.kind === 'generic'
+      ? cwd !== undefined && resolve(workspace, cwd) === resolve(workspace, check.cwd ?? '.')
+      : !check.cwd || resolve(workspace, cwd ?? '.') === resolve(workspace, check.cwd))
   );
 }
 
