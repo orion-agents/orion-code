@@ -29,6 +29,18 @@ function toolActivity(
 }
 
 describe('tui transcript layout', () => {
+  it('preserves logical prose and code lines for native scrollback reflow', () => {
+    const paragraph = '这里是可重排的段落 ✅ '.repeat(4).trimEnd();
+    const code = 'const label = "中文与较长的 identifier";';
+    const content = `${paragraph}\n\n\`\`\`ts\n${code}\n\`\`\``;
+    const entry = { role: 'assistant' as const, content };
+    const screen = layoutTranscriptEntry(entry, { width: 24 });
+    const history = layoutTranscriptEntry(entry, { width: 24, nativeWrap: true });
+
+    expect(screen.every(row => stringWidth(rowText(row)) <= 24)).toBe(true);
+    expect(history.map(rowText)).toEqual([`• ${paragraph}`, '', '  ts', `  ${code}`]);
+  });
+
   it('shows a one-row preview while reasoning streams and the full wrapped block after finalization', () => {
     const entry = {
       role: 'assistant' as const,

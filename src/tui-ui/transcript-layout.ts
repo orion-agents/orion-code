@@ -28,6 +28,7 @@ export interface TranscriptLayoutOptions {
   width: number;
   theme?: TuiTheme;
   toolOutputMode?: 'adaptive' | 'collapsed' | 'full';
+  nativeWrap?: boolean;
 }
 
 interface StyledUnit {
@@ -76,7 +77,7 @@ export function layoutTranscriptEntry(
   } else {
     switch (entry.role) {
       case 'assistant':
-        rows = layoutAssistantEntry(entry.content, width, theme);
+        rows = layoutAssistantEntry(entry.content, width, theme, options.nativeWrap);
         break;
       case 'user':
         rows = layoutUserEntry(entry.content, width, theme);
@@ -114,18 +115,20 @@ export function layoutTranscriptEntry(
   }
 
   const spacedRows = entry.role === 'user' && !isToolEntry(entry) ? [[], ...rows, []] : rows;
-  return spacedRows.map(row => normalizeOutputRow(row, width));
+  return spacedRows.map(row => normalizeOutputRow(row, options.nativeWrap ? undefined : width));
 }
 
 function layoutAssistantEntry(
   content: string,
   width: number,
-  theme: ResolvedTuiTheme
+  theme: ResolvedTuiTheme,
+  nativeWrap?: boolean
 ): StyledRow[] {
   const gutter = width >= 6 ? 2 : 0;
   const rows = layoutRichText(parseRichText(content), {
     width: width - gutter,
     theme: richTextThemeResolver(theme),
+    nativeWrap,
   });
   if (!gutter) return rows;
   return rows.map((row, index) =>
@@ -468,16 +471,12 @@ function fillRowBackground(row: StyledRow, width: number, background: TuiStyle):
   return styled;
 }
 
-function normalizeOutputRow(row: StyledRow, width: number): StyledRow {
-  return mergeAdjacentSpans(
-    clampRow(
-      row.map(span => ({
-        text: sanitizeTerminalText(span.text, 2).replace(/\n/gu, ''),
-        style: span.style,
-      })),
-      width
-    )
-  );
+function normalizeOutputRow(row: StyledRow, width?: number): StyledRow {
+  const safeRow = row.map(span => ({
+    text: sanitizeTerminalText(span.text, 2).replace(/\n/gu, ''),
+    style: span.style,
+  }));
+  return mergeAdjacentSpans(width === undefined ? safeRow : clampRow(safeRow, width));
 }
 
 function clampRow(row: StyledRow, width: number): StyledRow {

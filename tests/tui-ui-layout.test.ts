@@ -14,6 +14,9 @@ import {
   resetToolEventSequence,
 } from './test-helpers';
 
+const compactPromptTop = `┌${'─'.repeat(22)}┐`;
+const compactPromptBottom = `└${'─'.repeat(22)}┘`;
+
 function reduce(actions: TuiUiAction[]) {
   return actions.reduce(tuiUiReducer, initialTuiUiState);
 }
@@ -38,9 +41,9 @@ describe('tui-ui layout', () => {
     expect(rows[3]).toContain('收到');
     expect(rows[6]).toContain('BUILD');
     expect(rows[6]).toContain('model=glm-5');
-    expect(rows[7]).toBe('┌──────────────────────────────┐');
+    expect(rows[7].trimEnd()).toBe(compactPromptTop);
     expect(rows[8]).toContain('│ › 开源小？事收到');
-    expect(rows[9]).toBe('└──────────────────────────────┘');
+    expect(rows[9].trimEnd()).toBe(compactPromptBottom);
     expect(frame.cursor).toEqual({
       row: 8,
       column: 4 + 8,
@@ -121,7 +124,7 @@ describe('tui-ui layout', () => {
     expect(rows[4]).toContain('BUILD │ Working │ CTX=6%');
     expect(rows[4]).toContain('model=');
     expect(rows[4]).toContain('…');
-    expect(rows[5]).toBe(`┌${'─'.repeat(40)}┐`);
+    expect(rows[5].trimEnd()).toBe(compactPromptTop);
   });
 
   it('keeps compaction visible alongside the live request in a narrow frame', () => {
@@ -429,9 +432,9 @@ describe('tui-ui layout', () => {
     const rows = renderFrameRows(frame);
     expect(rows).toHaveLength(8);
     // Prompt box must occupy the bottom 3 rows
-    expect(rows[5]).toBe('┌──────────────────────┐');
+    expect(rows[5]).toBe(compactPromptTop);
     expect(rows[6]).toContain('│ ›');
-    expect(rows[7]).toBe('└──────────────────────┘');
+    expect(rows[7]).toBe(compactPromptBottom);
     // Status row is above prompt (height=8 → status row = 4)
     expect(rows[4]).toContain('BUILD');
   });
@@ -457,8 +460,8 @@ describe('tui-ui layout', () => {
       const rows = renderFrameRows(frame);
       expect(rows).toHaveLength(12);
       expect(rows.every(row => stringWidth(row) === width)).toBe(true);
-      expect(rows.at(-4)).toBe(`┌${'─'.repeat(width - 2)}┐`);
-      expect(rows.at(-1)).toBe(`└${'─'.repeat(width - 2)}┘`);
+      expect(rows.at(-4)?.trimEnd()).toBe(compactPromptTop);
+      expect(rows.at(-1)?.trimEnd()).toBe(compactPromptBottom);
       expect(frame.cursor.visible).toBe(true);
       expect(frame.cursor.row).toBeGreaterThanOrEqual(0);
       expect(frame.cursor.row).toBeLessThan(frame.height);
@@ -714,9 +717,9 @@ describe('tui-ui layout', () => {
     const rows = renderFrameRows(frame);
 
     expect(rows[4]).toContain('goal:paused');
-    expect(rows[5]).toBe(`┌${'─'.repeat(width - 2)}┐`);
+    expect(rows[5].trimEnd()).toBe(compactPromptTop);
     expect(rows[6]).toContain('│ › 继续验证');
-    expect(rows[7]).toBe(`└${'─'.repeat(width - 2)}┘`);
+    expect(rows[7].trimEnd()).toBe(compactPromptBottom);
     expect(frame.cursor.visible).toBe(true);
   });
 
@@ -825,11 +828,11 @@ describe('tui-ui layout', () => {
     expect(rows[0]).toContain('BUILD');
     expect(rows.filter(row => row.startsWith('┌'))).toHaveLength(1);
     expect(rows.filter(row => row.startsWith('└'))).toHaveLength(1);
-    expect(rows[1]).toBe('┌────────────────────────────┐');
-    expect(rows[7]).toBe('└────────────────────────────┘');
+    expect(rows[1].trimEnd()).toBe(compactPromptTop);
+    expect(rows[7].trimEnd()).toBe(compactPromptBottom);
     for (const row of rows.slice(2, 7)) {
       expect(row.startsWith('│')).toBe(true);
-      expect(row.endsWith('│')).toBe(true);
+      expect(row.trimEnd().endsWith('│')).toBe(true);
     }
     expect(rows.join('\n')).toContain('line-19');
     expect(frame.cursor.row).toBeGreaterThanOrEqual(2);
@@ -845,9 +848,9 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width: 30, height: 10 });
     const rows = renderFrameRows(frame);
     // Prompt box must be at fixed offset from bottom
-    expect(rows[7]).toBe('┌────────────────────────────┐');
+    expect(rows[7].trimEnd()).toBe(compactPromptTop);
     expect(rows[8]).toContain('│ ›');
-    expect(rows[9]).toBe('└────────────────────────────┘');
+    expect(rows[9].trimEnd()).toBe(compactPromptBottom);
     // Status row must be above prompt
     expect(rows[6]).toContain('BUILD');
     expect(rows[6]).toContain('model=gpt-4o');
@@ -937,8 +940,8 @@ describe('tui-ui layout', () => {
     // Status row must still contain the key prefix
     expect(statusRow).toContain('model=');
     // Prompt box must be intact
-    expect(rows[7]).toBe('┌────────────────────────────┐');
-    expect(rows[9]).toBe('└────────────────────────────┘');
+    expect(rows[7].trimEnd()).toBe(compactPromptTop);
+    expect(rows[9].trimEnd()).toBe(compactPromptBottom);
   });
 
   // --- v0.2.19 completion: rapid consecutive resize ---
@@ -976,9 +979,9 @@ describe('tui-ui layout', () => {
 
     expect(frame.height).toBe(bandRows);
     // prompt at bandRows-3 = 15
-    expect(rows[15]).toBe('┌──────────────────────────────────────┐');
+    expect(rows[15].trimEnd()).toBe(compactPromptTop);
     expect(rows[16]).toContain('│ › test');
-    expect(rows[17]).toBe('└──────────────────────────────────────┘');
+    expect(rows[17].trimEnd()).toBe(compactPromptBottom);
     // status at bandRows-4 = 14
     expect(rows[14]).toContain('BUILD');
     expect(rows[14]).toContain('model=glm-5');
@@ -1005,10 +1008,14 @@ describe('tui-ui layout', () => {
     expect(rows[4]).toContain('BUILD');
   });
 
-  it('keeps finalized history in the live frame until queued for scrollback', () => {
+  it('excludes finalized history from the live frame during commit and resize', () => {
     const state = reduce([
       { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'queued entry' } },
       { type: 'appendTranscript', entry: { id: 'u2', role: 'user', content: 'recent entry' } },
+      {
+        type: 'appendTranscript',
+        entry: { id: 'a1', role: 'assistant', content: 'streaming entry', live: true },
+      },
     ]);
     const frame = renderTuiLiveFrame(
       { ...state, queuedTranscriptCount: 1 },
@@ -1016,7 +1023,8 @@ describe('tui-ui layout', () => {
     );
     const rows = renderFrameRows(frame).join('\n');
     expect(rows).not.toContain('queued entry');
-    expect(rows).toContain('recent entry');
+    expect(rows).not.toContain('recent entry');
+    expect(rows).toContain('streaming entry');
     expect(rows).toContain('BUILD');
   });
 });

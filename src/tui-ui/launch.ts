@@ -111,11 +111,6 @@ export async function launchTuiUI(
     if (cleanupPromise) return cleanupPromise;
 
     cleanupPromise = (async () => {
-      // Clear any pending resize debounce timer.
-      if (resizeDebounceTimer !== null) {
-        clearTimeout(resizeDebounceTimer);
-        resizeDebounceTimer = null;
-      }
       // Remove listeners first to prevent re-entrancy.
       try {
         input.off('data', handleData);
@@ -425,21 +420,14 @@ export async function launchTuiUI(
     }
   };
 
-  let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  const RESIZE_DEBOUNCE_MS = 100;
+  let lastSize = dimensions();
 
   const handleResize = (): void => {
     if (stopping) return;
-    runner.beginResize(dimensions().width);
-    if (resizeDebounceTimer !== null) {
-      clearTimeout(resizeDebounceTimer);
-    }
-    resizeDebounceTimer = setTimeout(() => {
-      resizeDebounceTimer = null;
-      if (stopping) return;
-      const { width, height } = dimensions();
-      runner.resize(width, height);
-    }, RESIZE_DEBOUNCE_MS);
+    const size = dimensions();
+    if (size.width === lastSize.width && size.height === lastSize.height) return;
+    lastSize = size;
+    runner.resize(size.width, size.height);
   };
 
   const handleSigint = (): void => {

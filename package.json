@@ -1,6 +1,6 @@
 {
   "name": "@orion-agents/orion-code",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "Orion Code - local-first goal-driven coding agent for the terminal.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -103,6 +103,7 @@
     "@types/node": "^22.0.0",
     "@typescript-eslint/eslint-plugin": "^7.18.0",
     "@typescript-eslint/parser": "^7.18.0",
+    "@xterm/headless": "6.0.0",
     "eslint": "^8.56.0",
     "eslint-config-prettier": "^9.1.2",
     "jest": "^29.7.0",

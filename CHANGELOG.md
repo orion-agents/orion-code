@@ -22,6 +22,10 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.9] — UNRELEASED
+
+- Preserve one copy of completed TUI replies during terminal resizing. Reflow finalized text in native scrollback and redraw the active composer at the new width.
+
 ## [0.4.8] — UNRELEASED
 
 - Report the shell exit status separately from verification. Recognizable checks in pipelines show why the result is unverified and suggest a direct, bounded command for simple output filters (#408).

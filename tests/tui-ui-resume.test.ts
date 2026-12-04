@@ -46,13 +46,12 @@ describe('resume: replaceTranscript creates an append-only committed prefix', ()
 });
 
 describe('resume: live frame geometry after restore', () => {
-  it('keeps the latest restored lines reflowable above the prompt and status', () => {
+  it('renders the prompt and status while restored entries wait for their native commit', () => {
     const state = resumeState(60);
     const frame = renderTuiLiveFrame(state, { width: 100, height: 8 });
     const rows = renderFrameRows(frame);
     const joined = rows.join('\n');
-    expect(joined).not.toContain('restored-000');
-    expect(joined).toContain('restored-059');
+    expect(joined).not.toContain('restored-');
     expect(joined).toContain('BUILD');
     expect(joined).toContain('┌');
     expect(joined).toContain('└');
@@ -73,8 +72,9 @@ describe('resume: end-to-end through TuiRunner + InlineTerminalSurface', () => {
 
     expect(terminal.text()).toContain('restored-000');
     expect(terminal.text()).toContain('restored-059');
-    expect(terminal.visibleRows().join('\n')).toContain('┌');
-    expect(terminal.visibleRows().join('\n')).toContain('└');
+    const visible = terminal.visibleRows().join('\n');
+    expect(visible).toMatch(/restored-059[\s\S]*┌[\s\S]*└/u);
+    expect(terminal.text().match(/restored-059/gu)).toHaveLength(1);
     expect(terminal.scrollback.join('\n')).not.toContain('┌');
     expect(terminal.scrollback.join('\n')).not.toContain('└');
 

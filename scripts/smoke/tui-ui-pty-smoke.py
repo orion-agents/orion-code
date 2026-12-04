@@ -738,7 +738,7 @@ def main() -> int:
             is_working = any("Working" in line or "Esc to interrupt" in line for line in status)
             if (
                 lines[input_rows[0]].rstrip()[3:-1].strip() == draft
-                and len(lines[top_rows[0]].rstrip()) in (model.cols - 1, model.cols)
+                and len(lines[top_rows[0]].rstrip()) == len(lines[bottom_rows[0]].rstrip())
                 and (candidate in names if candidate else not names)
                 and working == is_working
             ):

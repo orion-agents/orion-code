@@ -156,6 +156,16 @@ export class TerminalStateModel {
         this.screen[this.cursorRow] = blankRow(this.width);
         this.pendingWrap = false;
         return;
+      case 'J':
+        if (parameters !== '' && parameters !== '0') {
+          throw new Error(`unsupported ED mode: ${parameters}`);
+        }
+        this.screen[this.cursorRow].fill(' ', this.cursorColumn);
+        for (let row = this.cursorRow + 1; row < this.height; row += 1) {
+          this.screen[row] = blankRow(this.width);
+        }
+        this.pendingWrap = false;
+        return;
       case 'h':
       case 'l':
         if (parameters === '?7') this.autowrap = final === 'h';

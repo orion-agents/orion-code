@@ -1,11 +1,11 @@
 import stringWidth from 'string-width';
+import { Terminal } from '@xterm/headless';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { TuiRunner } from '../src/tui-ui/runner';
 import { InlineTerminalSurface, MemoryOutput } from '../src/tui-ui/inline-surface';
 import { TranscriptInspectorSurface } from '../src/tui-ui/transcript-inspector-surface';
-import { TerminalModelOutput, TerminalStateModel } from './terminal-state-model';
 import { renderStyledFrameRow, type TuiFrame } from '../src/tui-core/frame';
 import { styleKey, type StyledRow } from '../src/tui-core/style';
 import {
@@ -1479,32 +1479,117 @@ describe('tui-ui runner', () => {
     await surface.unmount();
   });
 
-  it('rebuilds retained finalized text after shrinking and widening without another input', async () => {
-    const terminal = new TerminalStateModel(80, 24);
-    const output = new TerminalModelOutput(terminal);
-    const surface = new InlineTerminalSurface({ output });
-    await surface.mount(80, 24);
-    const runner = new TuiRunner({ output, width: 80, height: 24, surface });
-    const content = 'REFLOW-START ' + 'conversation text '.repeat(6) + 'REFLOW-END';
-    const id = runner.events.append({ role: 'assistant', content, live: true });
-    runner.events.finalize(id);
-    runner.getScheduler().flush();
-    await surface.whenIdle();
-    for (const width of [42, 80]) {
-      terminal.resize(width, 24);
-      runner.resize(width, 24);
-      await surface.whenIdle();
-      await new Promise<void>(resolve => setImmediate(resolve));
-      await surface.whenIdle();
-      const visible = terminal.visibleRows().join('\n');
-      expect(visible).toContain('REFLOW-START');
-      expect(visible).toContain('REFLOW-END');
-      expect((visible.match(/┌/gu) ?? []).length).toBe(1);
-      expect((visible.match(/└/gu) ?? []).length).toBe(1);
+  it.each(['completed', 'streaming', 'legacy buffer'] as const)(
+    'preserves a %s reply across repeated terminal resizes',
+    async mode => {
+      const streaming = mode === 'streaming';
+      const terminal = new Terminal({
+        cols: 110,
+        rows: 24,
+        scrollback: 256,
+        allowProposedApi: true,
+        ...(mode === 'legacy buffer' && { windowsPty: { backend: 'winpty', buildNumber: 19044 } }),
+      });
+      const write = (text: string) => new Promise<void>(resolve => terminal.write(text, resolve));
+      const readRows = () =>
+        Array.from(
+          { length: terminal.buffer.active.length },
+          (_, index) => terminal.buffer.active.getLine(index)?.translateToString(true) ?? ''
+        );
+      const output = new MemoryOutput();
+      jest.spyOn(output, 'write').mockImplementation(chunk => {
+        terminal.write(chunk);
+        return true;
+      });
+      const surface = new InlineTerminalSurface({ output });
+      const runner = new TuiRunner({ output, width: 110, height: 24, surface });
+      const priorHistory = Array.from({ length: 28 }, (_, index) => `prior-shell-${index + 10}`);
+      const content = [
+        'REFLOW-START 推送完成 ✅ 全部同步，工作区干净。',
+        '',
+        '```text',
+        '8158d2a..7c8ddd5 main -> main',
+        '```',
+        '',
+        '| 提交 | 内容 |',
+        '| --- | --- |',
+        '| 7c8ddd5 | docs(plan): 第133次编辑——明确 agent 时代个人定位 |',
+        '| 8158d2a | docs(core): 常用链接索引入库并补记日志 |',
+        '',
+        'REFLOW-END 继续观察 Shell 和表格的横向重排。',
+      ].join('\n');
+
+      try {
+        await write(`${priorHistory.join('\r\n')}\r\n`);
+        await surface.mount(110, 24);
+        if (streaming) runner.dispatch({ type: 'setProcessing', processing: true });
+        const id = runner.events.append({ role: 'assistant', content, live: true });
+        if (!streaming) runner.events.finalize(id);
+        runner.feedInput(Buffer.from('DRAFT 你好 123'));
+        runner.getScheduler().flush();
+        await surface.whenIdle();
+        await write('');
+
+        for (const [width, height] of [
+          [67, 24],
+          [49, 24],
+          [95, 24],
+          [140, 24],
+          [57, 24],
+          [110, 24],
+          ...(streaming
+            ? [
+                [27, 24],
+                [110, 24],
+              ]
+            : [
+                [63, 18],
+                [96, 32],
+              ]),
+        ]) {
+          terminal.resize(width, height);
+          runner.resize(width, height);
+          await surface.whenIdle();
+          await new Promise<void>(resolve => setImmediate(resolve));
+          await surface.whenIdle();
+          await write('');
+
+          const buffer = terminal.buffer.active;
+          const rows = readRows();
+          const text = rows.join('\n');
+          const visible = rows.slice(buffer.baseY, buffer.baseY + height).join('\n');
+          if (streaming) {
+            expect(rows.slice(0, buffer.baseY).join('\n')).not.toMatch(
+              /REFLOW-(?:START|END)|8158d2a\.\.7c8ddd5/u
+            );
+          } else {
+            expect(text.match(/REFLOW-START/gu)).toHaveLength(1);
+            expect(text.match(/REFLOW-END/gu)).toHaveLength(1);
+            expect(text.match(/8158d2a\.\.7c8ddd5/gu)).toHaveLength(1);
+          }
+          for (const line of priorHistory) expect(rows).toContain(line);
+          expect(visible).toContain('DRAFT 你好 123');
+          expect(visible.match(/┌/gu)).toHaveLength(1);
+          expect(visible.match(/└/gu)).toHaveLength(1);
+        }
+        if (streaming) {
+          runner.events.finalize(id);
+          runner.dispatch({ type: 'setProcessing', processing: false });
+          await runner.flushTranscriptCommits();
+          await write('');
+          const text = readRows().join('\n');
+          expect(text.match(/REFLOW-START/gu)).toHaveLength(1);
+          expect(text.match(/REFLOW-END/gu)).toHaveLength(1);
+          expect(text.match(/8158d2a\.\.7c8ddd5/gu)).toHaveLength(1);
+        }
+        expect(readRows().slice(terminal.buffer.active.baseY).join('\n')).toContain('REFLOW-END');
+      } finally {
+        runner.stop();
+        await surface.unmount();
+        terminal.dispose();
+      }
     }
-    runner.stop();
-    await surface.unmount();
-  });
+  );
 
   it('defers finalized commits until resize uses the final width', async () => {
     const out = new MemoryOutput();

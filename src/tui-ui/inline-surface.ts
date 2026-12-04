@@ -9,6 +9,7 @@
  * Control sequences used (relative addressing only):
  *   CR       \r             return to column 0
  *   EL2      \x1b[2K        erase current line
+ *   ED0      \x1b[J         erase from cursor to end of the visible screen
  *   CUU(n)   \x1b[<n>A      cursor up (relative)
  *   CUD(n)   \x1b[<n>B      cursor down (relative)
  *   CUF(n)   \x1b[<n>C      cursor forward (relative)
@@ -26,8 +27,13 @@
  * renderLive, resize, suspend, and unmount never interleave on the same stream.
  */
 
-import { renderStyledFrameRow, type TuiFrame } from '../tui-core/frame';
-import { encodeStyleToSgr, SGR_RESET, shouldSuppressColor, styleKey } from '../tui-core/style';
+import {
+  reflowedFrameRowCount,
+  renderStyledFrameRow,
+  trimFrameRow,
+  type TuiFrame,
+} from '../tui-core/frame';
+import { encodeStyleToSgr, SGR_RESET, shouldSuppressColor } from '../tui-core/style';
 
 /** Minimal output stream interface. */
 export type SurfaceOutputEvent = 'drain' | 'error' | 'close';
@@ -89,6 +95,7 @@ export type LiveFrameProvider = () => TuiFrame | null;
 
 const CR = '\r';
 const EL2 = '\x1b[2K';
+const ERASE_TO_SCREEN_END = '\x1b[J';
 const ENABLE_BRACKETED_PASTE = '\x1b[?2004h';
 const DISABLE_BRACKETED_PASTE = '\x1b[?2004l';
 const SHOW_CURSOR = '\x1b[?25h';
@@ -421,7 +428,7 @@ export class InlineTerminalSurface {
   /** Render a single styled frame row to ANSI chunks (text + SGR + reset). */
   private renderRowChunks(row: TuiFrame['rows'][number]): string[] {
     const chunks: string[] = [];
-    const spans = renderStyledFrameRow(this.trimDefaultTrailingCells(row));
+    const spans = renderStyledFrameRow(trimFrameRow(row));
     let emittedSgr = false;
     for (const [index, span] of spans.entries()) {
       if (index > 0) chunks.push(SGR_RESET);
@@ -439,20 +446,6 @@ export class InlineTerminalSurface {
   /** Stable string form of a styled row, used for changed-row comparison. */
   private renderRowString(row: TuiFrame['rows'][number]): string {
     return this.renderRowChunks(row).join('');
-  }
-
-  private trimDefaultTrailingCells(row: TuiFrame['rows'][number]): TuiFrame['rows'][number] {
-    let end = row.length;
-    while (end > 0) {
-      const cell = row[end - 1];
-      if (cell.char !== ' ' || styleKey(cell.style) !== '') break;
-      end -= 1;
-    }
-    return row.slice(0, end);
-  }
-
-  private renderedRowWidth(row: TuiFrame['rows'][number]): number {
-    return this.trimDefaultTrailingCells(row).reduce((total, cell) => total + cell.width, 0);
   }
 
   /**
@@ -504,27 +497,20 @@ export class InlineTerminalSurface {
     if (!this.previousFrame) return this.clearLiveRegion();
 
     const physicalWidth = Math.max(1, Math.floor(nextWidth));
-    const frame = this.previousFrame;
-    const rowPhysicalHeights = Array.from({ length: this.liveRegionCapacity }, (_, row) => {
-      const cells = frame.rows[row] ?? [];
-      const writtenWidth = this.renderedRowWidth(cells);
-      return Math.max(1, Math.ceil(Math.max(1, writtenWidth) / physicalWidth));
-    });
-    const logicalCursorRow = Math.min(this.cursorRow, rowPhysicalHeights.length - 1);
-    const cursorPhysicalRow =
-      rowPhysicalHeights.slice(0, logicalCursorRow).reduce((total, rows) => total + rows, 0) +
-      Math.floor(Math.max(0, this.cursorColumn) / physicalWidth);
-    const physicalRows = rowPhysicalHeights.reduce((total, rows) => total + rows, 0);
+    // A wide glyph cannot straddle a physical line. Count its wrap at the
+    // cell boundary, and treat the cursor line itself as an anchor because
+    // terminals such as xterm.js leave that line for the application to fix.
+    const rowsAboveCursor = this.previousFrame.rows
+      .slice(0, this.cursorRow)
+      .reduce((rows, row) => rows + reflowedFrameRowCount(row, physicalWidth), 0);
 
-    const chunks: string[] = [cursorUp(cursorPhysicalRow)];
-    for (let row = 0; row < physicalRows; row += 1) {
-      chunks.push(CR, EL2);
-      if (row < physicalRows - 1) chunks.push(cursorDown(1));
-    }
-    chunks.push(cursorUp(physicalRows - 1));
+    // Cursor-down clamps when reflow and height changes push the old tail
+    // outside the viewport. Erase the live suffix without moving to the old
+    // bottom and back, which can pull the new frame into committed history.
+    const erase = `${cursorUp(rowsAboveCursor)}${CR}${ERASE_TO_SCREEN_END}`;
     this.cursorRow = 0;
     this.cursorColumn = 0;
-    return chunks.join('');
+    return erase;
   }
 
   private clearOwnedLiveRegion(): string {

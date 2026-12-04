@@ -67,8 +67,6 @@ const STREAM_ACTIONS: ReadonlySet<string> = new Set([
   'researchEvent',
   'agentModeChanged',
 ]);
-const MAX_REFLOW_RECORDS = 128;
-const REFLOW_RESERVED_ROWS = 5; // Three composer rows, status, and activity.
 
 export interface TuiRunnerOptions {
   output: Pick<NodeJS.WriteStream, 'write'>;
@@ -140,7 +138,6 @@ export class TuiRunner {
   private modalTransition: Promise<void> = Promise.resolve();
   private commitSequence = 0;
   private commitInFlight = false;
-  private flushAllTranscript = false;
   private commitMismatchRetries = 0;
   private state: TuiUiState;
   private width: number;
@@ -221,8 +218,7 @@ export class TuiRunner {
     const surfaceResizeGeneration = this.surfaceResizeGeneration;
     this.width = width;
     this.height = height;
-    // Invalidate transcript cache on resize so committed entries are re-laid-out
-    // at the new width.
+    // Recompute the active transcript layout at the new width.
     this.transcriptCache.invalidate(
       this.state.transcriptGeneration,
       this.transcriptWidth,
@@ -314,8 +310,8 @@ export class TuiRunner {
 
   /**
    * Render the live region via InlineTerminalSurface.
-   * In inline mode, recent transcript entries stay in the live region so
-   * their source can be laid out again after a resize.
+   * In inline mode, the live region shows in-flight transcript entries.
+   * The terminal owns reflow of completed entries in its native history.
    * When no surface (test mode), renders the full frame including committed
    * transcript so tests can inspect complete content via getLastFrame().
    */
@@ -364,6 +360,7 @@ export class TuiRunner {
     return renderTuiLiveFrame(this.state, {
       width,
       height,
+      terminalRows: this.height,
       ...this.transcriptLayoutOptions(),
     });
   }
@@ -387,13 +384,10 @@ export class TuiRunner {
     if (this.state.inspector || this.commitInFlight) return;
     if (currCommittable <= this.state.queuedTranscriptCount) return;
 
-    // Keep a viewport-sized suffix as source records. Terminal scrollback
-    // owns older rows, which cannot be rewritten safely by the application.
-    const pending = pendingCommitRecords(this.state);
-    const entriesToCommit = this.flushAllTranscript
-      ? pending
-      : pending.slice(0, this.historyOverflowStart(pending));
-    if (entriesToCommit.length === 0) return;
+    // Once a terminal resize moves old live rows into native scrollback,
+    // the renderer can no longer erase them. Publish the finalized prefix
+    // once and keep it out of subsequent frames.
+    const entriesToCommit = pendingCommitRecords(this.state);
 
     // Advance the queued boundary so we don't double-commit.
     this.state = markTranscriptQueued(this.state, entriesToCommit.length);
@@ -401,7 +395,12 @@ export class TuiRunner {
     // Build the commit batch.
     const committedEntries: CommittedEntry[] = entriesToCommit.map(entry => ({
       displayKey: entry.id,
-      rows: this.layoutTranscriptRecord(entry, this.transcriptWidth),
+      rows: layoutTranscriptEntry(entry, {
+        width: this.transcriptWidth,
+        theme: this.theme,
+        toolOutputMode: this.state.toolOutputViewMode,
+        nativeWrap: true,
+      }),
     }));
 
     const batch: TranscriptCommitBatch = {
@@ -484,20 +483,6 @@ export class TuiRunner {
         this.commitInFlight = false;
         if (!this.surfaceFailed && continueCommit) this.tryCommit(this.state, true);
       });
-  }
-
-  private historyOverflowStart(pending: TuiTranscriptRecord[]): number {
-    let remaining = Math.max(
-      1,
-      (this.surface?.getLiveBandRows() ?? this.height) - REFLOW_RESERVED_ROWS
-    );
-    const firstAllowed = Math.max(0, pending.length - MAX_REFLOW_RECORDS);
-    let index = pending.length;
-    for (; index > firstAllowed; index -= 1) {
-      remaining -= this.layoutTranscriptRecord(pending[index - 1], this.transcriptWidth).length;
-      if (remaining < 0) break;
-    }
-    return index;
   }
 
   /** Layout a transcript record once per revision/width/theme combination. */
@@ -1219,18 +1204,13 @@ export class TuiRunner {
   /** Flush every finalized transcript batch, including batches queued by acknowledgements. */
   async flushTranscriptCommits(): Promise<void> {
     if (!this.surface || this.surfaceFailed) return;
-    this.flushAllTranscript = true;
-    try {
-      for (let attempt = 0; attempt < 1024; attempt += 1) {
-        await this.surface.whenIdle();
-        await Promise.resolve();
-        if (!this.commitInFlight && pendingCommitRecords(this.state).length === 0) return;
-        if (!this.commitInFlight) this.tryCommit(this.state, true);
-      }
-      throw new Error('TUI transcript commits did not settle');
-    } finally {
-      this.flushAllTranscript = false;
+    for (let attempt = 0; attempt < 1024; attempt += 1) {
+      await this.surface.whenIdle();
+      await Promise.resolve();
+      if (!this.commitInFlight && pendingCommitRecords(this.state).length === 0) return;
+      if (!this.commitInFlight) this.tryCommit(this.state, true);
     }
+    throw new Error('TUI transcript commits did not settle');
   }
 
   private openToolInspector(): void {

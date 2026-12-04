@@ -1,5 +1,11 @@
 import stringWidth from 'string-width';
-import { createTuiFrame, setFrameCursor, writeFrameText, type TuiFrame } from '../tui-core/frame';
+import {
+  createTuiFrame,
+  reflowedFrameRowCount,
+  setFrameCursor,
+  writeFrameText,
+  type TuiFrame,
+} from '../tui-core/frame';
 import {
   DEFAULT_THEME,
   sanitizeTerminalText,
@@ -49,13 +55,15 @@ export interface TuiLayoutOptions extends TuiTranscriptLayoutOptions {
 /**
  * Options for the live-region-only layout (renderTuiLiveFrame).
  * This function produces a frame for the inline surface's live region only,
- * containing the reflowable transcript tail, timeline, overlay, status, and
- * prompt. Entries queued for native scrollback are rendered separately.
+ * containing the active transcript, timeline, overlay, status, and prompt.
+ * Finalized entries are rendered to native scrollback separately.
  */
 export interface TuiLiveLayoutOptions extends TuiTranscriptLayoutOptions {
   width: number;
   /** Height of the live region (the inline surface bottom band). */
   height: number;
+  /** Physical rows of the terminal that owns the frame. */
+  terminalRows?: number;
 }
 
 const MIN_WIDTH = 24;
@@ -139,9 +147,10 @@ export function measureTuiLiveFrameHeight(
 
   const budget = computeBudget(safeMaxHeight, state);
   const fixedRows = safeMaxHeight - budget.transcriptRows;
-  const transcriptRows = state.transcript
-    .slice(state.queuedTranscriptCount)
-    .reduce((count, entry) => count + layoutRecord(entry, transcriptWidth, options).length, 0);
+  const transcriptRows = liveTuiTranscriptRecords(state).reduce(
+    (count, entry) => count + layoutRecord(entry, transcriptWidth, options).length,
+    0
+  );
 
   return Math.min(safeMaxHeight, Math.max(MIN_HEIGHT, fixedRows + transcriptRows));
 }
@@ -177,8 +186,7 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
 /**
  * Render the live-region frame for InlineTerminalSurface.
  *
- * This frame owns the reflowable transcript tail, timeline, overlay, status,
- * and prompt. Older entries leave this frame once queued for native scrollback.
+ * This frame owns the active transcript, timeline, overlay, status, and prompt.
  *
  * The frame height should be sized to fill the terminal viewport's bottom band
  * (see InlineTerminalSurface.getLiveBandRows); the dynamic budget allocates the
@@ -203,7 +211,32 @@ export function renderTuiLiveFrame(state: TuiUiState, options: TuiLiveLayoutOpti
   renderOverlay(frame, state.overlay, activityRow, timelineTop, options.theme ?? DEFAULT_THEME);
   if (budget.activityRows) renderActivity(frame, state, activityRow, options);
 
-  return frame;
+  return options.terminalRows && !state.overlay
+    ? limitLiveTranscriptReflow(frame, budget.transcriptRows, options.terminalRows)
+    : frame;
+}
+
+/** Keep the mutable tail inside the viewport even if the terminal reflows before SIGWINCH. */
+function limitLiveTranscriptReflow(
+  frame: TuiFrame,
+  transcriptRows: number,
+  terminalRows: number
+): TuiFrame {
+  if (transcriptRows <= 1) return frame;
+  const physicalRows = frame.rows.map(row => reflowedFrameRowCount(row, MIN_WIDTH));
+  let total = physicalRows.reduce((sum, rows) => sum + rows, 0);
+  let dropped = 0;
+  while (total > terminalRows && dropped < transcriptRows - 1) {
+    total -= physicalRows[dropped];
+    dropped += 1;
+  }
+  if (dropped === 0) return frame;
+  return {
+    ...frame,
+    rows: frame.rows.slice(dropped),
+    height: frame.height - dropped,
+    cursor: { ...frame.cursor, row: frame.cursor.row - dropped },
+  };
 }
 
 /** Render (live) transcript entries into [startRow, startRow + maxRows). */
@@ -215,9 +248,9 @@ function renderLiveTranscript(
   options: TuiTranscriptLayoutOptions
 ): void {
   const width = resolveTranscriptWidth(frame.width, options.transcriptWidth);
-  const rows = state.transcript
-    .slice(state.queuedTranscriptCount)
-    .flatMap(entry => layoutRecord(entry, width, options));
+  const rows = liveTuiTranscriptRecords(state).flatMap(entry =>
+    layoutRecord(entry, width, options)
+  );
   const visible = rows.slice(Math.max(0, rows.length - maxRows));
 
   visible.forEach((row, index) => {
@@ -367,13 +400,17 @@ function renderPrompt(
 ): void {
   const value = state.prompt.value;
   const lines = value.split('\n');
-  const innerWidth = Math.max(0, width - 2);
   const { line: cursorLine, col: cursorCol } = lineColOfCursor(value, state.prompt.cursor);
   const viewportStart = Math.max(
     0,
     Math.min(cursorLine - Math.floor((visibleLineCount - 1) / 2), lines.length - visibleLineCount)
   );
   const viewportLines = lines.slice(viewportStart, viewportStart + visibleLineCount);
+  // A full-width box makes a terminal insert extra physical rows when it
+  // narrows, even for an empty composer. Fit the box to the visible draft.
+  const draftWidth = Math.max(0, ...viewportLines.map(line => stringWidth(line)));
+  const boxWidth = Math.min(width, Math.max(MIN_WIDTH, draftWidth + 6));
+  const innerWidth = boxWidth - 2;
 
   const resolvedTheme = theme ?? DEFAULT_THEME;
   const borderStyle = promptModeStyle(state, resolvedTheme);
@@ -398,7 +435,7 @@ function renderPrompt(
     if (absoluteLine === 0) writeFrameText(frame, contentRow, 2, '›', borderStyle);
     writeFrameText(frame, contentRow, 3, ' ');
     writeFrameText(frame, contentRow, 4, text, resolvedTheme.userText);
-    writeFrameText(frame, contentRow, width - 1, '│', borderStyle);
+    writeFrameText(frame, contentRow, boxWidth - 1, '│', borderStyle);
   }
   writeFrameText(
     frame,
