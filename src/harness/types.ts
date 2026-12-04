@@ -346,6 +346,7 @@ export interface HarnessConfig {
   maxRecentTurns?: number;
   evidenceBudgetRatio?: number;
   driftGuard?: 'off' | 'warn' | 'block';
+  /** @deprecated Accepted for older callers. Completion evidence is advisory. */
   completionGate?: boolean | 'off' | 'warn' | 'block';
 }
 

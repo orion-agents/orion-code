@@ -22,7 +22,15 @@ which is **not** a pass.
 
 ## [Unreleased]
 
-## [0.4.7] — UNRELEASED
+## [0.4.8] — UNRELEASED
+
+- Report the shell exit status separately from verification. Recognizable checks in pipelines show why the result is unverified and suggest a direct, bounded command for simple output filters (#408).
+- Deliver final model replies with missing evidence across CLI, TUI, Terminal and ACP. Checklist updates report verification gaps, and a Goal with outstanding evidence can be resumed.
+- Filter generated completion instructions from restored v0.4.7 sessions while retaining the user transcript and real verification evidence.
+
+## [0.4.7] — npm-published
+
+Version 0.4.7 was published to npm on 2026-12-04.
 
 - Answer read-only explanations and status questions within existing sessions while retaining their task checklists and verification requirements (#405).
 - Match custom workflow verification against the requested command, working directory, and fresh executor receipt. Ask for an exact check when a requirement lacks one (#406).

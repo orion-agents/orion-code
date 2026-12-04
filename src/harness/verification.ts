@@ -84,9 +84,10 @@ function uniqueKinds(kinds: VerificationKind[]): VerificationKind[] {
 
 export function classifyVerificationCommand(command: string | undefined): VerificationKind {
   const normalized = command?.trim();
-  if (!normalized || SHELL_CONTROL_OPERATOR.test(normalized)) return 'generic';
+  if (!normalized) return 'generic';
   const local = classifyDirectVerificationCommand(normalized);
   if (local) return local;
+  if (SHELL_CONTROL_OPERATOR.test(normalized)) return 'generic';
   if (/^(?:npm\s+publish|gh\s+release|git\s+tag)(?=\s|$)/u.test(normalized)) {
     return 'release';
   }
@@ -313,9 +314,8 @@ export function matchesRequestedCheckInvocation(
 ): boolean {
   return (
     command.trim() === check.command &&
-    (check.kind === 'generic'
-      ? cwd !== undefined && resolve(workspace, cwd) === resolve(workspace, check.cwd ?? '.')
-      : !check.cwd || resolve(workspace, cwd ?? '.') === resolve(workspace, check.cwd))
+    (check.kind !== 'generic' || cwd !== undefined) &&
+    resolve(workspace, cwd ?? '.') === resolve(workspace, check.cwd ?? '.')
   );
 }
 

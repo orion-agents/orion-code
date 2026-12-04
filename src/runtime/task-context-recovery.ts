@@ -6,6 +6,7 @@ import type { TodoItem } from '../framework/tool-state';
 import {
   classifyDirectVerificationCommand,
   classifyVerificationSelector,
+  hasNonzeroShellExitCode,
   isLocalVerificationKind,
   type LocalVerificationReceipt,
 } from '../framework/verification-command';
@@ -158,7 +159,11 @@ export function projectTaskToolEvidence(
       ? workspaceArtifactPath(cwd, reportedWritePath)
       : undefined;
   const command =
-    receipt.toolName === 'exec_command' && typeof args.command === 'string'
+    receipt.toolName === 'exec_command' &&
+    (receipt.terminal === 'completed' ||
+      (receipt.terminal === 'failed' && hasNonzeroShellExitCode(receipt.result.metadata))) &&
+    receipt.verificationWorkspace !== null &&
+    typeof args.command === 'string'
       ? args.command
       : undefined;
   const kind =
@@ -172,7 +177,7 @@ export function projectTaskToolEvidence(
           toolReceiptDigest: receipt.digest,
           command,
           cwd: resolve(cwd, typeof args.cwd === 'string' ? normalizeToolPath(args.cwd) : '.'),
-          passed: receipt.success && receipt.verificationWorkspace !== null,
+          passed: receipt.success,
         }
       : undefined;
   return { changedFile, verification };
@@ -184,7 +189,7 @@ export function recordTaskTodoToolReceipt(
   receipt: ToolInvocationReceiptV1,
   { changedFile, verification }: ReturnType<typeof projectTaskToolEvidence>
 ): void {
-  if (verification && receipt.verificationWorkspace !== undefined) {
+  if (receipt.verificationWorkspace !== undefined) {
     taskContext.observeVerificationWorkspace(receipt.verificationWorkspace);
   }
   if (!todo || receipt.terminalPhase !== 'execute' || (!receipt.success && !verification)) return;

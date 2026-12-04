@@ -1,14 +1,66 @@
 import {
   buildHarnessContext,
   createContextHarness,
+  ContextLedger,
   createTaskContract,
   normalizeTaskContract,
   ProgressController,
   StopController,
   summarizeHarnessStateForMeta,
+  upgradeHarnessState,
 } from '../src/harness';
 
 describe('v0.1.9 Harness contract compatibility', () => {
+  test('an explicit command without a directory is scoped to the workspace root', () => {
+    const harness = createContextHarness({ cwd: '/repo', modelId: 'test' });
+    harness.updateContractFromUserInput('Run `npm test` and ensure it passes.');
+    const observe = (cwd: string) =>
+      harness.recordToolResult({
+        name: 'exec_command',
+        args: { command: 'npm test', cwd },
+        result: JSON.stringify({ success: true }),
+        duration: 1,
+        success: true,
+      });
+    observe('packages/other');
+    expect(harness.beforeComplete().canComplete).toBe(false);
+    observe('.');
+    expect(harness.beforeComplete().canComplete).toBe(true);
+  });
+
+  test('recovers the real task rather than a synthetic completion instruction', () => {
+    const task = 'Update fixture.txt and run npm test.';
+    const ledger = new ContextLedger();
+    ledger.recordUserRequirement(task);
+    ledger.add({
+      type: 'blocker',
+      content: 'Completion gate missing: Run npm test.',
+      source: { kind: 'system', ref: 'completion_gate' },
+    });
+    const state = upgradeHarnessState(
+      { ledger: ledger.toJSON() },
+      {
+        cwd: '/repo',
+        messages: [
+          { role: 'user', content: task },
+          {
+            role: 'user',
+            content: [
+              '[Harness Completion Gate]',
+              'The task is not ready to finish.',
+              'Missing:',
+              '- Run npm test.',
+              'Continue working or explicitly explain why verification cannot be run.',
+            ].join('\n'),
+          },
+        ],
+      }
+    );
+    expect(state.activeInstruction).toBe(task);
+    expect(state.ledger).toMatchObject([{ content: task, source: { kind: 'user' } }]);
+    expect(state.capsule?.verification.warnings).toEqual([]);
+  });
+
   test('requires each requested selector and uses the latest result for that selector', () => {
     const harness = createContextHarness({
       cwd: '/repo',
@@ -79,7 +131,7 @@ describe('v0.1.9 Harness contract compatibility', () => {
     expect(harness.beforeComplete().canComplete).toBe(true);
   });
 
-  test('reopens a completed verification todo after a proven write', () => {
+  test('invalidates verification after a proven write without reopening the todo', () => {
     const harness = createContextHarness({ cwd: '/repo', modelId: 'test' });
     const content = 'Run `npm test` and ensure it passes';
     const todo = { content, activeForm: 'Running the requested test' };
@@ -103,11 +155,15 @@ describe('v0.1.9 Harness contract compatibility', () => {
       duration: 1,
       success: true,
     });
-    expect(harness.toJSON().taskTodos).toEqual([expect.objectContaining({ status: 'pending' })]);
-    expect(complete()).toContain('Keep');
+    expect(harness.toJSON().taskTodos).toEqual([expect.objectContaining({ status: 'completed' })]);
+    expect(complete()).toMatchObject({
+      warnings: [expect.stringContaining('No matching passing check was recorded')],
+    });
+    expect(harness.beforeComplete(true).canComplete).toBe(false);
     expect(start()).toBeUndefined();
     record('after-write');
     expect(complete()).toBeUndefined();
+    expect(harness.beforeComplete(true).canComplete).toBe(true);
   });
 
   test('upgrades legacy success strings to stable criterion ids', () => {

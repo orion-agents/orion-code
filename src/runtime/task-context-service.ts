@@ -88,7 +88,7 @@ export interface TaskContextExplanation {
 }
 
 /**
- * The sole in-memory owner of task contract, evidence, progress and completion semantics.
+ * The in-memory owner of the task contract, progress and verification evidence.
  * Persistence and Goal lifecycle deliberately remain outside this contract.
  */
 export interface TaskContextService {
@@ -109,9 +109,7 @@ export interface TaskContextService {
   observeTurn(input: TaskContextTurnInput): DeepReadonly<TurnSummary> | undefined;
   activeTaskTodo(): string | undefined;
   hasTaskTodos(): boolean;
-  missingExecutionChecklist(action?: TaskWorkspaceAction): string | undefined;
-  prepareTaskPlanStopCheck(): ReturnType<HarnessKernel['prepareTaskPlanStopCheck']>;
-  requiresVerification(): boolean;
+  deferredWorkspaceWriteReason(action: TaskWorkspaceAction): string | undefined;
   recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void;
   updateTaskTodos(
     todos: NonNullable<HarnessState['taskTodos']>,
@@ -123,7 +121,6 @@ export interface TaskContextService {
     enforceTaskTodos?: boolean,
     requireEveryCriterion?: boolean
   ): TaskContextCompletionDecisionV1;
-  completionBlockedMessage(result: CompletionGateResult): Message;
   toolBlockedResult(result: DriftCheckResult): string;
   linkEvidence(criterionId: string, evidenceRef: string): boolean;
   authorizeCriterionWaiver(criterionId: string, waiver: TaskContextCriterionWaiver): boolean;
@@ -172,7 +169,7 @@ class HarnessKernelTaskContextService implements TaskContextService {
       cwd: this.options.cwd,
       modelId: this.options.modelId,
       state: state ? structuredClone(state) : undefined,
-      config: { completionGate: 'block', ...this.options.config },
+      config: this.options.config,
       requireLocalVerificationReceipt: this.options.requireLocalVerificationReceipt,
     });
   }
@@ -248,16 +245,8 @@ class HarnessKernelTaskContextService implements TaskContextService {
     return this.kernel.hasTaskTodos();
   }
 
-  missingExecutionChecklist(action?: TaskWorkspaceAction): string | undefined {
-    return this.kernel.missingExecutionChecklist(action);
-  }
-
-  prepareTaskPlanStopCheck(): ReturnType<HarnessKernel['prepareTaskPlanStopCheck']> {
-    return this.kernel.prepareTaskPlanStopCheck();
-  }
-
-  requiresVerification(): boolean {
-    return this.kernel.requiresVerification();
+  deferredWorkspaceWriteReason(action: TaskWorkspaceAction): string | undefined {
+    return this.kernel.deferredWorkspaceWriteReason(action);
   }
 
   recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void {
@@ -294,10 +283,6 @@ class HarnessKernelTaskContextService implements TaskContextService {
       revision: this.revisionValue,
       auditedAt: Date.now(),
     });
-  }
-
-  completionBlockedMessage(result: CompletionGateResult): Message {
-    return this.kernel.asCompletionBlockedMessage(result);
   }
 
   toolBlockedResult(result: DriftCheckResult): string {

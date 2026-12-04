@@ -231,15 +231,11 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
 
     const executionChecklist =
       this.options.enableTaskTodos === true && supportsExecutionChecklist(context.mode);
-    const checkTaskPlanStop = executionChecklist
-      ? this.options.taskContext.prepareTaskPlanStopCheck()
-      : undefined;
     const harness = createQueryTaskContextAdapter(
       this.options.taskContext,
       decision => {
         taskContextCompletion = decision;
       },
-      context.mode === 'plan',
       executionChecklist,
       context.mode === 'goal',
       () => answeringQuestion
@@ -291,17 +287,6 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
         llm: this.options.llm,
         abortSignal: context.abortSignal,
         streamCallbacks,
-        holdAssistantUntilCompletionCheck: () =>
-          !answeringQuestion &&
-          context.mode !== 'plan' &&
-          (context.mode === 'goal' ||
-            this.options.taskContext.requiresVerification() ||
-            (executionChecklist &&
-              (this.options.taskContext.hasTaskTodos() ||
-                !!this.options.taskContext.missingExecutionChecklist()))),
-        ...(checkTaskPlanStop
-          ? { checkTaskPlanStop: () => (answeringQuestion ? undefined : checkTaskPlanStop()) }
-          : {}),
         harness,
         input: context.input,
         toolContext: {
@@ -349,17 +334,6 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
             break;
           }
           case 'complete':
-            if (
-              executionChecklist &&
-              (event.stats?.finishReason === 'completion_gate' ||
-                event.stats?.stopDecision?.reason.code === 'task_step_blocked')
-            ) {
-              const item = context.startItem({ kind: 'message', role: 'system' });
-              context.completeItem(item, {
-                content: event.content,
-                summary: compactSummary(event.content),
-              });
-            }
             completeEvent = event;
             break;
           case 'prompt_assembly':
@@ -493,7 +467,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
     ) {
       prerequisiteFailure = 'Answer the current question without modifying the task or workspace.';
     } else if (executionChecklist && workspaceWrite) {
-      prerequisiteFailure = this.options.taskContext.missingExecutionChecklist({
+      prerequisiteFailure = this.options.taskContext.deferredWorkspaceWriteReason({
         path:
           (name === 'write_file' || name === 'edit_file') && typeof args.path === 'string'
             ? args.path
@@ -711,7 +685,6 @@ function createSnapshotToolFacade(descriptor: ToolBindingDescriptorV1): OrionCod
 function createQueryTaskContextAdapter(
   taskContext: TaskContextService,
   onCompletion: (decision: TaskContextCompletionDecisionV1) => void,
-  planningPhase: boolean,
   enforceTaskTodos: boolean,
   requireEveryCriterion: boolean,
   answeringQuestion: () => boolean
@@ -742,18 +715,14 @@ function createQueryTaskContextAdapter(
     },
     beforeComplete: () => {
       if (answeringQuestion()) return { canComplete: true, missing: [], evidence: [] };
-      const decision = taskContext.auditCompletion(enforceTaskTodos, requireEveryCriterion);
+      // Goal verification is based on its criteria. The checklist tracks model progress.
+      const decision = taskContext.auditCompletion(
+        enforceTaskTodos && !requireEveryCriterion,
+        requireEveryCriterion
+      );
       onCompletion(decision);
-      // PLAN completes a planning phase, not the parent implementation task.
-      // Persist the unmodified audit for the PlanReceipt, while allowing the
-      // query to stop after its decision-complete plan. BUILD/AUTO will enforce
-      // the same TaskContext criteria in the following logical turn.
-      const queryDecision = planningPhase ? { ...decision, canComplete: true } : decision;
-      return structuredClone(queryDecision) as unknown as ReturnType<
-        QueryTaskContext['beforeComplete']
-      >;
+      return structuredClone(decision) as unknown as ReturnType<QueryTaskContext['beforeComplete']>;
     },
-    asCompletionBlockedMessage: result => taskContext.completionBlockedMessage(result),
   };
 }
 

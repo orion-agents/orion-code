@@ -10,6 +10,31 @@ interface TranscriptMessage {
   content: string;
 }
 
+/** Matches feedback inserted by older runtimes as a synthetic user message. */
+export function isLegacyCompletionFeedback(message: TranscriptMessage): boolean {
+  return (
+    message.role === 'user' &&
+    message.content.startsWith(
+      '[Harness Completion Gate]\nThe task is not ready to finish.\nMissing:\n- '
+    ) &&
+    message.content.endsWith(
+      '\nContinue working or explicitly explain why verification cannot be run.'
+    )
+  );
+}
+
+const legacyGoalGate =
+  '\nDo not claim completion unless the TaskContext completion gate verifies every criterion.';
+
+export function withoutLegacyGoalGate(content: string): string | undefined {
+  if (
+    content.startsWith('Continue the active Goal using saved state and receipts.\nObjective: ') &&
+    content.endsWith(legacyGoalGate)
+  ) {
+    return content.slice(0, -legacyGoalGate.length);
+  }
+}
+
 function unique(items: string[]): string[] {
   return [...new Set(items.map(item => item.trim()).filter(Boolean))];
 }
@@ -36,7 +61,9 @@ export function upgradeHarnessState(
   options: { cwd?: string; messages?: TranscriptMessage[] } = {}
 ): HarnessState {
   const now = Date.now();
-  const ledger = state?.ledger ?? [];
+  const ledger = (state?.ledger ?? []).filter(
+    entry => entry.source.kind !== 'system' || entry.source.ref !== 'completion_gate'
+  );
   const diagnostics = [...(state?.diagnostics ?? [])].filter(
     message =>
       message !==
@@ -44,8 +71,16 @@ export function upgradeHarnessState(
       message !==
         'root objective does not exactly match the first transcript user message; preserving harness root objective'
   );
-  const firstUser = firstRealUserMessage(options.messages);
-  const lastUser = latestRealUserMessage(options.messages);
+  const recordedUserInputs = new Set([
+    state?.activeInstruction,
+    state?.contract?.userIntent,
+    ...ledger.filter(entry => entry.source.kind === 'user').map(entry => entry.content),
+  ]);
+  const messages = options.messages?.filter(
+    message => !isLegacyCompletionFeedback(message) || recordedUserInputs.has(message.content)
+  );
+  const firstUser = firstRealUserMessage(messages);
+  const lastUser = latestRealUserMessage(messages);
   const explicitObjective = firstUser ? extractExplicitObjective(firstUser) : undefined;
   const storedContract = state?.contract
     ? {
@@ -80,7 +115,15 @@ export function upgradeHarnessState(
             !isReadOnlyQuestion(intent.input)
         )?.activeInstruction ?? rootObjective)
     : storedInstruction;
-  const turnSummaries = state?.turnSummaries ?? [];
+  const turnSummaries = (state?.turnSummaries ?? []).map(summary =>
+    summary.assistantOutcome.startsWith('Completion gate stopped this turn: ')
+      ? {
+          ...summary,
+          assistantOutcome: 'The previous turn ended with incomplete verification.',
+          decisions: summary.decisions.filter(decision => decision !== summary.assistantOutcome),
+        }
+      : summary
+  );
   const evidenceIndex = buildEvidenceIndex({
     ledger,
     turnSummaries,
@@ -91,6 +134,14 @@ export function upgradeHarnessState(
     : contract || ledger.length > 0
       ? createContextCapsule(contract, ledger, state?.workspaceRevision)
       : undefined;
+  if (capsule?.verification) {
+    capsule.verification = {
+      ...capsule.verification,
+      warnings: capsule.verification.warnings.filter(
+        warning => !warning.startsWith('Completion gate missing: ')
+      ),
+    };
+  }
 
   if (state && state.version !== 2) {
     diagnostics.push('upgraded legacy harness state to v2');

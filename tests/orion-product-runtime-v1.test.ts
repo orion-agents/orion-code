@@ -6,6 +6,7 @@ import { join } from 'path';
 import { Store } from '../src/framework/store';
 import { AgentModeLifecycleController } from '../src/framework/agent-mode';
 import type { OrionCodeTool } from '../src/framework/tool';
+import type { HarnessState } from '../src/harness/types';
 import { createBuiltinToolCatalogV1 } from '../src/runtime/builtin-tool-provider';
 import { createFirstPartyCoreToolProviderV1 } from '../src/runtime/first-party-core-provider';
 import { getProjectThreadsV2Dir } from '../src/product/paths';
@@ -826,7 +827,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
   });
 
   test.each([false, true])(
-    'requires a Goal artifact write and readback (with tools: %s)',
+    'delivers the Goal reply with or without artifact evidence (with tools: %s)',
     async withTools => {
       const session = createSession(projectPath, 'model-test');
       const usage = { promptTokens: 10, completionTokens: 5 };
@@ -834,6 +835,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         content: 'I have completed the requested work.',
         model: 'model-test',
         usage,
+        endTurn: true,
       };
       const toolCall = (name: string, args: Record<string, unknown>): LLMResponse => ({
         content: '',
@@ -877,12 +879,22 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         const turn = Object.values(runtime.thread.getProjection().turns).find(
           item => item.mode === 'goal'
         );
-        expect(turn?.commit).toBeDefined();
+        expect(turn).toMatchObject({ status: 'completed', commit: { terminal: 'completed' } });
+        expect(llm.chatStream).toHaveBeenCalledTimes(withTools ? 3 : 1);
+        const projection = runtime.thread.getProjection();
+        expect(turn!.itemIds.map(id => projection.items[id])).toContainEqual(
+          expect.objectContaining({
+            role: 'assistant',
+            status: 'completed',
+            content: answer.content,
+          })
+        );
         const receipt = parseTurnCommitV1(turn!.commit!.receipt);
+        expect(JSON.parse(receipt.history)).toContainEqual(
+          expect.objectContaining({ role: 'assistant', content: answer.content })
+        );
         expect(JSON.parse(receipt.goalState!)).toMatchObject({ status });
-        const state = JSON.parse(
-          receipt.taskContext
-        ) as import('../src/harness/types').HarnessState;
+        const state = JSON.parse(receipt.taskContext) as HarnessState;
         expect(state.contract?.criteria).toEqual([
           expect.objectContaining({
             status: withTools ? 'passed' : 'pending',
@@ -898,7 +910,18 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         } else {
           expect(existsSync(join(projectPath, 'proof.txt'))).toBe(false);
           expect(receipt.toolReceiptDigests).toHaveLength(0);
-          expect(receipt.history).not.toContain(answer.content);
+          expect(JSON.parse(receipt.stopDecision!)).toMatchObject({
+            scope: 'request',
+            status: 'completed',
+          });
+          expect(JSON.parse(receipt.goalState!)).toMatchObject({
+            lastStopDecision: {
+              scope: 'goal',
+              status: 'stopped',
+              disposition: 'pause_scope',
+              reason: { code: 'goal_verification_pending' },
+            },
+          });
         }
       } finally {
         await runtime.close('artifact proof checked');
@@ -1010,7 +1033,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       );
       expect(turns).toHaveLength(1);
       const commit = parseTurnCommitV1(turns[0].commit!.receipt);
-      const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+      const state = JSON.parse(commit.taskContext) as HarnessState;
       expect(state.rootObjective).toBe('Run npm test.');
       expect(state.ledger).toEqual(
         expect.arrayContaining([
@@ -1177,7 +1200,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
-  test('drains queued user work before one Goal continuation and restores the Goal evidence', async () => {
+  test('drains queued user work while a Goal waits for explicit resume and preserves its evidence', async () => {
     const session = createSession(projectPath, 'model-test');
     const usage = { promptTokens: 10, completionTokens: 5 };
     const model = 'model-test';
@@ -1196,7 +1219,6 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     };
     const llm = createFakeLlm([
       tool('write_file', { path: 'queue-proof.txt', content: 'GOAL_QUEUE_OK\n' }),
-      checkpoint,
       checkpoint,
       { model, usage, content: 'Regular conversation response.' },
       tool('read_file', { path: 'queue-proof.txt' }),
@@ -1219,6 +1241,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       return respond(...args);
     });
     const fixture = createProductFixture(llm);
+    fixture.config.agentLoop = { continuation: 'agent' };
     const core = createFirstPartyCoreToolProviderV1({
       context: {
         cwd: projectPath,
@@ -1252,17 +1275,49 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       const turns = Object.values(runtime.thread.getProjection().turns)
         .sort((a, b) => a.startedSeq - b.startedSeq)
         .filter(turn => turn.mode !== 'maintenance');
-      expect(turns.map(turn => turn.mode)).toEqual(['goal', 'build', 'goal']);
-      expect(llm.chatStream).toHaveBeenCalledTimes(6);
-      const [before, ordinary, after] = turns.map(turn => parseTurnCommitV1(turn.commit!.receipt));
+      expect(turns.map(turn => turn.mode)).toEqual(['goal', 'build']);
+      expect(llm.chatStream).toHaveBeenCalledTimes(3);
+      const [before, ordinary] = turns.map(turn => parseTurnCommitV1(turn.commit!.receipt));
+      expect(before.history).toContain(checkpoint.content);
+      expect(before.toolReceiptDigests).toHaveLength(1);
+      expect(ordinary.history).toContain('Regular conversation response.');
       expect(ordinary.goalState).toBe(before.goalState);
-      const originalTask = JSON.parse(before.taskContext);
-      const completedTask = JSON.parse(after.taskContext);
-      expect(completedTask.contract.id).toBe(originalTask.contract.id);
+      const paused = {
+        goalId: created.state?.goalId,
+        status: 'paused',
+        generation: created.state?.generation,
+        tokensUsed: 30,
+        continuationCount: 1,
+        lastStopDecision: { reason: { code: 'goal_verification_pending' } },
+      };
+      expect(JSON.parse(before.goalState!)).toMatchObject(paused);
+      expect(runtime.graph.goal.state).toMatchObject(paused);
+
+      await expect(runtime.controlGoal({ action: 'resume' })).resolves.toMatchObject({
+        accepted: true,
+        scheduleContinuation: true,
+      });
+      await runtime.thread.waitForIdle();
+      expect(llm.chatStream).toHaveBeenCalledTimes(5);
+      const resumedTurns = Object.values(runtime.thread.getProjection().turns)
+        .sort((a, b) => a.startedSeq - b.startedSeq)
+        .filter(turn => turn.mode === 'goal');
+      expect(resumedTurns).toHaveLength(2);
+      const after = parseTurnCommitV1(resumedTurns[1].commit!.receipt);
+      const originalTask = JSON.parse(before.taskContext) as HarnessState;
+      const completedTask = JSON.parse(after.taskContext) as HarnessState;
+      expect(completedTask.contract?.id).toBe(originalTask.contract?.id);
+      expect(completedTask.ledger).toContainEqual(
+        expect.objectContaining({
+          metadata: expect.objectContaining({ toolReceiptDigest: before.toolReceiptDigests[0] }),
+        })
+      );
+      expect(after.toolReceiptDigests).toHaveLength(1);
       expect(runtime.graph.goal.state).toMatchObject({
         goalId: created.state?.goalId,
         status: 'completed',
-        tokensUsed: 75,
+        generation: created.state!.generation + 1,
+        tokensUsed: 60,
         continuationCount: 2,
       });
       expect(JSON.parse(after.stopDecision!)).toMatchObject({
@@ -1284,15 +1339,11 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       id: `goal-progress-write-${index}`,
       function: { name: 'write_file', arguments: JSON.stringify({ path, content: 'changed' }) },
     }));
-    const llm = createFakeLlm([
-      { content: 'Finished.', model: 'model-test', usage },
-      { content: '', model: 'model-test', toolCalls, usage },
-      { content: 'Late response.', model: 'model-test', usage },
-    ]);
+    const llm = createFakeLlm([{ content: '', model: 'model-test', toolCalls, usage }]);
     const respond = llm.chatStream.getMockImplementation()!;
     let providerRequestExpired = false;
     llm.chatStream.mockImplementation(async (...args) => {
-      if (llm.chatStream.mock.calls.length !== 3) return respond(...args);
+      if (llm.chatStream.mock.calls.length !== 2) return respond(...args);
       const signal = args[3]?.abortSignal;
       if (!signal) throw new Error('Expected the live Goal deadline to reach the provider');
       return await new Promise<LLMResponse>((_, reject) => {
@@ -1324,7 +1375,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         objective: 'Run `npm test` and ensure it passes.',
       });
       await runtime.thread.waitForIdle();
-      expect(llm.chatStream).toHaveBeenCalledTimes(3);
+      expect(llm.chatStream).toHaveBeenCalledTimes(2);
       expect(providerRequestExpired).toBe(true);
       for (const path of paths)
         expect(readFileSync(join(projectPath, path), 'utf8')).toBe('changed');
@@ -1333,23 +1384,22 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       );
       const commit = parseTurnCommitV1(turn!.commit!.receipt);
       expect(commit.toolReceiptDigests).toHaveLength(2);
-      const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+      const state = JSON.parse(commit.taskContext) as HarnessState;
       expect(state.progressState?.snapshot?.changedFiles).toEqual(paths);
       expect(state.progressState?.lastDelta).toMatchObject({
         changed: true,
         newChangedFiles: paths,
       });
-      expect(state.completionBlockCount).toBe(1);
       expect(runtime.graph.goal.state).toMatchObject({
         status: 'budget_limited',
         noProgressCount: 0,
-        tokensUsed: 24,
+        tokensUsed: 12,
       });
       expect(JSON.parse(commit.stopDecision!)).toMatchObject({
         status: 'stopped',
         reason: { code: 'goal_time_budget' },
         resources: {
-          llmRequests: { used: 3 },
+          llmRequests: { used: 2 },
           toolCalls: { used: 2 },
           elapsedMs: { limit: maxElapsedMs },
         },
@@ -1359,7 +1409,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
-  test('uses one Goal checklist for first-write admission and completion after reopening', async () => {
+  test('keeps Todo status independent of Goal verification across reopening', async () => {
     writeFileSync(
       join(projectPath, 'package.json'),
       JSON.stringify({ scripts: { test: 'node verify.cjs' } })
@@ -1369,12 +1419,11 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       "const { strictEqual } = require('node:assert'); const { readFileSync } = require('node:fs'); strictEqual(readFileSync('a.ts', 'utf8') + readFileSync('b.ts', 'utf8'), 'AB');"
     );
     const session = createSession(projectPath, 'model-test');
-    const work = {
-      content: 'Update a.ts and b.ts',
-      activeForm: 'Editing files',
-      status: 'in_progress',
-    };
-    const verify = { content: 'Run `npm test`', activeForm: 'Running tests', status: 'pending' };
+    const todos = [
+      { content: 'Update a.ts and b.ts', activeForm: 'Editing files', status: 'completed' },
+      { content: 'Run `npm test`', activeForm: 'Running tests', status: 'completed' },
+      { content: 'Summarize changes', activeForm: 'Summarizing changes', status: 'pending' },
+    ];
     const usage = { promptTokens: 10, completionTokens: 5 };
     const tool = (id: string, name: string, args: Record<string, unknown>): LLMResponse => ({
       content: '',
@@ -1382,18 +1431,15 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       usage,
       toolCalls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
     });
-    const answer = { content: 'Done.', model: 'model-test', usage };
-    const verifiedChecklistNotDone = [
-      { ...work, status: 'completed' },
-      { ...verify, status: 'in_progress' },
-    ];
+    const answer = {
+      content: 'Both files were updated. The test still needs to run.',
+      model: 'model-test',
+      usage,
+    };
     const firstLlm = createFakeLlm([
-      tool('early-write', 'write_file', { path: 'early.txt', content: 'premature' }),
-      tool('declare', 'todo_write', { todos: [work, verify] }),
       tool('real-a', 'write_file', { path: 'a.ts', content: 'A' }),
       tool('real-b', 'write_file', { path: 'b.ts', content: 'B' }),
-      tool('advance', 'todo_write', { todos: verifiedChecklistNotDone }),
-      tool('verify', 'exec_command', { command: 'npm test' }),
+      tool('declare', 'todo_write', { todos }),
       answer,
     ]);
     const fixture = createProductFixture(firstLlm);
@@ -1413,51 +1459,74 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         objective: 'Update a.ts and b.ts.\nRun `npm test`.',
       });
       await first.thread.waitForIdle();
-      expect(first.graph.goal.state?.status).toBe('paused');
-      expect(existsSync(join(projectPath, 'early.txt'))).toBe(false);
+      expect(firstLlm.chatStream).toHaveBeenCalledTimes(4);
+      expect(first.graph.goal.state).toMatchObject({
+        status: 'paused',
+        lastStopDecision: { reason: { code: 'goal_verification_pending' } },
+      });
       expect(readFileSync(join(projectPath, 'a.ts'), 'utf8')).toBe('A');
       expect(readFileSync(join(projectPath, 'b.ts'), 'utf8')).toBe('B');
       const state = first.graph.taskContext.exportState();
-      expect(state.taskTodos).toMatchObject(verifiedChecklistNotDone);
-      expect(state.contract?.criteria).toMatchObject([{ status: 'passed' }]);
-      expect(JSON.stringify(firstLlm.chatStream.mock.calls)).toContain('Unfinished todo: Run');
-      expect(JSON.stringify(firstLlm.chatStream.mock.calls)).toContain(
-        'before changing the workspace'
+      expect(state.taskTodos).toMatchObject(todos);
+      expect(state.contract?.criteria).toEqual([
+        expect.objectContaining({ status: 'pending', evidenceRefs: [] }),
+      ]);
+      expect(state.ledger.filter(entry => entry.type === 'verification')).toHaveLength(0);
+      const turn = Object.values(first.thread.getProjection().turns).find(
+        item => item.mode === 'goal'
       );
+      const commit = parseTurnCommitV1(turn!.commit!.receipt);
+      expect(commit.history).toContain(answer.content);
+      expect(commit.toolReceiptDigests).toHaveLength(3);
+      expect(JSON.parse(commit.stopDecision!)).toMatchObject({
+        scope: 'request',
+        status: 'completed',
+      });
     } finally {
       await first.close('Goal checkpoint verified');
     }
 
     const resumedLlm = createFakeLlm([
-      tool('finish-resumed', 'todo_write', {
-        todos: verifiedChecklistNotDone.map(todo => ({ ...todo, status: 'completed' })),
-      }),
-      answer,
+      terminalTool('verify', 'npm test'),
+      { content: 'The test passed.', model: 'model-test', usage },
     ]);
     const resumed = createProductOrionRuntimeV1({ ...options, llm: resumedLlm }, session.id);
     await resumed.start();
     try {
+      await resumed.thread.waitForIdle();
       expect(resumed.graph.goal.state?.status).toBe('paused');
-      expect(resumed.graph.taskContext.exportState().taskTodos).toMatchObject(
-        verifiedChecklistNotDone
-      );
+      expect(resumedLlm.chatStream).not.toHaveBeenCalled();
+      expect(resumed.graph.taskContext.exportState().taskTodos).toMatchObject(todos);
       await resumed.controlGoal({ action: 'resume' });
       await resumed.thread.waitForIdle();
       expect(resumed.graph.goal.state).toMatchObject({
         status: 'completed',
         lastStopDecision: { reason: { code: 'verified_completion' } },
       });
-      expect(resumed.graph.taskContext.exportState().taskTodos?.map(todo => todo.status)).toEqual([
-        'completed',
-        'completed',
-      ]);
       expect(resumedLlm.chatStream).toHaveBeenCalledTimes(2);
+      const state = resumed.graph.taskContext.exportState();
+      expect(state.taskTodos).toMatchObject(todos);
+      expect(state.contract?.criteria).toEqual([
+        expect.objectContaining({ status: 'passed', evidenceRefs: [expect.any(String)] }),
+      ]);
+      const turn = Object.values(resumed.thread.getProjection().turns).at(-1)!;
+      const commit = parseTurnCommitV1(turn.commit!.receipt);
+      expect(commit.toolReceiptDigests).toHaveLength(1);
+      expect(state.ledger.filter(entry => entry.type === 'verification')).toEqual([
+        expect.objectContaining({
+          metadata: expect.objectContaining({
+            command: 'npm test',
+            success: true,
+            toolReceiptDigest: commit.toolReceiptDigests[0],
+          }),
+        }),
+      ]);
     } finally {
       await resumed.close('Goal checklist completed');
     }
   });
 
-  test('requires a fresh real npm check after a committed edit and restart', async () => {
+  test('records stale verification after a committed edit and accepts a fresh matching check after restart', async () => {
     writeFileSync(
       join(projectPath, 'package.json'),
       JSON.stringify({ name: 'fresh-verification-fixture', scripts: { test: 'node verify.cjs' } })
@@ -1471,9 +1540,10 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       toolCalls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
     });
     const terminalReply: LLMResponse = {
-      content: 'The verification is finished.',
+      content: 'Alpha passed before I edited the fixture.',
       model: 'model-test',
     };
+    const stale = 'Verification stale for `npm test -- alpha` in `.`.';
     const llm = createFakeLlm([
       toolCall('check-before-edit', 'exec_command', { command: 'npm test -- alpha' }),
       toolCall('edit-after-check', 'write_file', { path: 'verify.cjs', content: script + '\n' }),
@@ -1499,11 +1569,15 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       await runtime.thread.waitForIdle();
       const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
       const commit = parseTurnCommitV1(turn.commit!.receipt);
-      expect(JSON.parse(commit.outcome!)).toMatchObject({ finishReason: 'completion_gate' });
+      expect(llm.chatStream).toHaveBeenCalledTimes(3);
+      expect(commit.history).toContain(terminalReply.content);
+      expect(JSON.parse(commit.outcome!)).toMatchObject({ finishReason: 'completed' });
       expect(commit.toolReceiptDigests).toHaveLength(2);
       expect(readFileSync(join(projectPath, 'verify.cjs'), 'utf8')).toBe(script + '\n');
-      const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+      const state = JSON.parse(commit.taskContext) as HarnessState;
       expect(state.workspaceRevision).toBe(1);
+      expect(state.capsule?.verification.passed).toEqual([]);
+      expect(runtime.graph.taskContext.auditCompletion().missing).toContain(stale);
       expect(state.ledger.filter(entry => entry.type === 'verification')).toEqual([
         expect.objectContaining({
           metadata: expect.objectContaining({ success: true, workspaceRevision: 0 }),
@@ -1514,11 +1588,10 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
     const resumedLlm = createFakeLlm([
       toolCall('wrong-selector', 'exec_command', { command: 'npm test -- beta' }),
-      terminalReply,
-      terminalReply,
+      { content: 'Beta passed. Alpha still needs a fresh check.', model: 'model-test' },
       toolCall('matching-selector', 'exec_command', { command: 'npm test -- alpha' }),
       toolCall('read-after-check', 'read_file', { path: 'verify.cjs' }),
-      terminalReply,
+      { content: 'Alpha passed on the current workspace.', model: 'model-test' },
     ]);
     const restarted = createProductOrionRuntimeV1(
       {
@@ -1536,25 +1609,36 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         const turn = Object.values(restarted.thread.getProjection().turns).at(-1)!;
         return parseTurnCommitV1(turn.commit!.receipt);
       };
-      const blocked = await resume();
-      expect(JSON.parse(blocked.outcome!)).toMatchObject({ finishReason: 'completion_gate' });
+      const wrongSelector = await resume();
+      expect(resumedLlm.chatStream).toHaveBeenCalledTimes(2);
+      expect(wrongSelector.history).toContain('Beta passed. Alpha still needs a fresh check.');
+      expect(JSON.parse(wrongSelector.outcome!)).toMatchObject({ finishReason: 'completed' });
+      expect(wrongSelector.toolReceiptDigests).toHaveLength(1);
+      const before = JSON.parse(wrongSelector.taskContext) as HarnessState;
+      expect(before.capsule?.verification.passed).toEqual([
+        expect.stringContaining('npm test -- beta'),
+      ]);
+      expect(restarted.graph.taskContext.auditCompletion().missing).toContain(stale);
+
       const completed = await resume();
+      expect(resumedLlm.chatStream).toHaveBeenCalledTimes(5);
+      expect(completed.history).toContain('Alpha passed on the current workspace.');
       expect(JSON.parse(completed.outcome!)).toMatchObject({ finishReason: 'completed' });
-      const state = JSON.parse(
-        completed.taskContext
-      ) as import('../src/harness/types').HarnessState;
+      expect(completed.toolReceiptDigests).toHaveLength(2);
+      const state = JSON.parse(completed.taskContext) as HarnessState;
       expect(state.workspaceRevision).toBe(1);
       expect(state.capsule?.verification.passed).toEqual([
         expect.stringContaining('npm test -- beta'),
         expect.stringContaining('npm test -- alpha'),
       ]);
+      expect(restarted.graph.taskContext.auditCompletion().missing).toEqual([]);
     } finally {
       await restarted.close('Fresh verification and readback verified');
     }
   });
 
   test.each([false, true])(
-    'rejects a check after a multi-file shell write with interleaved check=%s',
+    'marks a check stale after a multi-file shell write with interleaved check=%s',
     async interleaved => {
       const script = "require('node:assert/strict').equal(2 + 2, 4);\n";
       writeFileSync(
@@ -1586,9 +1670,9 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
               shell('wrong-selector', 'npm test -- beta'),
             ]
           : []),
-        { content: 'PREMATURE_SHELL_COMPLETION', model: 'model-test' },
+        { content: 'The files changed. Alpha needs a fresh check.', model: 'model-test' },
         shell('check-after-write', 'npm test -- alpha'),
-        { content: 'CONFIRMED_SHELL_COMPLETION', model: 'model-test' },
+        { content: 'Alpha passed after the file changes.', model: 'model-test' },
       ]);
       const fixture = createProductFixture(llm);
       const core = createFirstPartyCoreToolProviderV1({
@@ -1610,15 +1694,40 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         await runtime.thread.waitForIdle();
         const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
         const commit = parseTurnCommitV1(turn.commit!.receipt);
-        expect(commit.history).toContain('CONFIRMED_SHELL_COMPLETION');
-        expect(commit.history).not.toContain('PREMATURE_SHELL_COMPLETION');
+        const firstRequestCount = interleaved ? 5 : 3;
+        expect(llm.chatStream).toHaveBeenCalledTimes(firstRequestCount);
+        expect(commit.history).toContain('The files changed. Alpha needs a fresh check.');
+        expect(JSON.parse(commit.outcome!)).toMatchObject({ finishReason: 'completed' });
+        expect(commit.toolReceiptDigests).toHaveLength(firstRequestCount - 1);
         expect(readFileSync(join(projectPath, 'primary.txt'), 'utf8')).toBe('after\n');
         expect(readFileSync(join(projectPath, 'secondary.txt'), 'utf8')).toBe('new\n');
-        const state = JSON.parse(commit.taskContext) as import('../src/harness/types').HarnessState;
+        const state = JSON.parse(commit.taskContext) as HarnessState;
         expect(state.workspaceRevision).toBe(1);
         expect(state.verificationWorkspace).toMatch(/^[a-f0-9]{64}$/u);
+        expect(state.capsule?.verification.passed).toEqual(
+          interleaved
+            ? [
+                expect.stringContaining('npm run build'),
+                expect.stringContaining('npm test -- beta'),
+              ]
+            : []
+        );
+        runtime.thread.dispatch({
+          type: 'turn.start',
+          data: { input: 'Continue.', mode: 'build' },
+        });
+        await runtime.thread.waitForIdle();
+        const freshTurn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
+        const fresh = parseTurnCommitV1(freshTurn.commit!.receipt);
+        expect(llm.chatStream).toHaveBeenCalledTimes(firstRequestCount + 2);
+        expect(fresh.history).toContain('Alpha passed after the file changes.');
+        expect(fresh.toolReceiptDigests).toHaveLength(1);
+        const freshState = JSON.parse(fresh.taskContext) as HarnessState;
+        expect(freshState.capsule?.verification.passed).toContainEqual(
+          expect.stringContaining('npm test -- alpha')
+        );
         expect(
-          state.ledger
+          freshState.ledger
             .filter(entry => entry.metadata?.command === 'npm test -- alpha')
             .map(entry => entry.metadata?.workspaceRevision)
         ).toEqual([0, 1]);
@@ -1665,7 +1774,6 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
           scenario === 'status' ? 'git status --short' : 'git add -- tracked.txt'
         ),
         answer,
-        answer,
       ]);
       const fixture = createProductFixture(llm);
       const core = createFirstPartyCoreToolProviderV1({
@@ -1690,18 +1798,30 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         await runtime.thread.waitForIdle();
         const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
         const commit = parseTurnCommitV1(turn.commit!.receipt);
-        expect(JSON.parse(commit.outcome!)).toMatchObject({
-          finishReason: changed ? 'completion_gate' : 'completed',
-        });
+        expect(llm.chatStream).toHaveBeenCalledTimes(3);
+        expect(commit.history).toContain(answer.content);
+        expect(JSON.parse(commit.outcome!)).toMatchObject({ finishReason: 'completed' });
+        expect(commit.toolReceiptDigests).toHaveLength(2);
         expect(readFileSync(path, 'utf8')).toBe(worktreeContent);
+        const state = JSON.parse(commit.taskContext) as HarnessState;
+        expect(state.ledger).toContainEqual(
+          expect.objectContaining({
+            type: 'verification',
+            metadata: expect.objectContaining({
+              command: 'git diff --cached --check',
+              success: true,
+              toolReceiptDigest: commit.toolReceiptDigests[0],
+            }),
+          })
+        );
         if (changed) {
           expect(() => git('diff', '--cached', '--check')).toThrow();
-          expect(JSON.parse(commit.stopDecision!).reason.message).toContain(
-            'Verification stale for \x60git diff --cached --check\x60 in \x60.\x60'
-          );
+          expect(state.capsule?.verification.passed).toEqual([]);
         } else {
           git('diff', '--cached', '--check');
-          expect(commit.history).toContain(answer.content);
+          expect(state.capsule?.verification.passed).toContainEqual(
+            expect.stringContaining('git diff --cached --check')
+          );
         }
       } finally {
         await runtime.close('staged verification checked');
@@ -1710,7 +1830,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
   );
 
   test.each([false, true])(
-    'shows the failed selector and deduplicates only identical repair feedback (different failure: %s)',
+    'records failed selector evidence and delivers the model reply (different failure: %s)',
     async changedFailure => {
       const service = join(projectPath, 'service');
       mkdirSync(service);
@@ -1727,14 +1847,12 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       const answer = { content: 'AUTH_TESTS_CANNOT_COMPLETE', model: 'model-test' };
       const llm = createFakeLlm([
         terminalTool('auth-1', 'npm test -- auth', 'service'),
-        answer,
         terminalTool('auth-2', 'npm test -- auth', 'service'),
-        answer,
         answer,
       ]);
       const respond = llm.chatStream.getMockImplementation()!;
       llm.chatStream.mockImplementation(async (...args) => {
-        if (llm.chatStream.mock.calls.length === 3 && changedFailure) {
+        if (llm.chatStream.mock.calls.length === 2 && changedFailure) {
           writeFileSync(diagnostic, 'AUTH_UNEXPECTED_RESULT');
         }
         return respond(...args);
@@ -1760,17 +1878,43 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
           },
         });
         await runtime.thread.waitForIdle();
-        expect(llm.chatStream).toHaveBeenCalledTimes(changedFailure ? 5 : 4);
-        const feedback =
-          'Verification failed for \x60npm test -- auth\x60 in \x60service\x60 (exit 1).';
-        expect(JSON.stringify(llm.chatStream.mock.calls[2][0])).toContain(feedback);
+        expect(llm.chatStream).toHaveBeenCalledTimes(3);
+        expect(JSON.stringify(llm.chatStream.mock.calls[1][0])).toContain('AUTH_ASSERTION_MISSING');
+        expect(JSON.stringify(llm.chatStream.mock.calls[2][0])).toContain(
+          changedFailure ? 'AUTH_UNEXPECTED_RESULT' : 'AUTH_ASSERTION_MISSING'
+        );
         const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
         const commit = parseTurnCommitV1(turn.commit!.receipt);
+        expect(commit.history).toContain(answer.content);
         expect(commit.toolReceiptDigests).toHaveLength(2);
         expect(JSON.parse(commit.stopDecision!)).toMatchObject({
-          status: 'stopped',
-          reason: { code: 'completion_gate', message: feedback },
+          scope: 'request',
+          status: 'completed',
         });
+        const state = JSON.parse(commit.taskContext) as HarnessState;
+        const failures = state.ledger.filter(entry => entry.type === 'verification');
+        expect(failures).toEqual(
+          commit.toolReceiptDigests.map(toolReceiptDigest =>
+            expect.objectContaining({
+              metadata: expect.objectContaining({
+                command: 'npm test -- auth',
+                cwd: service,
+                exitCode: 1,
+                success: false,
+                toolReceiptDigest,
+                verificationFailureFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/u),
+              }),
+            })
+          )
+        );
+        const [first, second] = failures.map(
+          entry => entry.metadata?.verificationFailureFingerprint
+        );
+        expect(first === second).toBe(!changedFailure);
+        expect(state.capsule?.verification.passed).toEqual([]);
+        expect(runtime.graph.taskContext.auditCompletion().missing).toContain(
+          'Verification failed for `npm test -- auth` in `service` (exit 1).'
+        );
       } finally {
         await runtime.close('check feedback verified');
       }
@@ -1875,7 +2019,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
-  test('retains a check through no-op work and reruns it after an external edit and restart', async () => {
+  test('retains a check through no-op work and records staleness after an external edit and restart', async () => {
     const checkedFile = join(projectPath, 'verify.cjs');
     const script = "require('node:assert/strict').equal(100, 100);\n";
     writeFileSync(
@@ -1891,7 +2035,8 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     });
     const check = (id: string) => call(id, 'exec_command', { command: 'npm test -- alpha' });
     const run = async (input: string, responses: LLMResponse[]) => {
-      const fixture = createProductFixture(createFakeLlm(responses));
+      const llm = createFakeLlm(responses);
+      const fixture = createProductFixture(llm);
       const core = createFirstPartyCoreToolProviderV1({
         context: {
           cwd: projectPath,
@@ -1906,6 +2051,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       try {
         runtime.thread.dispatch({ type: 'turn.start', data: { input, mode: 'build' } });
         await runtime.thread.waitForIdle();
+        expect(llm.chatStream).toHaveBeenCalledTimes(responses.length);
         const turn = Object.values(runtime.thread.getProjection().turns).at(-1)!;
         return parseTurnCommitV1(turn.commit!.receipt);
       } finally {
@@ -1920,17 +2066,43 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       { content: 'UNCHANGED_WORKSPACE_VERIFIED', model: 'model-test' },
     ]);
     expect(first.history).toContain('UNCHANGED_WORKSPACE_VERIFIED');
-    expect(JSON.parse(first.taskContext).workspaceRevision).toBe(0);
+    expect(first.toolReceiptDigests).toHaveLength(3);
+    const initial = JSON.parse(first.taskContext) as HarnessState;
+    expect(initial.workspaceRevision).toBe(0);
+    expect(initial.capsule?.verification.passed).toEqual([
+      expect.stringContaining('npm test -- alpha'),
+    ]);
 
     writeFileSync(checkedFile, script.replace(/100/gu, '200'));
     const resumed = await run('Continue.', [
-      { content: 'PREMATURE_RESTART_COMPLETION', model: 'model-test' },
+      { content: 'Alpha still needs to run after the edit.', model: 'model-test' },
+    ]);
+    expect(resumed.history).toContain('Alpha still needs to run after the edit.');
+    expect(resumed.toolReceiptDigests).toHaveLength(0);
+    expect(JSON.parse(resumed.outcome!)).toMatchObject({ finishReason: 'completed' });
+    const stale = JSON.parse(resumed.taskContext) as HarnessState;
+    expect(stale.workspaceRevision).toBe(1);
+    expect(stale.capsule?.verification.passed).toEqual([]);
+    const checkRevisions = (state: HarnessState) =>
+      state.ledger
+        .filter(
+          entry => entry.type === 'verification' && entry.metadata?.command === 'npm test -- alpha'
+        )
+        .map(entry => entry.metadata?.workspaceRevision);
+    expect(checkRevisions(stale)).toEqual([0]);
+
+    const verified = await run('Continue.', [
       check('after-restart'),
       { content: 'CHANGED_WORKSPACE_VERIFIED', model: 'model-test' },
     ]);
-    expect(resumed.history).toContain('CHANGED_WORKSPACE_VERIFIED');
-    expect(resumed.history).not.toContain('PREMATURE_RESTART_COMPLETION');
-    expect(JSON.parse(resumed.taskContext).workspaceRevision).toBe(1);
+    expect(verified.history).toContain('CHANGED_WORKSPACE_VERIFIED');
+    expect(verified.toolReceiptDigests).toHaveLength(1);
+    const fresh = JSON.parse(verified.taskContext) as HarnessState;
+    expect(fresh.workspaceRevision).toBe(1);
+    expect(fresh.capsule?.verification.passed).toEqual([
+      expect.stringContaining('npm test -- alpha'),
+    ]);
+    expect(checkRevisions(fresh)).toEqual([0, 1]);
   });
 
   test('commits PLAN with full tools and executes only after exact durable review approval', async () => {

@@ -1,6 +1,7 @@
 import { buildTool } from '../src/framework/tool';
 import { query } from '../src/framework/query';
 import {
+  buildHarnessContext,
   ContextLedger,
   createContextHarness,
   createTaskContract,
@@ -182,7 +183,7 @@ describe('Context Harness', () => {
     ).toMatchObject({ canComplete: true, missing: [] });
   });
 
-  test('reopens a test todo restored with only a generic tool receipt', () => {
+  test('keeps a restored todo status while rejecting a generic receipt as test evidence', () => {
     const harness = createContextHarness({
       cwd: '/repo',
       modelId: 'gpt-4o',
@@ -201,12 +202,16 @@ describe('Context Harness', () => {
       },
     });
     expect(harness.toJSON().taskTodos).toEqual([
-      expect.objectContaining({ content: 'Run tests', status: 'pending', verification: ['test'] }),
+      expect.objectContaining({
+        content: 'Run tests',
+        status: 'completed',
+        verification: ['test'],
+      }),
       expect.objectContaining({ content: 'Inspect test fixtures', status: 'completed' }),
     ]);
     expect(harness.beforeComplete(true)).toMatchObject({
       canComplete: false,
-      missing: ['Unfinished todo: Run tests'],
+      missing: [expect.stringContaining('Run tests" is unverified')],
     });
   });
 
@@ -239,7 +244,7 @@ describe('Context Harness', () => {
     });
   });
 
-  test('keeps a referred single file out of the multi-file checklist gate', () => {
+  test('keeps a referred single file out of multi-file checklist guidance', () => {
     const harness = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o' });
     harness.updateContractFromUserInput('Read the hidden fixture and report its identifier.');
     harness.updateContractFromUserInput(
@@ -277,7 +282,7 @@ describe('Context Harness', () => {
     ).not.toContain('npm test -- prior');
   });
 
-  test('requires every explicit checklist target but excludes read-only reference paths', () => {
+  test('suggests missing checklist targets and excludes read-only reference paths', () => {
     const harness = createContextHarness({
       cwd: '/repo',
       modelId: 'gpt-4o',
@@ -285,6 +290,8 @@ describe('Context Harness', () => {
     });
     harness.updateContractFromUserInput('Update a.ts and b.ts based on examples/reference.ts.');
     const copy = () => harness.toJSON();
+    const guidance = (state: ReturnType<typeof copy>) =>
+      buildHarnessContext(state, 'gpt-4o', {}, { includeTaskTodos: true }).text;
     const step = {
       content: 'Update a.ts',
       activeForm: 'Updating a.ts',
@@ -297,9 +304,10 @@ describe('Context Harness', () => {
     } as const;
     expect(harness.updateTaskTodos([step, verify])).toBeUndefined();
     expect(copy().taskChecklistTargets).toEqual(['a.ts', 'b.ts']);
-    expect(harness.missingExecutionChecklist()).toContain('Include: b.ts.');
+    expect(guidance(copy())).toContain('Include: b.ts.');
+    expect(harness.deferredWorkspaceWriteReason({ path: 'b.ts' })).toBeUndefined();
     const restored = createContextHarness({ cwd: '/repo', modelId: 'gpt-4o', state: copy() });
-    expect(restored.missingExecutionChecklist()).toContain('Include: b.ts.');
+    expect(guidance(restored.toJSON())).toContain('Include: b.ts.');
     expect(
       restored.updateTaskTodos([
         step,
@@ -307,7 +315,7 @@ describe('Context Harness', () => {
         verify,
       ])
     ).toBeUndefined();
-    expect(restored.missingExecutionChecklist()).toBeUndefined();
+    expect(guidance(restored.toJSON())).not.toContain('Include: b.ts.');
   });
 
   test('requires a receipt matching an explicitly selected verification command and directory', () => {
@@ -335,7 +343,12 @@ describe('Context Harness', () => {
       command: 'npm test -- --select=other',
       cwd: './packages/a',
     });
-    expect(harness.updateTaskTodos([...done])).toContain('npm test -- --select=target');
+    expect(harness.updateTaskTodos([...done])).toMatchObject({
+      todos: [{ status: 'completed' }],
+      warnings: [expect.stringContaining('npm test -- --select=target')],
+    });
+    expect(harness.updateTaskTodos([step])).toBeUndefined();
+    expect(harness.activeTaskTodo()).toBe(id);
     harness.recordTaskTodoReceipt(id, {
       digest: 'matched-selector',
       kind: 'test',
@@ -346,7 +359,7 @@ describe('Context Harness', () => {
     expect(harness.updateTaskTodos([...done])).toBeUndefined();
   });
 
-  test('keeps restored stale completions open while another todo becomes active', () => {
+  test('reports stale verification while retaining restored todo status', () => {
     const options = { cwd: '/repo', modelId: 'test', config: { completionGate: 'block' } } as const;
     const contract = createTaskContract('Inspect fixtures', '/repo');
     const old = { content: 'Run tests', activeForm: 'Running tests', status: 'completed' } as const;
@@ -362,8 +375,8 @@ describe('Context Harness', () => {
     const restored = createContextHarness({ ...options, state: original.toJSON() });
     const result = restored.updateTaskTodos([old, next]);
     expect(result).toMatchObject({
-      todos: [{ content: old.content, status: 'pending' }, next],
-      warnings: [expect.stringContaining('required checks pass: test')],
+      todos: [{ content: old.content, status: 'completed' }, next],
+      warnings: [expect.stringContaining('No matching passing check was recorded for test')],
     });
     expect(restored.activeTaskTodo()).toBe(restored.toJSON().taskTodos?.[1].id);
     expect(restored.beforeComplete(true).canComplete).toBe(false);
@@ -387,16 +400,18 @@ describe('Context Harness', () => {
       passed: true,
       changedFile: 'tools/runner.py',
     });
-    expect(harness.updateTaskTodos([{ ...todo, status: 'completed' }])).toContain('Clarify');
+    expect(harness.updateTaskTodos([{ ...todo, status: 'completed' }])).toMatchObject({
+      warnings: [expect.stringContaining('path is ambiguous')],
+    });
     const narrowed = { ...todo, content: 'Update tests/runner.py' };
     expect(harness.updateTaskTodos([narrowed])).toBeUndefined();
     expect(harness.activeTaskTodo()).toBe(id);
     const restored = createContextHarness({ ...options, state: harness.toJSON() });
     const finish = { ...narrowed, status: 'completed' } as const;
-    expect(restored.updateTaskTodos([finish])).toContain('tests/runner.py');
-    expect(
-      restored.updateTaskTodos([{ ...narrowed, content: 'Update tools/runner.py' }])
-    ).toContain('Keep the existing todo');
+    expect(restored.updateTaskTodos([finish])).toMatchObject({
+      warnings: [expect.stringContaining('tests/runner.py')],
+    });
+    expect(restored.updateTaskTodos([narrowed])).toBeUndefined();
     restored.recordTaskTodoReceipt(id, {
       digest: 'tests-write',
       passed: true,

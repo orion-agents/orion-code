@@ -154,6 +154,7 @@ export class AcpSessionUpdates implements UiEventSink {
       sessionUpdate: 'tool_call_update',
       toolCallId: event.callId,
       status: event.success ? 'completed' : 'failed',
+      ...(event.verification ? { _meta: { orion: { verification: event.verification } } } : {}),
       ...(text ? { content: [{ type: 'content', content: { type: 'text', text } }] } : {}),
     });
   }

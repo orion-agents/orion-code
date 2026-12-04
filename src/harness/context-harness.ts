@@ -4,7 +4,6 @@ import type { LLMResponse, Message } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
 import type { TodoItem, TodoWriteAdjustment } from '../framework/tool-state';
 import { parseToolResultEnvelope } from '../framework/tool-serializer';
-import { createStopDecision } from '../framework/stop-decision';
 import {
   classifyDirectVerificationCommand,
   isLocalVerificationKind,
@@ -15,17 +14,15 @@ import { createCapabilityProfile } from './capability-profile';
 import { createContextCapsule } from './capsule';
 import { isReadOnlyQuestion } from './clarification';
 import { createTaskContract, updateTaskContract } from './contract';
-import { checkToolDrift, evaluateCompletionGate, hasExplicitVerificationNeed } from './drift-guard';
+import { checkToolDrift, evaluateCompletionGate } from './drift-guard';
 import { buildEvidenceIndex, bumpIncludedEvidence } from './evidence';
 import { bindUnspecifiedVerification, goalVerificationCorrection } from './goal-verification';
 import { classifyIntent, shouldReplaceActiveInstruction } from './intent';
 import { ContextLedger } from './ledger';
 import { ProgressController } from './progress-controller';
 import { upgradeHarnessState } from './state';
-import { StopController } from './stop-controller';
 import {
   clarifiesTodoFileTarget,
-  executionChecklistIssue,
   isImplementationTodo,
   todoFileTargets,
   TASK_RECOVERY_STRATEGY_HISTORY_LIMIT,
@@ -38,6 +35,7 @@ import {
   isTrustedEvidence,
   latestArtifactWrite,
   matchesRequestedCheck,
+  matchesRequestedCheckInvocation,
   replaceRequestedCheck,
   requestedFileArtifact,
   requestedLocalChecks,
@@ -57,7 +55,6 @@ import type {
   IntentUpdate,
   ProgressDelta,
   PromptAssemblyStats,
-  TaskPlanStop,
   TaskTodoObservation,
   TaskTodoItem,
   TaskTodoReceipt,
@@ -76,16 +73,13 @@ const DEFAULT_CONFIG: Required<
     | 'evidenceBudgetRatio'
     | 'driftGuard'
   >
-> & {
-  completionGate: HarnessConfig['completionGate'];
-} = {
+> = {
   enabled: true,
   preCompactThreshold: 0.8,
   compactThreshold: 0.95,
   maxRecentTurns: 8,
   evidenceBudgetRatio: 0.3,
   driftGuard: 'warn',
-  completionGate: 'warn',
 };
 
 export interface ContextHarnessOptions {
@@ -105,7 +99,6 @@ export class HarnessKernel {
   private contract: HarnessState['contract'];
   private ledger: ContextLedger;
   private capsule?: ContextCapsule;
-  private completionBlockCount: number;
   private taskEpoch: number;
   private taskChecklistRequired: boolean;
   private taskChecklistTargets: string[];
@@ -113,8 +106,7 @@ export class HarnessKernel {
   private goalTaskId?: string;
   private goalVerificationBlocker?: string;
   private taskTodos: TaskTodoItem[];
-  private reportedTaskBlocker?: TaskPlanStop;
-  private readonly taskTodoReceipts: TaskTodoReceipt[];
+  private taskTodoReceipts: TaskTodoReceipt[];
   private rootObjective?: string;
   private activeInstruction?: string;
   private intentHistory: IntentUpdate[];
@@ -126,7 +118,6 @@ export class HarnessKernel {
   private promptAssemblyStats?: PromptAssemblyStats;
   private diagnostics: string[];
   private readonly progressController: ProgressController;
-  private readonly stopController: StopController;
   private capabilityProfile: HarnessState['capabilityProfile'];
   private capabilityHistory: NonNullable<HarnessState['capabilityHistory']>;
   private reconciledAt?: number;
@@ -142,7 +133,6 @@ export class HarnessKernel {
     this.ledger = new ContextLedger(state.ledger, state.workspaceRevision);
     this.verificationWorkspace = state.verificationWorkspace;
     this.capsule = state.capsule;
-    this.completionBlockCount = state.completionBlockCount ?? 0;
     this.taskEpoch = state.taskEpoch ?? 1;
     this.goalTaskId = state.goalTaskId;
     this.goalVerificationBlocker = state.goalVerificationBlocker;
@@ -160,11 +150,7 @@ export class HarnessKernel {
       byDescription.get(savedId) ?? savedId,
       ...receipt,
     ]);
-    this.taskTodos = todos.map(todo => {
-      return todo.status === 'completed' && this.missingTodoEvidence(todo)
-        ? { ...todo, status: 'pending' }
-        : todo;
-    });
+    this.taskTodos = todos;
     this.rootObjective = state.rootObjective;
     this.activeInstruction = state.activeInstruction;
     this.intentHistory = state.intentHistory ?? [];
@@ -178,7 +164,6 @@ export class HarnessKernel {
     this.promptAssemblyStats = state.promptAssemblyStats;
     this.diagnostics = state.diagnostics ?? [];
     this.progressController = new ProgressController(state.progressState);
-    this.stopController = new StopController();
     this.capabilityProfile = state.capabilityProfile;
     this.capabilityHistory = state.capabilityHistory ?? [];
     this.reconciledAt = state.reconciledAt;
@@ -186,7 +171,6 @@ export class HarnessKernel {
   }
 
   updateContractFromUserInput(input: string, goalTaskId?: string): IntentUpdate | undefined {
-    this.reportedTaskBlocker = undefined;
     if (this.config.enabled === false) return;
     if (goalTaskId && this.goalTaskId === goalTaskId && this.contract) return;
     const classified = classifyIntent(input, this.toJSON());
@@ -225,7 +209,6 @@ export class HarnessKernel {
       this.taskTodos = [];
       this.taskTodoReceipts.length = 0;
       this.goalVerificationBlocker = undefined;
-      this.completionBlockCount = 0;
       this.activeConstraints = [];
       this.nonGoals = [];
       this.openQuestions = [];
@@ -352,16 +335,13 @@ export class HarnessKernel {
     return this.taskTodos.length > 0;
   }
 
-  missingExecutionChecklist(action?: TaskWorkspaceAction): string | undefined {
+  deferredWorkspaceWriteReason(action: TaskWorkspaceAction): string | undefined {
     if (this.hasOnlyDeferredWork()) {
       return 'The user deferred the remaining steps. Wait for explicit continuation.';
     }
-    if (action && this.taskTodos.some(todo => todo.deferredReason)) {
-      const scoped = this.checkDeferredWorkspaceAction(action);
-      if (scoped) return scoped;
+    if (this.taskTodos.some(todo => todo.deferredReason)) {
+      return this.checkDeferredWorkspaceAction(action);
     }
-    if (!this.taskChecklistRequired) return undefined;
-    return executionChecklistIssue(this.taskTodos, this.taskChecklistTargets, this.cwd);
   }
 
   private checkDeferredWorkspaceAction(action: TaskWorkspaceAction): string | undefined {
@@ -391,21 +371,6 @@ export class HarnessKernel {
     return 'The user deferred part of the checklist. Use a file tool for the active step or run its required check before making other workspace changes.';
   }
 
-  prepareTaskPlanStopCheck(): () => TaskPlanStop | undefined {
-    return () => {
-      if (this.hasOnlyDeferredWork()) {
-        return {
-          code: 'task_deferred',
-          message:
-            'The remaining checklist steps are deferred at your request. Say “continue” to resume them.',
-        };
-      }
-      const blocker = this.reportedTaskBlocker;
-      this.reportedTaskBlocker = undefined;
-      return blocker;
-    };
-  }
-
   private hasOnlyDeferredWork(): boolean {
     return (
       this.taskTodos.some(todo => todo.deferredReason) &&
@@ -429,18 +394,6 @@ export class HarnessKernel {
     });
     this.refreshCapsule();
     this.touch();
-  }
-
-  requiresVerification(): boolean {
-    if (
-      this.config.enabled === false ||
-      (this.config.completionGate !== 'block' && this.config.completionGate !== true)
-    )
-      return false;
-    return (
-      this.contract?.criteria?.some(item => requiredVerificationKinds(item.statement).length > 0) ||
-      hasExplicitVerificationNeed(this.contract)
-    );
   }
 
   recordTaskTodoReceipt(step: string, observation: TaskTodoObservation): void {
@@ -502,12 +455,17 @@ export class HarnessKernel {
     const originalNames = new Set(this.taskTodos.map(todo => todo.content));
     const previousByRequest = new Map<string, TaskTodoItem>();
     if (requested.size !== todos.length) return 'Todo descriptions must be unique.';
-    if (this.taskTodos.some(todo => todo.deferredReason) && todos.length > this.taskTodos.length) {
+    const hasDeferredTodos = this.taskTodos.some(todo => todo.deferredReason);
+    if (hasDeferredTodos && todos.length > this.taskTodos.length) {
       return 'The user deferred part of the checklist. Wait for their continuation before adding steps.';
     }
     for (const previous of this.taskTodos) {
       let replacement = requested.get(previous.content);
-      if (!replacement && previous.status !== 'completed' && !previous.deferredReason) {
+      if (
+        !replacement &&
+        !previous.deferredReason &&
+        (previous.status !== 'completed' || this.missingTodoEvidence(previous))
+      ) {
         const refinements = todos.filter(
           todo =>
             !originalNames.has(todo.content) &&
@@ -516,55 +474,32 @@ export class HarnessKernel {
         );
         if (refinements.length === 1) replacement = refinements[0];
       }
-      if (!replacement) return `Keep the existing todo "${previous.content}" in the checklist.`;
-      if (previous.deferredReason && replacement.status !== 'pending') {
+      if (previous.deferredReason && replacement?.status !== 'pending') {
         return `The user deferred "${previous.content}". Keep it pending until they explicitly continue.`;
       }
-      if (
-        previous.status === 'completed' &&
-        replacement.status !== 'completed' &&
-        !this.missingTodoEvidence(previous)
-      ) {
-        return `Add a new todo for further work on "${previous.content}".`;
+      if (hasDeferredTodos && !replacement) {
+        return `Keep the existing todo "${previous.content}" while the user has deferred steps.`;
       }
-      previousByRequest.set(replacement.content, previous);
+      if (replacement) previousByRequest.set(replacement.content, previous);
     }
-    const warnings: string[] = [];
-    let hasIndependentUpdate = false;
-    let triedToAdvanceActiveTodo = false;
     const next = todos.map(input => {
       const previous = previousByRequest.get(input.content);
-      const todo = withTodoVerification(
-        input,
-        previous?.id ?? this.taskTodoId(input.content),
-        previous
-      );
-      const missing = todo.status === 'completed' ? this.missingTodoEvidence(todo) : undefined;
-      if (missing) {
-        warnings.push(missing);
-        triedToAdvanceActiveTodo ||= previous?.status === 'in_progress';
-        return { ...todo, status: 'pending' as const };
-      }
-      hasIndependentUpdate ||=
-        !previous ||
-        previous.status !== todo.status ||
-        previous.content !== todo.content ||
-        previous.verification?.length !== todo.verification?.length;
-      return todo;
+      return withTodoVerification(input, previous?.id ?? this.taskTodoId(input.content), previous);
     });
-    // Keep the active step if it still needs evidence so its next tool call
-    // can supply it. Repeated stale claims on inactive steps can stay pending.
-    if (warnings.length && (triedToAdvanceActiveTodo || !hasIndependentUpdate)) {
-      return warnings.join('\n');
-    }
+    const warnings: string[] = [];
     if (blockedReason !== undefined) {
       const active = next.find(todo => todo.status === 'in_progress');
       if (!active || !blockedReason.trim()) return 'Report the blocker on an active todo.';
-      this.reportedTaskBlocker = {
-        code: 'task_step_blocked',
-        message: `Blocked at “${active.content}”. ${redactTraceText(blockedReason.trim())}`,
-      };
+      warnings.push(
+        `Reported blocker for “${active.content}”. ${redactTraceText(blockedReason.trim())}`
+      );
     }
+    for (const todo of next) {
+      const missing = todo.status === 'completed' ? this.missingTodoEvidence(todo) : undefined;
+      if (missing) warnings.push(missing);
+    }
+    const retained = new Set(next.map(todo => todo.id));
+    this.taskTodoReceipts = this.taskTodoReceipts.filter(([id]) => retained.has(id));
     this.taskTodos = next;
     this.touch();
     if (warnings.length) {
@@ -589,7 +524,6 @@ export class HarnessKernel {
     const receipts = this.taskTodoReceipts.filter(([step]) => step === todo.id);
     const description = redactTraceText(todo.content);
     const problems: string[] = [];
-    let missingChecks: string[] = [];
     const implementation = isImplementationTodo(todo);
     if (todo.verification?.length) {
       const expected = todoChecks(todo.content);
@@ -601,7 +535,7 @@ export class HarnessKernel {
           ? [result]
           : []
       );
-      missingChecks = todo.verification.flatMap(kind => {
+      const missingChecks = todo.verification.flatMap(kind => {
         const selectors = expected.filter(check => check.kind === kind);
         if (selectors.length) {
           return selectors
@@ -612,7 +546,7 @@ export class HarnessKernel {
         return [kind === 'diff' ? this.diffTodoCheckHint() : kind];
       });
       if (missingChecks.length) {
-        problems.push('Run each check directly with exec_command while this todo is in progress.');
+        problems.push(`No matching passing check was recorded for ${missingChecks.join(', ')}.`);
         if (missingChecks.some(item => item.includes('git diff'))) {
           problems.push(
             'A patch display only shows the changes. A compound shell call reports its overall result. A direct diff check records the verification receipt.'
@@ -636,7 +570,7 @@ export class HarnessKernel {
       );
       if (needsClarification.length) {
         problems.push(
-          `Clarify the exact workspace-relative path for ${needsClarification.map(target => target.declared).join(', ')} in this todo.`
+          `The workspace-relative path is ambiguous for ${needsClarification.map(target => target.declared).join(', ')}.`
         );
       }
       const remaining = targets.filter(
@@ -646,20 +580,12 @@ export class HarnessKernel {
       );
       if (remaining.length) {
         const paths = remaining.map(target => target.candidates[0] ?? target.declared).join(', ');
-        problems.push(`Wait for verified file changes for: ${redactTraceText(paths)}.`);
+        problems.push(`No matching file change was recorded for ${redactTraceText(paths)}.`);
       } else if (!targets.length && !changedFiles.size) {
-        problems.push('Record a successful workspace change for this step.');
+        problems.push('No successful workspace change was recorded for this step.');
       }
     }
-    if (problems.length) {
-      const required = missingChecks.length
-        ? ` until its required checks pass: ${missingChecks.join(', ')}`
-        : '';
-      return `Keep "${description}" open${required}. ${problems.join(' ')}`;
-    }
-    if (implementation || todo.verification?.length) return undefined;
-    if (receipts.some(([, , result]) => !result)) return undefined;
-    return `Keep "${description}" open until a successful tool receipt is recorded for that step.`;
+    if (problems.length) return `"${description}" is unverified. ${problems.join(' ')}`;
   }
 
   private formatTodoCheck(command: string, cwd?: string): string {
@@ -955,79 +881,20 @@ export class HarnessKernel {
       };
     }
     if (enforceTaskTodos) {
-      const checklist = this.missingExecutionChecklist();
-      if (checklist) result.missing.push(checklist);
       for (const todo of this.taskTodos) {
-        if (todo.status !== 'completed') result.missing.push(`Unfinished todo: ${todo.content}`);
+        const remaining =
+          todo.status === 'completed'
+            ? this.missingTodoEvidence(todo)
+            : `Unfinished todo: ${todo.content}`;
+        if (remaining) result.missing.push(remaining);
       }
-      if (result.missing.length > 0) result.canComplete = false;
     }
-    const goalBlocker = requireEveryCriterion ? this.goalVerificationBlocker : undefined;
-    if (goalBlocker) {
-      result.missing.push(goalBlocker);
-      result.canComplete = false;
+    if (requireEveryCriterion && this.goalVerificationBlocker) {
+      result.missing.push(this.goalVerificationBlocker);
     }
-    const progressDelta = this.recordProgress();
-    result.progressDelta = progressDelta;
-    const completion = this.stopController.decideCompletion(result, progressDelta);
-    result.stopDecision = goalBlocker
-      ? createStopDecision({
-          ...completion,
-          status: 'blocked',
-          reason: { code: 'task_step_blocked', message: goalBlocker },
-          nextActions: [
-            {
-              kind: 'resume',
-              label: 'Resume and send the exact replacement check.',
-              command: '/goal resume',
-            },
-          ],
-        })
-      : completion;
-
-    const mode =
-      this.config.completionGate === true
-        ? 'block'
-        : this.config.completionGate === false
-          ? 'off'
-          : (this.config.completionGate ?? 'warn');
-
-    if (!result.canComplete && mode !== 'off') {
-      this.ledger.add({
-        type: mode === 'block' ? 'blocker' : 'risk',
-        content: `Completion gate missing: ${result.missing.join('; ')}`,
-        source: { kind: 'system', ref: 'completion_gate' },
-        importance: 5,
-        ttl: 'task',
-        metadata: { missing: result.missing, mode },
-      });
-      this.refreshCapsule();
-      this.touch();
-    }
-
-    // Block completion until evidence is provided. Track consecutive blocks
-    // so callers can detect a stalled loop, but never silently pass the gate
-    // without evidence.
-    if (!result.canComplete && (mode === 'block' || requireEveryCriterion)) {
-      this.completionBlockCount++;
-      this.touch();
-      return result;
-    }
-
-    if (result.canComplete) {
-      const changed = this.completionBlockCount !== 0;
-      this.completionBlockCount = 0;
-      if (changed) this.touch();
-    }
-
-    return { ...result, canComplete: true };
-  }
-
-  asCompletionBlockedMessage(result: CompletionGateResult): Message {
-    return {
-      role: 'user',
-      content: `[Harness Completion Gate]\nThe task is not ready to finish.\nMissing:\n${result.missing.map(item => `- ${item}`).join('\n')}\nContinue working or explicitly explain why verification cannot be run.`,
-    };
+    result.canComplete = result.missing.length === 0;
+    result.progressDelta = this.recordProgress();
+    return result;
   }
 
   asToolBlockedResult(result: DriftCheckResult): string {
@@ -1135,7 +1002,6 @@ export class HarnessKernel {
       workspaceRevision: this.ledger.workspaceRevision,
       ...(this.verificationWorkspace ? { verificationWorkspace: this.verificationWorkspace } : {}),
       capsule: this.capsule,
-      completionBlockCount: this.completionBlockCount,
       taskEpoch: this.taskEpoch,
       ...(this.taskChecklistRequired ? { taskChecklistRequired: true } : {}),
       ...(this.taskChecklistTargets.length
@@ -1226,11 +1092,6 @@ export class HarnessKernel {
         ),
       };
     }
-    this.taskTodos = this.taskTodos.map(todo =>
-      todo.status === 'completed' && todo.verification?.length && this.missingTodoEvidence(todo)
-        ? { ...todo, status: 'pending' }
-        : todo
-    );
   }
 
   private autoLinkVerificationEvidence(entry: ReturnType<ContextLedger['recordToolResult']>): void {
@@ -1395,8 +1256,8 @@ function matchesTodoCheck(
 ): boolean {
   return (
     observed.kind === check.kind &&
-    observed.command === check.command &&
-    (!check.cwd || resolve(workspace, observed.cwd ?? '.') === resolve(workspace, check.cwd))
+    observed.command !== undefined &&
+    matchesRequestedCheckInvocation(observed.command, observed.cwd, check, workspace)
   );
 }
 

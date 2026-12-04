@@ -4,6 +4,7 @@ import { resolve } from 'path';
 import type { ToolContext } from '../framework/tool';
 import type { StopDecision } from '../framework/stop-decision';
 import type { HarnessState } from '../harness/types';
+import { isLegacyCompletionFeedback, withoutLegacyGoalGate } from '../harness/state';
 import { getConfigDir } from '../product/paths';
 import { supportsExecutionChecklist } from '../harness/task-checklist';
 import type { LLMService, Message, StreamCallbacks } from '../services/llm';
@@ -1039,8 +1040,8 @@ export class OrionRuntimeV1 {
         previousCommitDigest: () => latestTurnCommitProjection(eventStore)?.digest,
         enableTaskTodos: this.options.enableTaskTodos,
         resolveGoalTask: () => goal.state,
-        loadBaseMessages: context =>
-          loadRuntimeBaseMessages(
+        loadBaseMessages: async context => {
+          const history = await loadRuntimeBaseMessages(
             compactPersistence,
             this.options.loadBaseMessages?.(eventStore, context, prompts, {
               taskContext,
@@ -1048,7 +1049,9 @@ export class OrionRuntimeV1 {
               skills,
               mcp,
             })
-          ),
+          );
+          return restoreLegacyHarnessHistory(history, eventStore);
+        },
         toolContext: () => this.options.toolContext,
         streamCallbacks: this.options.loop?.streamCallbacks,
         get loopBudget() {
@@ -1616,6 +1619,42 @@ function parseModelVisibleHistory(history: readonly unknown[]): Message[] {
     invalidConfiguration('Durable model-visible history has an invalid message shape.');
   }
   return history.map(message => ({ ...message }));
+}
+
+function restoreLegacyHarnessHistory(
+  history: readonly Message[],
+  store: ThreadEventStore
+): readonly Message[] {
+  if (
+    !history.some(
+      message =>
+        message.role === 'user' &&
+        (isLegacyCompletionFeedback(message) ||
+          withoutLegacyGoalGate(message.content) !== undefined)
+    )
+  )
+    return history;
+
+  const projection = store.loadProjection();
+  const recordedInputs = new Set(
+    Object.values(projection.items)
+      .filter(item => item.role === 'user')
+      .map(item => item.content)
+  );
+  if (!recordedInputs.size) return history;
+  const goalInputs = new Set(
+    Object.values(projection.turns)
+      .filter(turn => turn.mode === 'goal')
+      .map(turn => turn.input)
+  );
+  return history.flatMap(message => {
+    if (isLegacyCompletionFeedback(message) && !recordedInputs.has(message.content)) return [];
+    const repaired =
+      message.role === 'user' && goalInputs.has(message.content)
+        ? withoutLegacyGoalGate(message.content)
+        : undefined;
+    return [repaired ? { ...message, content: repaired } : message];
+  });
 }
 
 function isMessage(value: unknown): value is Message {

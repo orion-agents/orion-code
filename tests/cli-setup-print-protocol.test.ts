@@ -200,6 +200,11 @@ describe('CLI automation events and model-only setup', () => {
       response.end('data: [DONE]\n\n');
       return;
     }
+    const blocker = body.messages.find(message => message.tool_call_id === 'fixture-blocker');
+    if (prompt === 'REPORT_BLOCKER' && blocker?.content) {
+      finishText(response, (JSON.parse(blocker.content) as { output: string }).output);
+      return;
+    }
     finishText(response, 'Done');
   }
 
@@ -402,18 +407,17 @@ describe('CLI automation events and model-only setup', () => {
     expect((await orion(['-p', '--output-format', 'json', 'BLOCKED_READ']).done).code).toBe(0);
   });
 
-  test('shows the model-reported blocker cause and resumability in the final JSONL result', async () => {
+  test('returns a normal final answer with redacted blocker context', async () => {
     configure();
     const blocked = await jsonLines(['REPORT_BLOCKER']);
-    expect(blocked.code).toBe(2);
+    expect(blocked.code).toBe(0);
     expect(blocked.terminal).toMatchObject({
-      status: 'incomplete',
-      reasonCode: 'task_step_blocked',
-      reasonMessage: expect.stringContaining(blockerCause),
-      resumable: true,
-      metrics: { llmRequests: 2, toolCalls: 2 },
+      status: 'completed',
+      reasonCode: 'completed',
+      metrics: { llmRequests: 3, toolCalls: 2 },
     });
-    expect(blocked.terminal.reasonMessage).toContain('API_KEY=[REDACTED_SECRET]');
+    expect(blocked.stdout).toContain(blockerCause);
+    expect(blocked.stdout).toContain('API_KEY=[REDACTED_SECRET]');
     expect(blocked.stdout).not.toContain(blockerFixtureSecret);
   });
 
