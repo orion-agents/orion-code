@@ -306,7 +306,7 @@ describe('tui-ui runner', () => {
     expect(queued).toEqual(['follow up']);
   });
 
-  it('submits a recognized slash command with arguments from the command palette', () => {
+  it('submits a full slash command after the cursor leaves the name', () => {
     const { output } = createOutput();
     const submitted: string[] = [];
     const runner = new TuiRunner({
@@ -319,12 +319,7 @@ describe('tui-ui runner', () => {
     });
 
     runner.feedInput(Buffer.from('/goal status'));
-    expect(runner.getState().overlay).toMatchObject({ type: 'commands' });
-    expect(runner.getState().overlay).toEqual(
-      expect.objectContaining({
-        items: expect.arrayContaining([expect.objectContaining({ value: 'goal' })]),
-      })
-    );
+    expect(runner.getState().overlay).toBeNull();
     runner.feedInput(Buffer.from('\r'));
 
     expect(submitted).toEqual(['/goal status']);
@@ -332,7 +327,7 @@ describe('tui-ui runner', () => {
     expect(runner.getState().overlay).toBeNull();
   });
 
-  it('handles TUI-only tool output mode and redraw commands locally', () => {
+  it('handles tool output mode and Ctrl+L locally', () => {
     const { output } = createOutput();
     const submitted: string[] = [];
     const runner = new TuiRunner({
@@ -349,8 +344,7 @@ describe('tui-ui runner', () => {
     expect(runner.getState().toolOutputViewMode).toBe('full');
     expect(runner.getState().statusMessage).toBe('tool output: full');
 
-    runner.feedInput(Buffer.from('/redraw'));
-    runner.feedInput(Buffer.from('\r'));
+    runner.feedInput(Buffer.from('\x0c'));
     expect(submitted).toEqual([]);
   });
 
@@ -662,7 +656,7 @@ describe('tui-ui runner', () => {
     const rows = frame.rows
       .map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''))
       .join('\n');
-    expect(rows).toContain('Commands "sta"');
+    expect(rows).toContain('› /status');
 
     runner.feedInput(Buffer.from('\t'));
 
@@ -686,6 +680,54 @@ describe('tui-ui runner', () => {
 
     expect(submitted).toEqual(['/resume']);
     expect(runner.getState().prompt.value).toBe('');
+  });
+
+  it('keeps a rejected command in the composer with its picker closed', () => {
+    const { output } = createOutput();
+    const onSubmit = jest.fn(() => false);
+    const runner = new TuiRunner({ output, width: 72, height: 12, onSubmit });
+
+    runner.feedInput(Buffer.from('/resume\r'));
+
+    expect(onSubmit).toHaveBeenCalledWith('/resume');
+    expect(runner.getState().prompt).toEqual({ value: '/resume', cursor: 7 });
+    expect(runner.getState().overlay).toBeNull();
+  });
+
+  it('completes the name without rewriting arguments or queuing a slash command', () => {
+    const { output } = createOutput();
+    const onQueueSubmit = jest.fn();
+    const onSubmit = jest.fn();
+    const runner = new TuiRunner({ output, width: 72, height: 12, onSubmit, onQueueSubmit });
+    runner.events.setProcessing(true);
+
+    runner.feedInput(Buffer.from('/resum  abc'));
+    runner.feedInput(Buffer.from('\t'));
+    expect(onQueueSubmit).not.toHaveBeenCalled();
+    expect(runner.getState().overlay).toBeNull();
+    runner.feedInput(Buffer.from('\x1b[D'.repeat(5)));
+    expect(runner.getState().overlay).toMatchObject({
+      type: 'commands',
+      items: [expect.objectContaining({ label: '/resume' })],
+    });
+    runner.feedInput(Buffer.from('\t'));
+    expect(runner.getState().prompt).toEqual({ value: '/resume  abc', cursor: 7 });
+    expect(runner.getState().overlay).toBeNull();
+    runner.feedInput(Buffer.from('\r'));
+    expect(onSubmit).toHaveBeenCalledWith('/resume  abc');
+    runner.events.setProcessing(false);
+  });
+
+  it('keeps an absolute path out of the slash menu and never submits a bare slash', () => {
+    const { output } = createOutput();
+    const onSubmit = jest.fn();
+    const runner = new TuiRunner({ output, width: 40, height: 8, onSubmit });
+    runner.feedInput(Buffer.from('/\r'));
+    expect(onSubmit).not.toHaveBeenCalled();
+    runner.feedInput(Buffer.from('Users/hope/project.ts'));
+    expect(runner.getState().overlay).toBeNull();
+    runner.feedInput(Buffer.from('\r'));
+    expect(onSubmit).toHaveBeenCalledWith('/Users/hope/project.ts');
   });
 
   it('opens shortcuts without inserting ? into the prompt', () => {
@@ -800,21 +842,28 @@ describe('tui-ui runner', () => {
 
   // --- 切片4: overlay / picker integrity ---
 
-  it('dismisses command picker on Escape without polluting transcript', () => {
+  it('dismisses command picker on Escape and reopens only after the token changes', () => {
     const { output } = createOutput();
     const runner = new TuiRunner({ output, width: 72, height: 12 });
+    jest.useFakeTimers();
+    try {
+      runner.events.append({ role: 'assistant', content: 'Prior reply' });
+      const transcript = runner.getState().transcript;
+      runner.feedInput(Buffer.from('/resum'));
+      expect(runner.getState().overlay).toMatchObject({ type: 'commands' });
+      runner.feedInput(Buffer.from('\x1b'));
+      jest.advanceTimersByTime(75);
+      expect(runner.getState().overlay).toBeNull();
+      expect(runner.getState().prompt.value).toBe('/resum');
+      expect(runner.getState().transcript).toBe(transcript);
 
-    runner.feedInput(Buffer.from('/'));
-    expect(runner.getState().overlay).toMatchObject({ type: 'commands' });
-
-    // Known beta gap: Escape + trailing char may re-trigger overlay because
-    // syncPromptOverlay rebuilds on text when prompt starts with /.
-    runner.feedInput(Buffer.from('\x1bX'));
-    // Verify old overlay was dismissed (re-creation by the / prefix is
-    // acceptable beta behavior)
-    expect(
-      runner.getState().overlay?.type === 'commands' || runner.getState().overlay === null
-    ).toBe(true);
+      runner.feedInput(Buffer.from('\x1b[D\x1b[C'));
+      expect(runner.getState().overlay).toBeNull();
+      runner.feedInput(Buffer.from('e'));
+      expect(runner.getState().overlay).toMatchObject({ type: 'commands', query: 'resume' });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('dismisses shortcuts overlay on Escape without inserting ?', () => {

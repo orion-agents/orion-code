@@ -826,7 +826,7 @@ export class TerminalEventSink implements UiEventSink {
   sessionRestored(event: RuntimeSessionRestoredEvent): void {
     this.append({
       role: 'status',
-      title: 'resume',
+      title: event.reason === 'new' ? 'new' : 'resume',
       content: formatTerminalSessionRestored(event),
     });
   }

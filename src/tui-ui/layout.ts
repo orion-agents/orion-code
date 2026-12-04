@@ -62,6 +62,7 @@ const MIN_WIDTH = 24;
 const MIN_HEIGHT = 8;
 const PROMPT_BORDER_ROWS = 2;
 const MAX_TIMELINE_ROWS = 6;
+const MAX_COMPOSER_PICKER_ROWS = 6;
 const STATUS_ROWS = 1;
 const ACTIVITY_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'] as const;
 
@@ -120,8 +121,8 @@ function activeSubtaskTimelineEntries(state: TuiUiState) {
 
 /**
  * Measure the cursor-owned live block. Idle TUI state stays compact like an
- * ordinary shell prompt; streaming transcript and overlays grow the block only
- * as needed, up to the surface's viewport-derived limit.
+ * ordinary shell prompt. Composer pickers draw into this same block, so opening
+ * one does not allocate terminal rows or advance native scrollback.
  */
 export function measureTuiLiveFrameHeight(
   state: TuiUiState,
@@ -132,7 +133,9 @@ export function measureTuiLiveFrameHeight(
   const safeWidth = Math.max(MIN_WIDTH, Math.floor(width));
   const transcriptWidth = resolveTranscriptWidth(safeWidth, options.transcriptWidth);
   const safeMaxHeight = Math.max(MIN_HEIGHT, Math.floor(maxHeight));
-  if (state.overlay) return safeMaxHeight;
+  if (state.overlay && state.overlay.type !== 'commands' && state.overlay.type !== 'files') {
+    return safeMaxHeight;
+  }
 
   const budget = computeBudget(safeMaxHeight, state);
   const fixedRows = safeMaxHeight - budget.transcriptRows;
@@ -165,8 +168,7 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
     renderTimeline(frame, state, timelineTop, budget.timelineRows, options.theme);
   renderStatus(frame, state, statusRow, options);
   renderPrompt(frame, state, promptTop, width, budget.promptLineCount, options.theme);
-  // Overlay covers the region above status (transcript + timeline).
-  renderOverlay(frame, state, activityRow);
+  renderOverlay(frame, state.overlay, activityRow, timelineTop, options.theme ?? DEFAULT_THEME);
   if (budget.activityRows) renderActivity(frame, state, activityRow, options);
 
   return frame;
@@ -198,7 +200,7 @@ export function renderTuiLiveFrame(state: TuiUiState, options: TuiLiveLayoutOpti
     renderTimeline(frame, state, timelineTop, budget.timelineRows, options.theme);
   renderStatus(frame, state, statusRow, options);
   renderPrompt(frame, state, promptTop, width, budget.promptLineCount, options.theme);
-  renderOverlay(frame, state, activityRow);
+  renderOverlay(frame, state.overlay, activityRow, timelineTop, options.theme ?? DEFAULT_THEME);
   if (budget.activityRows) renderActivity(frame, state, activityRow, options);
 
   return frame;
@@ -474,18 +476,27 @@ function promptLineViewport(
   };
 }
 
-function renderOverlay(frame: TuiFrame, state: TuiUiState, maxRows: number): void {
-  if (!state.overlay || maxRows <= 0) return;
+function renderOverlay(
+  frame: TuiFrame,
+  overlay: TuiUiState['overlay'],
+  maxRows: number,
+  transcriptRows: number,
+  theme: TuiTheme
+): void {
+  if (!overlay || maxRows <= 0) return;
+  if (overlay.type === 'commands' || overlay.type === 'files') {
+    renderComposerPicker(frame, overlay, transcriptRows, theme);
+    return;
+  }
 
-  if (state.overlay.type === 'sessions') {
-    const overlay = state.overlay;
+  if (overlay.type === 'sessions') {
     const request = overlay.request;
     const visibleCount = Math.max(
       0,
       Math.min(maxRows - 1, request.maxVisibleItems ?? maxRows - 1, request.sessions.length)
     );
     const start = sessionPickerStartIndex(
-      state.overlay.selectedIndex,
+      overlay.selectedIndex,
       visibleCount,
       request.sessions.length
     );
@@ -513,8 +524,7 @@ function renderOverlay(frame: TuiFrame, state: TuiUiState, maxRows: number): voi
     return;
   }
 
-  if (state.overlay.type === 'model') {
-    const overlay = state.overlay;
+  if (overlay.type === 'model') {
     const request = overlay.request;
     const pickerState = createModelPickerState({ ...request, visibleStart: 0 });
     const visibleCount = Math.max(
@@ -522,7 +532,7 @@ function renderOverlay(frame: TuiFrame, state: TuiUiState, maxRows: number): voi
       Math.min(maxRows - 1, request.maxVisibleItems ?? maxRows - 1, request.models.length)
     );
     const start = sessionPickerStartIndex(
-      state.overlay.selectedIndex,
+      overlay.selectedIndex,
       visibleCount,
       request.models.length
     );
@@ -553,8 +563,7 @@ function renderOverlay(frame: TuiFrame, state: TuiUiState, maxRows: number): voi
     return;
   }
 
-  if (state.overlay.type === 'edit') {
-    const overlay = state.overlay;
+  if (overlay.type === 'edit') {
     const req = overlay.request;
     const visibleCount = Math.max(0, Math.min(maxRows - 1, 10, req.candidates.length));
     const start = pickerStartIndex(overlay.selectedIndex, visibleCount, req.candidates.length);
@@ -584,39 +593,7 @@ function renderOverlay(frame: TuiFrame, state: TuiUiState, maxRows: number): voi
     return;
   }
 
-  if (state.overlay.type === 'commands' || state.overlay.type === 'files') {
-    const overlay = state.overlay;
-    const visibleCount = Math.max(0, Math.min(maxRows - 2, 10, overlay.items.length || 1));
-    const start = pickerStartIndex(overlay.selectedIndex, visibleCount, overlay.items.length);
-    const visibleItems = overlay.items.slice(start, start + visibleCount);
-    const title =
-      overlay.type === 'commands'
-        ? `Commands${overlay.query ? ` "${overlay.query}"` : ''}`
-        : `Files${overlay.query ? ` "${overlay.query}"` : ''}`;
-    const rows = [
-      `${title} (${overlay.items.length} match${overlay.items.length === 1 ? '' : 'es'})`,
-      ...(overlay.items.length === 0
-        ? ['  No matching items']
-        : visibleItems.map((item, offset) => {
-            const index = start + offset;
-            const marker = index === overlay.selectedIndex ? '›' : ' ';
-            const description = item.description ? `  ${item.description}` : '';
-            return `${marker} ${item.label}${description}`;
-          })),
-    ].map(row => truncateCells(row, frame.width));
-
-    rows.slice(0, maxRows).forEach((line, index) => {
-      writeFrameText(frame, index, 0, line);
-    });
-    // Clear any remaining transcript rows below overlay content
-    for (let i = rows.length; i < maxRows; i++) {
-      writeFrameText(frame, i, 0, '');
-    }
-    return;
-  }
-
-  if (state.overlay.type === 'permission') {
-    const overlay = state.overlay;
+  if (overlay.type === 'permission') {
     const picker = createPermissionDecisionPickerState(overlay.request);
     const rows = [
       `Tool Permission: ${overlay.request.name}`,
@@ -637,7 +614,7 @@ function renderOverlay(frame: TuiFrame, state: TuiUiState, maxRows: number): voi
     return;
   }
 
-  if (state.overlay.type === 'shortcuts') {
+  if (overlay.type === 'shortcuts') {
     const rows = [
       'Orion Pixel · Shortcuts',
       '/ commands   @ files   ? help   Ctrl+O tools',
@@ -651,6 +628,51 @@ function renderOverlay(frame: TuiFrame, state: TuiUiState, maxRows: number): voi
       writeFrameText(frame, index, 0, line);
     });
   }
+}
+
+function renderComposerPicker(
+  frame: TuiFrame,
+  overlay: Extract<NonNullable<TuiUiState['overlay']>, { type: 'commands' | 'files' }>,
+  endRow: number,
+  theme: TuiTheme
+): void {
+  const availableRows = Math.min(endRow, MAX_COMPOSER_PICKER_ROWS);
+  if (availableRows <= 0) return;
+  const rows: Array<{ text: string; selected?: boolean }> = [];
+  if (overlay.type === 'files' && availableRows > 1) {
+    const query = singleLine(overlay.query);
+    rows.push({ text: query ? `Files "${query}"` : 'Files' });
+  }
+  const count = Math.min(availableRows - rows.length, overlay.items.length);
+  const start = pickerStartIndex(overlay.selectedIndex, count, overlay.items.length);
+  const items = overlay.items.slice(start, start + count);
+  const labelWidth = Math.min(18, frame.width - 4);
+  for (const [index, item] of items.entries()) {
+    const selected = start + index === overlay.selectedIndex;
+    const marker = selected ? '›' : ' ';
+    const label = singleLine(item.label);
+    const description = item.description ? singleLine(item.description) : '';
+    const text =
+      overlay.type === 'commands' &&
+      frame.width >= 40 &&
+      description &&
+      stringWidth(label) <= labelWidth
+        ? `${marker} ${label}${' '.repeat(labelWidth - stringWidth(label) + 2)}${description}`
+        : `${marker} ${label}`;
+    rows.push({ text, selected });
+  }
+  if (!items.length) {
+    rows.push({
+      text: overlay.type === 'commands' ? '  No matching commands' : '  No matching files',
+    });
+  }
+  rows.forEach(({ text, selected }, index) => {
+    const row = endRow - rows.length + index;
+    const style = selected ? theme.pickerSelected : undefined;
+    // Overwrite the entire row, including continuation cells from wide characters.
+    writeFrameText(frame, row, 0, ' '.repeat(frame.width), style);
+    writeFrameText(frame, row, 0, ellipsizeCells(text, frame.width), style);
+  });
 }
 
 function sessionPickerStartIndex(

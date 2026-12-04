@@ -20,6 +20,7 @@ import {
   createPermissionDecisionPickerState,
   createPromptState,
   createSessionRestoredView,
+  createStatusSnapshot,
   formatResearchLifecycleEvent,
   projectResearchLifecycleEvent,
   subtaskEventToTimelineEntry,
@@ -213,6 +214,7 @@ export type TuiUiAction =
   | { type: 'finalizeTranscript'; id: string; patch?: Partial<Omit<TranscriptEntry, 'id'>> }
   | { type: 'removeTranscript'; id: string }
   | { type: 'replaceTranscript'; entries: TranscriptEntry[] }
+  | { type: 'startSession'; sessionId: string; model?: string }
   | { type: 'clearTranscript' }
   | { type: 'setPrompt'; value: string; cursor?: number }
   | { type: 'setStatus'; message: string }
@@ -357,6 +359,25 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
         ),
       });
     }
+
+    case 'startSession':
+      return {
+        ...state,
+        overlay: null,
+        goal: null,
+        research: null,
+        researchEvents: [],
+        subtaskTimeline: [],
+        statusMessage: '',
+        statusState: {
+          ...initialTuiUiState.statusState,
+          snapshot: createStatusSnapshot({
+            renderer: 'tui',
+            model: action.model,
+            sessionId: action.sessionId,
+          }),
+        },
+      };
 
     case 'clearTranscript':
       return {
@@ -540,20 +561,25 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
     case 'followupQueueChanged':
       return { ...state, followupQueue: action.snapshot };
 
-    case 'showCommandPalette':
+    case 'showCommandPalette': {
+      const previous = state.overlay;
+      const previousValue =
+        previous?.type === 'commands' && previous.query === action.query
+          ? previous.items[previous.selectedIndex]?.value
+          : undefined;
       return {
         ...state,
         overlay: {
           type: 'commands',
           query: action.query,
           items: action.items,
-          selectedIndex: clampNumber(
-            state.overlay?.type === 'commands' ? state.overlay.selectedIndex : 0,
+          selectedIndex: Math.max(
             0,
-            Math.max(0, action.items.length - 1)
+            action.items.findIndex(item => item.value === previousValue)
           ),
         },
       };
+    }
 
     case 'showFilePicker':
       return {
@@ -814,6 +840,14 @@ export function createTuiUiEventSink(
     toolFinished: event => dispatch({ type: 'toolFinished', event }),
     sessionRestored: (event: RuntimeSessionRestoredEvent) => {
       const view = createSessionRestoredView(event);
+      if (event.reason === 'new') {
+        dispatch({ type: 'startSession', sessionId: event.sessionId, model: event.model });
+        dispatch({
+          type: 'appendTranscript',
+          entry: { id: idFactory(), role: 'status', title: 'new', content: view.headline },
+        });
+        return;
+      }
       const lines = [view.headline];
       if (view.summary) lines.push(`Summary: ${view.summary}`);
       if (view.summaryGeneratedAt) {

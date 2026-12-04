@@ -3,9 +3,15 @@ import type { StyledRow, TuiTheme } from '../tui-core/style';
 import { TuiInputParser, type TuiInputEvent, type TuiKey } from '../tui-core/input-parser';
 import type { UiEventSink } from '../runtime/ui-events';
 import type { ToolDetailRepository } from '../runtime/tool-detail-repository';
-import { findCommand, getCommands } from '../commands';
+import { findCommand } from '../commands';
 import { measureTuiLiveFrameHeight, renderTuiLiveFrame, renderTuiUiFrame } from './layout';
-import { getFileQuery, visibleCommandItems, visibleFileItems, type TuiPickerItem } from './pickers';
+import {
+  getCommandToken,
+  getFileQuery,
+  visibleCommandItems,
+  visibleFileItems,
+  type TuiPickerItem,
+} from './pickers';
 import type { TuiMotionPreference, TuiStatusItem, UIConfig } from '../services/global-config';
 import { createPermissionDecisionPickerState } from '../runtime/ui-view-model';
 import {
@@ -125,6 +131,7 @@ export class TuiRunner {
   private historySearchQuery = '';
   private historySearchIndex = 0;
   private historySearchMatch = '';
+  private dismissedCommandToken?: string;
   private animationFrame = 0;
   private animationTimer: ReturnType<typeof setInterval> | null = null;
   private surfaceFailed = false;
@@ -717,19 +724,14 @@ export class TuiRunner {
           this.completeCommand(overlay.items[overlay.selectedIndex], false);
           return;
         case 'enter':
-          if (/^\/(?:tool-output|redraw)(?:\s|$)/u.test(this.state.prompt.value.trim())) {
-            this.dispatch({ type: 'closeOverlay' });
-            this.submitPrompt();
-            return;
+          if (value.trim() !== '/' || overlay.selectedIndex !== 0) {
+            const selected = overlay.items[overlay.selectedIndex];
+            if (selected) this.completeCommand(selected, true);
+            else this.submitPrompt();
           }
-          if (this.hasRecognizedCommandArguments()) {
-            this.dispatch({ type: 'closeOverlay' });
-            this.submitPrompt();
-            return;
-          }
-          this.completeCommand(overlay.items[overlay.selectedIndex], true);
           return;
         case 'escape':
+          this.dismissedCommandToken = getCommandToken(value);
           this.dispatch({ type: 'closeOverlay' });
           return;
       }
@@ -854,10 +856,10 @@ export class TuiRunner {
         this.updatePrompt(deleteAfterCursor(value, cursor));
         return;
       case 'left':
-        this.dispatch({ type: 'setPrompt', value, cursor: previousBoundary(value, cursor) });
+        this.updatePrompt({ value, cursor: previousBoundary(value, cursor) });
         return;
       case 'right':
-        this.dispatch({ type: 'setPrompt', value, cursor: nextBoundary(value, cursor) });
+        this.updatePrompt({ value, cursor: nextBoundary(value, cursor) });
         return;
       case 'home':
         this.moveCursorLineHome();
@@ -866,7 +868,7 @@ export class TuiRunner {
         this.moveCursorLineEnd();
         return;
       case 'ctrl+u':
-        this.dispatch({ type: 'setPrompt', value: '', cursor: 0 });
+        this.updatePrompt({ value: '', cursor: 0 });
         this.dispatch({ type: 'closeOverlay' });
         return;
       case 'ctrl+w':
@@ -880,15 +882,15 @@ export class TuiRunner {
         if (this.state.processing) this.options.onInterrupt?.();
         return;
       case 'tab':
+        if (getCommandToken(value)) {
+          this.syncPromptOverlay(value, cursor, true);
+          return;
+        }
         if (this.state.processing && value.trim()) {
           this.queuePrompt();
           return;
         }
-        if (value.startsWith('/')) {
-          this.syncPromptOverlay(value);
-        } else if (getFileQuery(value)) {
-          this.syncPromptOverlay(value);
-        }
+        this.syncPromptOverlay(value, cursor);
         return;
       case 'up':
         this.moveCursorUpOrHistory();
@@ -908,12 +910,12 @@ export class TuiRunner {
 
   private queuePrompt(): void {
     const input = this.state.prompt.value.trim();
-    if (!input) return;
+    if (!input || getCommandToken(input)) return;
     try {
       const queued = this.options.onQueueSubmit?.(input);
       if (queued === false) return;
       this.history = pushHistoryEntry(this.history, input);
-      this.dispatch({ type: 'setPrompt', value: '', cursor: 0 });
+      this.updatePrompt({ value: '', cursor: 0 });
       this.dispatch({ type: 'closeOverlay' });
       if (queued instanceof Promise) void queued.catch(() => this.reportSubmitFailure());
     } catch {
@@ -942,7 +944,7 @@ export class TuiRunner {
     const match = matches[this.historySearchIndex % matches.length];
     this.historySearchIndex += 1;
     this.historySearchMatch = match;
-    this.dispatch({ type: 'setPrompt', value: match, cursor: match.length });
+    this.updatePrompt({ value: match, cursor: match.length });
     this.dispatch({
       type: 'setStatus',
       message: `History ${((this.historySearchIndex - 1) % matches.length) + 1}/${matches.length}`,
@@ -963,7 +965,7 @@ export class TuiRunner {
           await writeFile(filePath, original, { encoding: 'utf8', mode: 0o600 });
           await this.options.onOpenExternalEditor!(filePath);
           const next = await readFile(filePath, 'utf8');
-          this.dispatch({ type: 'setPrompt', value: next, cursor: next.length });
+          this.updatePrompt({ value: next, cursor: next.length });
         } finally {
           await rm(directory, { recursive: true, force: true });
         }
@@ -1006,7 +1008,7 @@ export class TuiRunner {
     const { value, cursor } = this.state.prompt;
     const { line, col } = lineColOfCursor(value, cursor);
     if (line > 0) {
-      this.dispatch({ type: 'setPrompt', value, cursor: cursorOfLineCol(value, line - 1, col) });
+      this.updatePrompt({ value, cursor: cursorOfLineCol(value, line - 1, col) });
     } else {
       this.historyBack();
     }
@@ -1022,7 +1024,7 @@ export class TuiRunner {
     const lines = value.split('\n');
     const { line, col } = lineColOfCursor(value, cursor);
     if (line < lines.length - 1) {
-      this.dispatch({ type: 'setPrompt', value, cursor: cursorOfLineCol(value, line + 1, col) });
+      this.updatePrompt({ value, cursor: cursorOfLineCol(value, line + 1, col) });
     } else {
       this.historyForward();
     }
@@ -1030,20 +1032,17 @@ export class TuiRunner {
 
   /** Home: move to the start of the current visual line (not whole buffer). */
   private moveCursorLineHome(): void {
-    if (this.state.overlay) return;
     const { value, cursor } = this.state.prompt;
     const { line } = lineColOfCursor(value, cursor);
-    this.dispatch({ type: 'setPrompt', value, cursor: cursorOfLineCol(value, line, 0) });
+    this.updatePrompt({ value, cursor: cursorOfLineCol(value, line, 0) });
   }
 
   /** End: move to the end of the current visual line (not whole buffer). */
   private moveCursorLineEnd(): void {
-    if (this.state.overlay) return;
     const { value, cursor } = this.state.prompt;
     const { line } = lineColOfCursor(value, cursor);
     const lines = value.split('\n');
-    this.dispatch({
-      type: 'setPrompt',
+    this.updatePrompt({
       value,
       cursor: cursorOfLineCol(value, line, lines[line].length),
     });
@@ -1052,11 +1051,16 @@ export class TuiRunner {
   private submitPrompt(options: { allowEmpty?: boolean } = {}): void {
     const { value: input, cursor } = this.state.prompt;
     if (!input.trim() && !options.allowEmpty) return;
-    this.dispatch({ type: 'setPrompt', value: '', cursor: 0 });
+    if (input.trim() === '/') {
+      this.syncPromptOverlay(input, cursor, true);
+      return;
+    }
+    this.updatePrompt({ value: '', cursor: 0 });
     try {
       const submission = this.handleLocalCommand(input) || this.options.onSubmit?.(input);
       if (submission === false) {
-        this.dispatch({ type: 'setPrompt', value: input, cursor });
+        this.dismissedCommandToken = getCommandToken(input);
+        this.updatePrompt({ value: input, cursor });
         return;
       }
       this.history = pushHistoryEntry(this.history, input);
@@ -1074,10 +1078,6 @@ export class TuiRunner {
 
   private handleLocalCommand(input: string): boolean {
     const command = input.trim();
-    if (command === '/redraw') {
-      this.forceOwnedRedraw();
-      return true;
-    }
     if (command === '/queue') {
       const items = this.state.followupQueue.items;
       this.dispatch({
@@ -1108,7 +1108,7 @@ export class TuiRunner {
       });
       return true;
     }
-    if (command.startsWith('/tool-output')) {
+    if (/^\/tool-output(?:\s|$)/u.test(command)) {
       this.dispatch({
         type: 'setStatus',
         message: 'Usage: /tool-output adaptive|collapsed|full',
@@ -1131,24 +1131,30 @@ export class TuiRunner {
 
   private updatePrompt(next: { value: string; cursor: number }): void {
     this.dispatch({ type: 'setPrompt', value: next.value, cursor: next.cursor });
-    this.syncPromptOverlay(next.value);
+    this.syncPromptOverlay(next.value, next.cursor);
   }
 
-  private syncPromptOverlay(value: string): void {
-    if (this.state.overlay?.type === 'shortcuts' && value.trim()) {
-      this.dispatch({ type: 'closeOverlay' });
+  private syncPromptOverlay(value: string, cursor: number, reopen = false): void {
+    const token = getCommandToken(value);
+    if (reopen || token !== this.dismissedCommandToken) this.dismissedCommandToken = undefined;
+    const overlay = this.state.overlay;
+    if (overlay?.type === 'shortcuts') {
+      if (value.trim()) this.dispatch({ type: 'closeOverlay' });
+    } else if (overlay && overlay.type !== 'commands' && overlay.type !== 'files') {
+      return;
     }
 
-    if (value.startsWith('/')) {
+    if (token && cursor > 0 && cursor <= token.length && token !== this.dismissedCommandToken) {
+      const query = token.slice(1);
       this.dispatch({
         type: 'showCommandPalette',
-        query: value.slice(1),
-        items: visibleTuiCommandItems(value),
+        query,
+        items: visibleCommandItems(query),
       });
       return;
     }
 
-    const fileQuery = getFileQuery(value);
+    const fileQuery = cursor === value.length ? getFileQuery(value) : null;
     if (fileQuery) {
       this.dispatch({
         type: 'showFilePicker',
@@ -1165,27 +1171,20 @@ export class TuiRunner {
   }
 
   private completeCommand(item: TuiPickerItem | undefined, submitImmediately: boolean): void {
-    if (!item) return;
-    const command = getCommands().find(candidate => candidate.name === item.value);
-    const needsArgs =
-      item.value === 'tool-output' ||
-      Boolean(command?.argumentHint || command?.params?.some(param => param.required));
-    const value = `/${item.value}${needsArgs ? ' ' : ''}`;
-    const promptAlreadyMatchesCommand = this.state.prompt.value.trim() === `/${item.value}`;
-    const nextValue = promptAlreadyMatchesCommand ? `/${item.value}` : value;
+    const { value } = this.state.prompt;
+    const token = getCommandToken(value);
+    if (!item || !token) return;
+    const command = findCommand(item.value);
+    const tail = value.slice(token.length);
+    const separator = !submitImmediately && !tail && command?.argumentHint ? ' ' : '';
+    this.dismissedCommandToken = item.label;
     this.dispatch({ type: 'closeOverlay' });
-    this.dispatch({ type: 'setPrompt', value: nextValue, cursor: nextValue.length });
-    if (submitImmediately && (!needsArgs || promptAlreadyMatchesCommand)) {
-      this.submitPrompt();
-    }
-  }
-
-  private hasRecognizedCommandArguments(): boolean {
-    const prompt = this.state.prompt.value.trim();
-    const match = prompt.match(/^\/([^\s]+)\s+\S/u);
-    if (!match) return false;
-    const name = match[1].toLowerCase();
-    return findCommand(name) !== undefined;
+    this.dispatch({
+      type: 'setPrompt',
+      value: item.label + separator + tail,
+      cursor: item.label.length + separator.length,
+    });
+    if (submitImmediately) this.submitPrompt();
   }
 
   private completeFile(item: TuiPickerItem | undefined): void {
@@ -1599,10 +1598,6 @@ function insertAtCursor(
     value: value.slice(0, safeCursor) + text + value.slice(safeCursor),
     cursor: safeCursor + text.length,
   };
-}
-
-function visibleTuiCommandItems(input: string): TuiPickerItem[] {
-  return visibleCommandItems(input);
 }
 
 function safeFileName(value: string): string {
