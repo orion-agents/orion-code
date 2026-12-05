@@ -269,6 +269,10 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             elif last_user.startswith(V4_QUEUE_PREFIX):
                 self.server.v4_user_requests.append(last_user)
                 self.write_text_stream([f"v4-ack {last_user}"], delay=0.04)
+            elif last_user == "queue origin":
+                self.write_chunk({"content": "queue-origin-active "})
+                self.server.queue_stream_continue.wait(timeout=15)
+                self.write_text_stream(["queue-origin-finished"], delay=0.04)
             elif "default exec probe" in last_user and has_tool_result:
                 receipt = next(
                     message for message in messages[last_user_index + 1 :]
@@ -652,6 +656,7 @@ def main() -> int:
     mock_server.resize_tool_gate = resize_tool_gate
     mock_server.v4_tool_gate = Path(config_dir) / "release-v4-tool"
     mock_server.v4_user_requests = []
+    mock_server.queue_stream_continue = threading.Event()
     write_mock_orion_config(
         config_dir,
         base_url=mock_base_url,
@@ -1269,7 +1274,7 @@ def main() -> int:
             timeout=8,
             start_offset=revision_start,
         )
-        wait_for_composer("after revised response")
+        wait_for_composer("after revised response", working=False)
         wait_for_visible("revision-final-response", "TUI did not keep the restarted response visible")
         assert_user_submission_once(
             "修正目标",
@@ -1280,14 +1285,16 @@ def main() -> int:
         # Tab queues a bounded FIFO follow-up without aborting the active turn.
         queue_start = len(b"".join(output))
         os.write(master, b"queue origin\r")
-        wait_for(master, output, "first-response-part-1", timeout=8, start_offset=queue_start)
-        os.write(master, b"queued follow-up")
-        wait_for(master, output, "queued follow-up", timeout=5, start_offset=queue_start)
-        os.write(master, b"\t")
-        wait_for(master, output, "Next turn 1/16", timeout=8, start_offset=queue_start)
+        try:
+            wait_for_visible("queue-origin-active", "The original turn is not streaming")
+            wait_for_composer("before the first queued follow-up", "", working=True)
+            os.write(master, b"queued follow-up\t")
+            wait_for_visible("Next turn 1/16", "The follow-up was not queued during the turn")
+        finally:
+            mock_server.queue_stream_continue.set()
         wait_for(master, output, "queued-followup-response", timeout=12, start_offset=queue_start)
         wait_for(master, output, "BUILD", timeout=5, start_offset=queue_start)
-        wait_for_composer("after queued follow-up")
+        wait_for_composer("after queued follow-up", working=False)
 
         # Escape owns interruption; it must not enter the Ctrl+C exit flow.
         interrupt_start = len(b"".join(output))
