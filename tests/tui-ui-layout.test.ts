@@ -405,7 +405,7 @@ describe('tui-ui layout', () => {
       },
     ]);
     const runningRows = renderFrameRows(renderTuiLiveFrame(started, { width: 72, height: 10 }));
-    expect(runningRows.join('\n')).toContain('⚙ #7 exec_command running');
+    expect(runningRows.some(row => row.trimEnd() === '⚙ #7 exec_command')).toBe(true);
     expect(runningRows.join('\n')).not.toContain('call_00_');
 
     const finished = tuiUiReducer(started, {
@@ -418,7 +418,7 @@ describe('tui-ui layout', () => {
       }),
     });
     const readyRows = renderFrameRows(renderTuiLiveFrame(finished, { width: 72, height: 10 }));
-    expect(readyRows.join('\n')).not.toContain('exec_command running');
+    expect(readyRows.join('\n')).not.toContain('⚙ #7');
     expect(finished.statusState.activeTools).toBe(0);
   });
 

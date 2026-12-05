@@ -1686,6 +1686,102 @@ describe('tui-ui runner', () => {
     await surface.unmount();
   });
 
+  it.each(['reflow', 'clip'] as const)(
+    'replaces running tool rows during width drags in a %s terminal without touching history',
+    async mode => {
+      const terminal = new Terminal({
+        cols: 110,
+        rows: 24,
+        scrollback: 400,
+        allowProposedApi: true,
+        ...(mode === 'clip' && { windowsPty: { backend: 'winpty', buildNumber: 19044 } }),
+      });
+      const write = (text: string) => new Promise<void>(resolve => terminal.write(text, resolve));
+      const output = new MemoryOutput();
+      jest.spyOn(output, 'write').mockImplementation(chunk => {
+        terminal.write(chunk);
+        return true;
+      });
+      const surface = new InlineTerminalSurface({ output });
+      const history = Array.from({ length: 44 }, (_, index) => `shell-history-${index + 10}`);
+      await write(`${history.join('\r\n')}\r\n`);
+      await surface.mount(110, 24);
+      const runner = new TuiRunner({ output, width: 110, height: 24, surface, motion: 'off' });
+      const readRows = () => {
+        const buffer = terminal.buffer.active;
+        return Array.from(
+          { length: buffer.length },
+          (_, index) => buffer.getLine(index)?.translateToString(true) ?? ''
+        );
+      };
+      const settle = async () => {
+        runner.getScheduler().flush();
+        await surface.whenIdle();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await surface.whenIdle();
+        await write('');
+      };
+      const command = `cd /fixture/workspace && printf '%s' ${'long-argument '.repeat(15)}`;
+      const tools = Array.from({ length: 6 }, (_, index) =>
+        makeToolStartedEvent({
+          callId: `active-${index}`,
+          name: 'exec_command',
+          sequence: index + 29,
+          command,
+        })
+      );
+      const assertRunning = (startScrollback: number): void => {
+        const { baseY } = terminal.buffer.active;
+        const lines = readRows();
+        const live = lines.slice(baseY).join('\n');
+        expect(lines).toEqual(expect.arrayContaining(history));
+        expect(lines.slice(0, baseY).join('\n')).not.toMatch(/⚙ #|Running tools|草稿 DRAFT/u);
+        expect(baseY).toBe(startScrollback);
+        for (const tool of tools) {
+          expect(live.match(new RegExp(`⚙ #${tool.sequence} `, 'gu'))).toHaveLength(1);
+        }
+        expect(live).toContain('│ › 草稿 DRAFT');
+      };
+
+      try {
+        runner.events.setStatus('model=qwen3.8-flash');
+        runner.events.setProcessing(true);
+        tools.forEach(tool => runner.events.toolStarted?.(tool));
+        runner.feedInput('草稿 DRAFT');
+        await settle();
+        const startScrollback = terminal.buffer.active.baseY;
+        const widths = Array.from({ length: 43 }, (_, index) => 108 - 2 * index);
+        for (const width of [...widths, ...widths.slice().reverse(), 110]) {
+          terminal.resize(width, 24);
+          runner.resize(width, 24);
+          await settle();
+          assertRunning(startScrollback);
+        }
+        for (const width of [92, 52, 83, 24, 110]) {
+          terminal.resize(width, 24);
+          runner.resize(width, 24);
+        }
+        await settle();
+        assertRunning(startScrollback);
+
+        tools.forEach(tool =>
+          runner.events.toolFinished?.(makeToolFinishedEvent({ ...tool, success: true }))
+        );
+        runner.events.append({ role: 'assistant', content: 'TOOL-RESIZE-COMPLETE' });
+        runner.events.setProcessing(false);
+        await runner.flushTranscriptCommits();
+        await settle();
+        const text = readRows().join('\n');
+        expect(text).not.toMatch(/⚙ #|Running tools/u);
+        expect(text.match(/TOOL-RESIZE-COMPLETE/gu)).toHaveLength(1);
+      } finally {
+        runner.stop();
+        await surface.unmount();
+        terminal.dispose();
+      }
+    }
+  );
+
   it('commits the final styled revision after a same-length streaming update', async () => {
     const out = new MemoryOutput();
     const surface = new InlineTerminalSurface({ output: out });

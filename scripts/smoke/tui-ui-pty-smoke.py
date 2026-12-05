@@ -12,6 +12,7 @@ import os
 import pty
 import re
 import select
+import shlex
 import signal
 import struct
 import subprocess
@@ -382,6 +383,22 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 exec_passed = result.get("success") is True and "deploy-check" in result.get("output", "")
                 marker = "default-exec-completed" if exec_passed else "default-exec-failed"
                 self.write_text_stream([marker], delay=0.05)
+            elif last_user == "resize during tool":
+                if has_tool_result:
+                    receipt = next(
+                        message for message in messages[last_user_index + 1 :]
+                        if message.get("role") == "tool"
+                    )
+                    result = json.loads(receipt.get("content", "{}"))
+                    finished = result.get("success") is True and "resize-gate-released" in result.get("output", "")
+                    marker = "active-tool-resize-finished" if finished else "active-tool-resize-failed"
+                    self.write_text_stream([marker], delay=0.05)
+                else:
+                    gate = shlex.quote(str(self.server.resize_tool_gate))
+                    self.write_exec_tool_call(
+                        "call-active-resize",
+                        f"while [ ! -f {gate} ]; do sleep 0.05; done; printf '%s\\n' resize-gate-released",
+                    )
             elif has_tool_result:
                 self.write_text_stream(["tool-final-response "], delay=0.05)
             elif "tool order test" in last_user:
@@ -533,12 +550,18 @@ print("python block")
         self.write_chunk({"reasoning_content": "Checking workspace status. " * 40})
         self.write_chunk({"content": "I will run a command to check the deploy status.\n\n"})
         time.sleep(0.05)
+        self.write_exec_tool_call("call-exec", "echo deploy-check")
+
+    def write_exec_tool_call(self, call_id: str, command: str) -> None:
         self.write_chunk({
             "tool_calls": [{
                 "index": 0,
-                "id": "call-exec",
+                "id": call_id,
                 "type": "function",
-                "function": {"name": "exec_command", "arguments": "{\"command\":\"echo deploy-check\"}"},
+                "function": {
+                    "name": "exec_command",
+                    "arguments": json.dumps({"command": command}),
+                },
             }],
         })
         time.sleep(0.05)
@@ -671,6 +694,8 @@ def main() -> int:
     repo = Path(__file__).resolve().parents[2]
     mock_server, mock_base_url = start_mock_openai_server()
     config_dir = tempfile.mkdtemp(prefix="orion-code-tui-pty-")
+    resize_tool_gate = Path(config_dir) / "release-active-resize-tool"
+    mock_server.resize_tool_gate = resize_tool_gate
     write_mock_orion_config(
         config_dir,
         base_url=mock_base_url,
@@ -1154,6 +1179,37 @@ def main() -> int:
         os.write(master, b"q")
         wait_for(master, output, "BUILD", timeout=8, start_offset=inspector_start)
         expect_prompt_frame("after tool final response")
+
+        # Keep a real command active until the resize and native-input checks finish.
+        resize_start = len(b"".join(output))
+        os.write(master, b"resize during tool\r")
+        wait_for(master, output, "Running tools", timeout=8, start_offset=resize_start)
+        os.write(master, "拖动草稿".encode("utf-8"))
+        expect_prompt_frame("running tool before resize", "拖动草稿")
+        try:
+            for new_cols in [98, 96, 48, 46, 44, 28, 26, 24, 74, 100]:
+                sync_screen()
+                offset = len(b"".join(output))
+                model.resize(rows=24, cols=new_cols)
+                set_window_size(slave, rows=24, cols=new_cols)
+                os.killpg(process.pid, signal.SIGWINCH)
+                wait_for(master, output, "Running tools", timeout=3, start_offset=offset)
+                expect_prompt_frame(f"running tool at {new_cols} columns", "拖动草稿")
+                visible = sync_screen()
+                active = re.findall(r"^⚙ #\d+ exec_command *$", visible, re.MULTILINE)
+                if len(active) != 1:
+                    raise AssertionError(f"Expected one active command at {new_cols} columns:\n{visible}")
+                if screen_dir and new_cols in (24, 100):
+                    (Path(screen_dir) / f"running-tool-{new_cols}.txt").write_text(visible, encoding="utf-8")
+        finally:
+            resize_tool_gate.touch()
+        wait_for_retained("active-tool-resize-finished", "active command did not finish after drag")
+        expect_prompt_frame("after running tool resize", "拖动草稿")
+        if any("⚙ #" in row for row in model.all_lines()):
+            raise AssertionError("The finished active tool left a running row behind")
+        assert_retained("tool-final-response", "Tool resize erased prior output", model)
+        os.write(master, b"\x15")
+        print("ACTIVE_TOOL_RESIZE_OK", flush=True)
 
         # Resize an expanded Thinking record in the app-owned history view.
         thinking_start = len(b"".join(output))

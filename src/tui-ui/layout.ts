@@ -128,6 +128,13 @@ function activeSubtaskTimelineEntries(state: TuiUiState) {
   );
 }
 
+/** A running block must fit the supported width before the terminal sends SIGWINCH. */
+function liveExecutionWidth(state: TuiUiState, width: number): number {
+  return state.statusState.activeTools > 0 || state.statusState.activeSubtasks > 0
+    ? Math.min(width, MIN_WIDTH - 1)
+    : width;
+}
+
 /**
  * Measure the cursor-owned live block. Idle TUI state stays compact like an
  * ordinary shell prompt. Composer pickers draw into this same block, so opening
@@ -140,7 +147,10 @@ export function measureTuiLiveFrameHeight(
   options: TuiTranscriptLayoutOptions = {}
 ): number {
   const safeWidth = Math.max(MIN_WIDTH, Math.floor(width));
-  const transcriptWidth = resolveTranscriptWidth(safeWidth, options.transcriptWidth);
+  const transcriptWidth = resolveTranscriptWidth(
+    liveExecutionWidth(state, safeWidth),
+    options.transcriptWidth
+  );
   const safeMaxHeight = Math.max(MIN_HEIGHT, Math.floor(maxHeight));
   if (state.overlay && state.overlay.type !== 'commands' && state.overlay.type !== 'files') {
     return safeMaxHeight;
@@ -197,6 +207,7 @@ export function renderTuiLiveFrame(state: TuiUiState, options: TuiLiveLayoutOpti
   const width = Math.max(MIN_WIDTH, Math.floor(options.width));
   const height = Math.max(MIN_HEIGHT, Math.floor(options.height));
   const frame = createTuiFrame(width, height);
+  const executionWidth = liveExecutionWidth(state, width);
 
   const budget = computeBudget(height, state);
   const promptTop = height - budget.promptRows;
@@ -206,11 +217,11 @@ export function renderTuiLiveFrame(state: TuiUiState, options: TuiLiveLayoutOpti
 
   renderLiveTranscript(frame, state, 0, budget.transcriptRows, options);
   if (budget.timelineRows > 0)
-    renderTimeline(frame, state, timelineTop, budget.timelineRows, options.theme);
-  renderStatus(frame, state, statusRow, options);
+    renderTimeline(frame, state, timelineTop, budget.timelineRows, options.theme, executionWidth);
+  renderStatus(frame, state, statusRow, options, executionWidth);
   renderPrompt(frame, state, promptTop, budget.promptLineCount, options.theme, MIN_WIDTH);
   renderOverlay(frame, state.overlay, activityRow, timelineTop, options.theme ?? DEFAULT_THEME);
-  if (budget.activityRows) renderActivity(frame, state, activityRow, options);
+  if (budget.activityRows) renderActivity(frame, state, activityRow, options, executionWidth);
 
   return options.terminalRows && !state.overlay
     ? limitLiveTranscriptReflow(frame, budget.transcriptRows, options.terminalRows)
@@ -248,7 +259,10 @@ function renderLiveTranscript(
   maxRows: number,
   options: TuiTranscriptLayoutOptions
 ): void {
-  const width = resolveTranscriptWidth(frame.width, options.transcriptWidth);
+  const width = resolveTranscriptWidth(
+    liveExecutionWidth(state, frame.width),
+    options.transcriptWidth
+  );
   const rows = liveTuiTranscriptRecords(state).flatMap(entry =>
     layoutRecord(entry, width, options)
   );
@@ -282,21 +296,24 @@ function renderTimeline(
   state: TuiUiState,
   top: number,
   maxRows: number,
-  theme?: TuiTheme
+  theme?: TuiTheme,
+  width = frame.width
 ): void {
+  const compact = width < frame.width;
   const items: string[] = [];
   for (const t of activeSubtaskTimelineEntries(state)) {
     const mark = t.state === 'running' ? '▶' : '◦';
     const label = t.summary ?? t.objective ?? t.role;
     const sequence = state.subtaskTimeline.findIndex(entry => entry.taskId === t.taskId) + 1;
-    items.push(`${mark} #${sequence} ${t.role} · ${truncateCells(label, 34)} · ${t.state}`);
+    const identity = `${mark} #${sequence} ${t.role}`;
+    items.push(compact ? identity : `${identity} · ${truncateCells(label, 34)} · ${t.state}`);
   }
   for (const e of activeToolStarts(state)) {
-    items.push(`⚙ #${e.sequence} ${e.command ?? e.name} running`);
+    items.push(`⚙ #${e.sequence} ${compact ? e.name : `${e.command ?? e.name} running`}`);
   }
   const visible = items.slice(-maxRows);
   visible.forEach((line, index) => {
-    writeFrameText(frame, top + index, 0, truncateCells(line, frame.width), theme?.activityRunning);
+    writeFrameText(frame, top + index, 0, ellipsizeCells(line, width), theme?.activityRunning);
   });
 }
 
@@ -304,7 +321,8 @@ function renderStatus(
   frame: TuiFrame,
   state: TuiUiState,
   row: number,
-  options: TuiTranscriptLayoutOptions
+  options: TuiTranscriptLayoutOptions,
+  width = frame.width
 ): void {
   if (row < 0) return;
   const chrome = createTuiChromeViewModel(state, options.statusLine);
@@ -322,11 +340,11 @@ function renderStatus(
     column += stringWidth(text);
   };
 
-  if (mode) write(ellipsizeCells(mode.label, frame.width), segmentStyle(mode, theme, state));
+  if (mode) write(ellipsizeCells(mode.label, width), segmentStyle(mode, theme, state));
 
   // Claim space for compact labels before letting any single long label expand.
   // A model name or Goal objective must not crowd out the current phase or queue.
-  let remaining = frame.width - column;
+  let remaining = width - column;
   const visible = secondary.flatMap(segment => {
     const label = singleLine(segment.label);
     const compact = segment.compactLabel
@@ -354,9 +372,9 @@ function renderStatus(
     write(text, segmentStyle(segment, theme, state));
   }
 
-  if (!state.processing && options.mascot !== false && frame.width >= 48) {
+  if (!state.processing && options.mascot !== false && width >= 48) {
     const badge = `${separator}${pixelHunterBadge(chrome.pose, options.animationFrame)}`;
-    if (column + stringWidth(badge) <= frame.width) write(badge, theme.mascot);
+    if (column + stringWidth(badge) <= width) write(badge, theme.mascot);
   }
 }
 
@@ -364,7 +382,8 @@ function renderActivity(
   frame: TuiFrame,
   state: TuiUiState,
   row: number,
-  options: TuiTranscriptLayoutOptions
+  options: TuiTranscriptLayoutOptions,
+  width = frame.width
 ): void {
   const theme = options.theme ?? DEFAULT_THEME;
   if (state.overlay?.type === 'permission') {
@@ -378,8 +397,9 @@ function renderActivity(
       : state.statusState.activeSubtasks > 0
         ? 'Running agents'
         : 'Working';
-  const label = `${spinner} ${phase} · Esc to interrupt`;
-  writeFrameText(frame, row, 0, truncateCells(label, frame.width), theme.activityRunning);
+  const hint = width < frame.width ? 'Esc' : 'Esc to interrupt';
+  const label = `${spinner} ${phase} · ${hint}`;
+  writeFrameText(frame, row, 0, truncateCells(label, width), theme.activityRunning);
 }
 
 function singleLine(value: string): string {
