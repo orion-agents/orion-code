@@ -27,7 +27,7 @@ const DETAIL_PAGE_BYTES = 64 * 1024;
 /** Controller for Inspector filtering and cancellable paged detail reads. */
 export class TranscriptInspectorController {
   private readonly details = new Map<string, InspectorDetailState>();
-  private requestGeneration = 0;
+  private pending?: { callId: string; previous?: InspectorDetailState };
 
   constructor(
     private readonly repository: ToolDetailRepository,
@@ -58,10 +58,12 @@ export class TranscriptInspectorController {
   }
 
   async load(entry: TuiToolDetailSummary, append = false): Promise<void> {
+    this.cancel();
     const current = this.details.get(entry.callId);
     const offsetBytes = append ? current?.nextOffsetBytes : 0;
     if (append && offsetBytes === undefined) return;
-    const generation = ++this.requestGeneration;
+    const request = { callId: entry.callId, previous: current };
+    this.pending = request;
     this.details.set(entry.callId, {
       content: append ? (current?.content ?? '') : '',
       totalBytes: current?.totalBytes ?? entry.outputBytes,
@@ -82,7 +84,7 @@ export class TranscriptInspectorController {
             this.projectPath
           )
         : unavailablePage(entry);
-      if (generation !== this.requestGeneration) return;
+      if (this.pending !== request) return;
       this.details.set(entry.callId, {
         content: append ? `${current?.content ?? ''}${page.content}` : page.content,
         nextOffsetBytes: page.nextOffsetBytes,
@@ -91,7 +93,7 @@ export class TranscriptInspectorController {
         loading: false,
       });
     } catch (error) {
-      if (generation !== this.requestGeneration) return;
+      if (this.pending !== request) return;
       this.details.set(entry.callId, {
         content: append ? (current?.content ?? '') : '',
         totalBytes: current?.totalBytes ?? entry.outputBytes,
@@ -99,6 +101,8 @@ export class TranscriptInspectorController {
         loading: false,
         error: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      if (this.pending === request) this.pending = undefined;
     }
   }
 
@@ -138,7 +142,11 @@ export class TranscriptInspectorController {
   }
 
   cancel(): void {
-    this.requestGeneration += 1;
+    const request = this.pending;
+    if (!request) return;
+    this.pending = undefined;
+    if (request.previous) this.details.set(request.callId, request.previous);
+    else this.details.delete(request.callId);
   }
 
   reset(): void {

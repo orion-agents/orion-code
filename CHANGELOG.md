@@ -24,9 +24,8 @@ which is **not** a pass.
 
 ## [0.4.9] — UNRELEASED
 
-- Preserve one copy of completed TUI replies during terminal resizing. Reflow finalized text in native scrollback and redraw the active composer at the new width.
-- Keep the TUI composer full-width and let users expand individually wrapped Thinking entries from transcript history.
-- Keep active tool status in the live TUI region during width changes so dragging the terminal does not leave copies in scrollback.
+- Rebuild TUI history from retained conversation records across terminal resizes. Keep the full-width composer, tool activity, and live Thinking on an app-owned screen while preserving shell scrollback.
+- Browse the transcript with Ctrl+T, paging, or the mouse wheel. Expand an individual Thinking record with Ctrl+O, then Tab. Exit appends the completed conversation tail to the affected terminal.
 - Let an agent write to, poll, or cancel the same shell process within a turn and report its actual exit independently of interactive tool receipts (#410).
 - Let Print validate the final reply against a JSON Schema and atomically save it with `--output-last-message` or `-o` (#411).
 

@@ -1,10 +1,12 @@
 import stringWidth from 'string-width';
 import { renderFrameRows, trimFrameRow } from '../src/tui-core/frame';
+import { TuiInputParser } from '../src/tui-core/input-parser';
 import {
-  measureTuiLiveFrameHeight,
-  renderTuiLiveFrame,
+  moveTuiPromptVisualCursor,
+  renderTranscriptPagerFrame,
   renderTuiUiFrame,
 } from '../src/tui-ui/layout';
+import { TranscriptPager } from '../src/tui-ui/transcript-pager';
 import { initialTuiUiState, tuiUiReducer, type TuiUiAction } from '../src/tui-ui/state';
 import { createStatusSnapshot } from '../src/runtime/ui-view-model';
 import type { SessionMeta } from '../src/services/session-storage';
@@ -140,7 +142,7 @@ describe('tui-ui layout', () => {
         }),
       },
     ]);
-    const status = renderFrameRows(renderTuiLiveFrame(state, { width: 41, height: 8 }))[4];
+    const status = renderFrameRows(renderTuiUiFrame(state, { width: 41, height: 8 }))[4];
     expect(status).toContain('COMPACTING');
     expect(status).toContain('Working');
   });
@@ -150,14 +152,60 @@ describe('tui-ui layout', () => {
     const after = '👩‍💻右边文字 ' + '后续 '.repeat(25);
     const value = before + after;
     const state = reduce([{ type: 'setPrompt', value, cursor: before.length }]);
-    const frame = renderTuiLiveFrame(state, { width: 42, height: 8 });
+    const frame = renderTuiUiFrame(state, { width: 42, height: 8 });
     const prompt = renderFrameRows(frame)[frame.cursor.row];
 
-    expect(prompt).toContain('…');
     expect(prompt).toContain('LEFT👩‍💻右边');
-    expect(prompt.trimEnd()).toMatch(/…$/u);
     expect(frame.rows[frame.cursor.row][frame.cursor.column].char).toBe('👩‍💻');
     expect(state.prompt.value).toBe(value);
+  });
+
+  it('wraps pasted text without losing glyphs and reflows the same draft and caret on resize', () => {
+    const parser = new TuiInputParser();
+    const [paste] = parser.feed('\x1b[200~0123456789ABCDEF中文👩‍💻末尾\r\n第二行\x1b[201~');
+    if (paste?.type !== 'paste') throw new Error('expected the bracketed paste event');
+    const draft = '0123456789ABCDEF中文👩‍💻末尾\n第二行';
+    expect(paste.value).toBe(draft);
+    const cursor = draft.indexOf('👩‍💻');
+    const state = reduce([
+      { type: 'appendTranscript', entry: { id: 'prior', role: 'assistant', content: 'History' } },
+      { type: 'setPrompt', value: paste.value, cursor },
+    ]);
+    const view = (width: number, height = 14) => renderTuiUiFrame(state, { width, height });
+    const composerLines = (frame: ReturnType<typeof view>) => {
+      const rows = renderFrameRows(frame);
+      const top = rows.findIndex(row => row.startsWith(promptTopRail));
+      return rows.slice(top + 1, -1).map(row => row.slice(4).trimEnd());
+    };
+    const wide = view(40);
+    const narrow = view(18);
+    expect(composerLines(wide)).toEqual(draft.split('\n'));
+    expect(composerLines(narrow)).toEqual(['0123456789AB', 'CDEF中文👩‍💻末', '尾', '第二行']);
+    const tiny = view(10, 4);
+    expect(tiny.cursor.row).toBe(3);
+    for (const frame of [wide, narrow, tiny, view(40)]) {
+      expect(frame.rows[frame.cursor.row][frame.cursor.column].char).toBe('👩‍💻');
+      expect(state.prompt).toMatchObject({ value: draft, cursor });
+      expect(renderFrameRows(frame).join('\n')).toContain('BUILD');
+    }
+    expect(renderFrameRows(narrow).join('\n')).toContain('History');
+  });
+
+  it('moves the cursor between visual and explicit rows at Unicode boundaries', () => {
+    const draft = 'abcdefA👩‍💻B\n中';
+    const draftWidth = 12;
+    const emojiStart = draft.indexOf('👩‍💻');
+    const afterEmoji = emojiStart + '👩‍💻'.length;
+    expect(moveTuiPromptVisualCursor(draft, afterEmoji, draftWidth, -1)).toBe(3);
+    expect(moveTuiPromptVisualCursor(draft, 5, draftWidth, 1)).toBe(draft.indexOf('\n'));
+    expect(moveTuiPromptVisualCursor(draft, draft.length, draftWidth, -1)).toBe(emojiStart);
+    expect(moveTuiPromptVisualCursor(draft, 0, draftWidth, -1)).toBeUndefined();
+    expect(moveTuiPromptVisualCursor(draft, draft.length, draftWidth, 1)).toBeUndefined();
+
+    const uneven = 'abcdx中yz12';
+    // The caret after 'x' belongs to the second visual row, so an Up
+    // motion from that row may land at the 'x' but never immediately after it.
+    expect(moveTuiPromptVisualCursor(uneven, uneven.length, draftWidth, -1)).toBe(4);
   });
 
   it.each([
@@ -336,11 +384,10 @@ describe('tui-ui layout', () => {
       Array.from({ length: 7 }, (_, index) => [
         { text: `Earlier row ${index} ${'历史'.repeat(8)}`, style: {} },
       ]);
-    const height = measureTuiLiveFrameHeight(state, width, 20, { layoutTranscriptRecord });
-    expect(measureTuiLiveFrameHeight(opened, width, 20, { layoutTranscriptRecord })).toBe(height);
+    const height = 11;
     const options = { width, height, layoutTranscriptRecord };
-    const base = renderTuiLiveFrame(state, options);
-    const menu = renderTuiLiveFrame(opened, options);
+    const base = renderTuiUiFrame(state, options);
+    const menu = renderTuiUiFrame(opened, options);
     const menuRow = height - 5;
     const menuRows = renderFrameRows(menu);
     expect(menuRows[menuRow]).toMatch(/^› \/resume +Resume a saved session/u);
@@ -349,9 +396,7 @@ describe('tui-ui layout', () => {
       base.rows.filter((row, index) => index !== menuRow)
     );
     expect(menu.cursor).toEqual(base.cursor);
-    expect(renderTuiLiveFrame(tuiUiReducer(opened, { type: 'closeOverlay' }), options)).toEqual(
-      base
-    );
+    expect(renderTuiUiFrame(tuiUiReducer(opened, { type: 'closeOverlay' }), options)).toEqual(base);
   });
 
   it('keeps only the visible transcript tail above the prompt', () => {
@@ -404,7 +449,7 @@ describe('tui-ui layout', () => {
         }),
       },
     ]);
-    const runningRows = renderFrameRows(renderTuiLiveFrame(started, { width: 72, height: 10 }));
+    const runningRows = renderFrameRows(renderTuiUiFrame(started, { width: 72, height: 10 }));
     expect(runningRows.some(row => row.trimEnd() === '⚙ #7 exec_command')).toBe(true);
     expect(runningRows.join('\n')).not.toContain('call_00_');
 
@@ -417,7 +462,7 @@ describe('tui-ui layout', () => {
         success: true,
       }),
     });
-    const readyRows = renderFrameRows(renderTuiLiveFrame(finished, { width: 72, height: 10 }));
+    const readyRows = renderFrameRows(renderTuiUiFrame(finished, { width: 72, height: 10 }));
     expect(readyRows.join('\n')).not.toContain('⚙ #7');
     expect(finished.statusState.activeTools).toBe(0);
   });
@@ -886,14 +931,25 @@ describe('tui-ui layout', () => {
     expect(rows[0]).toContain('Sessions');
   });
 
-  it('clamps dimensions below minimum gracefully', () => {
+  it.each([
+    [10, 4],
+    [5, 3],
+    [2, 2],
+    [1, 1],
+  ])('fits the real %i×%i terminal with an owned editing cursor', (width, height) => {
+    const draft = 'draft line\n第二行 x';
     const state = reduce([
       { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'hello' } },
+      { type: 'setPrompt', value: draft, cursor: draft.length },
+      { type: 'setProcessing', processing: true },
     ]);
-    const frame = renderTuiUiFrame(state, { width: 5, height: 3 });
-    // Must not crash; frame has at least MIN_WIDTH x MIN_HEIGHT
-    expect(frame.width).toBeGreaterThanOrEqual(24);
-    expect(frame.height).toBeGreaterThanOrEqual(8);
+    const frame = renderTuiUiFrame(state, { width, height });
+    expect(frame).toMatchObject({ width, height });
+    expect(frame.cursor.row).toBe(height - 1);
+    expect(frame.cursor.column).toBeLessThan(width);
+    expect(frame.cursor.visible).toBe(true);
+    expect(renderFrameRows(frame).every(row => stringWidth(row) === width)).toBe(true);
+    expect(state.prompt.value).toBe(draft);
   });
 
   it('handles wrap for entries containing CJK characters', () => {
@@ -925,7 +981,7 @@ describe('tui-ui layout', () => {
   it.each([24, 62, 154])(
     'fills an empty composer to %i columns without printable padding',
     width => {
-      const frame = renderTuiLiveFrame(initialTuiUiState, { width, height: 8 });
+      const frame = renderTuiUiFrame(initialTuiUiState, { width, height: 8 });
       const promptRows = frame.rows.slice(-3);
       const background = promptRows[0][width - 1].style.background;
 
@@ -962,27 +1018,7 @@ describe('tui-ui layout', () => {
     expect(rows[9].trimEnd()).toBe(promptBottomRail);
   });
 
-  // --- v0.2.19 completion: rapid consecutive resize ---
-
-  // --- v0.2.22: renderTuiLiveFrame bandRows-aware tests ---
-
-  it('measures an idle shell-like live block without reserving 75% of the viewport', () => {
-    expect(measureTuiLiveFrameHeight(initialTuiUiState, 120, 23)).toBe(8);
-
-    const streaming = reduce([
-      {
-        type: 'appendTranscript',
-        entry: {
-          id: 'live',
-          role: 'tool',
-          content: Array.from({ length: 30 }, (_, i) => `line-${i}`).join('\n'),
-        },
-      },
-    ]);
-    expect(measureTuiLiveFrameHeight(streaming, 120, 23)).toBe(23);
-  });
-
-  it('renders live frame with prompt at bandRows-relative positions', () => {
+  it('renders the active transcript and prompt at viewport-relative positions', () => {
     const state = reduce([
       // Tool entries are LIVE (not auto-finalized) — they appear in the live region.
       { type: 'appendTranscript', entry: { id: 't1', role: 'tool', content: '#1 grep pattern' } },
@@ -990,13 +1026,12 @@ describe('tui-ui layout', () => {
       { type: 'setPrompt', value: 'test', cursor: 4 },
     ]);
 
-    // 24-row terminal → bandRows = round(24*0.75) = 18
-    const bandRows = 18;
-    const frame = renderTuiLiveFrame(state, { width: 40, height: bandRows });
+    const height = 18;
+    const frame = renderTuiUiFrame(state, { width: 40, height });
     const rows = renderFrameRows(frame);
 
-    expect(frame.height).toBe(bandRows);
-    // prompt at bandRows-3 = 15
+    expect(frame.height).toBe(height);
+    // The composer occupies the last three rows.
     expect(rows[15].trimEnd()).toBe(promptTopRail);
     expect(rows[16]).toContain('│ › test');
     expect(rows[17].trimEnd()).toBe(promptBottomRail);
@@ -1009,16 +1044,15 @@ describe('tui-ui layout', () => {
     expect(frame.cursor.row).toBe(16);
   });
 
-  it('renderTuiLiveFrame handles minimum band size (8 rows)', () => {
+  it('keeps the bordered composer at ordinary small terminal sizes', () => {
     const state = reduce([{ type: 'setPrompt', value: 'min', cursor: 3 }]);
 
-    // Very small terminal → band = max(8, round(8*0.75)) = 8
-    const bandRows = 8;
-    const frame = renderTuiLiveFrame(state, { width: 24, height: bandRows });
+    const height = 8;
+    const frame = renderTuiUiFrame(state, { width: 24, height });
 
     expect(frame.height).toBe(8);
     const rows = renderFrameRows(frame);
-    // prompt at bandRows-3 = 5
+    // The composer occupies the last three rows.
     expect(rows[5]).toContain('┌');
     expect(rows[6]).toContain('│ › min');
     expect(rows[7]).toContain('└');
@@ -1026,23 +1060,41 @@ describe('tui-ui layout', () => {
     expect(rows[4]).toContain('BUILD');
   });
 
-  it('excludes finalized history from the live frame during commit and resize', () => {
+  it('displays finalized history and a mutable tail from the same records', () => {
     const state = reduce([
-      { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'queued entry' } },
+      { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'first entry' } },
       { type: 'appendTranscript', entry: { id: 'u2', role: 'user', content: 'recent entry' } },
       {
         type: 'appendTranscript',
         entry: { id: 'a1', role: 'assistant', content: 'streaming entry', live: true },
       },
     ]);
-    const frame = renderTuiLiveFrame(
-      { ...state, queuedTranscriptCount: 1 },
-      { width: 40, height: 18 }
-    );
-    const rows = renderFrameRows(frame).join('\n');
-    expect(rows).not.toContain('queued entry');
-    expect(rows).not.toContain('recent entry');
-    expect(rows).toContain('streaming entry');
-    expect(rows).toContain('BUILD');
+    const opts = { width: 40, height: 18, transcriptPager: new TranscriptPager() };
+    const chat = renderFrameRows(renderTuiUiFrame(state, opts)).join('\n');
+    const history = renderTranscriptPagerFrame(state, opts);
+    expect(chat).toContain('first entry');
+    expect(chat).toContain('recent entry');
+    expect(chat).toContain('streaming entry');
+    expect(chat).toContain('BUILD');
+    expect(history.cursor.visible).toBe(false);
+    expect(renderFrameRows(history).join('\n')).toContain('streaming entry');
+  });
+
+  it('fits the startup banner in its own rows until the first transcript entry', () => {
+    const startupRows = [
+      [{ text: 'Standalone banner that is much longer than this terminal', style: {} }],
+    ];
+    const options = { width: 24, height: 8, startupRows };
+    const initial = renderFrameRows(renderTuiUiFrame(initialTuiUiState, options));
+    expect(initial[0]).toBe('Standalone banner that i');
+    expect(initial[1].trim()).toBe('');
+
+    const state = reduce([
+      {
+        type: 'appendTranscript',
+        entry: { id: 'start', role: 'assistant', content: 'First answer' },
+      },
+    ]);
+    expect(renderFrameRows(renderTuiUiFrame(state, options)).join('\n')).not.toContain('banner');
   });
 });

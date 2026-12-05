@@ -7,7 +7,7 @@ import {
   statusSnapshotString,
 } from '../src/tui-ui/launch';
 import type { OrionCodeUiRuntime } from '../src/runtime/ui-events';
-import { TerminalStateModel } from './terminal-state-model';
+import { Terminal } from '@xterm/headless';
 
 class FakeTTYInput extends EventEmitter {
   isTTY = true;
@@ -37,6 +37,7 @@ class FakeTTYOutput extends EventEmitter {
 
   write(chunk: string | Uint8Array): boolean {
     this.chunks.push(String(chunk));
+    this.emit('terminal-write', String(chunk));
     return true;
   }
 
@@ -63,7 +64,12 @@ class FailingTTYOutput extends FakeTTYOutput {
 }
 
 class ModeledTTYOutput extends FakeTTYOutput {
-  readonly terminal = new TerminalStateModel(this.columns, this.rows);
+  readonly terminal = new Terminal({
+    cols: this.columns,
+    rows: this.rows,
+    scrollback: 100,
+    allowProposedApi: true,
+  });
 
   override write(chunk: string | Uint8Array): boolean {
     this.terminal.write(String(chunk));
@@ -149,6 +155,14 @@ describe('tui-ui launch', () => {
 
     const launch = launchTuiUI(runtime, { input: input as any, output: output as any });
     await tick();
+    const painted = new Promise<void>(resolve => {
+      const onWrite = (chunk: string): void => {
+        if (!chunk.includes('CTX=42%')) return;
+        output.off('terminal-write', onWrite);
+        resolve();
+      };
+      output.on('terminal-write', onWrite);
+    });
     runtime.store.setProcessing(true);
     runtime.store.setContextUsage({
       modelId: 'glm-5',
@@ -160,8 +174,7 @@ describe('tui-ui launch', () => {
       autoCompactThresholdPercent: 95,
       autoCompactEnabled: true,
     });
-    await tick();
-    await tick();
+    await painted;
     input.emit('data', Buffer.from('/exit\r'));
     await launch;
 
@@ -180,9 +193,10 @@ describe('tui-ui launch', () => {
     expect(input.rawModeValues).toEqual([true, false]);
     expect(input.resumed).toBe(true);
     expect(input.paused).toBe(true);
-    // v0.2.21: primary-screen inline surface - NO alternate screen.
-    expect(output.text()).not.toContain('\x1b[?1049h');
-    expect(output.text()).not.toContain('\x1b[?1049l');
+    expect(output.text().match(/\x1b\[\?1049h/gu)).toHaveLength(1);
+    expect(output.text().match(/\x1b\[\?1049l/gu)).toHaveLength(1);
+    expect(output.text()).toContain('\x1b[?1000h');
+    expect(output.text()).toContain('\x1b[?1000l');
     expect(output.text()).toContain('\x1b[?2004h');
     expect(output.text()).toContain('\x1b[?2004l');
     expect(runtime.shutdown).toHaveBeenCalledTimes(1);
@@ -234,11 +248,14 @@ describe('tui-ui launch', () => {
     input.emit('data', Buffer.from('/exit\r'));
     await launch;
 
-    const submittedRows = output.terminal
-      .allRows()
-      .map(row => row.trim())
-      .filter(row => row === `› ${submitted}`);
+    await new Promise<void>(resolve => output.terminal.write('', resolve));
+    const buffer = output.terminal.buffer.active;
+    const submittedRows = Array.from({ length: buffer.length }, (_, index) =>
+      buffer.getLine(index)?.translateToString(true).trim()
+    ).filter(row => row === `› ${submitted}`);
+    expect(buffer.type).toBe('normal');
     expect(submittedRows).toHaveLength(1);
+    output.terminal.dispose();
   });
 
   it('routes asynchronous console diagnostics through the owned surface', async () => {
@@ -298,9 +315,8 @@ describe('slice 7: lifecycle and exception recovery', () => {
     expect(text).toContain('\x1b[?25h'); // show cursor
     expect(text).toContain('\x1b[?7h'); // enable autowrap
     expect(text).toContain('\x1b[?2004l'); // disable bracketed paste
-    // Must NOT clear primary-screen history.
-    expect(text).not.toContain('\x1b[2J'); // no full clear
-    expect(text).not.toContain('\x1b[?1049'); // no alternate screen
+    expect(text).not.toContain('\x1b[3J');
+    expect(text.slice(text.indexOf('\x1b[?1049l'))).not.toContain('\x1b[2J');
   });
 
   it('once guard prevents duplicate cleanup on concurrent stop calls', async () => {
@@ -337,6 +353,50 @@ describe('slice 7: lifecycle and exception recovery', () => {
 
     expect(runtime.shutdown).toHaveBeenCalledTimes(1);
     expect(input.rawModeValues).toContain(false);
+  });
+
+  it('releases a queued terminal mount before rejecting a partial startup', async () => {
+    const input = new FakeTTYInput();
+    const setRawMode = input.setRawMode.bind(input);
+    jest.spyOn(input, 'setRawMode').mockImplementation(value => {
+      setRawMode(value);
+      if (value) throw new Error('raw setup failed');
+    });
+    const output = new FakeTTYOutput();
+    const runtime = makeRuntime();
+    await expect(
+      launchTuiUI(runtime, { input: input as any, output: output as any })
+    ).rejects.toThrow('raw setup failed');
+    expect(output.text().match(/\x1b\[\?1049[hl]/gu)).toEqual(['\x1b[?1049h', '\x1b[?1049l']);
+    expect(input.rawModeValues).toEqual([true, false]);
+    expect(runtime.shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns the TTY on SIGTERM while a canceled turn is still unwinding', async () => {
+    const input = new FakeTTYInput();
+    const output = new FakeTTYOutput();
+    const runtime = makeRuntime();
+    let finishTurn!: () => void;
+    const activeTurn = new Promise<void>(resolve => {
+      finishTurn = resolve;
+    });
+    const run = jest.fn(() => activeTurn);
+    runtime.createAgentRunner = () => ({ runInput: run, runRequest: run });
+    const launch = launchTuiUI(runtime, { input: input as any, output: output as any });
+    try {
+      input.emit('data', Buffer.from('start a slow turn\r'));
+      await tick();
+      expect(run).toHaveBeenCalledTimes(1);
+      process.emit('SIGTERM' as any);
+      await tick();
+      expect(output.text()).toContain('\x1b[?1049l');
+      expect(input.rawModeValues.at(-1)).toBe(false);
+      expect(runtime.shutdown).not.toHaveBeenCalled();
+    } finally {
+      finishTurn();
+      input.emit('data', Buffer.from('/exit\r'));
+      await launch;
+    }
   });
 
   it('SIGTERM exits an active Inspector and restores the primary screen', async () => {

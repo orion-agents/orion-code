@@ -13,14 +13,14 @@ export function renderTranscriptInspectorFrame(
   const theme = resolveTuiTheme(options.theme);
   const width = frame.width;
   const height = frame.height;
-  writeFrameText(frame, 0, 0, ' Orion Code Tool Inspector', theme.heading);
+  writeFrameText(frame, 0, 0, truncateWidth(' Orion Code Tool Inspector', width), theme.heading);
   const search = view.searchQuery
     ? `search: ${sanitizeInlineIdentifier(view.searchQuery)}`
     : `Tab Thinking · ${view.entries.length} tools`;
   if (height > 1) writeFrameText(frame, 1, 1, truncateWidth(search, width - 1), theme.toolMeta);
 
   if (width < 60) {
-    const listRows = Math.max(2, Math.min(6, Math.floor((height - 4) / 3)));
+    const listRows = compactListRows(height);
     renderList(frame, view, 2, listRows, width, theme);
     renderDetail(frame, view, 2 + listRows, Math.max(0, height - listRows - 3), 0, width, theme);
   } else {
@@ -41,9 +41,27 @@ export function renderTranscriptInspectorFrame(
     width < 40
       ? ' q exit  j/k  ↵ detail'
       : ' q exit  j/k select  Enter/Space expand  / search  Ctrl+E all  [ export  v editor';
-  writeFrameText(frame, height - 1, 0, footer, theme.statusText);
+  if (height > 1)
+    writeFrameText(frame, height - 1, 0, truncateWidth(footer, width), theme.statusText);
   setFrameCursor(frame, height - 1, Math.min(width - 1, footer.length), false);
   return frame;
+}
+
+function compactListRows(height: number): number {
+  return Math.max(0, Math.min(6, Math.ceil((height - 4) / 3)));
+}
+
+export function toolInspectorMaxOffset(
+  view: ToolInspectorViewModel,
+  width: number,
+  height: number
+): number {
+  if (!view.detail?.content) return 0;
+  const listRows = width < 60 ? compactListRows(height) : 0;
+  const messageRows =
+    view.detail.loading || view.detail.nextOffsetBytes !== undefined || view.detail.error ? 1 : 0;
+  const visible = Math.max(1, height - listRows - 4 - messageRows);
+  return Math.max(0, view.detail.content.split('\n').length - visible);
 }
 
 function renderList(
@@ -54,8 +72,15 @@ function renderList(
   width: number,
   theme: ReturnType<typeof resolveTuiTheme>
 ): void {
+  if (maxRows < 1) return;
   if (view.entries.length === 0) {
-    writeFrameText(frame, top, 1, 'No tool output recorded.', theme.toolMeta);
+    writeFrameText(
+      frame,
+      top,
+      1,
+      truncateWidth('No tool output recorded.', width - 1),
+      theme.toolMeta
+    );
     return;
   }
   const start = Math.max(0, Math.min(view.selectedIndex, view.entries.length - maxRows));
@@ -92,20 +117,29 @@ function renderDetail(
   const entry = view.selected;
   if (!entry) return;
   const heading = ` ${sanitizeInlineIdentifier(entry.toolName)} · ${entry.artifactId ? formatBytes(entry.outputBytes) : 'summary only'}`;
-  writeFrameText(frame, top, left, heading, theme.toolName);
+  writeFrameText(frame, top, left, truncateWidth(heading, width), theme.toolName);
   const expanded = view.expandedCallIds.includes(entry.callId);
   const detail = view.detail;
   const body = !expanded
     ? (entry.summary ??
       (entry.artifactId ? 'Press Enter to expand detail.' : 'Full output unavailable.'))
-    : detail?.loading
+    : detail?.content ||
+      (detail?.loading ? 'Loading detail...' : (entry.summary ?? 'Press Enter to load detail.'));
+  const lines = sanitizeTerminalText(body).split('\n');
+  const footer =
+    expanded &&
+    (detail?.loading
       ? 'Loading detail...'
       : detail?.error
         ? `Detail error: ${detail.error}`
-        : (detail?.content ?? entry.summary ?? 'Press Enter to load detail.');
-  const lines = sanitizeTerminalText(body).split('\n');
-  const detailOffset = expanded ? Math.max(0, view.detailOffset) : 0;
-  for (let index = 0; index < maxRows - 1 && detailOffset + index < lines.length; index += 1) {
+        : detail?.nextOffsetBytes !== undefined
+          ? 'More available · PageDown'
+          : undefined);
+  const visibleLines = Math.max(0, maxRows - 1 - (footer ? 1 : 0));
+  const detailOffset = expanded
+    ? Math.min(view.detailOffset, Math.max(0, lines.length - visibleLines))
+    : 0;
+  for (let index = 0; index < visibleLines && detailOffset + index < lines.length; index += 1) {
     writeFrameText(
       frame,
       top + 1 + index,
@@ -114,8 +148,14 @@ function renderDetail(
       theme.toolMeta
     );
   }
-  if (expanded && detail?.nextOffsetBytes !== undefined && maxRows > 1) {
-    writeFrameText(frame, top + maxRows - 1, left + 1, 'More available · PageDown', theme.warning);
+  if (footer && maxRows > 1 && width > 1) {
+    writeFrameText(
+      frame,
+      top + maxRows - 1,
+      left + 1,
+      truncateWidth(sanitizeTerminalText(footer).replace(/\n/gu, ' '), width - 1),
+      theme.warning
+    );
   }
 }
 

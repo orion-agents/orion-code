@@ -25,10 +25,8 @@ const HISTORY_KEYS: Readonly<Partial<Record<string, TuiKey>>> = {
   ' ': 'enter',
 };
 
-/** Retain the Thinking records the visible transcript releases after committing to scrollback. */
+/** Inspector selection over the conversation's original reasoning records. */
 export class ThinkingHistory {
-  private readonly committed: ThinkingItem[] = [];
-  private committedPrompt = '';
   private selectedId?: string;
   private readonly expanded = new Set<string>();
   private scrollTop = 0;
@@ -39,10 +37,6 @@ export class ThinkingHistory {
     rows: StyledRow[];
   };
 
-  retain(records: readonly TuiTranscriptRecord[]): void {
-    this.committedPrompt = collectThinking(records, this.committedPrompt, this.committed);
-  }
-
   resetSelection(): void {
     this.selectedId = undefined;
     this.expanded.clear();
@@ -50,15 +44,9 @@ export class ThinkingHistory {
     this.wrapCache = undefined;
   }
 
-  reset(): void {
-    this.committed.length = 0;
-    this.committedPrompt = '';
-    this.resetSelection();
-  }
-
   handle(
     event: TuiInputEvent,
-    pending: readonly TuiTranscriptRecord[],
+    records: readonly TuiTranscriptRecord[],
     geometry: HistoryGeometry
   ): boolean {
     const key =
@@ -67,11 +55,16 @@ export class ThinkingHistory {
         : event.type === 'text'
           ? HISTORY_KEYS[event.value]
           : undefined;
-    const view = this.view(pending, geometry);
+    if (!key && event.type !== 'wheel') return false;
+    const view = this.view(records, geometry);
     const item = view.items[view.index];
     if (!item) return false;
 
     const { index, items } = view;
+    if (event.type === 'wheel') {
+      this.scrollTop = Math.max(0, Math.min(view.maxScroll, view.top + 3 * event.direction));
+      return true;
+    }
     switch (key) {
       case 'up':
       case 'down':
@@ -112,11 +105,11 @@ export class ThinkingHistory {
     }
   }
 
-  render(pending: readonly TuiTranscriptRecord[], geometry: HistoryGeometry): TuiFrame {
+  render(records: readonly TuiTranscriptRecord[], geometry: HistoryGeometry): TuiFrame {
     const frame = createTuiFrame(geometry.width, geometry.height);
     const { width, height } = frame;
     const { theme } = geometry;
-    const { items, index, listHeight, bodyHeight, rows, top } = this.view(pending, {
+    const { items, index, listHeight, bodyHeight, rows, top } = this.view(records, {
       ...geometry,
       width,
       height,
@@ -170,10 +163,8 @@ export class ThinkingHistory {
     return frame;
   }
 
-  private view(pending: readonly TuiTranscriptRecord[], geometry: HistoryGeometry) {
-    const active: ThinkingItem[] = [];
-    collectThinking(pending, this.committedPrompt, active);
-    const items = active.length > 0 ? [...this.committed, ...active] : this.committed;
+  private view(records: readonly TuiTranscriptRecord[], geometry: HistoryGeometry) {
+    const items = collectThinking(records);
     const selection = this.selectedId
       ? items.findIndex(item => item.record.id === this.selectedId)
       : -1;
@@ -213,12 +204,9 @@ export class ThinkingHistory {
   }
 }
 
-function collectThinking(
-  records: readonly TuiTranscriptRecord[],
-  previousPrompt: string,
-  items: ThinkingItem[]
-): string {
-  let prompt = previousPrompt;
+function collectThinking(records: readonly TuiTranscriptRecord[]): ThinkingItem[] {
+  const items: ThinkingItem[] = [];
+  let prompt = '';
   for (const record of records) {
     if (record.role === 'user') {
       prompt = sanitizeTerminalText(record.content.slice(0, 160)).replace(/\s+/gu, ' ').trim();
@@ -226,5 +214,5 @@ function collectThinking(
       items.push({ record, prompt });
     }
   }
-  return prompt;
+  return items;
 }

@@ -12,17 +12,11 @@ import {
 } from '../runtime/ui-events';
 import { contextUsageStatusText, createStatusSnapshot } from '../runtime/ui-view-model';
 import { TuiRunner } from './runner';
-import { InlineTerminalSurface } from './inline-surface';
+import { TerminalViewport, TERMINAL_RESTORE } from './terminal-viewport';
 import { FileToolDetailRepository } from '../runtime/tool-detail-repository';
-import { TranscriptInspectorSurface } from './transcript-inspector-surface';
 import { spawn } from 'child_process';
-import { renderTuiStartupBanner, shouldRenderTuiMascot } from './terminal-image';
+import { layoutTuiStartupBanner, shouldRenderTuiMascot } from './terminal-image';
 import { resolveTuiThemePreference } from './theme';
-
-const DISABLE_BRACKETED_PASTE = '\x1b[?2004l';
-const SHOW_CURSOR = '\x1b[?25h';
-const ENABLE_AUTOWRAP = '\x1b[?7h';
-const EXIT_ALTERNATE_SCREEN = '\x1b[?1049l';
 
 export interface TuiLaunchOptions {
   input?: NodeJS.ReadStream;
@@ -45,8 +39,10 @@ export async function launchTuiUI(
 
   let runner!: TuiRunner;
   let controller!: AgentRuntimeController;
-  let surface!: InlineTerminalSurface;
+  let surface!: TerminalViewport;
   let stopping = false;
+  let rendererFailed = false;
+  let editorAbort: AbortController | undefined;
   let settled = false;
   let resolveLaunch: (() => void) | null = null;
   // Once guard: shared cleanup promise so concurrent stop calls share one execution.
@@ -54,13 +50,7 @@ export async function launchTuiUI(
   let restoreConsole: (() => void) | null = null;
   let unsubscribeRuntimeStore: (() => void) | null = null;
 
-  const dimensions = () => {
-    const size = readTtyDimensions(output);
-    return {
-      width: Math.max(24, size.width),
-      height: Math.max(8, size.height),
-    };
-  };
+  const dimensions = () => readTtyDimensions(output);
 
   const finishLaunch = (): void => {
     if (settled) return;
@@ -87,9 +77,7 @@ export async function launchTuiUI(
       /* best effort */
     }
     try {
-      output.write(
-        `${SHOW_CURSOR}${ENABLE_AUTOWRAP}${DISABLE_BRACKETED_PASTE}${EXIT_ALTERNATE_SCREEN}\n`
-      );
+      output.write(TERMINAL_RESTORE);
     } catch {
       /* best effort */
     }
@@ -128,6 +116,53 @@ export async function launchTuiUI(
         /* ok */
       }
       try {
+        process.off('unhandledRejection', onUnhandledRejection);
+      } catch {
+        /* ok */
+      }
+
+      unsubscribeRuntimeStore?.();
+      unsubscribeRuntimeStore = null;
+
+      // Start cancellation promptly, but release the terminal even if an active tool is slow to stop.
+      const turnStopped = controller?.stopActiveTurn().catch(() => undefined);
+      const editorWasActive = Boolean(editorAbort);
+      editorAbort?.abort();
+      runner?.stop();
+
+      try {
+        const history =
+          rendererFailed || editorWasActive
+            ? undefined
+            : runner?.completedHistoryRows(dimensions().width);
+        await surface?.unmount(history);
+      } catch {
+        emergencyRestore();
+      } finally {
+        // While replay is draining, VINTR in canonical mode can flush the shell's output queue.
+        try {
+          input.setRawMode?.(false);
+        } catch {
+          /* best effort */
+        }
+        try {
+          input.pause();
+        } catch {
+          /* best effort */
+        }
+      }
+
+      restoreConsole?.();
+      restoreConsole = null;
+
+      await turnStopped;
+      // Runtime shutdown follows terminal restoration and turn cancellation.
+      try {
+        await runtime.shutdown();
+      } catch {
+        /* best effort */
+      }
+      try {
         process.off('SIGINT', handleSigint);
       } catch {
         /* ok */
@@ -141,91 +176,6 @@ export async function launchTuiUI(
         process.off('SIGHUP', handleSighup);
       } catch {
         /* ok */
-      }
-      try {
-        process.off('unhandledRejection', onUnhandledRejection);
-      } catch {
-        /* ok */
-      }
-
-      unsubscribeRuntimeStore?.();
-      unsubscribeRuntimeStore = null;
-
-      // Stop active turn (controller may not exist if init failed).
-      if (controller) {
-        try {
-          await controller.stopActiveTurn();
-        } catch {
-          /* best effort — don't block cleanup */
-        }
-      }
-
-      if (runner) {
-        try {
-          await runner.closeModalSurface();
-          await runner.flushTranscriptCommits();
-        } catch {
-          /* best effort */
-        }
-      }
-
-      // Restore raw mode.
-      try {
-        if (typeof input.setRawMode === 'function') {
-          input.setRawMode(false);
-        }
-      } catch {
-        /* best effort */
-      }
-      try {
-        input.pause();
-      } catch {
-        /* best effort */
-      }
-
-      // Stop scheduler before surface cleanup (prevents pending renders).
-      if (runner) {
-        try {
-          runner.stop();
-        } catch {
-          /* best effort */
-        }
-      }
-
-      // Flush surface queue to ensure all pending writes complete.
-      if (surface) {
-        try {
-          await surface.flush();
-        } catch {
-          /* best effort */
-        }
-      }
-
-      // Unmount surface (clears ephemeral live region only).
-      if (surface) {
-        try {
-          await surface.unmount();
-        } catch {
-          /* best effort */
-        }
-      }
-
-      restoreConsole?.();
-      restoreConsole = null;
-
-      // Restore terminal state: cursor, autowrap, bracketed paste.
-      // NO alternate-screen exit, NO full clear, NO erasing committed scrollback.
-      try {
-        output.write(`${SHOW_CURSOR}${ENABLE_AUTOWRAP}${DISABLE_BRACKETED_PASTE}`);
-      } catch {
-        /* best effort */
-      }
-
-      // Runtime shutdown last; preserves original exit code/signal semantics.
-      try {
-        await runtime.shutdown();
-      } catch {
-        /* best effort */
       }
     })();
 
@@ -250,34 +200,21 @@ export async function launchTuiUI(
     finishLaunch();
   };
 
-  /**
-   * Handle renderer-layer errors. Emergency restore first, then report.
-   */
   const failRenderer = (error: unknown): void => {
     if (stopping) return;
     stopping = true;
-
-    // Emergency restore independent of partially-constructed objects.
-    emergencyRestore();
-
-    // Report sanitized renderer-layer error to stderr.
-    try {
-      const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`\nTUI renderer error: ${message}\n`);
-    } catch {
-      /* best effort */
-    }
-
-    // Attempt full cleanup (may partially fail — that's ok).
-    // Ensure finishLaunch() runs on both success and rejection so the error
-    // path always completes and no unhandled promise rejection escapes.
+    rendererFailed = true;
     void cleanup()
-      .catch(() => {
-        // Cleanup failure must not mask the original renderer error.
-        emergencyRestore();
-      })
+      .catch(emergencyRestore)
       .finally(() => {
-        finishLaunch();
+        try {
+          const message = error instanceof Error ? error.message : String(error);
+          process.stderr.write(`\nTUI renderer error: ${message}\n`);
+        } catch {
+          /* best effort */
+        } finally {
+          finishLaunch();
+        }
       });
   };
 
@@ -420,18 +357,14 @@ export async function launchTuiUI(
     }
   };
 
-  let lastSize = dimensions();
-
   const handleResize = (): void => {
     if (stopping) return;
     const size = dimensions();
-    if (size.width === lastSize.width && size.height === lastSize.height) return;
-    lastSize = size;
     runner.resize(size.width, size.height);
   };
 
   const handleSigint = (): void => {
-    handleCtrlC();
+    if (!stopping && !editorAbort) handleCtrlC();
   };
 
   // SIGTERM/SIGHUP: direct cancel + cleanup (no "double Ctrl+C" product semantics).
@@ -444,7 +377,7 @@ export async function launchTuiUI(
   };
 
   try {
-    // Primary-screen inline surface: no alternate screen (1049).
+    // The same alternate-screen viewport serves chat and all history views.
     const { width, height } = dimensions();
     const startupSnapshot = runtime.store.getSnapshot();
     const suppressColor =
@@ -454,25 +387,9 @@ export async function launchTuiUI(
       mascot: runtime.config.ui?.mascot,
       theme: runtime.config.ui?.theme,
     });
-    output.write(
-      renderTuiStartupBanner({
-        cwd: runtime.cwd,
-        version: runtime.version,
-        model: startupSnapshot.currentModel || runtime.config.model,
-        terminalWidth: width,
-        suppressColor,
-        mascot: runtime.config.ui?.mascot,
-        theme: runtime.config.ui?.theme,
-      })
-    );
-    surface = new InlineTerminalSurface({ output });
-    const inspectorSurface = new TranscriptInspectorSurface(output);
-    // Mount enters the same serialized queue as subsequent paints. Start it
-    // synchronously so input listeners are installed in this turn; awaiting it
-    // here creates a window where early keystrokes are dropped.
-    void surface.mount(width, height).catch(error => failRenderer(error));
-    // surface.mount() enables bracketed paste and hides cursor; no need for
-    // redundant output.write of those sequences.
+    surface = new TerminalViewport({ output });
+    // Queue mount before the first paint without delaying input listener setup.
+    void surface.mount().catch(failRenderer);
     runner = new TuiRunner({
       output,
       width,
@@ -519,28 +436,57 @@ export async function launchTuiUI(
       themeId: runtime.config.ui?.theme ?? 'orion-pixel',
       statusLine: runtime.config.ui?.statusLine,
       mascot: renderMascot,
+      startupRows: terminalWidth =>
+        layoutTuiStartupBanner({
+          cwd: runtime.cwd,
+          version: runtime.version,
+          model: runtime.store.getSnapshot().currentModel || runtime.config.model,
+          terminalWidth,
+          suppressColor,
+          mascot: runtime.config.ui?.mascot,
+          theme: runtime.config.ui?.theme,
+        }),
       keymap: runtime.config.ui?.keymap,
       motion: runtime.config.ui?.motion,
       onSurfaceError: failRenderer,
       detailRepository: new FileToolDetailRepository(),
-      inspectorSurface,
       onOpenExternalEditor: async filePath => {
-        await surface.suspend();
+        if (stopping) return;
+        editorAbort = new AbortController();
         input.off('data', handleData);
         try {
+          await surface.suspend().catch(error => {
+            failRenderer(error);
+            throw error;
+          });
+          if (stopping) return;
           if (typeof input.setRawMode === 'function') input.setRawMode(false);
           input.pause();
-          await launchExternalEditor(filePath);
+          await launchExternalEditor(filePath, editorAbort.signal);
         } finally {
+          editorAbort = undefined;
           if (!stopping) {
-            input.resume();
-            if (typeof input.setRawMode === 'function') input.setRawMode(true);
-            input.on('data', handleData);
-            await surface.restore(() => null, dimensions().width, dimensions().height);
+            try {
+              await surface.restore();
+              const { width, height } = dimensions();
+              runner.resize(width, height);
+              runner.redraw();
+              if (typeof input.setRawMode === 'function') input.setRawMode(true);
+              input.on('data', handleData);
+              input.resume();
+            } catch (error) {
+              failRenderer(error);
+              throw error;
+            }
           }
         }
       },
     });
+    if (stopping) {
+      await cleanup();
+      return;
+    }
+
     restoreConsole = installTuiConsoleBridge(runner.events, () => stopping);
     const dispatchStatusSnapshot = (phase: 'ready' | 'running'): string => {
       const runtimeSnapshot = runtime.store.getSnapshot();
@@ -595,10 +541,12 @@ export async function launchTuiUI(
     process.on('unhandledRejection', onUnhandledRejection);
 
     await new Promise<void>(resolve => {
-      resolveLaunch = resolve;
+      if (settled) resolve();
+      else resolveLaunch = resolve;
     });
   } catch (error) {
     failRenderer(error);
+    await cleanup().catch(emergencyRestore);
     throw error;
   }
 }
@@ -651,14 +599,14 @@ export function parseExternalEditorCommand(commandLine: string): string[] {
   return args;
 }
 
-function launchExternalEditor(filePath: string): Promise<void> {
+function launchExternalEditor(filePath: string, signal: AbortSignal): Promise<void> {
   const editorCommand = process.env.VISUAL || process.env.EDITOR || 'vi';
   const [editor, ...editorArgs] = parseExternalEditorCommand(editorCommand);
   if (!editor) {
     return Promise.reject(new Error('$VISUAL/$EDITOR does not name an executable'));
   }
   return new Promise((resolve, reject) => {
-    const child = spawn(editor, [...editorArgs, filePath], { stdio: 'inherit' });
+    const child = spawn(editor, [...editorArgs, filePath], { stdio: 'inherit', signal });
     child.once('error', reject);
     child.once('exit', (code, signal) => {
       if (code === 0) {

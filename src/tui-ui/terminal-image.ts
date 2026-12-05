@@ -1,7 +1,12 @@
 import { homedir } from 'os';
 import stringWidth from 'string-width';
 import type { TuiThemePreference } from '../services/global-config';
-import { sanitizeTerminalText } from '../tui-core/style';
+import {
+  DEFAULT_STYLE,
+  sanitizeTerminalText,
+  type StyledRow,
+  type TuiStyle,
+} from '../tui-core/style';
 import { pixelHunterSprite } from './pixel-mascot';
 
 export interface TuiStartupBannerOptions {
@@ -20,22 +25,21 @@ export interface TuiMascotVisibilityOptions {
   theme?: TuiThemePreference;
 }
 
-const RESET_STYLE = '\x1b[0m';
-const SKY_BLUE = '\x1b[38;2;88;190;255m';
-const DIM = '\x1b[2m';
+const TITLE_STYLE: TuiStyle = {
+  bold: true,
+  foreground: { kind: 'rgb', r: 88, g: 190, b: 255 },
+};
+const DETAIL_STYLE: TuiStyle = { dim: true };
 
-/**
- * Render the startup banner as safe terminal text. Orion Pixel uses a bounded
- * character-grid hunter on wide terminals and degrades to details-only output
- * for classic, narrow, and color-suppressed environments.
- */
-export function renderTuiStartupBanner(options: TuiStartupBannerOptions): string {
-  const terminalWidth = Math.max(1, Math.floor(options.terminalWidth));
-  const suppressColor = options.suppressColor ?? false;
-  const lines = startupLines(options).map((line, index) =>
-    styleBannerLine(truncateCells(line, Math.max(1, terminalWidth - 1)), index, suppressColor)
-  );
-  return lines.map(line => `\r${line}\n`).join('');
+/** Build startup rows in the same cell model as the conversation. */
+export function layoutTuiStartupBanner(options: TuiStartupBannerOptions): StyledRow[] {
+  const width = Math.max(1, Math.floor(options.terminalWidth));
+  return startupLines(options).map((line, index) => [
+    {
+      text: truncateCells(line, width),
+      style: options.suppressColor ? DEFAULT_STYLE : index === 0 ? TITLE_STYLE : DETAIL_STYLE,
+    },
+  ]);
 }
 
 function startupLines(options: TuiStartupBannerOptions): string[] {
@@ -48,7 +52,11 @@ function startupLines(options: TuiStartupBannerOptions): string[] {
     'ORION CODE | 猎户座',
     `v${version}  model ${model}`,
     `project ${cwd}`,
-    ...packBannerHints(['/ commands', '@ files', '? shortcuts', 'Ctrl+O tools'], '   ', textWidth),
+    ...packBannerHints(
+      ['/ commands', '@ files', '? shortcuts', 'Ctrl+O tools', 'Ctrl+T history'],
+      '   ',
+      textWidth
+    ),
     ...packBannerHints(
       ['Enter steer', 'Tab queue while working', 'Ctrl+C twice exits'],
       ' · ',
@@ -83,11 +91,6 @@ function sanitizeBannerField(value: string): string {
 /** Keep the brand character optional and textual in accessibility/fallback modes. */
 export function shouldRenderTuiMascot(options: TuiMascotVisibilityOptions): boolean {
   return options.mascot !== false && !options.suppressColor && options.theme !== 'classic';
-}
-
-function styleBannerLine(line: string, index: number, suppressColor: boolean): string {
-  if (suppressColor) return line;
-  return index === 0 ? `${SKY_BLUE}\x1b[1m${line}${RESET_STYLE}` : `${DIM}${line}${RESET_STYLE}`;
 }
 
 function shortenHomePath(path: string): string {

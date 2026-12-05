@@ -67,8 +67,7 @@ export function layoutTranscriptEntry(
         ],
       ];
     } else {
-      // Native scrollback keeps the marker. Only the interactive history pane
-      // renders the body, where changing width or expansion can replace it.
+      // The Thinking inspector expands the original summary at the current width.
       const label = '▸ Thinking';
       const hint = `${label}  ${options.thinkingShortcut ?? 'Ctrl+O'} → Tab`;
       rows = [[{ text: stringWidth(hint) <= width ? hint : label, style: theme.toolMeta }]];

@@ -271,7 +271,7 @@ describe('TuiRunner with scheduler', () => {
     expect(runner.getState().prompt.value).toBe('test');
   });
 
-  it('resize flushes scheduler and renders immediately', () => {
+  it('coalesces a resize burst and renders the final geometry on the next paint', () => {
     const output = new FakeOutput();
     const runner = new TuiRunner({
       output,
@@ -280,11 +280,15 @@ describe('TuiRunner with scheduler', () => {
     });
     const before = runner.counters.paintCount;
     runner.resize(60, 15);
-    // Flush should have triggered a paint.
-    expect(runner.counters.paintCount).toBeGreaterThan(before);
+    runner.resize(10, 4);
+    runner.resize(84, 22);
+    expect(runner.counters.paintCount).toBe(before);
+    runner.getScheduler().flush();
+    expect(runner.counters.paintCount).toBe(before + 1);
+    expect(runner.getLastFrame()).toMatchObject({ width: 84, height: 22 });
   });
 
-  it('tracks layoutCount, paintCount, changedRows counters', () => {
+  it('tracks frame layout and paint counts', () => {
     const output = new FakeOutput();
     const runner = new TuiRunner({
       output,
@@ -352,7 +356,7 @@ describe('slice 6: performance fixture', () => {
     let state: TuiUiState = {
       ...initialTuiUiState,
       transcript: [...retained, live],
-      committableTranscriptCount: retained.length,
+      completedTranscriptCount: retained.length,
     };
     const original = state;
 
@@ -402,7 +406,7 @@ describe('slice 6: performance fixture', () => {
 
     const state = runner.getState();
     // Verify state is correct.
-    expect(state.committableTranscriptCount).toBe(500);
+    expect(state.completedTranscriptCount).toBe(500);
     expect(state.transcript.length).toBe(501);
 
     // Full frame should render without crashing.

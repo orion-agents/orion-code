@@ -1,5 +1,23 @@
 import stringWidth from 'string-width';
-import { renderTuiStartupBanner, shouldRenderTuiMascot } from '../src/tui-ui/terminal-image';
+import { layoutTuiStartupBanner, shouldRenderTuiMascot } from '../src/tui-ui/terminal-image';
+
+import { encodeStyleToSgr, SGR_RESET } from '../src/tui-core/style';
+
+function renderTuiStartupBanner(options: Parameters<typeof layoutTuiStartupBanner>[0]): string {
+  return layoutTuiStartupBanner(options)
+    .map(
+      row =>
+        '\r' +
+        row
+          .map(span => {
+            const sgr = span.style && encodeStyleToSgr(span.style, options.suppressColor ?? false);
+            return sgr ? sgr + span.text + SGR_RESET : span.text;
+          })
+          .join('') +
+        '\n'
+    )
+    .join('');
+}
 
 describe('TUI startup banner', () => {
   const baseOptions = {
@@ -32,7 +50,7 @@ describe('TUI startup banner', () => {
       terminalWidth: 100,
     });
 
-    expect(banner).toContain('\x1b[38;2;88;190;255m');
+    expect(banner).toContain('\x1b[1;38;2;88;190;255m');
     expect(banner).toContain('\x1b[2m');
     expect(banner).toContain('▐▣ ▣▌');
   });

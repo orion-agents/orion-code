@@ -1,21 +1,13 @@
-/**
- * v0.2.23 Slice 5/6 — TUI Transcript Eviction tests.
- *
- * After surface.commit() succeeds, the renderer releases heavy transcript
- * records from hot state. Eviction uses generation-aware acknowledgement.
- * These tests verify the contract at the state-machine level.
- */
-
 import { tuiUiReducer, initialTuiUiState, type TuiUiState } from '../src/tui-ui/state';
 import { TranscriptInspectorController } from '../src/tui-ui/transcript-inspector';
 import type { ToolDetailRepository } from '../src/runtime/tool-detail-repository';
 
-describe('TUI transcript eviction', () => {
-  it('releases committed prefix after surface.write success', () => {
-    // Build state with finalized entries that have been committed.
+describe('TUI transcript and Inspector state', () => {
+  it('retains the finalized prefix for history projection', () => {
+    // Keep full records after finalization.
     let state: TuiUiState = initialTuiUiState;
 
-    // Add 10 entries, finalize them, mark as committed.
+    // Finalize a sequence of tool records.
     for (let i = 0; i < 10; i++) {
       state = tuiUiReducer(state, {
         type: 'appendTranscript',
@@ -31,17 +23,17 @@ describe('TUI transcript eviction', () => {
     expect(state.transcript).toHaveLength(10);
   });
 
-  it('committed entries advance committableTranscriptCount', () => {
+  it('user entries advance the completed transcript prefix', () => {
     let state = initialTuiUiState;
 
-    // User entries are auto-finalized and become committable immediately.
+    // User entries are finalized immediately.
     state = tuiUiReducer(state, {
       type: 'appendTranscript',
       entry: { id: 'user-1', role: 'user', content: 'hello' },
     });
 
-    // User entries get finalized=true from the start.
     expect(state.transcript[0].finalized).toBe(true);
+    expect(state.completedTranscriptCount).toBe(1);
   });
 
   it('tool entries are not auto-finalized', () => {
@@ -66,6 +58,26 @@ describe('TUI transcript eviction', () => {
     // Live entry stays untouched.
     expect(state.transcript).toHaveLength(1);
     expect(state.transcript[0].content).toBe('streaming');
+  });
+
+  it('retains at most 512 lightweight tool detail records', () => {
+    let state = initialTuiUiState;
+    for (let index = 0; index < 600; index += 1) {
+      state = tuiUiReducer(state, {
+        type: 'toolFinished',
+        event: {
+          callId: `call-${index}`,
+          name: 'read_file',
+          args: {},
+          success: true,
+          duration: 1,
+          sequence: index + 1,
+          outputBytes: 100,
+        },
+      });
+    }
+    expect(state.recentToolDetails).toHaveLength(512);
+    expect(state.recentToolDetails[0].callId).toBe('call-88');
   });
 
   it('inspector state transitions work correctly', () => {
@@ -159,7 +171,11 @@ describe('TUI transcript eviction', () => {
     expect(state.inspector!.error).toBeUndefined();
 
     // Simulate detail load failed.
-    state = tuiUiReducer(state, { type: 'toolDetailLoadFailed', callId: 'call-2', error: 'not found' });
+    state = tuiUiReducer(state, {
+      type: 'toolDetailLoadFailed',
+      callId: 'call-2',
+      error: 'not found',
+    });
     expect(state.inspector!.loadingCallIds).toHaveLength(0);
     expect(state.inspector!.error).toBe('not found');
   });

@@ -102,21 +102,6 @@ export function trimFrameRow(row: TuiCell[]): TuiCell[] {
   return row.slice(0, end);
 }
 
-/** Count physical rows occupied by a drawn row at a smaller terminal width. */
-export function reflowedFrameRowCount(row: TuiCell[], width: number): number {
-  let rows = 1;
-  let columns = 0;
-  for (const cell of trimFrameRow(row)) {
-    if (cell.width === 0) continue;
-    if (columns > 0 && columns + cell.width > width) {
-      rows += 1;
-      columns = 0;
-    }
-    columns += cell.width;
-  }
-  return rows;
-}
-
 export function diffTuiFrames(previous: TuiFrame | null, next: TuiFrame): TuiFrameDiff {
   if (!previous || previous.width !== next.width || previous.height !== next.height) {
     return {

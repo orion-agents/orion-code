@@ -58,6 +58,7 @@ describe('TUI transcript Inspector layout', () => {
   it('applies the detail viewport offset', () => {
     const offsetView = view(true);
     offsetView.detailOffset = 1;
+    offsetView.detail!.content += '\n' + 'continued\n'.repeat(25);
     const text = frameText(offsetView);
     expect(text).toContain('第二页内容');
     expect(text).not.toContain('完整工具输出');

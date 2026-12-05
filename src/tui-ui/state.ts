@@ -55,7 +55,7 @@ interface TranscriptOverlay {
  * in the shared base and only the handful of live indexes are copied.
  *
  * The proxy target is still an Array, so existing read-only consumers (`slice`,
- * `map`, iteration, Jest assertions) keep the public contract. Append/evict
+ * `map`, iteration, Jest assertions) keep the public contract. Structural
  * operations materialize a flat array at their existing lifecycle boundaries.
  */
 const transcriptOverlays = new WeakMap<TuiTranscriptRecord[], TranscriptOverlay>();
@@ -111,18 +111,19 @@ function overlayTranscriptRecord(
   return proxy;
 }
 
+function materializeTranscript(transcript: TuiTranscriptRecord[]): TuiTranscriptRecord[] {
+  const overlay = transcriptOverlays.get(transcript);
+  const records = (overlay?.base ?? transcript).slice();
+  for (const [index, record] of overlay?.patches ?? []) records[index] = record;
+  return records;
+}
+
 function findTranscriptRecordIndex(state: TuiUiState, id: string): number {
-  // Live records are always at/after the committable boundary. Search that
-  // small tail first so a delayed surface acknowledgement cannot make token
-  // updates scan thousands of finalized prefix records.
-  for (
-    let index = state.transcript.length - 1;
-    index >= state.committableTranscriptCount;
-    index--
-  ) {
+  // Look in the active tail first so streaming updates do not scan history.
+  for (let index = state.transcript.length - 1; index >= state.completedTranscriptCount; index--) {
     if (state.transcript[index]?.id === id) return index;
   }
-  for (let index = state.committableTranscriptCount - 1; index >= 0; index--) {
+  for (let index = state.completedTranscriptCount - 1; index >= 0; index--) {
     if (state.transcript[index]?.id === id) return index;
   }
   return -1;
@@ -135,7 +136,6 @@ export interface TuiStatusState {
   message?: string;
   activeTools: number;
   activeSubtasks: number;
-  committedTranscriptEntries: number;
 }
 
 export type TuiRuntimeToolEvent =
@@ -174,9 +174,8 @@ export interface TuiUiState {
   researchEvents: ResearchLifecycleEvent[];
   /** Renderer-neutral projection of the latest research packet. */
   research: ResearchStatusProjection | null;
-  committableTranscriptCount: number;
-  queuedTranscriptCount: number;
-  committedTranscriptCount: number;
+  /** The finalized prefix; records after this index can still change or finish out of order. */
+  completedTranscriptCount: number;
   transcriptGeneration: number;
   prompt: TuiPromptState;
   statusMessage: string;
@@ -263,9 +262,7 @@ export const initialTuiUiState: TuiUiState = {
   research: null,
   effort: null,
   followupQueue: { items: [], limit: 16 },
-  committableTranscriptCount: 0,
-  queuedTranscriptCount: 0,
-  committedTranscriptCount: 0,
+  completedTranscriptCount: 0,
   transcriptGeneration: 0,
   prompt: { value: '', cursor: 0 },
   statusMessage: '',
@@ -274,7 +271,6 @@ export const initialTuiUiState: TuiUiState = {
     snapshot: null,
     activeTools: 0,
     activeSubtasks: 0,
-    committedTranscriptEntries: 0,
   },
   processing: false,
   overlay: null,
@@ -291,17 +287,13 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
     case 'appendTranscript': {
       const { live: _live, ...entry } = action.entry;
       void _live;
-      return commitStaticTranscriptPrefix({
-        ...state,
-        transcript: [
-          ...state.transcript,
-          {
-            ...entry,
-            finalized: !isLiveTranscriptAppend(action.entry),
-            revision: 1,
-          },
-        ],
+      const transcript = materializeTranscript(state.transcript);
+      transcript.push({
+        ...entry,
+        finalized: !isLiveTranscriptAppend(action.entry),
+        revision: 1,
       });
+      return advanceCompletedTranscriptPrefix({ ...state, transcript });
     }
 
     case 'updateTranscript': {
@@ -322,7 +314,7 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       const index = findTranscriptRecordIndex(state, action.id);
       if (index < 0) return state;
       const entry = state.transcript[index];
-      return commitStaticTranscriptPrefix({
+      return advanceCompletedTranscriptPrefix({
         ...state,
         transcript: overlayTranscriptRecord(state.transcript, index, {
           ...entry,
@@ -334,9 +326,9 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
     }
 
     case 'removeTranscript':
-      return recomputeStaticTranscriptPrefix({
+      return recomputeCompletedTranscriptPrefix({
         ...state,
-        transcript: state.transcript.filter(entry => entry.id !== action.id),
+        transcript: materializeTranscript(state.transcript).filter(entry => entry.id !== action.id),
       });
 
     case 'replaceTranscript': {
@@ -348,9 +340,7 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
           finalized: true,
           revision: 1,
         })),
-        committableTranscriptCount: action.entries.length,
-        queuedTranscriptCount: 0,
-        committedTranscriptCount: 0,
+        completedTranscriptCount: action.entries.length,
         transcriptGeneration: state.transcriptGeneration + 1,
         runtimeToolEvents: [],
         recentToolDetails: mergeRecentToolDetails(
@@ -383,9 +373,7 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       return {
         ...state,
         transcript: [],
-        committableTranscriptCount: 0,
-        queuedTranscriptCount: 0,
-        committedTranscriptCount: 0,
+        completedTranscriptCount: 0,
         transcriptGeneration: state.transcriptGeneration + 1,
       };
 
@@ -451,7 +439,6 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
           message: action.message ?? state.statusState.message,
           activeTools,
           activeSubtasks,
-          committedTranscriptEntries: state.committedTranscriptCount,
         },
       };
     }
@@ -737,82 +724,6 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
   }
 }
 
-export function staticTuiTranscriptEntries(state: TuiUiState): TranscriptEntry[] {
-  return staticTuiTranscriptRecords(state).map(stripRecord);
-}
-
-export function liveTuiTranscriptEntries(state: TuiUiState): TranscriptEntry[] {
-  return liveTuiTranscriptRecords(state).map(stripRecord);
-}
-
-/** Entries ready to commit (committable but not yet queued). */
-export function pendingCommitEntries(state: TuiUiState): TranscriptEntry[] {
-  return pendingCommitRecords(state).map(stripRecord);
-}
-
-/** Renderer-local records retain revision/finalized metadata for styled layout and caching. */
-export function staticTuiTranscriptRecords(state: TuiUiState): TuiTranscriptRecord[] {
-  return state.transcript.slice(0, state.committableTranscriptCount);
-}
-
-export function liveTuiTranscriptRecords(state: TuiUiState): TuiTranscriptRecord[] {
-  return state.transcript.slice(state.committableTranscriptCount);
-}
-
-/** Renderer-local records ready to commit (committable but not yet queued). */
-export function pendingCommitRecords(state: TuiUiState): TuiTranscriptRecord[] {
-  return state.transcript.slice(state.queuedTranscriptCount, state.committableTranscriptCount);
-}
-
-/** Advance the queued boundary after enqueueing a commit batch. */
-export function markTranscriptQueued(state: TuiUiState, count: number): TuiUiState {
-  return { ...state, queuedTranscriptCount: state.queuedTranscriptCount + count };
-}
-
-/** Advance the committed boundary after successful surface write. */
-export function markTranscriptCommitted(state: TuiUiState, count: number): TuiUiState {
-  return { ...state, committedTranscriptCount: state.committedTranscriptCount + count };
-}
-
-export interface TranscriptCommitAcknowledgement {
-  generation: number;
-  recordIds: string[];
-}
-
-/** Release only the exact finalized prefix confirmed by the surface write. */
-export function acknowledgeTranscriptCommit(
-  state: TuiUiState,
-  acknowledgement: TranscriptCommitAcknowledgement
-): { state: TuiUiState; accepted: boolean } {
-  if (acknowledgement.generation !== state.transcriptGeneration) {
-    return { state, accepted: false };
-  }
-  const count = acknowledgement.recordIds.length;
-  if (
-    count === 0 ||
-    count > state.queuedTranscriptCount ||
-    count > state.committableTranscriptCount
-  ) {
-    return { state, accepted: false };
-  }
-  const prefix = state.transcript.slice(0, count);
-  if (
-    prefix.some((entry, index) => !entry.finalized || entry.id !== acknowledgement.recordIds[index])
-  ) {
-    return { state, accepted: false };
-  }
-  return {
-    accepted: true,
-    state: {
-      ...state,
-      transcript: state.transcript.slice(count),
-      committableTranscriptCount: state.committableTranscriptCount - count,
-      queuedTranscriptCount: state.queuedTranscriptCount - count,
-      committedTranscriptCount: 0,
-    },
-  };
-}
-
 export function createTuiUiEventSink(
   dispatch: (action: TuiUiAction) => void,
   options: { idFactory?: () => string } = {}
@@ -974,7 +885,6 @@ function updateStatusCounts(state: TuiUiState): TuiUiState {
       ...state.statusState,
       activeTools: countActiveTools(state.runtimeToolEvents),
       activeSubtasks: countActiveSubtasks(state.subtaskTimeline),
-      committedTranscriptEntries: state.committedTranscriptCount,
     },
   };
 }
@@ -983,35 +893,28 @@ function isLiveTranscriptAppend(entry: TranscriptAppendEntry): boolean {
   return entry.live ?? entry.role === 'tool';
 }
 
-function commitStaticTranscriptPrefix(state: TuiUiState): TuiUiState {
-  let committableTranscriptCount = state.committableTranscriptCount;
+function advanceCompletedTranscriptPrefix(state: TuiUiState): TuiUiState {
+  let completedTranscriptCount = state.completedTranscriptCount;
   while (
-    committableTranscriptCount < state.transcript.length &&
-    state.transcript[committableTranscriptCount]?.finalized
+    completedTranscriptCount < state.transcript.length &&
+    state.transcript[completedTranscriptCount]?.finalized
   ) {
-    committableTranscriptCount += 1;
+    completedTranscriptCount += 1;
   }
-  return committableTranscriptCount === state.committableTranscriptCount
+  return completedTranscriptCount === state.completedTranscriptCount
     ? state
-    : { ...state, committableTranscriptCount };
+    : { ...state, completedTranscriptCount };
 }
 
-function recomputeStaticTranscriptPrefix(state: TuiUiState): TuiUiState {
-  let committableTranscriptCount = 0;
+function recomputeCompletedTranscriptPrefix(state: TuiUiState): TuiUiState {
+  let completedTranscriptCount = 0;
   while (
-    committableTranscriptCount < state.transcript.length &&
-    state.transcript[committableTranscriptCount]?.finalized
+    completedTranscriptCount < state.transcript.length &&
+    state.transcript[completedTranscriptCount]?.finalized
   ) {
-    committableTranscriptCount += 1;
+    completedTranscriptCount += 1;
   }
-  return { ...state, committableTranscriptCount };
-}
-
-function stripRecord(entry: TuiTranscriptRecord): TranscriptEntry {
-  const { finalized: _finalized, revision: _revision, ...rest } = entry;
-  void _finalized;
-  void _revision;
-  return rest;
+  return { ...state, completedTranscriptCount };
 }
 
 function overlayItemCount(overlay: Exclude<TuiOverlayState, null | { type: 'shortcuts' }>): number {
