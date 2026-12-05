@@ -175,11 +175,27 @@ def verify_interrupt_cancels_compact(config, scenario, output):
         scenario.release_compact.set()
 
 
+def wait_for_persisted_followup(config, session_id, output):
+    project_storage = helpers.find_thread_event_log(config).parent.parent
+    queue_path = project_storage / "sessions" / f"{session_id}.followups.v1.json"
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        try:
+            items = json.loads(queue_path.read_text(encoding="utf-8"))["items"]
+        except FileNotFoundError:
+            items = []
+        if items:
+            if [item["text"] for item in items] != [QUEUED_INPUT]:
+                raise AssertionError("The durable queue does not contain exactly the submitted follow-up")
+            return items[0]["id"]
+        output.drain()
+    raise AssertionError(f"The submitted follow-up was not written to the durable queue:\n{output.plain()[-2000:]}")
+
+
 def verify_interrupted_compact(repo, project, config, scenario, process, output, session_id):
     started = start_blocked_compact(config, scenario, output)
-    mark = output.mark()
     send(output, QUEUED_INPUT, key=b"\t")
-    output.wait("QUEUE 1/16", start=mark)
+    queued_id = wait_for_persisted_followup(config, session_id, output)
     requests_before_restart = scenario.http_requests
     helpers.stop_without_goal_shutdown(process, output)
     scenario.release_compact.set()
@@ -227,8 +243,12 @@ def verify_interrupted_compact(repo, project, config, scenario, process, output,
             raise AssertionError(
                 f"Recovered input did not complete exactly one durable turn: {turns}\n{output.plain(mark)[-1400:]}"
             )
-        if scenario.queued_requests != 1 or admitted[0]["seq"] <= failures[0]["seq"]:
-            raise AssertionError("Recovered input ran more than once or before compact recovery")
+        if (
+            admitted[0]["turnId"] != queued_id
+            or scenario.queued_requests != 1
+            or admitted[0]["seq"] <= failures[0]["seq"]
+        ):
+            raise AssertionError("The saved follow-up did not run once, with its original identity, after compact recovery")
         print("COMPACT_ORPHAN_QUEUE_RECOVERED_OK", flush=True)
         return process, master, output
     except BaseException:
