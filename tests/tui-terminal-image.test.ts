@@ -23,7 +23,6 @@ describe('TUI startup banner', () => {
   const baseOptions = {
     cwd: '/tmp/orion-project',
     version: '0.1.0',
-    model: 'glm-5',
   };
 
   it('renders a text-only fallback when color is suppressed', () => {
@@ -34,10 +33,9 @@ describe('TUI startup banner', () => {
     });
 
     expect(banner).toContain('ORION CODE | 猎户座');
-    expect(banner).toContain('v0.1.0  model glm-5');
-    expect(banner).toContain('project /tmp/orion-project');
-    expect(banner).toContain('/ commands   @ files   ? shortcuts   Ctrl+O copy');
-    expect(banner).toContain('Ctrl+C twice exits');
+    expect(banner).toContain('v0.1.0 · /tmp/orion-project');
+    expect(banner).toContain('/ commands · ? shortcuts');
+    expect(banner.trim().split('\n')).toHaveLength(3);
 
     expect(banner).not.toContain('▐▣ ▣▌');
     expect(banner).not.toContain('\x1b_G');
@@ -52,7 +50,7 @@ describe('TUI startup banner', () => {
 
     expect(banner).toContain('\x1b[1;38;2;88;190;255m');
     expect(banner).toContain('\x1b[2m');
-    expect(banner).toContain('▐▣ ▣▌');
+    expect(banner).not.toContain('▐▣ ▣▌');
   });
 
   it('keeps every line within the terminal width', () => {
@@ -71,15 +69,13 @@ describe('TUI startup banner', () => {
     expect(widest).toBeLessThanOrEqual(20);
   });
 
-  it('wraps complete shortcut hints onto separate lines at 42 columns', () => {
+  it('retains the condensed shortcut hint at 42 columns', () => {
     const banner = renderTuiStartupBanner({
       ...baseOptions,
       terminalWidth: 42,
       suppressColor: true,
     });
-    expect(banner).toContain('? shortcuts\n\rCtrl+O copy');
-    expect(banner).toContain('Ctrl+C twice exits');
-    expect(banner).toContain('Tab queue while working');
+    expect(banner).toContain('/ commands · ? shortcuts');
     expect(banner).not.toContain('…');
   });
 
@@ -113,30 +109,34 @@ describe('TUI startup banner', () => {
   });
 
   it('suppresses the mascot consistently for classic, NO_COLOR, and explicit opt-out', () => {
-    expect(shouldRenderTuiMascot({ theme: 'classic' })).toBe(false);
-    expect(shouldRenderTuiMascot({ suppressColor: true, theme: 'orion-pixel' })).toBe(false);
+    expect(shouldRenderTuiMascot({ mascot: true, theme: 'classic' })).toBe(false);
+    expect(shouldRenderTuiMascot({ mascot: true, suppressColor: true, theme: 'orion-pixel' })).toBe(
+      false
+    );
     expect(shouldRenderTuiMascot({ mascot: false, theme: 'orion-pixel' })).toBe(false);
-    expect(shouldRenderTuiMascot({ theme: 'orion-pixel' })).toBe(true);
+    expect(shouldRenderTuiMascot({ mascot: true, theme: 'orion-pixel' })).toBe(true);
 
     const classic = renderTuiStartupBanner({
       ...baseOptions,
       terminalWidth: 100,
+      mascot: true,
       theme: 'classic',
     });
     expect(classic).not.toContain('▐▣ ▣▌');
+    expect(renderTuiStartupBanner({ ...baseOptions, terminalWidth: 100, mascot: true })).toContain(
+      '▐▣ ▣▌'
+    );
   });
 
   it('strips ANSI, OSC, C0, C1, and line breaks from dynamic banner fields', () => {
     const banner = renderTuiStartupBanner({
       cwd: '/tmp/project\x1b[2J\nforged cwd\u009b31m',
       version: '0.1.7\rforged',
-      model: 'safe\x1b]0;owned\x07\nforged model',
       terminalWidth: 120,
       suppressColor: true,
     });
 
-    expect(banner).toContain('v0.1.7forged  model safe forged model');
-    expect(banner).toContain('project /tmp/project forged cwd');
+    expect(banner).toContain('v0.1.7forged · /tmp/project forged cwd');
     expect(banner).not.toContain('31m');
     expect(banner.replace(/[\r\n]/gu, '')).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/u);
     expect(banner).not.toContain('\x1b');

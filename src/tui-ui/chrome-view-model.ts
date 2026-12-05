@@ -2,6 +2,7 @@ import type { TuiStatusItem } from '../services/global-config';
 import {
   backgroundCompactStatusText,
   contextUsageStatusText,
+  formatResearchLifecycleEvent,
   researchProjectionLabel,
 } from '../runtime/ui-view-model';
 import type { TuiUiState } from './state';
@@ -18,12 +19,10 @@ export interface TuiChromeSegment {
 export interface TuiChromeViewModel {
   phase: 'ready' | 'working' | 'waiting' | 'error' | 'paused';
   pose: PixelHunterPose;
-  promptMode: 'normal' | 'plan' | 'auto' | 'goal';
   segments: TuiChromeSegment[];
-  hint: string;
 }
 
-const DEFAULT_ITEMS: TuiStatusItem[] = [
+const DEFAULT_ITEMS: readonly TuiStatusItem[] = [
   'mode',
   'goal',
   'model',
@@ -32,6 +31,18 @@ const DEFAULT_ITEMS: TuiStatusItem[] = [
   'queue',
   'activity',
 ];
+
+const MODE_LABELS = { interactive: 'BUILD', plan: 'PLAN', auto: 'AUTO' } as const;
+
+// Exact presentation formats from statusSnapshotString and the runtime status emitters.
+// Messages with additional user-facing text stay available as notices.
+const SNAPSHOT_STATUS =
+  /^model=(\S+)(?:\s+(?:ctx=\d+%(?: (?:auto-compact|\/compact))?|session=\S+|tokens=\S+))*$/u;
+const SNAPSHOT_CONTEXT = /(?:^|\s)(ctx=\d+%(?: (?:auto-compact|\/compact))?)(?:\s|$)/u;
+const RUNNER_STATUS =
+  /^(?:Ready|Running(?: · (?:BUILD|PLAN|AUTO|INTERACTIVE))?|Working(?:: (?:thinking|reading tool results|running (?:tool|\d+ tools)))?|Waiting: permission required for \S+)$/u;
+const GOAL_DECISION_NOTICE = /^Goal (?:(?:evidence|audit) (?:passed|failed)|complete)\b/u;
+const GOAL_ACTION_NOTICE = /^Goal (?:paused|blocked|budget_limited|usage_limited)\b/u;
 
 export function createTuiChromeViewModel(
   state: TuiUiState,
@@ -64,15 +75,9 @@ export function createTuiChromeViewModel(
               : 'ready';
 
   const all = new Map<TuiStatusItem, TuiChromeSegment>();
-  const baseModeLabel =
-    state.agentMode.baseMode === 'interactive' ? 'BUILD' : state.agentMode.baseMode.toUpperCase();
-  const pendingModeLabel = state.agentMode.pendingBaseMode
-    ? state.agentMode.pendingBaseMode === 'interactive'
-      ? 'BUILD'
-      : state.agentMode.pendingBaseMode.toUpperCase()
-    : null;
+  const status = state.statusMessage.trim();
+  const snapshotStatus = SNAPSHOT_STATUS.exec(status);
   const goalMode = state.goal?.status === 'active';
-  const modeLabel = `${goalMode ? `GOAL · ${baseModeLabel}` : baseModeLabel}${pendingModeLabel ? ` → ${pendingModeLabel} NEXT` : ''}`;
   const baseTone =
     state.agentMode.baseMode === 'plan'
       ? 'mode-plan'
@@ -81,7 +86,7 @@ export function createTuiChromeViewModel(
         : 'mode-build';
   all.set('mode', {
     id: 'mode',
-    label: modeLabel,
+    label: MODE_LABELS[state.agentMode.baseMode],
     priority: Number.MAX_SAFE_INTEGER,
     tone: goalMode ? 'mode-goal' : baseTone,
   });
@@ -100,14 +105,20 @@ export function createTuiChromeViewModel(
       timeLimit === undefined
         ? ''
         : ` time:${Math.floor(state.goal.timeUsedMs / 1000)}/${timeLimit / 1000}s`;
-    const statusShowsAudit = state.statusMessage.startsWith('Goal audit failed (');
+    const statusShowsAudit = status.startsWith('Goal audit failed (');
     const audit =
       !statusShowsAudit && state.goal.auditRemaining?.[0]
         ? ` audit:${state.goal.auditRemaining[0]}`
         : '';
     const next =
-      state.goal.nextAction && !state.statusMessage.includes(state.goal.nextAction)
+      state.goal.nextAction && !status.includes(state.goal.nextAction)
         ? ` next:${state.goal.nextAction}`
+        : '';
+    const reason =
+      state.goal.status !== 'complete' &&
+      state.goal.stopReason &&
+      !status.includes(state.goal.stopReason)
+        ? ` reason:${state.goal.stopReason}`
         : '';
     const actions = budgetLimited
       ? ' /goal budget'
@@ -120,38 +131,40 @@ export function createTuiChromeViewModel(
       // Usage is the durable progress signal operators need most. Keep it at
       // the left edge so objective/plan text can be clipped on narrow frames
       // without hiding how much this Goal has consumed.
-      label: `${progressLabel}${objective}${plan}${audit}${next}`,
+      label: `${progressLabel}${objective}${plan}${audit}${next}${reason}`,
       compactLabel: progressLabel,
       priority: 115,
     });
   }
   const snapshot = state.statusState.snapshot;
-  const modelStatus = snapshot?.model
-    ? `model=${snapshot.model}`
-    : state.statusMessage.match(/\bmodel=[^\s]+/u)
-      ? state.statusMessage
-      : undefined;
-  if (modelStatus) {
+  const model = snapshot?.model || snapshotStatus?.[1];
+  if (model) {
     all.set('model', {
       id: 'model',
-      label: modelStatus,
+      label: model,
       priority: 105,
     });
   }
   if (state.effort) {
-    const value = 'effective' in state.effort ? (state.effort.effective ?? 'auto') : 'off';
-    all.set('effort', { id: 'effort', label: `EFFORT ${value}`, priority: 35 });
+    const value =
+      state.effort.type === 'effort_unavailable' ? 'off' : (state.effort.effective ?? 'auto');
+    all.set('effort', {
+      id: 'effort',
+      label: `effort ${value}`,
+      compactLabel: value,
+      priority: 35,
+    });
   }
-  const contextMeter = contextUsageStatusText(snapshot?.context);
+  const contextMeter =
+    contextUsageStatusText(snapshot?.context) ||
+    (snapshotStatus ? (SNAPSHOT_CONTEXT.exec(status)?.[1] ?? '') : '');
   const background = backgroundCompactStatusText(snapshot?.backgroundCompact);
   const context = [contextMeter, background].filter(Boolean).join(' ');
   if (context) {
     all.set('context', {
       id: 'context',
       label: context.toUpperCase(),
-      compactLabel: (background || contextMeter.split(' ')[0])
-        .replace(/ history$/u, '')
-        .toUpperCase(),
+      compactLabel: (background || contextMeter.split(' ')[0]).toUpperCase(),
       priority: background ? 130 : 107,
     });
   }
@@ -163,55 +176,42 @@ export function createTuiChromeViewModel(
       priority: 125,
     });
   }
-  const active = state.statusState.activeTools + state.statusState.activeSubtasks;
-  const statusDuplicatesGoal = Boolean(
-    state.goal &&
-    (state.statusMessage.startsWith('Goal restored ') ||
-      (state.goal.status !== 'complete' &&
-        state.statusMessage.startsWith(`Goal ${state.goal.status}:`)))
-  );
-  const researchStatus = state.research ? researchProjectionLabel(state.research) : '';
-  const working = active > 0 ? `Tools ${active}` : state.processing ? 'Working' : '';
-  const attention = errored ? 'Error' : waiting ? 'Approval' : working;
+  const goal = state.goal;
+  const statusDuplicatesGoal =
+    goal &&
+    (status === `Goal restored ${goal.status}: ${goal.objective}` ||
+      (goal.status === 'active' && status === `Goal active: ${goal.objective}`));
   const message =
-    !statusDuplicatesGoal && !state.statusMessage.startsWith(modelStatus ?? '\0') && !researchStatus
-      ? state.statusMessage
-      : '';
-  const activityParts = [attention, researchStatus, message].filter(Boolean);
-  if (activityParts.length > 0) {
-    const lifecycleDecision =
-      state.statusMessage.startsWith('Goal complete:') ||
-      /^Goal (?:evidence|audit) (?:passed|failed)/u.test(state.statusMessage);
-    const compactDecision = /^Goal (?:(?:evidence|audit) (?:passed|failed)|complete)/u.exec(
-      state.statusMessage
-    )?.[0];
+    snapshotStatus || statusDuplicatesGoal || RUNNER_STATUS.test(status) ? '' : status;
+  const lastResearchEvent = state.researchEvents.at(-1);
+  const research = state.research;
+  const notice =
+    research &&
+    (!message ||
+      (lastResearchEvent && message === formatResearchLifecycleEvent(lastResearchEvent, 'tui')))
+      ? researchProjectionLabel(research)
+      : message;
+  const pendingMode = state.agentMode.pendingBaseMode;
+  const pendingModeNotice = pendingMode ? `${MODE_LABELS[pendingMode]} next` : '';
+  if (notice || pendingModeNotice) {
+    const decision = GOAL_DECISION_NOTICE.exec(notice)?.[0];
+    const action = GOAL_ACTION_NOTICE.exec(notice)?.[0];
     all.set('activity', {
       id: 'activity',
-      label: activityParts.join(' · '),
-      compactLabel: compactDecision ?? (attention || undefined),
-      // Evidence/audit decisions are state transitions, not decorative activity.
-      // Keep them visible ahead of the model and Goal summary so operators and
-      // PTY automation can observe the transition before the next tool prompt.
-      priority: errored || waiting ? 140 : lifecycleDecision ? 120 : working ? 110 : 70,
+      label: [notice, pendingModeNotice].filter(Boolean).join(' · '),
+      compactLabel: decision ?? action ?? (pendingModeNotice || undefined),
+      // Keep evidence and audit decisions visible before the next tool prompt.
+      // Recovery actions in the Goal segment take priority over the stop reason.
+      priority: errored || waiting ? 140 : decision ? 120 : action || pendingMode ? 110 : 70,
     });
   }
 
   return {
     phase,
     pose,
-    promptMode: state.goal
-      ? 'goal'
-      : state.agentMode.baseMode === 'plan'
-        ? 'plan'
-        : state.agentMode.baseMode === 'auto'
-          ? 'auto'
-          : 'normal',
     segments: (['mode', ...requested.filter(id => id !== 'mode')] as TuiStatusItem[])
       .map(id => all.get(id))
       .filter((item): item is TuiChromeSegment => Boolean(item)),
-    hint: state.processing
-      ? 'Enter steer · Tab queue · Shift+Tab mode · Esc stop · ? help'
-      : 'Enter send · Shift+Tab mode · / commands · @ files · ? help',
   };
 }
 

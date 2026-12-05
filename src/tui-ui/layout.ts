@@ -18,7 +18,6 @@ import type { TuiTranscriptRecord, TuiUiState } from './state';
 import { layoutTranscriptEntry, writeStyledRowToFrame } from './transcript-layout';
 import { TranscriptPager } from './transcript-pager';
 import { createTuiChromeViewModel } from './chrome-view-model';
-import { pixelHunterBadge } from './pixel-mascot';
 import type { TuiStatusItem } from '../services/global-config';
 import type { TuiStyle } from '../tui-core/style';
 import type { TuiChromeSegment } from './chrome-view-model';
@@ -33,8 +32,8 @@ export interface TuiTranscriptLayoutOptions {
   /** Runner-provided cached layout. Pure render callers use the shared default. */
   layoutTranscriptRecord?: TranscriptRecordLayout;
   statusLine?: readonly TuiStatusItem[];
-  mascot?: boolean;
   animationFrame?: number;
+  activityElapsedSeconds?: number;
 }
 
 export interface TuiLayoutOptions extends TuiTranscriptLayoutOptions {
@@ -45,66 +44,53 @@ export interface TuiLayoutOptions extends TuiTranscriptLayoutOptions {
   startupRows?: readonly StyledRow[];
 }
 
-const PROMPT_BORDER_ROWS = 2;
-const PROMPT_TEXT_START = 4;
-const BOX_MIN_WIDTH = 12;
-const MAX_TIMELINE_ROWS = 6;
+const PROMPT_PREFIX = '› ';
+const MAX_PROMPT_ROWS = 6;
 const MAX_COMPOSER_PICKER_ROWS = 6;
-const STATUS_ROWS = 1;
 const ACTIVITY_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'] as const;
 
-export interface TuiLayoutBudget {
-  promptLineCount: number;
+type ComposerPicker = Extract<NonNullable<TuiUiState['overlay']>, { type: 'commands' | 'files' }>;
+
+interface TuiLayoutBudget {
   promptRows: number;
-  promptBorderRows: number;
-  timelineRows: number;
   activityRows: number;
-  statusRows: number;
+  footerRows: number;
   transcriptRows: number;
 }
 
-/**
- * Compute a dynamic layout budget for the given terminal height and prompt.
- *
- * The prompt box grows with the number of visual rows; the timeline appears
- * only when there is activity to show
- * (tools running / subtasks). Remaining rows go to the transcript, which is the
- * scrollable history region. For a single-line prompt with no activity this
- * collapses to the original fixed layout (prompt = 3 rows at the bottom).
- */
+/** Keep the editable row and activity visible, then allocate the popup or passive footer. */
 function computeBudget(
-  width: number,
   height: number,
   state: TuiUiState,
-  visualPromptRows: number
+  visualPromptRows: number,
+  picker: ComposerPicker | null
 ): TuiLayoutBudget {
-  const promptBorderRows = height >= 5 && width >= BOX_MIN_WIDTH ? PROMPT_BORDER_ROWS : 0;
-  const statusRows = height > 1 ? STATUS_ROWS : 0;
-  const activityRows = state.processing && height >= 4 ? 1 : 0;
-  const conversationRows = height - promptBorderRows - statusRows - activityRows;
-  const historyRow = state.transcript.length > 0 || state.overlay ? 1 : 0;
-  const maxPromptLines = promptBorderRows ? Math.max(1, conversationRows - historyRow) : 1;
-  const promptLineCount = Math.min(visualPromptRows, maxPromptLines);
-  const promptRows = promptBorderRows + promptLineCount;
-  const available = conversationRows - promptLineCount;
-  const timelineRows = Math.min(
-    MAX_TIMELINE_ROWS,
-    countTimelineEntries(state),
-    Math.max(0, available - 1)
+  const activityRows = Number(state.processing && height > 1);
+  const available = height - activityRows;
+  const minHistory = picker
+    ? Number(available > 2 && state.transcript.length > 0)
+    : Number(available > 1 && (state.transcript.length > 0 || !!state.overlay));
+  const bottomRows = available - minHistory;
+  const footerRows = picker
+    ? Math.min(
+        bottomRows - 1,
+        MAX_COMPOSER_PICKER_ROWS,
+        Math.max(1, Math.floor(height / 2)),
+        Math.max(1, picker.items.length + Number(picker.type === 'files'))
+      )
+    : Number(bottomRows > 1);
+  const promptRows = Math.min(
+    visualPromptRows,
+    MAX_PROMPT_ROWS,
+    Math.max(1, Math.floor(height / 2)),
+    bottomRows - footerRows
   );
   return {
-    promptLineCount,
     promptRows,
-    promptBorderRows,
-    timelineRows,
     activityRows,
-    statusRows,
-    transcriptRows: available - timelineRows,
+    footerRows,
+    transcriptRows: available - promptRows - footerRows,
   };
-}
-
-function countTimelineEntries(state: TuiUiState): number {
-  return activeSubtaskTimelineEntries(state).length + activeToolStarts(state).length;
 }
 
 function activeToolStarts(state: TuiUiState) {
@@ -116,29 +102,31 @@ function activeToolStarts(state: TuiUiState) {
   );
 }
 
-function activeSubtaskTimelineEntries(state: TuiUiState) {
-  return state.subtaskTimeline.filter(
-    entry => entry.state === 'queued' || entry.state === 'running'
-  );
-}
-
 export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): TuiFrame {
   const frame = createTuiFrame(options.width, options.height);
+  const theme = options.theme ?? DEFAULT_THEME;
+  const overlay = state.overlay;
+  if (overlay?.type === 'permission') {
+    renderPermissionPicker(frame, overlay, theme);
+    setFrameCursor(frame, 0, 0, false);
+    return frame;
+  }
+
+  const picker = overlay?.type === 'commands' || overlay?.type === 'files' ? overlay : null;
   const prompt = layoutPrompt(state.prompt.value, state.prompt.cursor, frame.width);
-  const budget = computeBudget(frame.width, frame.height, state, prompt.lines.length);
+  const budget = computeBudget(frame.height, state, prompt.lines.length, picker);
   const transcriptRows = Math.max(
     0,
     Math.min(options.maxTranscriptRows ?? budget.transcriptRows, budget.transcriptRows)
   );
-  const promptTop = frame.height - budget.promptRows;
-  const statusRow = promptTop - budget.statusRows;
-  const activityRow = statusRow - budget.activityRows;
-  const timelineTop = activityRow - budget.timelineRows;
+  const footerTop = frame.height - budget.footerRows;
+  const promptTop = footerTop - budget.promptRows;
   const pager = options.transcriptPager ?? new TranscriptPager();
-  const fullPicker =
-    state.overlay && state.overlay.type !== 'commands' && state.overlay.type !== 'files';
+  const fullPicker = overlay && !picker;
 
-  if (!fullPicker) {
+  if (fullPicker) {
+    renderOverlay(frame, overlay, budget.transcriptRows);
+  } else {
     if (!state.transcript.length && options.startupRows) {
       options.startupRows.slice(0, transcriptRows).forEach((row, index) => {
         let available = frame.width;
@@ -155,12 +143,12 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
       renderTranscript(frame, state, 0, transcriptRows, options, pager);
     }
   }
-  if (!fullPicker && budget.timelineRows > 0)
-    renderTimeline(frame, state, timelineTop, budget.timelineRows, options.theme);
-  if (budget.statusRows) renderStatus(frame, state, statusRow, options, !pager.isFollowing);
-  renderPrompt(frame, state, prompt, promptTop, budget, options.theme ?? DEFAULT_THEME);
-  renderOverlay(frame, state.overlay, activityRow, timelineTop, options.theme ?? DEFAULT_THEME);
-  if (budget.activityRows) renderActivity(frame, state, activityRow, options);
+  if (budget.activityRows) renderActivity(frame, state, budget.transcriptRows, options);
+  renderPrompt(frame, state, prompt, promptTop, budget.promptRows, theme);
+  if (budget.footerRows) {
+    if (picker) renderComposerPicker(frame, picker, footerTop, budget.footerRows, theme);
+    else renderStatus(frame, state, footerTop, options, !pager.isFollowing);
+  }
 
   return frame;
 }
@@ -266,36 +254,6 @@ function renderTranscript(
 }
 
 /** Render the activity timeline (subtasks + running tools) just above status. */
-function renderTimeline(
-  frame: TuiFrame,
-  state: TuiUiState,
-  top: number,
-  maxRows: number,
-  theme?: TuiTheme
-): void {
-  const items: string[] = [];
-  for (const t of activeSubtaskTimelineEntries(state)) {
-    const mark = t.state === 'running' ? '▶' : '◦';
-    const label = t.summary ?? t.objective ?? t.role;
-    const sequence = state.subtaskTimeline.findIndex(entry => entry.taskId === t.taskId) + 1;
-    const identity = `${mark} #${sequence} ${t.role}`;
-    items.push(`${identity} · ${singleLine(label)} · ${t.state}`);
-  }
-  for (const e of activeToolStarts(state)) {
-    items.push(`⚙ #${e.sequence} ${e.command ? `${singleLine(e.command)} running` : e.name}`);
-  }
-  const visible = items.slice(-maxRows);
-  visible.forEach((line, index) => {
-    writeFrameText(
-      frame,
-      top + index,
-      0,
-      ellipsizeCells(line, frame.width),
-      theme?.activityRunning
-    );
-  });
-}
-
 function renderStatus(
   frame: TuiFrame,
   state: TuiUiState,
@@ -310,7 +268,7 @@ function renderStatus(
     .filter(segment => segment.id !== 'mode')
     .sort((a, b) => b.priority - a.priority);
   const theme = options.theme ?? DEFAULT_THEME;
-  const separator = ' │ ';
+  const separator = ' · ';
   const separatorWidth = stringWidth(separator);
   const width = frame.width;
   let column = 0;
@@ -359,11 +317,6 @@ function renderStatus(
     if (column > 0) write(separator, theme.statusText);
     write(text, segmentStyle(segment, theme, state));
   }
-
-  if (!state.processing && options.mascot !== false && width >= 48) {
-    const badge = `${separator}${pixelHunterBadge(chrome.pose, options.animationFrame)}`;
-    if (column + stringWidth(badge) <= width) write(badge, theme.mascot);
-  }
 }
 
 function renderActivity(
@@ -373,25 +326,50 @@ function renderActivity(
   options: TuiTranscriptLayoutOptions
 ): void {
   const theme = options.theme ?? DEFAULT_THEME;
-  if (state.overlay?.type === 'permission') {
+  const spinner = ACTIVITY_SPINNER[(options.animationFrame ?? 0) % ACTIVITY_SPINNER.length];
+  const tools = activeToolStarts(state);
+  const currentTool = tools.at(-1);
+  const currentAgent = state.subtaskTimeline.find(entry => entry.state === 'running');
+  const phase =
+    tools.length > 0
+      ? `Running tools${tools.length > 1 ? ` ${tools.length}` : ''}`
+      : currentAgent
+        ? 'Running agents'
+        : 'Working';
+  const heading = `${spinner} ${phase}`;
+  const elapsed = options.activityElapsedSeconds;
+  const full = `${heading} · ${elapsed === undefined ? '' : `${formatElapsed(elapsed)} · `}Esc to interrupt`;
+  const shortcut = ' · Esc';
+  if (stringWidth(full) > frame.width) {
+    const compact =
+      frame.width > stringWidth(shortcut)
+        ? `${ellipsizeCells(heading, frame.width - stringWidth(shortcut))}${shortcut}`
+        : truncateCells(heading, frame.width);
+    writeFrameText(frame, row, 0, compact, theme.activityRunning);
+    return;
+  }
+
+  writeFrameText(frame, row, 0, full, theme.activityRunning);
+  const label = currentTool
+    ? [currentTool.name, currentTool.command].filter(Boolean).join(' · ')
+    : (currentAgent?.summary ?? currentAgent?.objective ?? currentAgent?.role);
+  const column = stringWidth(full);
+  const detailWidth = frame.width - column - 3;
+  if (label && detailWidth >= 8) {
     writeFrameText(
       frame,
       row,
-      0,
-      truncateCells('◇ Waiting for approval', frame.width),
-      theme.warning
+      column,
+      ` · ${ellipsizeCells(singleLine(label), detailWidth)}`,
+      theme.statusText
     );
-    return;
   }
-  const spinner = ACTIVITY_SPINNER[(options.animationFrame ?? 0) % ACTIVITY_SPINNER.length];
-  const phase =
-    state.statusState.activeTools > 0
-      ? 'Running tools'
-      : state.statusState.activeSubtasks > 0
-        ? 'Running agents'
-        : 'Working';
-  const label = `${spinner} ${phase} · Esc to interrupt`;
-  writeFrameText(frame, row, 0, truncateCells(label, frame.width), theme.activityRunning);
+}
+
+function formatElapsed(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
 }
 
 function singleLine(value: string): string {
@@ -406,15 +384,10 @@ interface VisualPrompt {
 }
 
 function layoutPrompt(value: string, cursor: number, width: number): VisualPrompt {
-  const compactGutter = width >= 4 ? 2 : 0;
-  const textStart = width >= BOX_MIN_WIDTH ? PROMPT_TEXT_START : compactGutter;
-  // The shared composer accounts for the ordinary prompt gutter. A compact
-  // prompt can reclaim its unused columns. Tabs occupy one cell of preview
-  // space while preserving all offsets into the original draft.
-  const lines = getPromptVisualLines(
-    value.replace(/\t/gu, ' '),
-    width + PROMPT_TEXT_START - textStart
-  );
+  const textStart = width >= 5 ? stringWidth(PROMPT_PREFIX) : 0;
+  // Leave a cell for the caret at the end of a full line when the viewport allows it.
+  const reservedColumns = textStart + Number(textStart > 0);
+  const lines = getPromptVisualLines(value.replace(/\t/gu, ' '), width, reservedColumns);
   const offset = floorGraphemeBoundary(value, cursor);
   let cursorRow = lines.length - 1;
   while (cursorRow > 0 && lines[cursorRow].start > offset) cursorRow -= 1;
@@ -456,42 +429,33 @@ function renderPrompt(
   state: TuiUiState,
   prompt: VisualPrompt,
   top: number,
-  budget: TuiLayoutBudget,
+  visibleCount: number,
   theme: TuiTheme
 ): void {
   const { lines, cursorRow, cursorColumn, textStart } = prompt;
-  const visibleCount = budget.promptLineCount;
-  const framed = budget.promptBorderRows !== 0;
-  const textTop = top + (framed ? 1 : 0);
   const first = Math.max(
     0,
     Math.min(cursorRow - Math.floor((visibleCount - 1) / 2), lines.length - visibleCount)
   );
   const background = theme.userBackground?.background;
-  const borderStyle = { ...promptModeStyle(state, theme), background };
+  const markerStyle = { ...promptModeStyle(state, theme), background };
   const inputStyle = { ...theme.userText, background };
   const fillStyle = { background };
-  for (let row = top; row < top + budget.promptRows; row += 1) {
-    for (const cell of frame.rows[row]) cell.style = fillStyle;
-  }
 
-  if (framed) writeFrameText(frame, top, 0, '┌─', borderStyle);
-  const availableWidth = frame.width - textStart - 1;
   lines.slice(first, first + visibleCount).forEach((line, index) => {
-    const row = textTop + index;
-    if (framed) writeFrameText(frame, row, 0, '│', borderStyle);
-    if (textStart > 0 && (first + index === 0 || !framed)) {
-      writeFrameText(frame, row, textStart - 2, '›', borderStyle);
-    }
-    const text =
-      stringWidth(line.content) <= availableWidth
-        ? line.content
-        : truncateCells(line.content, availableWidth);
-    writeFrameText(frame, row, textStart, text, inputStyle);
+    const row = top + index;
+    for (const cell of frame.rows[row]) cell.style = fillStyle;
+    if (index === 0 && textStart > 0) writeFrameText(frame, row, 0, PROMPT_PREFIX, markerStyle);
+    writeFrameText(
+      frame,
+      row,
+      textStart,
+      truncateCells(line.content, frame.width - textStart),
+      inputStyle
+    );
   });
-  if (framed) writeFrameText(frame, top + budget.promptRows - 1, 0, '└─', borderStyle);
 
-  setFrameCursor(frame, textTop + cursorRow - first, textStart + cursorColumn, true);
+  setFrameCursor(frame, top + cursorRow - first, textStart + cursorColumn, true);
 }
 
 function promptModeStyle(state: TuiUiState, theme?: TuiTheme): TuiStyle | undefined {
@@ -526,18 +490,8 @@ function segmentStyle(
   }
 }
 
-function renderOverlay(
-  frame: TuiFrame,
-  overlay: TuiUiState['overlay'],
-  maxRows: number,
-  transcriptRows: number,
-  theme: TuiTheme
-): void {
+function renderOverlay(frame: TuiFrame, overlay: TuiUiState['overlay'], maxRows: number): void {
   if (!overlay || maxRows <= 0) return;
-  if (overlay.type === 'commands' || overlay.type === 'files') {
-    renderComposerPicker(frame, overlay, transcriptRows, theme);
-    return;
-  }
 
   if (overlay.type === 'sessions') {
     const request = overlay.request;
@@ -643,27 +597,6 @@ function renderOverlay(
     return;
   }
 
-  if (overlay.type === 'permission') {
-    const picker = createPermissionDecisionPickerState(overlay.request);
-    const rows = [
-      `Tool Permission: ${overlay.request.name}`,
-      ...picker.visibleItems.map((item, index) => {
-        const marker = index === overlay.selectedIndex ? '›' : ' ';
-        return `${marker} ${item.label}${item.description ? ` — ${item.description}` : ''}`;
-      }),
-      'Enter select   y allow once   n/Esc deny',
-    ].map(row => truncateCells(row, frame.width));
-
-    rows.slice(0, maxRows).forEach((line, index) => {
-      writeFrameText(frame, index, 0, line);
-    });
-    // Clear any remaining transcript rows below overlay content
-    for (let i = rows.length; i < maxRows; i++) {
-      writeFrameText(frame, i, 0, '');
-    }
-    return;
-  }
-
   if (overlay.type === 'shortcuts') {
     const rows = [
       'Orion Pixel · Shortcuts',
@@ -680,14 +613,47 @@ function renderOverlay(
   }
 }
 
-function renderComposerPicker(
+function renderPermissionPicker(
   frame: TuiFrame,
-  overlay: Extract<NonNullable<TuiUiState['overlay']>, { type: 'commands' | 'files' }>,
-  endRow: number,
+  overlay: Extract<NonNullable<TuiUiState['overlay']>, { type: 'permission' }>,
   theme: TuiTheme
 ): void {
-  const availableRows = Math.min(endRow, MAX_COMPOSER_PICKER_ROWS);
-  if (availableRows <= 0) return;
+  const picker = createPermissionDecisionPickerState(overlay.request);
+  const headingRows = Number(frame.height > 1);
+  const hintRows = Number(frame.height >= picker.visibleItems.length + 2);
+  const visibleCount = Math.min(picker.visibleItems.length, frame.height - headingRows - hintRows);
+  const start = pickerStartIndex(overlay.selectedIndex, visibleCount, picker.visibleItems.length);
+  if (headingRows) {
+    const heading = `Tool Permission: ${singleLine(overlay.request.name)}`;
+    writeFrameText(frame, 0, 0, ellipsizeCells(heading, frame.width), theme.modePermission);
+  }
+  picker.visibleItems.slice(start, start + visibleCount).forEach((item, index) => {
+    const selected = start + index === overlay.selectedIndex;
+    const marker = selected ? '›' : ' ';
+    const label = `${marker} ${item.label}${item.description ? ` — ${item.description}` : ''}`;
+    const row = headingRows + index;
+    const style = selected ? theme.pickerSelected : undefined;
+    if (selected) writeFrameText(frame, row, 0, ' '.repeat(frame.width), style);
+    writeFrameText(frame, row, 0, ellipsizeCells(label, frame.width), style);
+  });
+  if (hintRows) {
+    writeFrameText(
+      frame,
+      headingRows + visibleCount,
+      0,
+      ellipsizeCells('Enter select · y allow once · Esc deny', frame.width),
+      theme.statusText
+    );
+  }
+}
+
+function renderComposerPicker(
+  frame: TuiFrame,
+  overlay: ComposerPicker,
+  top: number,
+  availableRows: number,
+  theme: TuiTheme
+): void {
   const rows: Array<{ text: string; selected?: boolean }> = [];
   if (overlay.type === 'files' && availableRows > 1) {
     const query = singleLine(overlay.query);
@@ -717,10 +683,9 @@ function renderComposerPicker(
     });
   }
   rows.forEach(({ text, selected }, index) => {
-    const row = endRow - rows.length + index;
+    const row = top + index;
     const style = selected ? theme.pickerSelected : undefined;
-    // Overwrite the entire row, including continuation cells from wide characters.
-    writeFrameText(frame, row, 0, ' '.repeat(frame.width), style);
+    if (selected) writeFrameText(frame, row, 0, ' '.repeat(frame.width), style);
     writeFrameText(frame, row, 0, ellipsizeCells(text, frame.width), style);
   });
 }

@@ -12,7 +12,6 @@ import { pixelHunterSprite } from './pixel-mascot';
 export interface TuiStartupBannerOptions {
   cwd: string;
   version: string;
-  model: string;
   terminalWidth: number;
   suppressColor?: boolean;
   mascot?: boolean;
@@ -44,44 +43,12 @@ export function layoutTuiStartupBanner(options: TuiStartupBannerOptions): Styled
 
 function startupLines(options: TuiStartupBannerOptions): string[] {
   const version = sanitizeBannerField(options.version);
-  const model = sanitizeBannerField(options.model);
   const cwd = sanitizeBannerField(shortenHomePath(options.cwd));
   const mascot = shouldRenderTuiMascot(options) && options.terminalWidth >= 54;
-  const textWidth = Math.max(1, options.terminalWidth - (mascot ? 8 : 1));
-  const details = [
-    'ORION CODE | 猎户座',
-    `v${version}  model ${model}`,
-    `project ${cwd}`,
-    ...packBannerHints(
-      ['/ commands', '@ files', '? shortcuts', 'Ctrl+O copy', 'Ctrl+T history'],
-      '   ',
-      textWidth
-    ),
-    ...packBannerHints(
-      ['Enter steer', 'Tab queue while working', 'Ctrl+C twice exits'],
-      ' · ',
-      textWidth
-    ),
-  ];
+  const details = ['ORION CODE | 猎户座', `v${version} · ${cwd}`, '/ commands · ? shortcuts'];
   if (!mascot) return details;
   const sprite = pixelHunterSprite('ready');
-  return details.map((line, index) => `${sprite[index] ?? '     '}  ${line}`);
-}
-
-function packBannerHints(hints: readonly string[], separator: string, width: number): string[] {
-  const lines: string[] = [];
-  let line = '';
-  for (const hint of hints) {
-    const next = line ? `${line}${separator}${hint}` : hint;
-    if (line && stringWidth(next) > width) {
-      lines.push(line);
-      line = hint;
-    } else {
-      line = next;
-    }
-  }
-  if (line) lines.push(line);
-  return lines;
+  return sprite.map((line, index) => `${line}  ${details[index] ?? ''}`);
 }
 
 function sanitizeBannerField(value: string): string {
@@ -90,7 +57,7 @@ function sanitizeBannerField(value: string): string {
 
 /** Keep the brand character optional and textual in accessibility/fallback modes. */
 export function shouldRenderTuiMascot(options: TuiMascotVisibilityOptions): boolean {
-  return options.mascot !== false && !options.suppressColor && options.theme !== 'classic';
+  return options.mascot === true && !options.suppressColor && options.theme !== 'classic';
 }
 
 function shortenHomePath(path: string): string {

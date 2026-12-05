@@ -631,7 +631,7 @@ def run_smoke(repo: Path, workspace: Path, config_dir: str) -> int:
         wait_for(master, output, "[new] ›", timeout=20)
 
         plain = strip_ansi(b"".join(output).decode("utf-8", errors="replace"))
-        if "context harness coding agent" in plain or "│ ›" in plain:
+        if "context harness coding agent" in plain:
             raise AssertionError("Explicit terminal UI entered a full-frame renderer")
         if b"\x1b[?1049h" in b"".join(output):
             raise AssertionError("Explicit terminal UI entered alternate screen")

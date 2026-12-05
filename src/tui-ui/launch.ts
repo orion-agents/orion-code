@@ -16,7 +16,7 @@ import { copyResponseToClipboard } from './response-clipboard';
 import { TerminalViewport, TERMINAL_RESTORE } from './terminal-viewport';
 import { FileToolDetailRepository } from '../runtime/tool-detail-repository';
 import { spawn } from 'child_process';
-import { layoutTuiStartupBanner, shouldRenderTuiMascot } from './terminal-image';
+import { layoutTuiStartupBanner } from './terminal-image';
 import { resolveTuiThemePreference } from './theme';
 
 export interface TuiLaunchOptions {
@@ -383,11 +383,6 @@ export async function launchTuiUI(
     const startupSnapshot = runtime.store.getSnapshot();
     const suppressColor =
       Object.prototype.hasOwnProperty.call(env, 'NO_COLOR') || env.FORCE_COLOR === '0';
-    const renderMascot = shouldRenderTuiMascot({
-      suppressColor,
-      mascot: runtime.config.ui?.mascot,
-      theme: runtime.config.ui?.theme,
-    });
     surface = new TerminalViewport({ output });
     // Queue mount before the first paint without delaying input listener setup.
     void surface.mount().catch(failRenderer);
@@ -436,12 +431,10 @@ export async function launchTuiUI(
       theme: resolveTuiThemePreference(runtime.config.ui?.theme ?? 'orion-pixel'),
       themeId: runtime.config.ui?.theme ?? 'orion-pixel',
       statusLine: runtime.config.ui?.statusLine,
-      mascot: renderMascot,
       startupRows: terminalWidth =>
         layoutTuiStartupBanner({
           cwd: runtime.cwd,
           version: runtime.version,
-          model: runtime.store.getSnapshot().currentModel || runtime.config.model,
           terminalWidth,
           suppressColor,
           mascot: runtime.config.ui?.mascot,

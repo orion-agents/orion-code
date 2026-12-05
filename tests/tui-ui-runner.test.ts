@@ -53,9 +53,11 @@ describe('tui-ui runner', () => {
 
     expect(runner.getState().prompt.value).toBe('开源小？事收到');
     const frame = runner.renderFullFrame();
-    expect(frame.cursor).toEqual({
-      row: 8,
-      column: 4 + stringWidth('开源小？事收到'),
+    const rows = renderFrameRows(frame);
+    expect(rows[frame.cursor.row].trimEnd()).toBe('› 开源小？事收到');
+    expect(rows[frame.cursor.row + 1]).toMatch(/^BUILD\b/u);
+    expect(frame.cursor).toMatchObject({
+      column: 2 + stringWidth('开源小？事收到'),
       visible: true,
     });
   });
@@ -68,7 +70,7 @@ describe('tui-ui runner', () => {
     runner.feedInput(Buffer.from('\x7f'));
 
     expect(runner.getState().prompt.value).toBe('开源小？事收');
-    expect(runner.renderFullFrame().cursor.column).toBe(4 + stringWidth('开源小？事收'));
+    expect(runner.renderFullFrame().cursor.column).toBe(2 + stringWidth('开源小？事收'));
   });
 
   it('submits once, clears the prompt, and parks the cursor at prompt start', () => {
@@ -88,7 +90,9 @@ describe('tui-ui runner', () => {
 
     expect(submitted).toEqual(['hello']);
     expect(runner.getState().prompt).toEqual({ value: '', cursor: 0 });
-    expect(runner.renderFullFrame().cursor).toEqual({ row: 7, column: 4, visible: true });
+    const frame = runner.renderFullFrame();
+    expect(renderFrameRows(frame)[frame.cursor.row].trimEnd()).toBe('›');
+    expect(frame.cursor).toMatchObject({ column: 2, visible: true });
   });
 
   it('uses Tab to queue a follow-up while processing without submitting a revision', () => {
@@ -244,39 +248,38 @@ describe('tui-ui runner', () => {
     expect(onExit).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['full', 'reduced', undefined] as const)(
-    'animates with motion=%s independently of the mascot and stops when idle',
+  it.each(['full', 'reduced', 'off', undefined] as const)(
+    'updates elapsed time with motion=%s and stops painting when idle',
     motion => {
       jest.useFakeTimers();
+      const { output } = createOutput();
+      const runner = new TuiRunner({ output, width: 60, height: 10, motion });
+      const progress = () => runner.getVisibleRows().filter(row => row.includes('Working'));
       try {
-        const { output } = createOutput();
-        const runner = new TuiRunner({
-          output,
-          width: 60,
-          height: 10,
-          mascot: false,
-          motion,
-        });
         const baseline = runner.counters.paintCount;
-
         runner.events.setProcessing(true);
         runner.getScheduler().flush();
-        expect(runner.getVisibleRows().join('\n')).toContain('⠋ Working');
-        jest.advanceTimersByTime(motion === 'reduced' ? 550 : 300);
-        expect(runner.getVisibleRows().join('\n')).toContain('⠙ Working');
-        jest.advanceTimersByTime(motion === 'reduced' ? 450 : 700);
+        expect(progress()).toEqual([expect.stringContaining('⠋ Working · 0s · Esc')]);
+
+        const firstUpdate = motion === 'off' ? 1050 : motion === 'reduced' ? 550 : 300;
+        jest.advanceTimersByTime(firstUpdate);
+        expect(progress()).toEqual([
+          expect.stringContaining(motion === 'off' ? '⠋ Working · 1s · Esc' : '⠙ Working'),
+        ]);
+        jest.advanceTimersByTime(1050 - firstUpdate);
+        expect(progress()).toEqual([expect.stringContaining('Working · 1s · Esc')]);
         const activePaints = runner.counters.paintCount - baseline;
         expect(activePaints).toBeGreaterThan(0);
-        expect(activePaints).toBeLessThanOrEqual(5);
+        expect(activePaints).toBeLessThanOrEqual(motion === 'off' ? 2 : 5);
 
         runner.events.setProcessing(false);
         jest.runOnlyPendingTimers();
         const idlePaints = runner.counters.paintCount;
         jest.advanceTimersByTime(2000);
         expect(runner.counters.paintCount).toBe(idlePaints);
-        expect(runner.getVisibleRows().join('\n')).not.toContain('Working');
-        runner.stop();
+        expect(progress()).toEqual([]);
       } finally {
+        runner.stop();
         jest.useRealTimers();
       }
     }
@@ -673,12 +676,11 @@ describe('tui-ui runner', () => {
     runner.events.update(liveId, { content: 'done' });
     runner.events.finalize(liveId);
 
-    const visible = runner.renderFullFrame();
-    const rows = visible.rows
-      .map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''))
-      .join('\n');
-    expect(rows).toContain('done');
-    expect(rows).toContain('model=glm-5 session=abcd');
+    const frame = runner.renderFullFrame();
+    const rows = renderFrameRows(frame);
+    expect(rows.slice(0, frame.cursor.row).join('\n')).toContain('done');
+    expect(rows[frame.cursor.row + 1]).toMatch(/^BUILD.*glm-5/u);
+    expect(rows[frame.cursor.row + 1]).not.toContain('session=');
     expect(runner.getState().transcript.map(entry => [entry.id, entry.finalized])).toEqual([
       [liveId, true],
     ]);
@@ -816,23 +818,37 @@ describe('tui-ui runner', () => {
     expect(runner.getLastFrame()).toMatchObject({ width: 44, height: 12 });
   });
 
-  it('opens the slash command overlay and completes with Tab', () => {
+  it('keeps slash candidates below the editor during resize and completes with Tab', () => {
     const { output } = createOutput();
     const runner = new TuiRunner({ output, width: 72, height: 12 });
 
     runner.feedInput(Buffer.from('/sta'));
 
     expect(runner.getState().overlay).toMatchObject({ type: 'commands' });
-    const frame = runner.renderFullFrame();
-    const rows = frame.rows
-      .map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''))
-      .join('\n');
-    expect(rows).toContain('› /status');
+    const wide = runner.renderFullFrame();
+    runner.resize(24, 6);
+    runner.events.append({ role: 'assistant', content: 'Incoming reply', live: true });
+    const narrow = runner.renderFullFrame();
+    runner.resize(24, 2);
+    const short = runner.renderFullFrame();
+    for (const frame of [wide, narrow, short]) {
+      const rows = renderFrameRows(frame);
+      expect(rows[frame.cursor.row].trimEnd()).toBe('› /sta');
+      expect(rows[frame.cursor.row + 1]).toMatch(/^› \/status\b/u);
+      expect(frame.cursor).toMatchObject({ column: 2 + '/sta'.length, visible: true });
+    }
+    expect(renderFrameRows(narrow).slice(0, narrow.cursor.row).join('\n')).toContain(
+      'Incoming reply'
+    );
 
     runner.feedInput(Buffer.from('\t'));
 
     expect(runner.getState().prompt.value).toBe('/status');
     expect(runner.getState().overlay).toBeNull();
+    const completed = runner.renderFullFrame();
+    expect(renderFrameRows(completed)[completed.cursor.row].trimEnd()).toBe('› /status');
+    runner.resize(24, 6);
+    expect(renderFrameRows(runner.renderFullFrame()).at(-1)).toMatch(/^BUILD\b/u);
   });
 
   it('submits an exact slash command on Enter even while the overlay is visible', () => {
@@ -924,18 +940,23 @@ describe('tui-ui runner', () => {
       const { output } = createOutput();
       const runner = new TuiRunner({ output, width: 72, height: 12, cwd: dir });
 
-      runner.feedInput(Buffer.from('open @src/c'));
+      const draft = 'open 👩‍💻 @src/c';
+      runner.feedInput(Buffer.from(draft));
 
       expect(runner.getState().overlay).toMatchObject({ type: 'files' });
-      const fileFrame = runner.renderFullFrame();
-      const fileRows = fileFrame.rows
-        .map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''))
-        .join('\n');
-      expect(fileRows).toContain('file src/cli.ts');
+      const wide = runner.renderFullFrame();
+      runner.resize(24, 6);
+      const narrow = runner.renderFullFrame();
+      for (const frame of [wide, narrow]) {
+        const rows = renderFrameRows(frame);
+        expect(rows[frame.cursor.row].trimEnd()).toBe(`› ${draft}`);
+        expect(rows.slice(frame.cursor.row + 1).join('\n')).toContain('file src/cli.ts');
+        expect(frame.cursor).toMatchObject({ column: 2 + stringWidth(draft), visible: true });
+      }
 
       runner.feedInput(Buffer.from('\t'));
 
-      expect(runner.getState().prompt.value).toBe('open @src/cli.ts ');
+      expect(runner.getState().prompt.value).toBe('open 👩‍💻 @src/cli.ts ');
       expect(runner.getState().overlay).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -944,23 +965,23 @@ describe('tui-ui runner', () => {
 
   // --- 切片2: prompt / input edge cases ---
 
-  it('keeps long prompt value intact in state even when truncated in viewport', () => {
+  it('keeps a long draft intact and brings the hidden start into view on Home', () => {
     const { output } = createOutput();
     const runner = new TuiRunner({ output, width: 30, height: 10 });
-    const long = 'A'.repeat(200);
+    const long = `START ${'A'.repeat(200)} TAIL`;
     runner.feedInput(Buffer.from(long));
-    // State must hold full value
     expect(runner.getState().prompt.value).toBe(long);
-    // Render full frame and check viewport truncation
-    const frame = runner.renderFullFrame();
-    const rows = frame.rows.map(row =>
-      row.map(cell => (cell.width === 0 ? '' : cell.char)).join('')
-    );
-    // Prompt box borders are intact
-    expect(rows.join('\n')).toContain('┌');
-    expect(rows.join('\n')).toContain('└');
-    // Status row is still present
-    expect(rows.join('\n')).toContain('BUILD');
+    const tail = runner.renderFullFrame();
+    const rows = renderFrameRows(tail);
+    expect(rows.join('\n')).not.toContain('START');
+    expect(rows[tail.cursor.row]).toContain('TAIL');
+    expect(rows.at(-1)).toMatch(/^BUILD\b/u);
+
+    runner.feedInput('\x1b[H');
+    const head = runner.renderFullFrame();
+    expect(renderFrameRows(head)[head.cursor.row]).toMatch(/^› START /u);
+    expect(head.cursor).toMatchObject({ column: 2, visible: true });
+    expect(runner.getState().prompt).toEqual({ value: long, cursor: 0 });
   });
 
   it('does not leak paste content past submit', () => {
@@ -1002,13 +1023,10 @@ describe('tui-ui runner', () => {
       Buffer.from('This is a relatively long prompt that should not break the status line at all')
     );
     const frame = runner.renderFullFrame();
-    const rows = frame.rows
-      .map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''))
-      .join('\n');
-    expect(rows).toContain('model=gpt-4o');
-    expect(rows).toContain('┌');
-    expect(rows).toContain('│ ›');
-    expect(rows).toContain('└');
+    const rows = renderFrameRows(frame);
+    expect(rows[frame.cursor.row].trimEnd()).toMatch(/\ball$/u);
+    expect(rows[frame.cursor.row + 1]).toContain('gpt-4o');
+    expect(rows[frame.cursor.row + 1]).toContain('CTX=85%');
   });
 
   // --- 切片4: overlay / picker integrity ---
@@ -1538,6 +1556,7 @@ describe('tui-ui runner', () => {
     expect(screen()).toContain('MESSAGE-39');
     runner.feedInput('\x1b[5~');
     expect(screen()).not.toContain('MESSAGE-39');
+    expect(renderFrameRows(runner.renderFullFrame()).at(-1)).toMatch(/History.*PgDn/u);
     runner.feedInput('\x14');
     expect(screen()).toContain('Transcript');
     expect(screen()).toContain('MESSAGE-39');
@@ -1554,6 +1573,7 @@ describe('tui-ui runner', () => {
     expect(runner.getState().prompt).toEqual(draft);
     runner.feedInput('\x1b[6~');
     expect(screen()).toContain('MESSAGE-39');
+    expect(renderFrameRows(runner.renderFullFrame()).at(-1)).not.toContain('History');
     runner.stop();
   });
 
@@ -1569,16 +1589,30 @@ describe('tui-ui runner', () => {
       copyToClipboard: copy,
     });
     runner.events.append({ role: 'assistant', content: 'copyable answer' });
-    runner.feedInput('unsent draft\x14');
+    runner.feedInput('unsent draft\x1b[D');
+    const draft = runner.getState().prompt;
+    runner.feedInput('\x14');
+    expect(renderFrameRows(runner.renderFullFrame())[0]).toContain('Transcript');
     runner.dispatch({
       type: 'showPermissionRequest',
       request: { id: 'permission-1', name: 'test-tool', args: {}, reason: 'Verify focus' },
     });
-    runner.feedInput('\x0f\x14y');
+    runner.feedInput('\x1b[B');
+    runner.resize(24, 2);
+    const modal = runner.renderFullFrame();
+    const rows = renderFrameRows(modal);
+    expect(modal.cursor.visible).toBe(false);
+    expect(rows.some(row => row.startsWith('› Deny'))).toBe(true);
+    expect(rows.join('\n')).not.toContain('unsent draft');
+    runner.feedInput('\x0f\x14\r');
     expect(runner.getState().overlay).toBeNull();
-    expect(runner.getState().prompt.value).toBe('unsent draft');
-    expect(decide).toHaveBeenCalledTimes(1);
+    expect(runner.getState().prompt).toEqual(draft);
+    expect(decide).toHaveBeenCalledWith('permission-1', false, 'once');
     expect(copy).not.toHaveBeenCalled();
+    runner.resize(75, 16);
+    const resumed = runner.renderFullFrame();
+    expect(renderFrameRows(resumed)[resumed.cursor.row].trimEnd()).toBe('› unsent draft');
+    expect(resumed.cursor).toMatchObject({ column: 2 + draft.cursor, visible: true });
     runner.stop();
   });
 
@@ -1629,6 +1663,10 @@ describe('tui-ui runner', () => {
         await write('');
         expect(terminal.buffer.active.type).toBe('alternate');
         expect(terminal.buffer.active.length).toBe(height);
+        const caret = runner.getLastFrame()!.cursor;
+        expect(caret.visible).toBe(true);
+        expect(terminal.buffer.active.cursorX).toBe(caret.column);
+        expect(terminal.buffer.active.cursorY).toBe(caret.row);
       }
       runner.events.finalize(thinking);
       runner.events.finalize(response, { content: 'FINAL-ANSWER 中文 ✅' });

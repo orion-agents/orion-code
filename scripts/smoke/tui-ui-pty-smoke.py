@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import base64
-import codecs
 import errno
 import fcntl
 import hashlib
@@ -22,19 +21,19 @@ import tempfile
 import termios
 import threading
 import time
-import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from pty_test_config import write_mock_orion_config
 from pty_runner_identity import find_package_root, resolve_orion_command
+from pty_terminal_screen import TerminalModel, char_width
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]")
 SLASH_CANDIDATE_RE = re.compile(r"^\s*(?:›\s*)?(/[a-z][a-z0-9-]*)(?:\s|$)")
-SYNC_FRAME_START = "\x1b[?2026h"
-SYNC_FRAME_END = "\x1b[?2026l"
+RUNNING_PHASE_RE = re.compile(r"\b(?:Working|Running tools|Running agents)\b")
+ELAPSED_RE = re.compile(r"\b[0-9]+s\b")
 SHELL_SENTINEL = "PREVIOUS SHELL"
 PAGE_UP = b"\x1b[5~"
 PAGE_DOWN = b"\x1b[6~"
@@ -82,206 +81,8 @@ RESUMED_CLIPBOARD_MARKDOWN = (
 )
 LIVE_CLIPBOARD_PREFIX = "clipboard-live-partial"
 LIVE_CLIPBOARD_SUFFIX = "\n\nclipboard-live-final"
-
-
-class TerminalModel:
-    def __init__(self, rows: int, cols: int) -> None:
-        self.rows = rows
-        self.cols = cols
-        self.row = 0
-        self.col = 0
-        self.autowrap = True
-        self.pending_wrap = False
-        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        self.pending_escape = ""
-        self.scrollback: list[list[str]] = []
-        self.screen = [[" "] * cols for _ in range(rows)]
-        self.primary: TerminalModel | None = None
-
-    def feed(self, data: bytes) -> None:
-        text = self.pending_escape + self.decoder.decode(data)
-        self.pending_escape = ""
-        index = 0
-        while index < len(text):
-            if text.startswith(SYNC_FRAME_START, index):
-                # A PTY read can split one DEC synchronized repaint. Publish
-                # its cells and cursor together when the terminal would.
-                start = index + len(SYNC_FRAME_START)
-                if text.find(SYNC_FRAME_END, start) == -1:
-                    self.pending_escape = text[index:]
-                    break
-                index = start
-                continue
-            char = text[index]
-            if char == "\x1b":
-                next_index = self._consume_escape(text, index)
-                if next_index == index:
-                    self.pending_escape = text[index:]
-                    break
-                index = next_index
-                continue
-            if char == "\r":
-                self.col = 0
-                self.pending_wrap = False
-            elif char == "\n":
-                self._line_feed()
-            elif char == "\b":
-                self.col = max(0, self.col - 1)
-            elif ord(char) >= 32:
-                self._put(char)
-            index += 1
-
-    def lines(self) -> list[str]:
-        return ["".join(row) for row in self.screen]
-
-    def scrollback_lines(self) -> list[str]:
-        return ["".join(row) for row in self.scrollback]
-
-    def all_lines(self) -> list[str]:
-        return [*self.scrollback_lines(), *self.lines()]
-
-    def shell_lines(self) -> list[str]:
-        return (self.primary or self).all_lines()
-
-    def resize(self, rows: int, cols: int) -> None:
-        if self.primary:
-            self.primary.resize(rows, cols)
-        old_lines = self.lines()
-        old_rows = self.rows
-        self.rows = rows
-        self.cols = cols
-        if rows < old_rows:
-            removed_count = old_rows - rows
-            if self.primary is None:
-                self.scrollback.extend([list(line) for line in old_lines[:removed_count]])
-            kept = old_lines[removed_count:]
-            self.row = max(0, self.row - removed_count)
-        else:
-            added_count = rows - old_rows
-            kept = (["" for _ in range(added_count)] + old_lines)
-            self.row += added_count
-        self.screen = []
-        for line in kept:
-            chars = list(line[:cols])
-            self.screen.append(chars + [" "] * (cols - len(chars)))
-        self.screen = self.screen[-rows:]
-        self.row = min(self.row, rows - 1)
-        self.col = min(self.col, cols - 1)
-        self.pending_wrap = False
-
-    def _consume_escape(self, text: str, index: int) -> int:
-        if index + 1 >= len(text):
-            return index
-        marker = text[index + 1]
-        if marker == "]":
-            # OSC packets such as OSC 52 are terminal commands, not visible cells.
-            bell = text.find("\x07", index + 2)
-            st = text.find("\x1b\\", index + 2)
-            if bell >= 0 and (st < 0 or bell < st):
-                return bell + 1
-            return st + 2 if st >= 0 else index
-        if marker != "[":
-            return min(len(text), index + 2)
-
-        end = index + 2
-        while end < len(text) and not ("@" <= text[end] <= "~"):
-            end += 1
-        if end >= len(text):
-            return index
-
-        params = text[index + 2:end].lstrip("?")
-        parts = [int(part) if part.isdigit() else 0 for part in params.split(";") if part != ""]
-        first = parts[0] if parts else 0
-        count = first or 1
-        final = text[end]
-
-        if final == "A":
-            self.row = max(0, self.row - count)
-            self.pending_wrap = False
-        elif final == "B":
-            self.row = min(self.rows - 1, self.row + count)
-            self.pending_wrap = False
-        elif final == "C":
-            self.col = min(self.cols - 1, self.col + count)
-            self.pending_wrap = False
-        elif final == "D":
-            self.col = max(0, self.col - count)
-        elif final == "G":
-            self.col = min(self.cols - 1, max(0, count - 1))
-        elif final in ("H", "f"):
-            row = (parts[0] if len(parts) >= 1 and parts[0] else 1) - 1
-            col = (parts[1] if len(parts) >= 2 and parts[1] else 1) - 1
-            self.row = min(self.rows - 1, max(0, row))
-            self.col = min(self.cols - 1, max(0, col))
-            self.pending_wrap = False
-        elif final == "K":
-            start = 0 if first == 2 else self.col
-            end_col = self.col + 1 if first == 1 else self.cols
-            for col in range(start, end_col):
-                self.screen[self.row][col] = " "
-            self.pending_wrap = False
-        elif final in ("h", "l") and text[index + 2:end] == "?7":
-            self.autowrap = final == "h"
-            self.pending_wrap = False
-        elif final in ("h", "l") and text[index + 2:end] == "?1049":
-            if final == "h" and self.primary is None:
-                self.primary = TerminalModel(self.rows, self.cols)
-                self.primary.screen, self.primary.scrollback = self.screen, self.scrollback
-                self.primary.row, self.primary.col = self.row, self.col
-                self.screen = [[" "] * self.cols for _ in range(self.rows)]
-                self.scrollback = []
-                self.row = self.col = 0
-            elif final == "l" and self.primary:
-                self.screen, self.scrollback = self.primary.screen, self.primary.scrollback
-                self.row, self.col = self.primary.row, self.primary.col
-                self.primary = None
-            self.pending_wrap = False
-        elif final == "J":
-            if first == 3:
-                self.scrollback.clear()
-            elif first == 2:
-                self.screen = [[" "] * self.cols for _ in range(self.rows)]
-            elif first == 0:
-                for col in range(self.col, self.cols):
-                    self.screen[self.row][col] = " "
-                for row in range(self.row + 1, self.rows):
-                    self.screen[row] = [" "] * self.cols
-
-        return end + 1
-
-    def _line_feed(self) -> None:
-        self.pending_wrap = False
-        self.row += 1
-        if self.row >= self.rows:
-            removed = self.screen.pop(0)
-            if self.primary is None:
-                self.scrollback.append(removed)
-            self.screen.append([" "] * self.cols)
-            self.row = self.rows - 1
-
-    def _put(self, char: str) -> None:
-        width = char_width(char)
-        if width <= 0:
-            return
-        if self.pending_wrap and self.autowrap:
-            self.col = 0
-            self._line_feed()
-        self.pending_wrap = False
-        self.screen[self.row][self.col] = char
-        for offset in range(1, width):
-            if self.col + offset < self.cols:
-                self.screen[self.row][self.col + offset] = " "
-        if self.col + width >= self.cols:
-            self.pending_wrap = self.autowrap
-            self.col = self.cols - 1
-        else:
-            self.col += width
-
-
-def char_width(char: str) -> int:
-    if unicodedata.combining(char):
-        return 0
-    return 2 if unicodedata.east_asian_width(char) in ("F", "W") else 1
+MULTILINE_DRAFT = "line one\n第二行 🧭\nline three"
+MULTILINE_SUBMISSION = "line one\n第二行 🧭\nline mid three"
 
 
 def strip_ansi(value: str) -> str:
@@ -355,44 +156,42 @@ def assert_user_submission_once(value: str, label: str, model: TerminalModel) ->
         )
 
 
-def prompt_frame_rows(visible: str) -> tuple[list[int], list[int], list[int]]:
-    lines = visible.splitlines()
-    top_rows = [
-        index for index, line in enumerate(lines)
-        if line.rstrip() == "┌─"
-    ]
-    input_rows = [index for index, line in enumerate(lines) if "│ ›" in line]
-    bottom_rows = [
-        index for index, line in enumerate(lines)
-        if line.rstrip() == "└─"
-    ]
-    return top_rows, input_rows, bottom_rows
-
-
-def slash_candidate_rows(visible: str) -> list[tuple[int, str]]:
+def slash_candidate_rows(visible: str, composer_row: int) -> list[tuple[int, str]]:
     return [
         (row, match.group(1))
         for row, line in enumerate(visible.splitlines())
-        if (match := SLASH_CANDIDATE_RE.match(line))
+        if row > composer_row and (match := SLASH_CANDIDATE_RE.match(line))
     ]
 
 
-def assert_single_prompt_frame(visible: str, model: TerminalModel, label: str, expected_input: str | None = None) -> None:
-    top_rows, input_rows, bottom_rows = prompt_frame_rows(visible)
-    if len(top_rows) != 1 or len(input_rows) != 1 or len(bottom_rows) != 1:
-        raise AssertionError(
-            f"{label}: expected one prompt frame, got "
-            f"{len(top_rows)} top border(s), {len(input_rows)} input row(s), "
-            f"{len(bottom_rows)} bottom border(s):\n{visible}"
-        )
-    if top_rows[0] >= input_rows[0] or bottom_rows[0] <= input_rows[0]:
-        raise AssertionError(f"{label}: prompt row is not enclosed by borders:\n{visible}")
-    # Keep the smoke test focused on renderer-owned frame stability. The
-    # simplified terminal model is good enough to detect duplicated prompt
-    # frames, but terminal resize cursor semantics differ across PTYs and should
-    # not be treated as the source of truth here.
-    if expected_input and expected_input not in visible.replace(" ", ""):
-        raise AssertionError(f"{label}: prompt input {expected_input!r} not visible after resize:\n{visible}")
+def assert_composer(
+    model: TerminalModel, label: str, expected_input: str | None = None
+) -> int:
+    lines = model.lines()
+    visible = "\n".join(lines)
+    start = model.composer_start()
+    if start is None or model.row >= model.rows - 1:
+        raise AssertionError(f"{label}: no editable draft above the footer:\n{visible}")
+    prompts = [row for row, line in enumerate(lines) if line.startswith("› ")]
+    if prompts != [start]:
+        raise AssertionError(f"{label}: expected a single composer marker:\n{visible}")
+    if not lines[-1].strip() or any(
+        not line.startswith("  ") for line in lines[start + 1:-1]
+    ):
+        raise AssertionError(f"{label}: composer rows or footer are misplaced:\n{visible}")
+    if expected_input is not None:
+        draft = "".join(line[2:].rstrip() for line in lines[start:-1])
+        if "".join(draft.split()) != "".join(expected_input.split()):
+            raise AssertionError(f"{label}: expected draft {expected_input!r}:\n{visible}")
+    return start
+
+
+def activity_above_composer(visible: str, composer_start: int) -> str:
+    if composer_start > 0:
+        row = visible.splitlines()[composer_start - 1].strip()
+        if RUNNING_PHASE_RE.search(row):
+            return row
+    return ""
 
 
 class MockOpenAIHandler(BaseHTTPRequestHandler):
@@ -515,6 +314,8 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_text_stream(["long-session-visible-reply"], delay=0.05)
             elif "queued follow-up" in last_user:
                 self.write_text_stream(["queued-followup-response "], delay=0.05)
+            elif last_user == MULTILINE_SUBMISSION:
+                self.write_text_stream(["multiline-exact-receipt"], delay=0.05)
             else:
                 self.write_text_stream([
                     "first-response-part-1 ",
@@ -801,20 +602,23 @@ def main() -> int:
         consumed = len(raw)
         return "\n".join(model.lines())
 
-    def expect_prompt_frame(label: str, expected_input: str | None = None, timeout: float = 5.0) -> None:
-        """Poll the live screen until exactly one stable prompt frame is visible.
-
-        The renderer paints asynchronously (scheduler + viewport queue +
-        PTY delivery), so a single read can land mid-repaint. Wait for
-        the frame to settle instead of assuming synchronous completion.
-        """
-        deadline = time.time() + timeout
+    def wait_for_composer(
+        label: str,
+        expected_input: str | None = None,
+        timeout: float = 5.0,
+        *,
+        working: bool | None = None,
+    ) -> int:
+        """Poll complete terminal paints for the editable composer and footer."""
+        deadline = time.monotonic() + timeout
         last_exc: Exception | None = None
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             visible = sync_screen()
             try:
-                assert_single_prompt_frame(visible, model, label, expected_input)
-                return
+                row = assert_composer(model, label, expected_input)
+                if working is not None and bool(activity_above_composer(visible, row)) != working:
+                    raise AssertionError(f"{label}: expected working={working}:\n{visible}")
+                return row
             except AssertionError as exc:
                 last_exc = exc
                 time.sleep(0.05)
@@ -834,13 +638,13 @@ def main() -> int:
     def open_transcript() -> str:
         os.write(master, CTRL_T)
         visible = wait_for_visible("Transcript", "Ctrl+T did not open the transcript")
-        if not visible.splitlines()[0].strip().startswith("Transcript"):
+        if not visible.splitlines()[0].strip().startswith("Transcript") or model.cursor_visible:
             raise AssertionError(f"Ctrl+T did not give the transcript control of the screen:\n{visible}")
         return visible
 
     def close_transcript(expected_input: str | None = None, *, key: bytes = CTRL_T) -> None:
         os.write(master, key)
-        expect_prompt_frame("after closing the transcript", expected_input)
+        wait_for_composer("after closing the transcript", expected_input)
 
     def clipboard_frames(start_offset: int) -> list[bytes]:
         raw = b"".join(output)[start_offset:]
@@ -892,15 +696,13 @@ def main() -> int:
         sleep can land before the completion is rendered. Poll instead so the
         check only fails when completion genuinely never happens.
         """
-        sync_screen()
-        time.sleep(0.1)
         os.write(master, b"\t")
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            visible = sync_screen()
-            if any(expect_substr in line for line in visible.splitlines() if "│ ›" in line):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            sync_screen()
+            row = model.composer_start()
+            if row is not None and model.lines()[row][2:].strip() == expect_substr:
                 return
-            time.sleep(0.1)
         visible = sync_screen()
         raise AssertionError(
             f"TUI {label} Tab completion did not update the prompt:\n{visible}"
@@ -913,17 +715,19 @@ def main() -> int:
         while time.monotonic() < deadline:
             visible = sync_screen()
             lines = visible.splitlines()
-            top_rows, input_rows, bottom_rows = prompt_frame_rows(visible)
-            names = [name for _, name in slash_candidate_rows(visible)]
-            if len(top_rows) != 1 or len(input_rows) != 1 or len(bottom_rows) != 1:
+            row = model.composer_start()
+            if row is None or row != model.row:
                 continue
-            status = lines[max(0, top_rows[0] - 2):top_rows[0]]
-            is_working = any("Working" in line or "Esc to interrupt" in line for line in status)
+            names = [name for _, name in slash_candidate_rows(visible, row)]
+            picker_matches = (
+                candidate in names
+                if candidate
+                else not names and row == model.rows - 2 and bool(lines[-1].strip())
+            )
             if (
-                lines[input_rows[0]].rstrip()[3:].strip() == draft
-                and len(lines[top_rows[0]].rstrip()) == len(lines[bottom_rows[0]].rstrip())
-                and (candidate in names if candidate else not names)
-                and working == is_working
+                lines[row][2:].rstrip() == draft
+                and picker_matches
+                and working == bool(activity_above_composer(visible, row))
             ):
                 return visible
         raise AssertionError(
@@ -942,13 +746,12 @@ def main() -> int:
     def assert_slash_menu_stays_local(label: str) -> None:
         before = wait_for_slash_draft("")
         shell = model.shell_lines()
-        before_frame = prompt_frame_rows(before)
         before_cursor = (model.row, model.col)
         record_screen(f"{label}-before")
 
         os.write(master, b"/resum")
         opened = wait_for_slash_draft("/resum", "/resume")
-        open_frame = prompt_frame_rows(opened)
+        input_row = model.row
         shell_open = model.shell_lines()
         record_screen(f"{label}-open")
 
@@ -956,35 +759,28 @@ def main() -> int:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             sync_screen()
-            if model.col == before_cursor[1] + len("/resum") - 1:
+            if model.cursor_visible and model.col == before_cursor[1] + len("/resum") - 1:
                 cursor_before_escape = (model.row, model.col)
                 break
         else:
             raise AssertionError(f"{label}: Left arrow did not move the draft caret")
         os.write(master, b"\x1b")
         closed = wait_for_slash_draft("/resum")
-        closed_frame = prompt_frame_rows(closed)
         closed_cursor = (model.row, model.col)
         record_screen(f"{label}-escape")
 
-        assert_single_prompt_frame(before, model, f"{label} before slash menu")
-        assert_single_prompt_frame(opened, model, f"{label} with slash menu")
-        assert_single_prompt_frame(closed, model, f"{label} after Esc")
-        expected_row = before_frame[0][0] - 2  # Directly above status, before the prompt box.
-        input_row = before_frame[1][0]
-        candidates = slash_candidate_rows(opened)
+        expected_row = input_row + 1
+        candidates = slash_candidate_rows(opened, input_row)
         mismatches = []
-        if open_frame != before_frame or closed_frame != before_frame:
-            mismatches.append(f"prompt rows moved: {before_frame} -> {open_frame} -> {closed_frame}")
+        if input_row != before_cursor[0] or closed_cursor[0] != before_cursor[0]:
+            mismatches.append(f"one-row menu moved the input from row {before_cursor[0]}")
         if candidates != [(expected_row, "/resume")] or 'Commands "resum"' in opened:
             mismatches.append(f"expected only /resume at row {expected_row}, got {candidates}")
         if shell_open != shell or model.shell_lines() != shell:
             mismatches.append("opening or dismissing the menu changed the shell buffer")
-        for row, (previous, displayed, restored) in enumerate(
-            zip(before.splitlines(), opened.splitlines(), closed.splitlines())
-        ):
-            if row != input_row and (previous != restored or (row != expected_row and previous != displayed)):
-                mismatches.append(f"historical or frame cells changed on row {row}")
+        history = before.splitlines()[:input_row]
+        if opened.splitlines()[:input_row] != history or closed.splitlines()[:input_row] != history:
+            mismatches.append("one-row menu changed the visible conversation")
         if cursor_before_escape[0] != before_cursor[0] or closed_cursor != cursor_before_escape:
             mismatches.append(
                 f"caret moved between rows or on Esc: {before_cursor} -> "
@@ -1007,18 +803,21 @@ def main() -> int:
         def selected_name(visible: str) -> str | None:
             lines = visible.splitlines()
             return next(
-                (name for row, name in slash_candidate_rows(visible)
-                 if lines[row].lstrip().startswith("›")),
+                (name for row, name in slash_candidate_rows(visible, model.row)
+                 if lines[row].startswith("› ")),
                 None,
             )
 
         os.write(master, b"/res")
         original = wait_for_slash_draft("/res", "/resume")
         allowed = {"/research", "/resume"}
-        names = {name for _, name in slash_candidate_rows(original)}
+        candidate_rows = slash_candidate_rows(original, model.row)
+        names = {name for _, name in candidate_rows}
         selected = selected_name(original)
         if names != allowed or selected not in allowed:
             raise AssertionError(f"Expected only the two /res candidates:\n{original}")
+        if [row for row, _ in candidate_rows] != [model.row + 1, model.row + 2]:
+            raise AssertionError(f"Command choices do not follow the editor:\n{original}")
         record_screen("navigation-prefix")
         os.write(master, b"\x1b[B")
         deadline = time.monotonic() + 5
@@ -1033,8 +832,7 @@ def main() -> int:
             row for row, (before, after) in enumerate(zip(original.splitlines(), visible.splitlines()))
             if before != after
         ]
-        candidate_rows = {row for row, _ in slash_candidate_rows(original)}
-        if not set(changed).issubset(candidate_rows):
+        if not set(changed).issubset({row for row, _ in candidate_rows}):
             raise AssertionError(f"Down arrow changed rows outside the command menu: {changed}")
         record_screen("navigation-down")
         tab_complete("selected slash command", next_selected)
@@ -1042,14 +840,17 @@ def main() -> int:
     def check_slash_menu_during_stream() -> None:
         os.write(master, b"\x15slash menu streaming probe\r")
         wait_for_visible("slash-menu-stream-first", "streaming slash menu fixture")
-        before = wait_for_slash_draft("", working=True)
+        wait_for_slash_draft("", working=True)
+        before_row = model.row
         shell = model.shell_lines()
         record_screen("stream-before")
         try:
             os.write(master, b"/resum")
             visible = wait_for_slash_draft("/resum", "/resume", working=True)
-            if prompt_frame_rows(visible) != prompt_frame_rows(before):
+            if model.row != before_row:
                 raise AssertionError("Opening the command menu moved the composer during streaming")
+            if slash_candidate_rows(visible, model.row) != [(model.row + 1, "/resume")]:
+                raise AssertionError(f"Streaming command menu is outside its footer slot:\n{visible}")
             if model.shell_lines() != shell:
                 raise AssertionError("Opening the command menu wrote to the shell during streaming")
             record_screen("stream-open")
@@ -1085,7 +886,7 @@ def main() -> int:
         if copy_notice != "No agent response to copy":
             raise AssertionError("Ctrl+O still opens the old inspector before the first response")
         expect_no_clipboard(empty_copy_start, "Ctrl+O before the first completed reply")
-        expect_prompt_frame("after copying an empty conversation")
+        wait_for_composer("after copying an empty conversation")
         print("COPY_EMPTY_CONVERSATION_OK", flush=True)
         os.write(master, b"slash menu history probe\r")
         wait_for_visible("slash-menu-history-final", "slash menu fixture answer")
@@ -1115,12 +916,12 @@ def main() -> int:
         os.write(master, b"\x1b[Z")
         wait_for(master, output, "BUILD", timeout=5)
         os.write(master, b"\x15")
-        expect_prompt_frame("after mode cycle")
+        wait_for_composer("after mode cycle")
 
         model.resize(rows=16, cols=42)
         set_window_size(slave, rows=16, cols=42)
         os.killpg(process.pid, signal.SIGWINCH)
-        expect_prompt_frame("at 42 columns")
+        wait_for_composer("at 42 columns")
         head = "prefix-" * 15 + "LEFT"
         tail = "RIGHT" + "-following-text" * 5
         draft = head + tail
@@ -1130,21 +931,19 @@ def main() -> int:
         def assert_wrapped_draft(stage: str) -> int:
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                visible = sync_screen()
-                lines = visible.splitlines()
-                top, marker, bottom = prompt_frame_rows(visible)
-                if len(top) != 1 or len(marker) != 1 or len(bottom) != 1:
+                sync_screen()
+                lines = model.lines()
+                start = model.composer_start()
+                if start is None or model.row >= model.rows - 1:
                     continue
-                start = top[0] + 1
-                if marker[0] != start or not start <= model.row < bottom[0]:
-                    continue
-                gutter = lines[start].index("›") + 2
-                pieces = [line[gutter:].rstrip() for line in lines[start:bottom[0]]]
-                caret = sum(map(len, pieces[:model.row - start])) + model.col - gutter
+                pieces = [line[2:].rstrip() for line in lines[start:-1]]
+                caret = sum(map(len, pieces[:model.row - start])) + model.col - 2
                 if "".join(pieces) == draft and caret == len(head) and lines[model.row][model.col] == "R":
                     record_screen(f"composer-reflow-{stage}")
                     return len(pieces)
-            raise AssertionError(f"{stage}: TUI changed the wrapped draft or its caret:\n{visible}")
+            raise AssertionError(
+                f"{stage}: TUI changed the wrapped draft or its caret:\n" + "\n".join(model.lines())
+            )
 
         narrow_count = assert_wrapped_draft("narrow")
         model.resize(rows=24, cols=100)
@@ -1162,15 +961,18 @@ def main() -> int:
         narrow_start = len(b"".join(output))
         os.write(master, b"\x15narrow status probe\r")
         wait_for(master, output, "narrow-status-active", timeout=8, start_offset=narrow_start)
-        narrow = sync_screen()
-        if not any(line.startswith("BUILD") and "Working" in line for line in narrow.splitlines()):
-            raise AssertionError(f"TUI hid the running state at 42 columns:\n{narrow}")
+        narrow = wait_for_slash_draft("", working=True)
+        if RUNNING_PHASE_RE.search(narrow.splitlines()[-1]):
+            raise AssertionError(f"TUI duplicated the active state in the footer:\n{narrow}")
         spinner_frames = set()
         animation_deadline = time.monotonic() + 0.6
         while time.monotonic() < animation_deadline:
-            for line in sync_screen().splitlines():
-                if "Working" in line and "Esc to interrupt" in line and line[:1] in "⠋⠙⠹⠸⠼⠴⠦⠧":
-                    spinner_frames.add(line[0])
+            current = sync_screen()
+            row = model.composer_start()
+            if row is not None:
+                phase = activity_above_composer(current, row)
+                if "Working" in phase and "Esc" in phase and phase[:1] in "⠋⠙⠹⠸⠼⠴⠦⠧":
+                    spinner_frames.add(phase[0])
         if len(spinner_frames) < 2:
             raise AssertionError(f"TUI running indicator did not animate: {spinner_frames}")
         print("RUNNING_SPINNER_ANIMATION_OK", flush=True)
@@ -1178,7 +980,7 @@ def main() -> int:
         model.resize(rows=24, cols=100)
         set_window_size(slave, rows=24, cols=100)
         os.killpg(process.pid, signal.SIGWINCH)
-        expect_prompt_frame("after restoring wide layout")
+        wait_for_composer("after restoring wide layout")
         wait_for_visible("narrow-status-complete", "TUI lost finalized text after widening")
 
         os.write(master, "开源小？事收到".encode("utf-8"))
@@ -1198,23 +1000,43 @@ def main() -> int:
         if not backspace_ok:
             visible = sync_screen()
             raise AssertionError(f"TUI Backspace did not update the visible prompt:\n{visible}")
-        expect_prompt_frame("after CJK backspace", "开源小？事收")
+        wait_for_composer("after CJK backspace", "开源小？事收")
 
         # --- v0.2.19 completion: multiline paste ---
         os.write(master, b"\x15")  # Ctrl+U to clear
         time.sleep(0.15)
         # Send bracketed paste with multiple lines
-        paste_content = b"line one\nline two\nline three"
-        bracketed = b"\x1b[200~" + paste_content + b"\x1b[201~"
+        bracketed = b"\x1b[200~" + MULTILINE_DRAFT.encode("utf-8") + b"\x1b[201~"
         os.write(master, bracketed)
-        time.sleep(0.3)
-        expect_prompt_frame("after multiline paste")
-        # The paste should NOT auto-submit; prompt should hold the value
-        # (We verify by checking the prompt frame is still showing input, not empty)
-        # Now submit with Enter
+        start = wait_for_composer("after multiline paste", MULTILINE_DRAFT)
+        if start != model.rows - 4 or (model.row, model.col) != (model.rows - 2, 12):
+            raise AssertionError(f"Multiline paste changed visual rows or the caret: {model.lines()}")
+        os.write(master, b"\x1b[D" * len("three") + b"mid ")
+        wait_for_composer("after editing the multiline paste", MULTILINE_SUBMISSION)
         os.write(master, b"\r")
-        wait_for(master, output, "first-response-part-4", timeout=10)
-        expect_prompt_frame("after multiline paste submit")
+        wait_for_visible("multiline-exact-receipt", "Provider did not receive the original edited draft")
+        wait_for_composer("after multiline paste submit")
+        print("COMPOSER_MULTILINE_BYTES_OK", flush=True)
+
+        long_draft = [f"cap-row-{index:02}" for index in range(12)]
+        os.write(master, b"\x1b[200~" + "\n".join(long_draft).encode("ascii") + b"\x1b[201~")
+        visible = wait_for_visible(long_draft[-1], "Long draft did not scroll to its caret")
+        start = model.composer_start()
+        if (
+            start is None
+            or not 1 < model.rows - 1 - start <= 6
+            or long_draft[0] in visible
+            or model.lines()[model.row][2:].rstrip() != long_draft[-1]
+        ):
+            raise AssertionError(f"Long draft exceeded its visible row budget:\n{visible}")
+        record_screen("composer-cap-tail")
+        os.write(master, b"\x1b[A" * (len(long_draft) - 1) + b"!")
+        first_line = long_draft[0] + "!"
+        visible = wait_for_visible(first_line, "Up could not reach and edit the hidden first row")
+        if model.composer_start() is None or model.lines()[model.row][2:].rstrip() != first_line:
+            raise AssertionError(f"Long draft lost the caret on its first row:\n{visible}")
+        record_screen("composer-cap-head")
+        print("COMPOSER_HEIGHT_CAP_OK", flush=True)
 
         os.write(master, b"\x15/sta")
         wait_for_slash_draft("/sta", "/status")
@@ -1227,8 +1049,16 @@ def main() -> int:
             raise AssertionError(f"TUI shortcuts overlay polluted the prompt:\n{visible}")
 
         os.write(master, b"\x15@READ")
-        wait_for(master, output, 'Files "READ"', timeout=5)
-        wait_for(master, output, "README.md", timeout=5)
+        visible = wait_for_visible('Files "READ"', "File picker did not open")
+        row = model.composer_start()
+        lines = visible.splitlines()
+        if (
+            row is None
+            or lines[row][2:].rstrip() != "@READ"
+            or lines[row + 1].strip() != 'Files "READ"'
+            or not any("README.md" in candidate for candidate in lines[row + 2:])
+        ):
+            raise AssertionError(f"File picker is not attached below the composer:\n{visible}")
         tab_complete("file picker", "@README.md")
 
         os.write(master, b"\x15/resume\r")
@@ -1250,7 +1080,7 @@ def main() -> int:
             "Display: showing recent 50; older transcript remains durable",
             "TUI did not disclose the persisted-history window",
         )
-        expect_prompt_frame("after resume long history")
+        wait_for_composer("after resume long history")
         open_transcript()
         wait_for_visible("long-resume-159", "TUI lost the recent restored message")
         window_frames = page_until(
@@ -1283,13 +1113,13 @@ def main() -> int:
             master, output, "Model returned no visible response", timeout=8, start_offset=empty_start
         )
         wait_for_visible("Model returned no visible response", "TUI hid the failed turn")
-        expect_prompt_frame("after reasoning-only turn")
+        wait_for_composer("after reasoning-only turn")
 
         recovery_start = len(b"".join(output))
         os.write(master, b"\x15long session recovery probe\r")
         wait_for(master, output, "long-session-visible-reply", timeout=8, start_offset=recovery_start)
         wait_for_visible("long-session-visible-reply", "TUI did not recover in the same session")
-        expect_prompt_frame("after visible recovery response")
+        wait_for_composer("after visible recovery response")
         print("LONG_SESSION_VISIBLE_RECOVERY_OK", flush=True)
 
         revision_start = len(b"".join(output))
@@ -1307,7 +1137,7 @@ def main() -> int:
             timeout=8,
             start_offset=revision_start,
         )
-        expect_prompt_frame("after revised response")
+        wait_for_composer("after revised response")
         wait_for_visible("revision-final-response", "TUI did not keep the restarted response visible")
         assert_user_submission_once(
             "修正目标",
@@ -1327,7 +1157,7 @@ def main() -> int:
         wait_for(master, output, "QUEUE 1/16", timeout=8, start_offset=queue_start)
         wait_for(master, output, "queued-followup-response", timeout=12, start_offset=queue_start)
         wait_for(master, output, "BUILD", timeout=5, start_offset=queue_start)
-        expect_prompt_frame("after queued follow-up")
+        wait_for_composer("after queued follow-up")
 
         # Escape owns interruption; it must not enter the Ctrl+C exit flow.
         interrupt_start = len(b"".join(output))
@@ -1338,7 +1168,7 @@ def main() -> int:
         if process.poll() is not None:
             raise AssertionError("Escape interruption unexpectedly exited Orion")
         os.write(master, b"\x15")
-        expect_prompt_frame("after Escape interrupt")
+        wait_for_composer("after Escape interrupt")
 
         tool_start = len(b"".join(output))
         os.write(master, b"tool order test\r")
@@ -1373,7 +1203,7 @@ def main() -> int:
         os.write(master, b"resize during tool\r")
         wait_for(master, output, "Running tools", timeout=8, start_offset=resize_start)
         os.write(master, "拖动草稿".encode("utf-8"))
-        expect_prompt_frame("running tool before resize", "拖动草稿")
+        wait_for_composer("running tool before resize", "拖动草稿")
         try:
             for new_cols in [98, 96, 48, 46, 44, 28, 26, 24, 74, 100]:
                 sync_screen()
@@ -1382,23 +1212,33 @@ def main() -> int:
                 set_window_size(slave, rows=24, cols=new_cols)
                 os.killpg(process.pid, signal.SIGWINCH)
                 wait_for(master, output, "Running tools", timeout=3, start_offset=offset)
-                expect_prompt_frame(f"running tool at {new_cols} columns", "拖动草稿")
-                visible = sync_screen()
-                active = re.findall(r"^⚙ #\d+ \S.*$", visible, re.MULTILINE)
-                if len(active) != 1:
-                    raise AssertionError(f"Expected one active command at {new_cols} columns:\n{visible}")
+                row = wait_for_composer(f"running tool at {new_cols} columns", "拖动草稿")
+                visible = "\n".join(model.lines())
+                activity = activity_above_composer(visible, row)
+                if "Running tools" not in activity or "Esc" not in activity:
+                    raise AssertionError(f"Missing tool phase and interrupt at {new_cols} columns:\n{visible}")
+                if RUNNING_PHASE_RE.search(model.lines()[-1]):
+                    raise AssertionError(f"Tool phase is duplicated in the footer:\n{visible}")
+                if new_cols >= 96 and ("Esc to interrupt" not in activity or not ELAPSED_RE.search(activity)):
+                    raise AssertionError(f"Wide active status omitted time or interrupt affordance:\n{visible}")
+                if new_cols >= 96 and not ("exec_command" in activity or "while" in activity):
+                    raise AssertionError(f"Wide active status omitted the current tool:\n{visible}")
                 if screen_dir and new_cols in (24, 100):
                     (Path(screen_dir) / f"running-tool-{new_cols}.txt").write_text(visible, encoding="utf-8")
         finally:
             resize_tool_gate.touch()
         wait_for_visible("active-tool-resize-finished", "active command did not finish after drag")
-        expect_prompt_frame("after running tool resize", "拖动草稿")
-        if any("⚙ #" in row for row in model.lines()):
-            raise AssertionError("The finished active tool left a running row behind")
+        visible_row = wait_for_composer("after running tool resize", "拖动草稿", working=False)
+        if RUNNING_PHASE_RE.search(model.lines()[-1]):
+            raise AssertionError(
+                f"The finished active tool left a running footer below row {visible_row}"
+            )
         open_transcript()
         # The command builds this marker from separate arguments, so its label
         # cannot satisfy the stdout assertion.
-        wait_for_visible("resize-console-receipt", "Ctrl+T omitted real command output")
+        tool_history = wait_for_visible("resize-console-receipt", "Ctrl+T omitted real command output")
+        if len(re.findall(r"^✓ exec_command\b", tool_history, re.MULTILINE)) != 1:
+            raise AssertionError(f"Tool resize duplicated or lost the completion record:\n{tool_history}")
         record_screen("history-tool-stdout")
         page_until("tool-final-response", PAGE_UP, "Tool resize erased prior output")
         close_transcript("拖动草稿")
@@ -1414,7 +1254,7 @@ def main() -> int:
         if any("THINKING-REFLOW-END" in row for row in model.lines()):
             raise AssertionError("Finalized reasoning summary appeared in the main conversation")
         os.write(master, "中文草稿".encode("utf-8"))
-        expect_prompt_frame("Thinking history draft", "中文草稿")
+        wait_for_composer("Thinking history draft", "中文草稿")
         open_transcript()
         wait_for_visible("THINKING-REFLOW-END", "Ctrl+T omitted the reasoning summary")
         wait_for_visible("thinking-history-final-answer", "Ctrl+T omitted the completed reply")
@@ -1504,18 +1344,16 @@ def main() -> int:
 
         copy_draft = "草稿🧭"
         os.write(master, copy_draft.encode("utf-8"))
-        expect_prompt_frame("before Markdown copy", copy_draft)
+        wait_for_composer("before Markdown copy", copy_draft)
 
         def wait_for_copy_draft_caret(label: str) -> tuple[int, int]:
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                visible = sync_screen()
-                _, input_rows, _ = prompt_frame_rows(visible)
-                if len(input_rows) != 1 or copy_draft not in visible.replace(" ", ""):
+                sync_screen()
+                row = model.composer_start()
+                if row is None or model.lines()[row][2:].replace(" ", "") != copy_draft:
                     continue
-                row = input_rows[0]
-                prompt_start = model.lines()[row].index("›") + 2
-                expected = (row, prompt_start + sum(char_width(char) for char in copy_draft))
+                expected = (row, 2 + sum(char_width(char) for char in copy_draft))
                 if (model.row, model.col) == expected:
                     return expected
             raise AssertionError(
@@ -1555,9 +1393,7 @@ def main() -> int:
             set_window_size(slave, rows=new_rows, cols=new_cols)
             os.killpg(process.pid, signal.SIGWINCH)
             visible = wait_for_slash_draft("/resum", "/resume")
-            assert_single_prompt_frame(visible, model, f"after resize to {new_rows}x{new_cols}")
-            expected_row = prompt_frame_rows(visible)[0][0] - 2
-            if slash_candidate_rows(visible) != [(expected_row, "/resume")]:
+            if slash_candidate_rows(visible, model.row) != [(model.row + 1, "/resume")]:
                 raise AssertionError(f"Misplaced command menu at {new_rows}x{new_cols}:\n{visible}")
             record_screen(f"resize-{new_rows}x{new_cols}")
         os.write(master, b"\x1b")
@@ -1571,18 +1407,31 @@ def main() -> int:
         set_window_size(slave, rows=24, cols=100)
         os.killpg(process.pid, signal.SIGWINCH)
         time.sleep(0.35)
-        expect_prompt_frame("after restore to 24x100")
+        wait_for_composer("after restore to 24x100")
 
-        # --- 窄宽 + 低高度验证 ---
+        model.resize(rows=4, cols=10)
+        set_window_size(slave, rows=4, cols=10)
+        os.killpg(process.pid, signal.SIGWINCH)
+        if wait_for_composer("at 4x10", "") != model.rows - 2:
+            raise AssertionError("Tiny terminal does not leave one line for input above the footer")
+        os.write(master, "中x".encode("utf-8"))
+        wait_for_composer("editable draft at 4x10", "中x")
+        if (model.row, model.col) != (model.rows - 2, 5):
+            raise AssertionError("Tiny terminal did not retain its editable caret")
+        record_screen("tiny-composer-4x10")
+        os.write(master, b"\x15")
+        wait_for_composer("cleared tiny composer", "")
+        print("TINY_COMPOSER_CARET_OK", flush=True)
+
+        # Keep the composer and transcript controls usable at a low height.
         model.resize(rows=8, cols=24)
         set_window_size(slave, rows=8, cols=24)
         os.killpg(process.pid, signal.SIGWINCH)
         time.sleep(0.35)
-        # Prompt frame must still be present at this minimal size
-        expect_prompt_frame("after resize to 8x24")
+        wait_for_composer("after resize to 8x24")
         draft = "draft-24"
         os.write(master, b"\x15" + draft.encode("ascii"))
-        expect_prompt_frame("before narrow transcript", draft)
+        wait_for_composer("before narrow transcript", draft)
         open_transcript()
         close_transcript(draft, key=b"\x03")
         if process.poll() is not None:
@@ -1595,7 +1444,7 @@ def main() -> int:
         set_window_size(slave, rows=24, cols=100)
         os.killpg(process.pid, signal.SIGWINCH)
         time.sleep(0.35)
-        expect_prompt_frame("after restore from 8x24")
+        wait_for_composer("after restore from 8x24")
 
         # The initial profile contains only model connection fields.
         exec_start = len(b"".join(output))
@@ -1613,7 +1462,7 @@ def main() -> int:
         )
         if "Tool Permission" in tool_output_plain:
             raise AssertionError("Default exec required a tool permission prompt")
-        expect_prompt_frame("after default exec")
+        wait_for_composer("after default exec")
         open_transcript()
         wait_for_visible("Checking workspace status.", "Ctrl+T omitted command reasoning")
         wait_for_visible("default-exec-completed", "Ctrl+T omitted the reply after the command")
@@ -1681,10 +1530,10 @@ def main() -> int:
         # every row remains available exactly once after returning to shell.
         os.write(master, b"\x15long output test\r")
         wait_for_visible("end-line-0039", "TUI did not retain the latest output", timeout=25)
-        expect_prompt_frame("after long output")
+        wait_for_composer("after long output")
         assert_slash_menu_stays_local("scrollback")
         os.write(master, b"history-draft")
-        expect_prompt_frame("before opening long transcript", "history-draft")
+        wait_for_composer("before opening long transcript", "history-draft")
         os.write(master, b"\x1b[D")
         # Let the parser finish the Left sequence before capturing the caret.
         deadline = time.monotonic() + 5
@@ -1743,9 +1592,9 @@ def main() -> int:
         shell = "\n".join(model.shell_lines())
         if model.primary is not None or shell.count(SHELL_SENTINEL) != 1:
             raise AssertionError("TUI did not return to the original shell screen")
-        if any(marker in shell for marker in (
-            "history-draft", "Working", "│ ›", "┌─", "└─", "long-resume-"
-        )):
+        if any(marker in shell for marker in ("history-draft", "Working", "long-resume-")) or any(
+            row.startswith("› ") for row in model.shell_lines()
+        ):
             raise AssertionError("Shell replay contains a draft, transient UI, or previous session")
         finalized_rows = re.findall(r"end-line-([0-9]{4})", shell)
         if finalized_rows != [f"{number:04d}" for number in range(40)]:

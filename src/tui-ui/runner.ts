@@ -94,7 +94,6 @@ export interface TuiRunnerOptions {
   copyToClipboard?: (markdown: string) => Promise<void>;
   onOpenExternalEditor?: (filePath: string) => void | Promise<void>;
   statusLine?: readonly TuiStatusItem[];
-  mascot?: boolean;
   startupRows?: (width: number) => StyledRow[];
   keymap?: UIConfig['keymap'];
   motion?: TuiMotionPreference;
@@ -115,6 +114,7 @@ export class TuiRunner {
   private readonly theme: ResolvedTuiTheme;
   private readonly themeId: string;
   private readonly historyLayoutCache = new TranscriptLayoutCache();
+  private readonly now: () => number;
   private readonly toolOutput: TranscriptToolOutput | null;
   private readonly chatPager = new TranscriptPager();
   private readonly transcriptPager = new TranscriptPager();
@@ -129,7 +129,8 @@ export class TuiRunner {
   private historySearchMatch = '';
   private dismissedCommandToken?: string;
   private animationFrame = 0;
-  private animationTimer: ReturnType<typeof setInterval> | null = null;
+  private activityStartedAt?: number;
+  private activityTimer: ReturnType<typeof setInterval> | null = null;
   private surfaceFailed = false;
   private stopped = false;
   private showingTranscript = false;
@@ -154,6 +155,7 @@ export class TuiRunner {
     this.surface = options.surface ?? null;
     this.theme = resolveTuiTheme(options.theme);
     this.themeId = options.themeId ?? DEFAULT_TUI_THEME_ID;
+    this.now = options.schedulerDeps?.now ?? (() => performance.now());
     this.toolOutput = options.detailRepository
       ? new TranscriptToolOutput(options.detailRepository, options.cwd ?? process.cwd())
       : null;
@@ -184,7 +186,7 @@ export class TuiRunner {
     this.closeTranscriptPager();
     this.toolOutput?.reset();
     clearTimeout(this.escapeTimer);
-    this.stopAnimation();
+    this.stopActivity();
     this.scheduler.stop();
   }
 
@@ -207,9 +209,9 @@ export class TuiRunner {
       this.chatPager.reset();
       this.transcriptPager.reset();
     }
-    if (action.type === 'setProcessing') {
-      if (action.processing) this.startAnimation();
-      else this.stopAnimation();
+    if (action.type === 'setProcessing' && action.processing !== previous.processing) {
+      if (action.processing) this.startActivity();
+      else this.stopActivity();
     }
     if (action.type === 'setToolOutputViewMode' && action.mode !== previous.toolOutputViewMode) {
       this.transcriptCache.clear();
@@ -338,33 +340,34 @@ export class TuiRunner {
       theme: this.theme,
       toolOutputMode: this.state.toolOutputViewMode,
       statusLine: this.options.statusLine,
-      mascot: this.options.mascot,
       startupRows:
         this.state.transcript.length === 0 ? this.options.startupRows?.(this.width) : undefined,
       animationFrame: this.animationFrame,
+      activityElapsedSeconds:
+        this.activityStartedAt === undefined
+          ? undefined
+          : Math.max(0, Math.floor((this.now() - this.activityStartedAt) / 1000)),
       layoutTranscriptRecord: (entry: TuiTranscriptRecord, width: number) =>
         this.layoutTranscriptRecord(entry, width),
     };
   }
 
-  private startAnimation(): void {
-    if (this.animationTimer || this.options.motion === 'off') {
-      return;
-    }
-    this.animationTimer = setInterval(
-      () => {
-        if (this.state.overlay?.type === 'permission' || this.showingTranscript) return;
-        this.animationFrame = (this.animationFrame + 1) % 8;
-        this.scheduler.request('stream');
-      },
-      this.options.motion === 'reduced' ? 500 : 250
-    );
-    this.animationTimer.unref?.();
+  private startActivity(): void {
+    this.activityStartedAt = this.now();
+    const animated = this.options.motion !== 'off';
+    const interval = animated ? (this.options.motion === 'reduced' ? 500 : 250) : 1000;
+    this.activityTimer = setInterval(() => {
+      if (this.state.overlay?.type === 'permission' || this.showingTranscript) return;
+      if (animated) this.animationFrame += 1;
+      this.scheduler.request('stream');
+    }, interval);
+    this.activityTimer.unref?.();
   }
 
-  private stopAnimation(): void {
-    if (this.animationTimer) clearInterval(this.animationTimer);
-    this.animationTimer = null;
+  private stopActivity(): void {
+    if (this.activityTimer) clearInterval(this.activityTimer);
+    this.activityTimer = null;
+    this.activityStartedAt = undefined;
     this.animationFrame = 0;
   }
 
