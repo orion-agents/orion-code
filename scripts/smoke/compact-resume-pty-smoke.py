@@ -7,13 +7,16 @@ every receipt. Completion must link the real structured test evidence.
 """
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import signal
+import struct
 import tempfile
+import termios
 import threading
 import time
 
@@ -31,6 +34,13 @@ HISTORY_PROBE = "compact history seed"
 QUEUED_INPUT = "Reply with the recovered marker."
 QUEUED_REPLY = "RECOVERED_COMPACT_FOLLOWUP"
 SUMMARY = "Compact checkpoint: read lifecycle-fixture.txt and run npm test; npm test must pass. Preserve the paused Goal. No file has been modified."
+
+
+def spawn_tui(repo, project, config):
+    process, master = helpers.spawn_orion(repo, project, config, "tui")
+    # The shared input acknowledgment checks a single composer row.
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 132, 0, 0))
+    return process, master
 
 
 def handler_for(scenario):
@@ -176,7 +186,7 @@ def verify_interrupted_compact(repo, project, config, scenario, process, output,
     scenario.set_phase("queued_recovery")
     helpers.stop_process(process, output.fd)
 
-    process, master = helpers.spawn_orion(repo, project, config, "tui")
+    process, master = spawn_tui(repo, project, config)
     output = helpers.PtyOutput(master, "tui")
     try:
         output.wait("ORION CODE | 猎户座", timeout=30)
@@ -251,7 +261,7 @@ def main():
             # real exec_command result may satisfy the required test criterion.
             (project / "lifecycle-fixture.txt").write_text("repaired-marker\n")
             write_mock_orion_config(config, base_url=f"http://{host}:{port}/v1", model="mock-compact-resume")
-            process, master = helpers.spawn_orion(repo, project, config, "tui")
+            process, master = spawn_tui(repo, project, config)
             output = helpers.PtyOutput(master, "tui")
             output.wait("ORION CODE | 猎户座", timeout=30)
             # Create several independent durable turns so manual compact must
@@ -293,7 +303,7 @@ def main():
             helpers.stop_process(process, master)
             process = master = None
             request_count = scenario.http_requests
-            process, master = helpers.spawn_orion(repo, project, config, "tui")
+            process, master = spawn_tui(repo, project, config)
             output = helpers.PtyOutput(master, "tui")
             output.wait("ORION CODE | 猎户座", timeout=30)
             send(output, f"/resume {session_id}")
@@ -350,7 +360,7 @@ def main():
             helpers.exit_interactively(process, output)
             helpers.stop_process(process, master)
             process = master = None
-            process, master = helpers.spawn_orion(repo, project, config, "tui")
+            process, master = spawn_tui(repo, project, config)
             output = helpers.PtyOutput(master, "tui")
             output.wait("ORION CODE | 猎户座", timeout=30)
             mark = output.mark()
@@ -361,17 +371,22 @@ def main():
             if scenario.http_requests != completed_requests:
                 raise AssertionError("Restoring tool rows restarted model work")
             print("RESTORED_TOOL_TRANSCRIPT_OK", flush=True)
-            inspector_start = output.mark()
-            os.write(output.fd, b"\x0f")
-            inspector = output.wait("q exit", timeout=8, start=inspector_start)
-            _, title, frame = inspector.partition("Orion Code Tool Inspector")
-            if not title or not all(name in frame for name in ("read_file", "exec_command")):
-                raise AssertionError(f"Inspector did not restore both tools:\n{inspector}")
-            if "summary only" not in frame:
-                raise AssertionError(f"Inspector did not label the restored summary:\n{frame}")
-            os.write(output.fd, b"q")
-            output.wait("BUILD", timeout=8, start=inspector_start)
-            print("RESTORED_TOOL_INSPECTOR_OK", flush=True)
+            transcript_start = output.mark()
+            os.write(output.fd, b"\x14")
+            frame = output.wait("Ctrl+T close", timeout=8, start=transcript_start)
+            markers = ("read_file", "exec_command", "repaired-marker", "lifecycle verification passed")
+            for _ in range(8):
+                if all(marker in frame for marker in markers):
+                    break
+                os.write(output.fd, b"\x1b[5~")
+                output.drain(0.25)
+                frame = output.plain(transcript_start)
+            if not all(marker in frame for marker in markers):
+                raise AssertionError(f"Transcript did not restore both tools and their results:\n{frame}")
+            chat_start = output.mark()
+            os.write(output.fd, b"\x14")
+            output.wait("BUILD", timeout=8, start=chat_start)
+            print("RESTORED_TOOL_DETAILS_OK", flush=True)
             helpers.exit_interactively(process, output)
             helpers.stop_process(process, master)
             process = master = None

@@ -82,6 +82,7 @@ export type TuiKeymapAction =
   | 'history-search'
   | 'external-editor'
   | 'transcript'
+  | 'copy'
   | 'redraw'
   | 'exit';
 
@@ -781,6 +782,7 @@ const TUI_KEYMAP_ACTIONS = new Set<TuiKeymapAction>([
   'history-search',
   'external-editor',
   'transcript',
+  'copy',
   'redraw',
   'exit',
 ]);
@@ -794,6 +796,7 @@ const TUI_KEY_BINDINGS = new Set([
   'ctrl+l',
   'ctrl+o',
   'ctrl+r',
+  'ctrl+t',
 ]);
 
 function sanitizeUiConfig(value: unknown): UIConfig | undefined {

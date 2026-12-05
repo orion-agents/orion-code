@@ -12,6 +12,7 @@ import {
 } from '../runtime/ui-events';
 import { contextUsageStatusText, createStatusSnapshot } from '../runtime/ui-view-model';
 import { TuiRunner } from './runner';
+import { copyResponseToClipboard } from './response-clipboard';
 import { TerminalViewport, TERMINAL_RESTORE } from './terminal-viewport';
 import { FileToolDetailRepository } from '../runtime/tool-detail-repository';
 import { spawn } from 'child_process';
@@ -450,6 +451,11 @@ export async function launchTuiUI(
       motion: runtime.config.ui?.motion,
       onSurfaceError: failRenderer,
       detailRepository: new FileToolDetailRepository(),
+      copyToClipboard: markdown =>
+        copyResponseToClipboard(markdown, {
+          env,
+          writeTerminal: sequence => surface.writeClipboardControl(sequence),
+        }),
       onOpenExternalEditor: async filePath => {
         if (stopping) return;
         editorAbort = new AbortController();
@@ -515,6 +521,7 @@ export async function launchTuiUI(
     });
     controller = new AgentRuntimeController({
       runtime,
+      onRestoreTranscriptHistory: source => runner.setTranscriptHistorySource(source),
       events: runner.events,
       uiCapabilities: resolveUiRendererCapabilities(undefined, 'tui'),
       uiRenderer: 'tui',

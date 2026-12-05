@@ -343,173 +343,271 @@ describe('tui-ui runner', () => {
     expect(submitted).toEqual([]);
   });
 
-  it('preserves draft and parser ownership across the Ctrl+O Inspector', async () => {
+  it('shows active and completed tools in Ctrl+T while preserving draft and the terminal surface', async () => {
     const output = new MemoryOutput();
     const surface = new TerminalViewport({ output });
     await surface.mount();
-    const editorViews: string[] = [];
-    const repository: ToolDetailRepository = {
-      list: async () => [],
-      read: async () => ({
-        content: '完整工具输出',
-        offsetBytes: 0,
-        totalBytes: 18,
-        redacted: false,
-      }),
-    };
-    const runner = new TuiRunner({
-      output,
-      width: 80,
-      height: 24,
-      surface,
-      detailRepository: repository,
-      onOpenExternalEditor: filePath => {
-        editorViews.push(readFileSync(filePath, 'utf8'));
-      },
-    });
-    runner.events.toolFinished?.({
-      callId: 'call-inspector',
-      name: 'read_file',
-      args: { path: 'README.md' },
-      success: true,
-      duration: 2,
-      summary: 'read README.md',
-      outputBytes: 18,
-      artifactRef: { id: 'artifact-inspector', outputBytes: 18 },
-      sequence: 1,
-    });
-    runner.feedInput(Buffer.from('未提交草稿'));
-    runner.feedInput(Buffer.from('\x0f'));
-    await runner.waitForModalSurface();
-
-    expect(runner.getVisibleRows().join('\n')).toContain('Orion Code Tool Inspector');
-    expect(runner.getState().prompt.value).toBe('未提交草稿');
-    runner.feedInput(Buffer.from('\x05'));
-    expect(runner.getState().inspector?.expandedCallIds).toEqual(['call-inspector']);
-
-    runner.feedInput(Buffer.from('q'));
-    await runner.waitForModalSurface();
-    expect(runner.getState().inspector).toBeNull();
-    expect(runner.getState().prompt.value).toBe('未提交草稿');
-    expect(output.text().match(/\x1b\[\?1049h/gu)).toHaveLength(1);
-    expect(output.text()).not.toContain('\x1b[?1049l');
-
-    runner.feedInput(Buffer.from('\x0f'));
-    await runner.waitForModalSurface();
-    runner.feedInput(Buffer.from('['));
-    await runner.waitForModalSurface();
-    expect(output.text()).toContain('完整工具输出');
-    expect(runner.getState().statusMessage).toBe('Exported 1 tool result to transcript.');
-    expect(runner.getState().transcript.at(-1)?.content).toContain('完整工具输出');
-
-    runner.feedInput(Buffer.from('\x0f'));
-    await runner.waitForModalSurface();
-    runner.feedInput(Buffer.from('v'));
-    await runner.waitForModalSurface();
-    expect(editorViews).toEqual(['完整工具输出']);
-    expect(runner.getState().prompt.value).toBe('未提交草稿');
-    runner.stop();
-    await surface.unmount();
-  });
-
-  it('routes the complete Inspector keyboard navigation set', async () => {
-    const output = new MemoryOutput();
-    const repository: ToolDetailRepository = {
-      list: async () => [],
-      read: async () => ({ content: 'detail', offsetBytes: 0, totalBytes: 6, redacted: false }),
-    };
-    const runner = new TuiRunner({
-      output,
-      width: 80,
-      height: 24,
-      detailRepository: repository,
-    });
-    ['read_file', 'exec_command', 'grep'].forEach((name, index) => {
-      runner.events.toolFinished?.({
-        callId: `call-${index}`,
-        name,
-        args: {},
-        success: true,
-        duration: 1,
-        summary: `${name} summary`,
-        outputBytes: 6,
-        sequence: index + 1,
-      });
-    });
-
-    runner.feedInput(Buffer.from('\x0f'));
-    await runner.waitForModalSurface();
-    expect(runner.getState().inspector?.selectedIndex).toBe(2);
-    runner.feedInput(Buffer.from('k'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(1);
-    runner.feedInput(Buffer.from('j'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(2);
-    runner.feedInput(Buffer.from('g'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(0);
-    runner.feedInput(Buffer.from('G'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(2);
-    runner.feedInput(Buffer.from('\x04'));
-    expect(runner.getState().inspector?.detailOffset).toBe(0);
-    runner.feedInput(Buffer.from('\x15'));
-    expect(runner.getState().inspector?.detailOffset).toBe(0);
-
-    runner.feedInput(Buffer.from('/'));
-    runner.feedInput(Buffer.from('read'));
-    runner.feedInput(Buffer.from('\r'));
-    expect(runner.getState().inspector?.searchQuery).toBe('read');
-    expect(runner.getState().inspector?.selectedIndex).toBe(0);
-    runner.feedInput(Buffer.from('n'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(0);
-    runner.feedInput(Buffer.from('q'));
-    await runner.waitForModalSurface();
-  });
-
-  it('pages a tool result forward and scrolls it back without fetching the first page again', async () => {
-    const { output } = createOutput();
-    const lines = (first: number) =>
-      Array.from({ length: 16 }, (_, index) => `DETAIL-${first + index}\n`).join('');
-    const read = jest.fn<
-      ReturnType<ToolDetailRepository['read']>,
-      Parameters<ToolDetailRepository['read']>
-    >(async (_entry, page) => ({
-      content: lines(page.offsetBytes ? 16 : 0),
-      offsetBytes: page.offsetBytes ?? 0,
-      totalBytes: 256,
-      nextOffsetBytes: page.offsetBytes ? undefined : 128,
+    const read = jest.fn(async () => ({
+      content: '完整工具输出',
+      offsetBytes: 0,
+      totalBytes: 18,
       redacted: false,
     }));
     const runner = new TuiRunner({
       output,
       width: 80,
-      height: 12,
+      height: 24,
+      surface,
       detailRepository: { list: async () => [], read },
     });
+    runner.events.toolStarted?.({
+      callId: 'call-history',
+      name: 'read_file',
+      args: {},
+      command: 'benign-command-label',
+      sequence: 1,
+    });
+    runner.feedInput('未提交草稿🙂\x1b[D');
+    const draft = runner.getState().prompt;
+    runner.feedInput('\x14');
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    expect(screen()).toContain('Transcript');
+    expect(screen()).toContain('benign-command-label');
+    expect(screen()).not.toContain('未提交草稿');
     runner.events.toolFinished?.({
-      callId: 'detail-pagination',
+      callId: 'call-history',
       name: 'read_file',
       args: {},
       success: true,
-      duration: 1,
-      outputBytes: 256,
+      duration: 10,
       sequence: 1,
-      artifactRef: { id: 'two-pages', outputBytes: 256 },
     });
-    const settle = async () => {
-      await new Promise<void>(resolve => setImmediate(resolve));
-      return renderFrameRows(runner.renderFullFrame()).join('\n');
-    };
-    runner.feedInput('\x0f\r');
-    expect(await settle()).toContain('DETAIL-0');
-    for (let count = 0; count < 4; count += 1) {
-      runner.feedInput('\x1b[6~');
-      await settle();
+    runner.events.append({
+      role: 'tool',
+      content: 'Completed read_file',
+      live: false,
+      toolActivity: {
+        state: 'success',
+        detail: '',
+        name: 'read_file',
+        callId: 'call-history',
+        body: 'compact preview',
+        transcriptOutput: 'retained body',
+        artifactRef: { id: 'history-result', outputBytes: 18 },
+        seq: 1,
+      },
+    });
+    expect(screen()).toContain('retained body');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(screen()).toContain('完整工具输出');
+    expect(screen().match(/read_file/gu)).toHaveLength(1);
+    runner.feedInput('q');
+    await runner.waitForModalSurface();
+    expect(runner.getState().prompt).toEqual(draft);
+    expect(output.text().match(/\x1b\[\?1049h/gu)).toHaveLength(1);
+    expect(output.text()).not.toContain('\x1b[?1049l');
+    runner.stop();
+    await surface.unmount();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores an artifact result from a previous session even when its read finishes last', async () => {
+    const { output } = createOutput();
+    const record = (id: string) => ({
+      id,
+      role: 'tool' as const,
+      content: 'Tool completed',
+      toolActivity: {
+        state: 'success' as const,
+        name: 'read_file',
+        detail: '',
+        callId: id,
+        seq: 1,
+        transcriptOutput: `retained ${id}`,
+        artifactRef: { id, outputBytes: 64 },
+      },
+    });
+    type ToolPage = Awaited<ReturnType<ToolDetailRepository['read']>>;
+    let resolveOld!: (page: ToolPage) => void;
+    const old = new Promise<ToolPage>(resolve => {
+      resolveOld = resolve;
+    });
+    const page = (content: string): ToolPage => ({
+      content,
+      offsetBytes: 0,
+      totalBytes: 64,
+      redacted: true,
+    });
+    const read: ToolDetailRepository['read'] = ref =>
+      ref.artifactId === 'old' ? old : Promise.resolve(page('NEW-SESSION-OUTPUT'));
+    const runner = new TuiRunner({
+      output,
+      width: 100,
+      height: 18,
+      detailRepository: { list: async () => [], read },
+    });
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    runner.events.replaceTranscript([record('old')]);
+    runner.feedInput('\x14');
+    expect(screen()).toContain('retained old');
+    runner.events.replaceTranscript([record('new')]);
+    runner.feedInput('\x14');
+    expect(screen()).toContain('retained new');
+    resolveOld(page('STALE-SESSION-OUTPUT'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(screen()).toContain('NEW-SESSION-OUTPUT');
+    expect(screen()).not.toContain('STALE-SESSION-OUTPUT');
+    runner.stop();
+  });
+
+  it('copies the latest successful completed item by completion order and preserves its Markdown', async () => {
+    const { output } = createOutput();
+    const copy = jest.fn(async (_markdown: string) => undefined);
+    const runner = new TuiRunner({
+      output,
+      width: 80,
+      height: 18,
+      copyToClipboard: copy,
+      motion: 'off',
+    });
+    runner.feedInput('\x0f');
+    expect(copy).not.toHaveBeenCalled();
+    expect(runner.getState().transcript.at(-1)?.content).toBe('No agent response to copy');
+    const markdown = '## 中文🙂\n\n```ts\nconst a = 1;\n```\n';
+    const first = runner.events.append({
+      role: 'assistant',
+      content: 'first in progress',
+      live: true,
+    });
+    const second = runner.events.append({
+      role: 'assistant',
+      content: 'second in progress',
+      live: true,
+    });
+    runner.events.finalize(second, { content: 'second finished earlier' });
+    runner.events.finalize(first, { content: markdown });
+    runner.events.append({
+      role: 'assistant',
+      title: 'reasoning',
+      content: 'private reasoning summary',
+    });
+    runner.events.append({ role: 'assistant', errorLayer: 'runtime', content: 'failed candidate' });
+    runner.events.append({ role: 'tool', content: 'tool body', live: false });
+    runner.events.append({ role: 'assistant', content: 'latest partial', live: true });
+    runner.events.append({ role: 'assistant', content: '  ' });
+    runner.events.setProcessing(true);
+    runner.feedInput('unchanged draft\x1b[D');
+    const draft = runner.getState().prompt;
+    runner.feedInput('\x0f');
+    await runner.waitForModalSurface();
+    expect(copy.mock.calls).toEqual([[markdown]]);
+    expect(runner.getState().prompt).toEqual(draft);
+    expect(runner.getState().transcript.at(-1)?.content).toBe('Copied last message to clipboard');
+    runner.stop();
+  });
+
+  it('copies the active session only, gives modals priority, and reports clipboard failure safely', async () => {
+    const { output } = createOutput();
+    const copy = jest.fn(async (_markdown: string) => undefined);
+    const runner = new TuiRunner({ output, width: 86, height: 18, copyToClipboard: copy });
+    runner.events.append({ role: 'assistant', content: 'old session reply' });
+    runner.events.replaceTranscript([
+      { id: 'new', role: 'assistant', content: 'recovered **Markdown**' },
+      {
+        id: 'incomplete',
+        role: 'assistant',
+        errorLayer: 'runtime',
+        content: 'partial failed reply',
+      },
+    ]);
+    runner.feedInput('\x14\x0f');
+    await runner.waitForModalSurface();
+    expect(copy).not.toHaveBeenCalled();
+    expect(runner.getVisibleRows().join('\n')).toContain('Transcript');
+    runner.feedInput('q');
+    runner.feedInput('/resum\x0f\x14');
+    await runner.waitForModalSurface();
+    expect(runner.getState().overlay?.type).toBe('commands');
+    expect(copy).not.toHaveBeenCalled();
+    runner.feedInput('\x15\x0f');
+    await runner.waitForModalSurface();
+    expect(copy.mock.calls).toEqual([['recovered **Markdown**']]);
+    copy.mockRejectedValueOnce(new Error('native denied'));
+    runner.feedInput('\x0f');
+    await runner.waitForModalSurface();
+    expect(runner.getState().transcript.at(-1)?.content).toBe('Copy failed: native denied');
+    runner.events.clearView?.();
+    runner.feedInput('\x0f');
+    expect(runner.getState().transcript.at(-1)?.content).toBe('No agent response to copy');
+    runner.stop();
+  });
+
+  it('lazily pages above a restored window and can copy a completed reply older than the window', async () => {
+    const { output } = createOutput();
+    const copy = jest.fn(async (_markdown: string) => undefined);
+    const runner = new TuiRunner({ output, width: 90, height: 12, copyToClipboard: copy });
+    const entries = Array.from({ length: 22 }, (_, index) => ({
+      id: `visible-${index}`,
+      role: 'status' as const,
+      content: `VISIBLE-${index}`,
+    }));
+    const readBefore = jest.fn((cursor: number) => ({
+      entries: [{ id: `older-${cursor}`, role: 'tool' as const, content: `OLDER-${cursor}` }],
+      before: cursor === 22 ? 12 : cursor === 12 ? 4 : 0,
+    }));
+    runner.events.replaceTranscript([
+      ...entries,
+      { id: 'preview', role: 'assistant', content: 'restored display preview' },
+    ]);
+    runner.setTranscriptHistorySource({
+      before: 22,
+      latestCompletedReply: 'older **reply**',
+      readBefore,
+    });
+    runner.feedInput('\x0f');
+    await runner.waitForModalSurface();
+    expect(copy.mock.calls).toEqual([['older **reply**']]);
+    expect(readBefore).not.toHaveBeenCalled();
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    runner.feedInput('\x14');
+    for (let page = 0; page < 8 && !screen().includes('PgUp load earlier'); page += 1) {
+      runner.feedInput('\x1b[5~');
     }
-    expect(await settle()).toContain('DETAIL-31');
-    runner.feedInput('\x1b[<64;20;5M');
-    expect(await settle()).toContain('DETAIL-26');
-    for (let count = 0; count < 4; count += 1) runner.feedInput('\x1b[5~');
-    expect(await settle()).toContain('DETAIL-0');
-    expect(read.mock.calls.map(([, page]) => page.offsetBytes)).toEqual([0, 128]);
+    expect(screen()).toContain('PgUp load earlier');
+    expect(readBefore).not.toHaveBeenCalled();
+    runner.feedInput('\x1b[5~');
+    expect(readBefore.mock.calls).toEqual([[22]]);
+    expect(screen()).toContain('OLDER-22');
+    runner.feedInput('\x1b[H');
+    expect(screen()).toContain('Loading earlier messages');
+    await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)));
+    expect(readBefore.mock.calls).toEqual([[22], [12], [4]]);
+    expect(screen()).toContain('OLDER-4');
+    runner.feedInput('q');
+    runner.events.replaceTranscript([]);
+    runner.feedInput('\x0f');
+    await runner.waitForModalSurface();
+    expect(copy).toHaveBeenCalledTimes(1);
+    expect(runner.getState().transcript.at(-1)?.content).toBe('No agent response to copy');
+    runner.stop();
+  });
+
+  it('cancels a Home history load when the transcript closes or the session changes', async () => {
+    const { output } = createOutput();
+    const runner = new TuiRunner({ output, width: 90, height: 12 });
+    const readBefore = jest.fn(() => ({ entries: [], before: 0 }));
+
+    for (const close of [
+      () => runner.feedInput('\x14'),
+      () => runner.events.replaceTranscript([]),
+    ]) {
+      runner.events.replaceTranscript([{ id: 'current', role: 'user', content: 'CURRENT' }]);
+      runner.setTranscriptHistorySource({ before: 22, readBefore });
+      runner.feedInput('\x14\x1b[H');
+      close();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    expect(readBefore).not.toHaveBeenCalled();
     runner.stop();
   });
 
@@ -1365,31 +1463,21 @@ describe('tui-ui runner', () => {
 
   // --- v0.2.22: surface integration tests ---
 
-  it('folds finalized Thinking and reflows its selectable history after resizing', async () => {
-    const out = new MemoryOutput();
-    const surface = new TerminalViewport({ output: out });
-    await surface.mount();
-    const runner = new TuiRunner({ output: out, width: 80, height: 24, surface });
-    runner.events.append({ role: 'user', content: 'Earlier turn' });
-    runner.events.append({ role: 'assistant', title: 'reasoning', content: 'EARLIER-THINKING' });
+  it('reflows full Thinking summaries in Ctrl+T and hides settled reasoning in chat', () => {
+    const { output } = createOutput();
+    const runner = new TuiRunner({ output, width: 80, height: 24 });
     runner.events.append({ role: 'user', content: 'Latest turn' });
     const content =
       'REASONING-START 检查配置和构建结果。\n' +
       'Check the configuration, dependencies and test results. '.repeat(5) +
       '\nREASONING-END';
     const id = runner.events.append({ role: 'assistant', title: 'reasoning', content, live: true });
-    runner.getScheduler().flush();
-    await surface.whenIdle();
-    expect(runner.getVisibleRows().join('\n')).not.toContain('REASONING-END');
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    expect(screen()).toContain('Thinking');
+    expect(screen()).not.toContain('REASONING-END');
     runner.events.finalize(id);
     runner.events.append({ role: 'assistant', content: 'Final answer' });
-    runner.getScheduler().flush();
-    await runner.waitForModalSurface();
-    expect(runner.getState().transcript).toHaveLength(5);
-    expect(out.text()).toContain('▸ Thinking');
-    expect(out.text()).not.toContain('REASONING-END');
-
-    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    expect(screen()).not.toContain('Thinking');
     const measuredLines = () => {
       const rows = renderFrameRows(runner.renderFullFrame());
       return (
@@ -1397,52 +1485,16 @@ describe('tui-ui runner', () => {
         rows.findIndex(row => row.includes('REASONING-START'))
       );
     };
-    runner.feedInput('还未发送🙂');
-    runner.feedInput('\x0f');
-    await runner.waitForModalSurface();
-    runner.feedInput('\t');
-    expect(screen()).toContain('Latest turn');
-    expect(screen()).not.toContain('REASONING-START');
-    runner.feedInput('\r');
+    runner.feedInput('还未发送🙂\x14');
     expect(screen()).toContain('REASONING-END');
     const wideLines = measuredLines();
     runner.resize(33, 24);
     expect(screen()).toContain('REASONING-END');
     expect(measuredLines()).toBeGreaterThan(wideLines);
-    runner.resize(100, 24);
-    expect(measuredLines()).toBeLessThan(wideLines);
-
-    runner.resize(33, 8);
-    expect(screen()).not.toContain('REASONING-END');
-    for (let index = 0; index < 12; index += 1) runner.feedInput('\x1b[6~');
-    expect(screen()).toContain('REASONING-END');
-    runner.feedInput('\r');
-    expect(screen()).not.toContain('REASONING-END');
-    runner.feedInput('\x1b[A\r');
-    expect(screen()).toContain('EARLIER-THINKING');
-    runner.feedInput('q');
-    await runner.waitForModalSurface();
+    runner.feedInput('\x14');
     expect(runner.getState().prompt.value).toBe('还未发送🙂');
-
-    runner.events.replaceTranscript([
-      { id: 'restored-user', role: 'user', content: 'Restored turn' },
-      {
-        id: 'restored-thinking',
-        role: 'assistant',
-        title: 'reasoning',
-        content: 'RESTORED-THINKING',
-      },
-    ]);
-    await runner.waitForModalSurface();
-    runner.feedInput('\x0f');
-    await runner.waitForModalSurface();
-    runner.feedInput('\t\r');
-    expect(screen()).toContain('RESTORED-THINKING');
-    expect(screen()).not.toContain('Latest turn');
-    runner.feedInput('q');
-    await runner.waitForModalSurface();
+    expect(screen()).not.toContain('REASONING-END');
     runner.stop();
-    await surface.unmount();
   });
 
   it('browses a single retained transcript with Ctrl+T, paging, and split SGR wheel reports', () => {
@@ -1476,28 +1528,28 @@ describe('tui-ui runner', () => {
     runner.stop();
   });
 
-  it('gives a permission decision focus even when viewing tool or transcript history', () => {
+  it('gives a permission decision focus even while viewing the transcript', () => {
     const { output } = createOutput();
     const decide = jest.fn();
-    const runner = new TuiRunner({ output, width: 75, height: 16, onPermissionDecision: decide });
-    runner.feedInput('unsent draft');
-    for (const viewKey of ['\x14', '\x0f']) {
-      runner.feedInput(viewKey);
-      runner.dispatch({
-        type: 'showPermissionRequest',
-        request: {
-          id: 'permission-1',
-          name: 'test-tool',
-          args: {},
-          reason: 'Verify focus',
-        },
-      });
-      expect(runner.getState().inspector).toBeNull();
-      runner.feedInput('y');
-      expect(runner.getState().overlay).toBeNull();
-      expect(runner.getState().prompt.value).toBe('unsent draft');
-    }
-    expect(decide).toHaveBeenCalledTimes(2);
+    const copy = jest.fn(async (_markdown: string) => undefined);
+    const runner = new TuiRunner({
+      output,
+      width: 75,
+      height: 16,
+      onPermissionDecision: decide,
+      copyToClipboard: copy,
+    });
+    runner.events.append({ role: 'assistant', content: 'copyable answer' });
+    runner.feedInput('unsent draft\x14');
+    runner.dispatch({
+      type: 'showPermissionRequest',
+      request: { id: 'permission-1', name: 'test-tool', args: {}, reason: 'Verify focus' },
+    });
+    runner.feedInput('\x0f\x14y');
+    expect(runner.getState().overlay).toBeNull();
+    expect(runner.getState().prompt.value).toBe('unsent draft');
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(copy).not.toHaveBeenCalled();
     runner.stop();
   });
 
@@ -1563,7 +1615,7 @@ describe('tui-ui runner', () => {
       ).join('\n');
       expect(primary.type).toBe('normal');
       expect(history).toContain('BEFORE-ORION');
-      expect(history.match(/Thinking/gu)).toHaveLength(1);
+      expect(history).not.toContain('Thinking');
       expect(history.match(/FINAL-ANSWER/gu)).toHaveLength(1);
       expect(history).not.toMatch(/Working|LIVE-THINKING|LIVE-ANSWER|仅草稿/u);
       terminal.dispose();

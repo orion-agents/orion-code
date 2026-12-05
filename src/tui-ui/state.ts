@@ -34,13 +34,14 @@ import type { AgentModeSnapshot } from '../framework/agent-mode';
 
 /** Maximum subtask timeline entries (bounded for long-session safety). */
 const MAX_SUBTASK_TIMELINE = 100;
-const MAX_RECENT_TOOL_DETAILS = 512;
+const MAX_RUNTIME_TOOL_EVENTS = 1024;
 
 export type TuiPromptState = Pick<PromptState, 'value' | 'cursor'>;
 
 export interface TuiTranscriptRecord extends TranscriptEntry {
   finalized: boolean;
   revision: number;
+  completedOrder?: number;
 }
 
 interface TranscriptOverlay {
@@ -152,19 +153,6 @@ export type TuiOverlayState =
   | { type: 'shortcuts' }
   | null;
 
-// --- v0.2.23: Tool Inspector state ---
-
-export interface ToolInspectorState {
-  selectedIndex: number;
-  expandedCallIds: string[];
-  listOffset: number;
-  detailOffset: number;
-  searchQuery: string;
-  searchDirection: 1 | -1;
-  loadingCallIds: string[];
-  error?: string;
-}
-
 export interface TuiUiState {
   transcript: TuiTranscriptRecord[];
   runtimeToolEvents: TuiRuntimeToolEvent[];
@@ -176,6 +164,7 @@ export interface TuiUiState {
   research: ResearchStatusProjection | null;
   /** The finalized prefix; records after this index can still change or finish out of order. */
   completedTranscriptCount: number;
+  latestCompletionOrder: number;
   transcriptGeneration: number;
   prompt: TuiPromptState;
   statusMessage: string;
@@ -187,24 +176,10 @@ export interface TuiUiState {
   agentMode: AgentModeSnapshot;
   /** v0.2.23: Tool output view mode for adaptive collapse. */
   toolOutputViewMode: 'adaptive' | 'collapsed' | 'full';
-  /** v0.2.23: Bounded recent tool detail summaries (max 512). */
-  recentToolDetails: TuiToolDetailSummary[];
-  /** v0.2.23: Inspector state (null when closed). */
-  inspector: ToolInspectorState | null;
   /** Shared runtime Goal projection. Null when the session has no goal. */
   goal: RuntimeGoalSnapshot | null;
   effort: import('../runtime/ui-events').RuntimeEffortEvent | null;
   followupQueue: FollowupQueueSnapshot;
-}
-
-export interface TuiToolDetailSummary {
-  callId: string;
-  sequence: number;
-  toolName: string;
-  outputBytes: number;
-  state: 'success' | 'error' | 'skipped';
-  summary?: string;
-  artifactId?: string;
 }
 
 export type TuiUiAction =
@@ -241,18 +216,7 @@ export type TuiUiAction =
   | { type: 'moveOverlaySelection'; delta: number }
   | { type: 'closeOverlay' }
   | { type: 'agentModeChanged'; snapshot: AgentModeSnapshot }
-  // --- v0.2.23: Tool Inspector actions ---
-  | { type: 'setToolOutputViewMode'; mode: 'adaptive' | 'collapsed' | 'full' }
-  | { type: 'openToolInspector' }
-  | { type: 'closeToolInspector' }
-  | { type: 'moveToolInspectorSelection'; delta: number }
-  | { type: 'setToolInspectorSelection'; index: number }
-  | { type: 'toggleToolInspectorEntry'; callId: string }
-  | { type: 'toggleAllToolInspectorEntries' }
-  | { type: 'scrollToolInspector'; delta: number }
-  | { type: 'setToolInspectorSearch'; query: string }
-  | { type: 'toolDetailLoaded'; callId: string }
-  | { type: 'toolDetailLoadFailed'; callId: string; error: string };
+  | { type: 'setToolOutputViewMode'; mode: 'adaptive' | 'collapsed' | 'full' };
 
 export const initialTuiUiState: TuiUiState = {
   transcript: [],
@@ -263,6 +227,7 @@ export const initialTuiUiState: TuiUiState = {
   effort: null,
   followupQueue: { items: [], limit: 16 },
   completedTranscriptCount: 0,
+  latestCompletionOrder: 0,
   transcriptGeneration: 0,
   prompt: { value: '', cursor: 0 },
   statusMessage: '',
@@ -277,8 +242,6 @@ export const initialTuiUiState: TuiUiState = {
   agentMode: { baseMode: 'interactive', pendingBaseMode: null },
   // v0.2.23
   toolOutputViewMode: 'adaptive',
-  recentToolDetails: [],
-  inspector: null,
   goal: null,
 };
 
@@ -288,12 +251,15 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       const { live: _live, ...entry } = action.entry;
       void _live;
       const transcript = materializeTranscript(state.transcript);
+      const finalized = !isLiveTranscriptAppend(action.entry);
+      const latestCompletionOrder = state.latestCompletionOrder + Number(finalized);
       transcript.push({
         ...entry,
-        finalized: !isLiveTranscriptAppend(action.entry),
+        finalized,
         revision: 1,
+        ...(finalized ? { completedOrder: latestCompletionOrder } : {}),
       });
-      return advanceCompletedTranscriptPrefix({ ...state, transcript });
+      return advanceCompletedTranscriptPrefix({ ...state, transcript, latestCompletionOrder });
     }
 
     case 'updateTranscript': {
@@ -314,12 +280,15 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       const index = findTranscriptRecordIndex(state, action.id);
       if (index < 0) return state;
       const entry = state.transcript[index];
+      const completedOrder = entry.completedOrder ?? state.latestCompletionOrder + 1;
       return advanceCompletedTranscriptPrefix({
         ...state,
+        latestCompletionOrder: Math.max(completedOrder, state.latestCompletionOrder),
         transcript: overlayTranscriptRecord(state.transcript, index, {
           ...entry,
           ...action.patch,
           finalized: true,
+          completedOrder,
           revision: entry.revision + 1,
         }),
       });
@@ -335,18 +304,16 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       // Restore the target session's finalized history and tool activity together.
       return updateStatusCounts({
         ...state,
-        transcript: action.entries.map(entry => ({
+        transcript: action.entries.map((entry, index) => ({
           ...entry,
           finalized: true,
           revision: 1,
+          completedOrder: index + 1,
         })),
         completedTranscriptCount: action.entries.length,
+        latestCompletionOrder: action.entries.length,
         transcriptGeneration: state.transcriptGeneration + 1,
         runtimeToolEvents: [],
-        recentToolDetails: mergeRecentToolDetails(
-          [],
-          action.entries.flatMap(toolDetailsFromTranscriptEntry)
-        ),
       });
     }
 
@@ -374,6 +341,7 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
         ...state,
         transcript: [],
         completedTranscriptCount: 0,
+        latestCompletionOrder: 0,
         transcriptGeneration: state.transcriptGeneration + 1,
       };
 
@@ -485,26 +453,10 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       return updateStatusCounts(next);
     }
 
-    case 'toolFinished': {
-      const event = action.event;
-      const detail: TuiToolDetailSummary = {
-        callId: event.callId,
-        sequence: event.sequence,
-        toolName: event.name,
-        outputBytes: event.outputBytes ?? 0,
-        state: event.skipped ? 'skipped' : event.success ? 'success' : 'error',
-        summary: event.summary ?? event.error,
-        artifactId: event.artifactRef?.id,
-      };
-      const next = appendRuntimeToolEvent(
-        {
-          ...state,
-          recentToolDetails: mergeRecentToolDetails(state.recentToolDetails, [detail]),
-        },
-        { type: 'finished', ...event }
+    case 'toolFinished':
+      return updateStatusCounts(
+        appendRuntimeToolEvent(state, { type: 'finished', ...action.event })
       );
-      return updateStatusCounts(next);
-    }
 
     case 'subtaskEvent': {
       // R8: update the typed timeline, keyed by taskId (last write wins so
@@ -600,127 +552,8 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
     case 'closeOverlay':
       return { ...state, overlay: null };
 
-    // --- v0.2.23: Tool Inspector actions ---
-
     case 'setToolOutputViewMode':
       return { ...state, toolOutputViewMode: action.mode };
-
-    case 'openToolInspector':
-      return {
-        ...state,
-        inspector: {
-          selectedIndex: Math.max(0, state.recentToolDetails.length - 1),
-          expandedCallIds: [],
-          listOffset: 0,
-          detailOffset: 0,
-          searchQuery: '',
-          searchDirection: 1,
-          loadingCallIds: [],
-        },
-      };
-
-    case 'closeToolInspector':
-      return { ...state, inspector: null };
-
-    case 'moveToolInspectorSelection': {
-      if (!state.inspector) return state;
-      const newIndex = clampNumber(
-        state.inspector.selectedIndex + action.delta,
-        0,
-        Math.max(0, state.recentToolDetails.length - 1)
-      );
-      return {
-        ...state,
-        inspector: { ...state.inspector, selectedIndex: newIndex, detailOffset: 0 },
-      };
-    }
-
-    case 'setToolInspectorSelection': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          selectedIndex: Math.max(0, action.index),
-          detailOffset: 0,
-        },
-      };
-    }
-
-    case 'toggleToolInspectorEntry': {
-      if (!state.inspector) return state;
-      const expanded = state.inspector.expandedCallIds.includes(action.callId)
-        ? state.inspector.expandedCallIds.filter(id => id !== action.callId)
-        : [...state.inspector.expandedCallIds, action.callId];
-      return {
-        ...state,
-        inspector: { ...state.inspector, expandedCallIds: expanded },
-      };
-    }
-
-    case 'toggleAllToolInspectorEntries': {
-      if (!state.inspector) return state;
-      const allExpanded = state.inspector.expandedCallIds.length === state.recentToolDetails.length;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          expandedCallIds: allExpanded ? [] : state.recentToolDetails.map(e => e.callId),
-        },
-      };
-    }
-
-    case 'scrollToolInspector': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          detailOffset: Math.max(0, state.inspector.detailOffset + action.delta),
-        },
-      };
-    }
-
-    case 'setToolInspectorSearch': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          searchQuery: action.query,
-          searchDirection:
-            action.query === state.inspector.searchQuery
-              ? ((state.inspector.searchDirection === 1 ? -1 : 1) as 1 | -1)
-              : 1,
-          selectedIndex: 0,
-          detailOffset: 0,
-        },
-      };
-    }
-
-    case 'toolDetailLoaded': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          loadingCallIds: state.inspector.loadingCallIds.filter(id => id !== action.callId),
-          error: undefined,
-        },
-      };
-    }
-
-    case 'toolDetailLoadFailed': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          loadingCallIds: state.inspector.loadingCallIds.filter(id => id !== action.callId),
-          error: action.error,
-        },
-      };
-    }
   }
 }
 
@@ -814,45 +647,8 @@ function appendRuntimeToolEvent(state: TuiUiState, event: TuiRuntimeToolEvent): 
   const next = [...withoutDuplicate, event];
   return {
     ...state,
-    runtimeToolEvents: next.slice(-MAX_RECENT_TOOL_DETAILS * 2),
+    runtimeToolEvents: next.slice(-MAX_RUNTIME_TOOL_EVENTS),
   };
-}
-
-function mergeRecentToolDetails(
-  current: TuiToolDetailSummary[],
-  incoming: TuiToolDetailSummary[]
-): TuiToolDetailSummary[] {
-  const byCallId = new Map(current.map(detail => [detail.callId, detail]));
-  for (const detail of incoming) {
-    byCallId.delete(detail.callId);
-    byCallId.set(detail.callId, detail);
-  }
-  return Array.from(byCallId.values()).slice(-MAX_RECENT_TOOL_DETAILS);
-}
-
-function toolDetailsFromTranscriptEntry(entry: TranscriptEntry): TuiToolDetailSummary[] {
-  const activity = entry.toolActivity;
-  if (
-    !activity ||
-    (activity.state !== 'success' && activity.state !== 'error' && activity.state !== 'skipped')
-  ) {
-    return [];
-  }
-  const detailRef = activity.outputView?.detailRef;
-  const callId = detailRef?.callId ?? activity.callId;
-  const sequence = detailRef?.sequence ?? activity.seq;
-  if (!callId || sequence === undefined) return [];
-  return [
-    {
-      callId,
-      sequence,
-      toolName: activity.name,
-      outputBytes: detailRef?.outputBytes ?? activity.outputBytes ?? 0,
-      state: activity.state,
-      summary: activity.summary ?? activity.outputView?.summary ?? (activity.body || undefined),
-      artifactId: detailRef?.artifactId,
-    },
-  ];
 }
 
 /** Count tools with a 'started' event but no matching 'finished' event. */

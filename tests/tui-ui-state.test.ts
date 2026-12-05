@@ -282,7 +282,14 @@ describe('tui-ui state', () => {
 
     expect(assistantId).toBe('fixed-1');
     expect(state.transcript.slice(0, state.completedTranscriptCount)).toEqual([
-      { id: 'fixed-1', role: 'assistant', content: 'done', finalized: true, revision: 3 },
+      {
+        id: 'fixed-1',
+        role: 'assistant',
+        content: 'done',
+        finalized: true,
+        revision: 3,
+        completedOrder: 1,
+      },
     ]);
     expect(state.statusMessage).toBe('ready');
     expect(state.processing).toBe(false);

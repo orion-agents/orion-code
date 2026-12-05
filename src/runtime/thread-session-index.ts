@@ -3,6 +3,7 @@ import { basename, join } from 'path';
 
 import { atomicWriteFileSync } from '../services/atomic-write';
 import type { Message } from '../services/llm';
+import { hasVisibleAssistantText } from '../utils/terminal-text';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import type { RuntimeEventEnvelopeV1 } from './protocol/runtime-protocol-v1';
 import type { ThreadLogIdentityV1 } from './thread-event-store';
@@ -18,6 +19,10 @@ import type {
   ThreadProjectionV1,
   TurnProjectionStatusV1,
 } from './thread-projection';
+import {
+  DurableToolReceiptValidationError,
+  validateDurableToolInvocationReceiptV1,
+} from './tool-receipt-validator';
 
 const TRANSCRIPT_PAGE_ITEMS = 100;
 const MAX_MANIFEST_PAGES = 100_000;
@@ -52,14 +57,26 @@ export interface ThreadSessionTranscriptMessageV1 {
 
 export const RESUME_TRANSCRIPT_WINDOW_MESSAGES = 50;
 
+/** Process-local history reader bound to the verified snapshot captured at resume. */
+export interface ThreadTranscriptHistorySource {
+  readonly before: number;
+  readonly latestCompletedReply?: string;
+  readBefore(cursor: number): {
+    readonly entries: readonly TranscriptEntry[];
+    readonly before: number;
+  };
+}
+
 export interface ThreadResumeDisplayV1 {
   readonly entries: readonly TranscriptEntry[];
   readonly totalEntries: number;
+  readonly historySource?: ThreadTranscriptHistorySource;
 }
 
-/** UI-only window. These entries must never be used for model history recovery. */
+/** UI-only window and lazy history pages. Model recovery uses its own durable history. */
 export function projectThreadResumeDisplay(
-  items: Readonly<Record<string, ItemProjectionV1>>
+  items: Readonly<Record<string, ItemProjectionV1>>,
+  events: readonly RuntimeEventEnvelopeV1[] = []
 ): ThreadResumeDisplayV1 {
   const ordered = Object.values(items)
     .filter(item => {
@@ -67,44 +84,134 @@ export function projectThreadResumeDisplay(
       return (
         (item.kind === 'message' && isMessageRole(item.role)) ||
         item.kind === 'reasoning' ||
+        item.kind === 'plan' ||
         isToolTranscriptItem(item.kind)
       );
     })
     .sort((left, right) => left.startedSeq - right.startedSeq);
+  const readBefore: ThreadTranscriptHistorySource['readBefore'] = cursor => {
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > ordered.length) {
+      throw new RangeError('Transcript history cursor is outside the restored snapshot.');
+    }
+    const before = Math.max(0, cursor - RESUME_TRANSCRIPT_WINDOW_MESSAGES);
+    const entries = ordered
+      .slice(before, cursor)
+      .map(item => projectResumeTranscriptEntry(item, events));
+    return { entries, before };
+  };
+  const { entries, before } = readBefore(ordered.length);
+  const latestCompletedReply = findLatestCompletedReply(ordered);
   return {
     totalEntries: ordered.length,
-    entries: ordered.slice(-RESUME_TRANSCRIPT_WINDOW_MESSAGES).map(item => {
-      if (item.kind === 'message') {
-        const legacy = parseLegacyTranscriptReceipt(item.receipt);
-        const role = legacy?.role ?? (item.role as Message['role']);
-        return {
-          id: item.itemId,
-          role,
-          content: legacy?.content ?? item.content ?? item.summary ?? item.error ?? '',
-          ...(role === 'user' ? { title: 'you' } : {}),
-        };
-      }
-      if (item.kind === 'reasoning') {
-        return {
-          id: item.itemId,
-          role: 'assistant',
-          title: 'reasoning',
-          content: item.content ?? item.summary ?? '',
-        };
-      }
-      return {
-        id: item.itemId,
-        ...toolTranscriptEntry({
-          name: item.name ?? item.kind,
-          callId: item.itemId,
-          sequence: item.startedSeq,
-          success: item.status === 'completed',
-          command: toolCommandFromIntent(item.intent),
-          output: item.summary ?? item.error,
-        }),
-      };
+    entries,
+    ...(ordered.length > 0
+      ? { historySource: Object.freeze({ before, readBefore, latestCompletedReply }) }
+      : {}),
+  };
+}
+
+function findLatestCompletedReply(items: readonly ItemProjectionV1[]): string | undefined {
+  let latest: { readonly sequence: number; readonly content: string } | undefined;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (
+      item.status !== 'completed' ||
+      (item.kind !== 'plan' && (item.kind !== 'message' || item.role !== 'assistant'))
+    ) {
+      continue;
+    }
+    const sequence = item.terminalSeq ?? item.startedSeq;
+    if (latest && sequence <= latest.sequence) continue;
+    const legacy = item.kind === 'message' ? parseLegacyTranscriptReceipt(item.receipt) : undefined;
+    if (legacy && legacy.role !== 'assistant') continue;
+    const content = legacy?.content ?? item.content ?? item.summary ?? '';
+    if (hasVisibleAssistantText(content)) latest = { sequence, content };
+  }
+  return latest?.content;
+}
+
+function projectResumeTranscriptEntry(
+  item: ItemProjectionV1,
+  events: readonly RuntimeEventEnvelopeV1[]
+): TranscriptEntry {
+  const failure = item.status !== 'completed';
+  const failurePresentation = failure ? { errorLayer: 'runtime' as const } : {};
+  if (item.kind === 'message') {
+    const legacy = parseLegacyTranscriptReceipt(item.receipt);
+    const role = legacy?.role ?? (item.role as Message['role']);
+    const source = legacy?.content ?? item.content ?? item.summary ?? item.error ?? '';
+    return {
+      id: item.itemId,
+      role,
+      content: failure ? item.error || source : source,
+      ...(role === 'user' ? { title: 'you' } : {}),
+      ...failurePresentation,
+    };
+  }
+  if (item.kind === 'reasoning' || item.kind === 'plan') {
+    return {
+      id: item.itemId,
+      role: 'assistant',
+      title: item.kind,
+      content: item.content ?? item.summary ?? '',
+      ...failurePresentation,
+    };
+  }
+  const receipt = restoredToolReceipt(item, events);
+  return {
+    id: item.itemId,
+    ...toolTranscriptEntry({
+      name: item.name ?? item.kind,
+      callId: item.itemId,
+      sequence: item.startedSeq,
+      success: receipt?.success ?? !failure,
+      command: toolCommandFromIntent(item.intent),
+      output: item.summary ?? item.error,
+      historyOutput: item.content || receipt?.result.output || item.summary || item.error,
+      artifactRef: receipt?.result.artifactRef,
     }),
   };
+}
+
+function resumeEventAt(
+  events: readonly RuntimeEventEnvelopeV1[],
+  sequence: number
+): RuntimeEventEnvelopeV1 | undefined {
+  const candidate = events[sequence - 1];
+  if (candidate?.seq === sequence) return candidate;
+  // The captured replay is contiguous. A caller may also pass an ordered subset.
+  let first = 0;
+  let last = events.length - 1;
+  while (first <= last) {
+    const index = Math.floor((first + last) / 2);
+    const event = events[index];
+    if (event.seq === sequence) return event;
+    if (event.seq < sequence) {
+      first = index + 1;
+    } else {
+      last = index - 1;
+    }
+  }
+  return undefined;
+}
+
+function restoredToolReceipt(item: ItemProjectionV1, events: readonly RuntimeEventEnvelopeV1[]) {
+  const sequence = item.terminalSeq;
+  if (sequence === undefined || !item.receipt || !item.name) return undefined;
+  const terminalEvent = resumeEventAt(events, sequence);
+  const factEvent = resumeEventAt(events, sequence - 1);
+  if (!terminalEvent || !factEvent) return undefined;
+  try {
+    return validateDurableToolInvocationReceiptV1({
+      terminalEvent,
+      factEvent,
+      item: { itemId: item.itemId, toolName: item.name },
+    });
+  } catch (error) {
+    if (!(error instanceof DurableToolReceiptValidationError)) throw error;
+    // The bounded transcript can still show the projected summary without the unverified reference.
+    return undefined;
+  }
 }
 
 export interface ThreadSessionTurnCommitV1 {

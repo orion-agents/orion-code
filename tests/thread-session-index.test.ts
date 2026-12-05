@@ -12,17 +12,63 @@ import {
   buildThreadSessionIndexV1,
   loadThreadSessionIndexedPageV1,
   loadThreadSessionIndexManifestV1,
+  projectThreadResumeDisplay,
   threadSessionIndexPerformanceCountersV1,
   ThreadSessionIndexError,
   type ThreadSessionIndexHeadV1,
 } from '../src/runtime/thread-session-index';
-import type { PlanReviewProjectionV1 } from '../src/runtime/thread-projection';
+import type { ItemProjectionV1, PlanReviewProjectionV1 } from '../src/runtime/thread-projection';
 
 describe('ThreadSessionIndexV1', () => {
   const roots: string[] = [];
 
   afterEach(() => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  test('projects earlier transcript pages on demand and retains the latest completed raw reply', () => {
+    const rows: ItemProjectionV1[] = Array.from({ length: 112 }, (_, index) => ({
+      itemId: `entry-${index}`,
+      turnId: 'turn',
+      stepId: 'step',
+      kind: 'message',
+      role: 'user',
+      status: 'completed',
+      content: `entry-${index}`,
+      startedSeq: index * 2 + 1,
+    }));
+    const rawReply = '# 已完成 🧪\n\n```js\nconst value = 1;\n```\n';
+    rows[5] = { ...rows[5], role: 'assistant', content: rawReply, terminalSeq: 16 };
+    rows[6] = { ...rows[6], kind: 'plan', content: 'earlier completion', terminalSeq: 15 };
+    rows[97] = { ...rows[97], role: 'assistant', content: '\x1b[31m\x1b[0m' };
+    rows[98] = { ...rows[98], role: 'assistant', status: 'interrupted', content: 'partial' };
+    rows[99] = { ...rows[99], kind: 'reasoning', content: 'reasoning is not copied' };
+    const readOldest = jest.fn(() => 'first body');
+    Object.defineProperty(rows[0], 'content', { get: readOldest });
+    const display = projectThreadResumeDisplay(
+      Object.fromEntries([...rows].reverse().map(row => [row.itemId, row]))
+    );
+
+    expect(display.entries).toHaveLength(50);
+    expect(display.entries[0].id).toBe('entry-62');
+    expect(display.historySource).toMatchObject({ before: 62, latestCompletedReply: rawReply });
+    expect(readOldest).not.toHaveBeenCalled();
+    const source = display.historySource!;
+    const older = source.readBefore(source.before);
+    expect(older.entries).toHaveLength(50);
+    expect(older.entries[0].id).toBe('entry-12');
+    expect(older.entries.at(-1)?.id).toBe('entry-61');
+    expect(older.before).toBe(12);
+    expect(readOldest).not.toHaveBeenCalled();
+    const oldest = source.readBefore(older.before);
+    expect(oldest.entries[0].content).toBe('first body');
+    expect(oldest.entries[5].content).toBe(rawReply);
+    expect(oldest.before).toBe(0);
+    expect(source.readBefore(0)).toEqual({ entries: [], before: 0 });
+    expect([...oldest.entries, ...older.entries, ...display.entries].map(row => row.id)).toEqual(
+      rows.map(row => row.itemId)
+    );
+    expect(readOldest).toHaveBeenCalledTimes(1);
   });
 
   test('serves immutable tail pages in a fresh process without rescanning the Thread log', () => {

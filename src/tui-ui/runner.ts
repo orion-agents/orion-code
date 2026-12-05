@@ -2,6 +2,7 @@ import { renderFrameRows, type TuiFrame } from '../tui-core/frame';
 import type { StyledRow, TuiTheme } from '../tui-core/style';
 import { TuiInputParser, type TuiInputEvent, type TuiKey } from '../tui-core/input-parser';
 import type { UiEventSink } from '../runtime/ui-events';
+import type { ThreadTranscriptHistorySource } from '../runtime/thread-session-index';
 import type { ToolDetailRepository } from '../runtime/tool-detail-repository';
 import { findCommand } from '../commands';
 import { moveTuiPromptVisualCursor, renderTranscriptPagerFrame, renderTuiUiFrame } from './layout';
@@ -29,14 +30,8 @@ import {
   type TuiTranscriptRecord,
   type TuiUiState,
 } from './state';
-import { TuiInputOwnershipController } from './input-ownership';
-import { TranscriptInspectorController } from './transcript-inspector';
-import {
-  renderTranscriptInspectorFrame,
-  toolInspectorMaxOffset,
-} from './transcript-inspector-layout';
+import { TranscriptToolOutput } from './transcript-tool-output';
 import { TranscriptLayoutCache } from './transcript-cache';
-import { ThinkingHistory } from './thinking-history';
 import { layoutTranscriptEntry } from './transcript-layout';
 import { DEFAULT_TUI_THEME_ID, resolveTuiTheme, type ResolvedTuiTheme } from './theme';
 import {
@@ -96,6 +91,7 @@ export interface TuiRunnerOptions {
   theme?: TuiTheme;
   themeId?: string;
   detailRepository?: ToolDetailRepository;
+  copyToClipboard?: (markdown: string) => Promise<void>;
   onOpenExternalEditor?: (filePath: string) => void | Promise<void>;
   statusLine?: readonly TuiStatusItem[];
   mascot?: boolean;
@@ -113,15 +109,20 @@ export class TuiRunner {
   readonly events: UiEventSink;
   private readonly parser = new TuiInputParser();
   private escapeTimer?: ReturnType<typeof setTimeout>;
-  private readonly inputOwnership = new TuiInputOwnershipController();
   private readonly scheduler: TuiRenderScheduler;
   private readonly surface: TerminalViewport | null;
   private readonly transcriptCache = new TranscriptLayoutCache();
   private readonly theme: ResolvedTuiTheme;
   private readonly themeId: string;
-  private readonly inspectorController: TranscriptInspectorController | null;
+  private readonly historyLayoutCache = new TranscriptLayoutCache();
+  private readonly toolOutput: TranscriptToolOutput | null;
   private readonly chatPager = new TranscriptPager();
   private readonly transcriptPager = new TranscriptPager();
+  private historySource?: ThreadTranscriptHistorySource;
+  private earlierCursor = 0;
+  private pendingHistoryPage?: ReturnType<typeof setImmediate>;
+  private restoredCompletionOrder = 0;
+  private earlierRecords: TuiTranscriptRecord[] = [];
   private history: InputHistoryState = initialHistoryState;
   private historySearchQuery = '';
   private historySearchIndex = 0;
@@ -132,9 +133,7 @@ export class TuiRunner {
   private surfaceFailed = false;
   private stopped = false;
   private showingTranscript = false;
-  private inspectorSearchActive = false;
-  private showingThinking = false;
-  private readonly thinkingHistory = new ThinkingHistory();
+  private clipboardQueue: Promise<void> = Promise.resolve();
   private modalTransition: Promise<void> = Promise.resolve();
   private state: TuiUiState;
   private width: number;
@@ -155,8 +154,8 @@ export class TuiRunner {
     this.surface = options.surface ?? null;
     this.theme = resolveTuiTheme(options.theme);
     this.themeId = options.themeId ?? DEFAULT_TUI_THEME_ID;
-    this.inspectorController = options.detailRepository
-      ? new TranscriptInspectorController(options.detailRepository, options.cwd ?? process.cwd())
+    this.toolOutput = options.detailRepository
+      ? new TranscriptToolOutput(options.detailRepository, options.cwd ?? process.cwd())
       : null;
     this.scheduler = createTuiRenderScheduler(() => this.paint(), options.schedulerDeps);
     this.events = createTuiUiEventSink(action => this.dispatch(action));
@@ -182,7 +181,8 @@ export class TuiRunner {
 
   stop(): void {
     this.stopped = true;
-    this.inspectorController?.cancel();
+    this.closeTranscriptPager();
+    this.toolOutput?.reset();
     clearTimeout(this.escapeTimer);
     this.stopAnimation();
     this.scheduler.stop();
@@ -197,17 +197,14 @@ export class TuiRunner {
 
   dispatch(action: TuiUiAction): void {
     if (this.stopped) return;
-    if (action.type === 'showPermissionRequest') {
-      this.closeToolInspector();
-      this.showingTranscript = false;
-    }
     const previous = this.state;
     this.state = tuiUiReducer(previous, action);
+    if (this.state.overlay) this.closeTranscriptPager();
     if (this.state.transcriptGeneration !== previous.transcriptGeneration) {
-      this.inspectorController?.reset();
-      this.closeToolInspector();
-      this.showingTranscript = false;
-      this.thinkingHistory.resetSelection();
+      this.toolOutput?.reset();
+      this.historyLayoutCache.clear();
+      this.setTranscriptHistorySource(undefined);
+      this.closeTranscriptPager();
       this.chatPager.reset();
       this.transcriptPager.reset();
     }
@@ -239,6 +236,13 @@ export class TuiRunner {
     return events;
   }
 
+  setTranscriptHistorySource(source?: ThreadTranscriptHistorySource): void {
+    this.historySource = source;
+    this.earlierRecords = [];
+    this.earlierCursor = source?.before ?? 0;
+    this.restoredCompletionOrder = source ? this.state.latestCompletionOrder : 0;
+  }
+
   renderFullFrame(): TuiFrame {
     this.counters.layoutCount += 1;
     const layoutOptions = {
@@ -246,14 +250,24 @@ export class TuiRunner {
       height: this.height,
       ...this.transcriptLayoutOptions(),
     };
-    const frame = this.state.inspector
-      ? this.buildInspectorFrame()
-      : this.showingTranscript
-        ? renderTranscriptPagerFrame(this.state, {
-            ...layoutOptions,
-            transcriptPager: this.transcriptPager,
-          })
-        : renderTuiUiFrame(this.state, { ...layoutOptions, transcriptPager: this.chatPager });
+    const visibleRecords = new Set<TuiTranscriptRecord>();
+    const frame = this.showingTranscript
+      ? renderTranscriptPagerFrame(this.state, {
+          ...layoutOptions,
+          transcriptPager: this.transcriptPager,
+          olderRecords: this.earlierRecords,
+          hasEarlierRecords: this.earlierCursor > 0,
+          loadingEarlierRecords: this.pendingHistoryPage !== undefined,
+          layoutTranscriptRecord: (entry, width) => this.layoutTranscriptRecord(entry, width, true),
+          onVisibleRecord: entry => visibleRecords.add(entry),
+        })
+      : renderTuiUiFrame(this.state, { ...layoutOptions, transcriptPager: this.chatPager });
+    if (this.showingTranscript) {
+      this.toolOutput?.observe(visibleRecords, () => {
+        this.historyLayoutCache.clear();
+        if (this.showingTranscript && !this.stopped) this.scheduler.request('stream');
+      });
+    }
     this.lastFrame = frame;
     this.counters.paintCount += 1;
     return frame;
@@ -285,8 +299,13 @@ export class TuiRunner {
   }
 
   /** Layout a transcript record once per revision/width/theme combination. */
-  private layoutTranscriptRecord(entry: TuiTranscriptRecord, width: number): StyledRow[] {
-    const cached = this.transcriptCache.get(
+  private layoutTranscriptRecord(
+    entry: TuiTranscriptRecord,
+    width: number,
+    history = false
+  ): StyledRow[] {
+    const cache = history ? this.historyLayoutCache : this.transcriptCache;
+    const cached = cache.get(
       entry.id,
       entry.revision,
       this.state.transcriptGeneration,
@@ -298,29 +317,12 @@ export class TuiRunner {
     const rows = layoutTranscriptEntry(entry, {
       width,
       theme: this.theme,
-      toolOutputMode: entry.title === 'inspector-export' ? 'full' : this.state.toolOutputViewMode,
-      thinkingShortcut: this.thinkingShortcut,
+      toolOutputMode: this.state.toolOutputViewMode,
+      history,
+      artifactOutput: history ? this.toolOutput?.get(entry) : undefined,
     });
-    this.transcriptCache.set(
-      entry.id,
-      entry.revision,
-      rows,
-      this.state.transcriptGeneration,
-      width,
-      this.themeId
-    );
+    cache.set(entry.id, entry.revision, rows, this.state.transcriptGeneration, width, this.themeId);
     return rows;
-  }
-
-  private get thinkingShortcut(): string {
-    return (this.options.keymap?.transcript?.[0] ?? 'ctrl+o')
-      .split('+')
-      .map(part => part.charAt(0).toUpperCase() + part.slice(1))
-      .join('+');
-  }
-
-  private get thinkingGeometry() {
-    return { width: this.width, height: this.height, theme: this.theme };
   }
 
   private transcriptLayoutOptions() {
@@ -344,12 +346,7 @@ export class TuiRunner {
     }
     this.animationTimer = setInterval(
       () => {
-        if (
-          this.state.overlay?.type === 'permission' ||
-          this.state.inspector ||
-          this.showingTranscript
-        )
-          return;
+        if (this.state.overlay?.type === 'permission' || this.showingTranscript) return;
         this.animationFrame = (this.animationFrame + 1) % 8;
         this.scheduler.request('stream');
       },
@@ -377,10 +374,6 @@ export class TuiRunner {
 
   private applyInputEvent(event: TuiInputEvent): void {
     if (this.stopped) return;
-    if (this.state.inspector) {
-      this.applyInspectorInput(event);
-      return;
-    }
     if (this.showingTranscript) {
       this.applyTranscriptInput(event);
       return;
@@ -605,6 +598,7 @@ export class TuiRunner {
     }
 
     const configuredAction = this.configuredActionForKey(key);
+    if (overlay && (configuredAction === 'transcript' || configuredAction === 'copy')) return;
     if (configuredAction) {
       switch (configuredAction) {
         case 'submit':
@@ -626,7 +620,10 @@ export class TuiRunner {
           this.openComposerInExternalEditor();
           return;
         case 'transcript':
-          this.openToolInspector();
+          this.openTranscriptPager();
+          return;
+        case 'copy':
+          this.copyLastResponse();
           return;
         case 'redraw':
           this.redraw();
@@ -638,16 +635,10 @@ export class TuiRunner {
     }
 
     switch (key) {
-      case 'ctrl+t':
-        this.openTranscriptPager();
-        return;
       case 'pageup':
       case 'pagedown':
         this.chatPager.page(key === 'pageup' ? -1 : 1);
         this.scheduler.request('immediate');
-        return;
-      case 'ctrl+o':
-        this.openToolInspector();
         return;
       case 'ctrl+l':
         this.redraw();
@@ -720,10 +711,12 @@ export class TuiRunner {
   }
 
   private configuredActionForKey(key: TuiKey): keyof NonNullable<UIConfig['keymap']> | null {
-    const matches = Object.entries(this.options.keymap ?? {}).filter(([, bindings]) =>
-      bindings?.includes(key)
-    );
-    return (matches[0]?.[0] as keyof NonNullable<UIConfig['keymap']> | undefined) ?? null;
+    const keymap = this.options.keymap;
+    const matches = Object.entries(keymap ?? {}).find(([, bindings]) => bindings?.includes(key));
+    if (matches) return matches[0] as keyof NonNullable<UIConfig['keymap']>;
+    if (key === 'ctrl+t' && !keymap?.transcript) return 'transcript';
+    if (key === 'ctrl+o' && !keymap?.copy) return 'copy';
+    return null;
   }
 
   private queuePrompt(): void {
@@ -993,9 +986,9 @@ export class TuiRunner {
     void this.options.onPermissionDecision?.(overlay.request.id, approved, 'once');
   }
 
-  /** Wait for an explicit editor or export action and the resulting paint. */
+  /** Wait for an editor or clipboard action and the resulting paint. */
   async waitForModalSurface(): Promise<void> {
-    await this.modalTransition;
+    await Promise.all([this.modalTransition, this.clipboardQueue]);
     this.scheduler.flush();
     await this.surface?.whenIdle();
   }
@@ -1006,39 +999,108 @@ export class TuiRunner {
     this.scheduler.request('immediate');
   }
 
+  private closeTranscriptPager(): void {
+    this.showingTranscript = false;
+    clearImmediate(this.pendingHistoryPage);
+    this.pendingHistoryPage = undefined;
+  }
+
+  private loadEarlierTranscript(): void {
+    if (this.pendingHistoryPage || !this.transcriptPager.nearStart) return;
+    const page = this.readEarlierPage(this.earlierCursor);
+    if (!page) return;
+    this.transcriptPager.keepEarlierAnchor();
+    this.earlierRecords = [...page.records, ...this.earlierRecords];
+    this.earlierCursor = page.before;
+  }
+
+  private readEarlierPage(cursor: number) {
+    if (!this.historySource || cursor <= 0) return;
+    const page = this.historySource.readBefore(cursor);
+    if (page.before >= cursor) return;
+    const records = page.entries.map(entry => ({ ...entry, finalized: true, revision: 1 }));
+    return { records, before: page.before };
+  }
+
+  private loadTranscriptBeginning(): void {
+    this.transcriptPager.first();
+    if (!this.earlierCursor || this.pendingHistoryPage) return;
+    let before = this.earlierCursor;
+    const pages: TuiTranscriptRecord[][] = [];
+    const advance = () => {
+      this.pendingHistoryPage = undefined;
+      const page = this.readEarlierPage(before);
+      if (page) {
+        pages.push(page.records);
+        before = page.before;
+        if (before > 0) {
+          // Let input, resize and rendering run between history batches.
+          this.pendingHistoryPage = setImmediate(advance);
+          return;
+        }
+      }
+      this.earlierRecords = pages.reverse().flat().concat(this.earlierRecords);
+      this.earlierCursor = before;
+      this.transcriptPager.first();
+      this.scheduler.request('immediate');
+    };
+    this.pendingHistoryPage = setImmediate(advance);
+  }
+
   private applyTranscriptInput(event: TuiInputEvent): void {
     if (event.type === 'wheel') {
+      if (event.direction === -1) this.loadEarlierTranscript();
       this.transcriptPager.scroll(3 * event.direction);
-    } else if (event.type === 'key') {
-      switch (event.key) {
-        case 'ctrl+t':
-        case 'ctrl+c':
-        case 'escape':
-          this.showingTranscript = false;
+    } else if (event.type === 'text') {
+      switch (event.value) {
+        case 'q':
+          this.closeTranscriptPager();
           break;
-        case 'ctrl+o':
-          this.showingTranscript = false;
-          this.openToolInspector();
+        case 'j':
+        case 'k':
+          if (event.value === 'k') this.loadEarlierTranscript();
+          this.transcriptPager.scroll(event.value === 'j' ? 1 : -1);
           break;
-        case 'home':
-          this.transcriptPager.first();
+        case ' ':
+          this.transcriptPager.page(1, 0);
           break;
-        case 'end':
-          this.transcriptPager.last();
-          break;
-        case 'pageup':
-        case 'pagedown':
-          this.transcriptPager.page(event.key === 'pageup' ? -1 : 1);
-          break;
-        case 'up':
-        case 'down':
-          this.transcriptPager.scroll(event.key === 'up' ? -1 : 1);
-          break;
-        case 'ctrl+l':
-          this.redraw();
-          return;
         default:
           return;
+      }
+    } else if (event.type === 'key') {
+      if (this.configuredActionForKey(event.key) === 'transcript') {
+        this.closeTranscriptPager();
+      } else {
+        switch (event.key) {
+          case 'ctrl+c':
+            this.closeTranscriptPager();
+            break;
+          case 'home':
+            this.loadTranscriptBeginning();
+            break;
+          case 'end':
+            this.transcriptPager.last();
+            break;
+          case 'pageup':
+          case 'pagedown':
+          case 'ctrl+b':
+          case 'ctrl+f':
+            if (event.key === 'pageup' || event.key === 'ctrl+b') this.loadEarlierTranscript();
+            this.transcriptPager.page(event.key === 'pageup' || event.key === 'ctrl+b' ? -1 : 1, 0);
+            break;
+          case 'ctrl+u':
+          case 'ctrl+d':
+            if (event.key === 'ctrl+u') this.loadEarlierTranscript();
+            this.transcriptPager.halfPage(event.key === 'ctrl+u' ? -1 : 1);
+            break;
+          case 'up':
+          case 'down':
+            if (event.key === 'up') this.loadEarlierTranscript();
+            this.transcriptPager.scroll(event.key === 'up' ? -1 : 1);
+            break;
+          default:
+            return;
+        }
       }
     } else {
       return;
@@ -1046,350 +1108,58 @@ export class TuiRunner {
     this.scheduler.request('immediate');
   }
 
-  private openToolInspector(): void {
-    if (this.state.inspector) return;
-    this.inputOwnership.capture('inspector', {
-      value: this.state.prompt.value,
-      cursor: this.state.prompt.cursor,
-      parserState: this.parser.getState(),
-    });
-    this.state = tuiUiReducer(this.state, { type: 'openToolInspector' });
-    this.inspectorSearchActive = false;
-    this.showingThinking = false;
-    this.thinkingHistory.resetSelection();
-    this.paintInspector();
-  }
-
-  private closeToolInspector(): void {
-    if (!this.state.inspector) return;
-    this.inspectorController?.cancel();
-    this.state = tuiUiReducer(this.state, { type: 'closeToolInspector' });
-    const snapshot = this.inputOwnership.restore();
-    if (snapshot) {
-      this.parser.setState(snapshot.parserState);
-      this.state = tuiUiReducer(this.state, {
-        type: 'setPrompt',
-        value: snapshot.value,
-        cursor: snapshot.cursor,
-      });
-    }
-    this.inspectorSearchActive = false;
-    this.scheduler.request('immediate');
-  }
-
-  private applyInspectorInput(event: TuiInputEvent): void {
-    if (event.type === 'paste') return;
-    if (event.type === 'key' && event.key === 'ctrl+l') {
-      this.redraw();
+  private copyLastResponse(): void {
+    const markdown =
+      latestCompletedReply(this.state.transcript, this.restoredCompletionOrder) ??
+      this.historySource?.latestCompletedReply;
+    if (markdown === undefined) {
+      this.events.append({ role: 'error', content: 'No agent response to copy' });
       return;
     }
-    if (event.type === 'key' && event.key === 'ctrl+t') {
-      this.closeToolInspector();
-      this.openTranscriptPager();
-      return;
-    }
-    if (
-      (event.type === 'key' && ['ctrl+o', 'escape', 'ctrl+c'].includes(event.key)) ||
-      (event.type === 'text' &&
-        !this.inspectorSearchActive &&
-        (event.value === 'q' || event.value === 'Q'))
-    ) {
-      this.closeToolInspector();
-      return;
-    }
-    if (
-      event.type === 'key' &&
-      (event.key === 'tab' || event.key === 'shift+tab') &&
-      !this.inspectorSearchActive
-    ) {
-      this.showingThinking = !this.showingThinking;
-      this.paintInspector();
-      return;
-    }
-    if (this.showingThinking) {
-      if (this.thinkingHistory.handle(event, this.state.transcript, this.thinkingGeometry)) {
-        this.paintInspector();
-      }
-      return;
-    }
-    if (event.type === 'wheel') {
-      void this.scrollInspectorDetail(3 * event.direction);
-      return;
-    }
-    if (event.type === 'text') {
-      if (!this.inspectorSearchActive) {
-        if (event.value === 'j') {
-          this.moveInspectorSelection(1);
-          return;
-        }
-        if (event.value === 'k') {
-          this.moveInspectorSelection(-1);
-          return;
-        }
-        if (event.value === ' ') {
-          void this.toggleInspectorDetail();
-          return;
-        }
-        if (event.value === 'g') {
-          this.moveInspectorSelectionTo('first');
-          return;
-        }
-        if (event.value === 'G') {
-          this.moveInspectorSelectionTo('last');
-          return;
-        }
-        if (event.value === 'n' && this.state.inspector?.searchQuery) {
-          this.moveInspectorSelection(1, true);
-          return;
-        }
-        if (event.value === 'N' && this.state.inspector?.searchQuery) {
-          this.moveInspectorSelection(-1, true);
-          return;
-        }
-        if (event.value === 'v') {
-          this.openSelectedInspectorDetailInEditor();
-          return;
-        }
-      }
-      if (!this.inspectorSearchActive && event.value === '/') {
-        this.inspectorSearchActive = true;
-        this.state = tuiUiReducer(this.state, { type: 'setToolInspectorSearch', query: '' });
-        this.paintInspector();
-        return;
-      }
-      if (!this.inspectorSearchActive && event.value === '[') {
-        this.exportInspectorResults();
-        return;
-      }
-      if (this.inspectorSearchActive) {
-        const query = `${this.state.inspector?.searchQuery ?? ''}${event.value}`;
-        this.state = tuiUiReducer(this.state, { type: 'setToolInspectorSearch', query });
-        this.paintInspector();
-      }
-      return;
-    }
-
-    switch (event.key) {
-      case 'up':
-        this.moveInspectorSelection(-1);
-        return;
-      case 'down':
-        this.moveInspectorSelection(1);
-        return;
-      case 'pageup':
-      case 'ctrl+u':
-        void this.scrollInspectorDetail(-10);
-        return;
-      case 'pagedown':
-      case 'ctrl+d':
-        void this.scrollInspectorDetail(10);
-        return;
-      case 'home':
-        this.moveInspectorSelectionTo('first');
-        return;
-      case 'end':
-        this.moveInspectorSelectionTo('last');
-        return;
-      case 'backspace': {
-        if (!this.inspectorSearchActive) return;
-        const query = this.state.inspector?.searchQuery ?? '';
-        this.state = tuiUiReducer(this.state, {
-          type: 'setToolInspectorSearch',
-          query: query.slice(0, -1),
-        });
-        this.paintInspector();
-        return;
-      }
-      case 'enter':
-        if (this.inspectorSearchActive) {
-          this.inspectorSearchActive = false;
-          this.paintInspector();
-          return;
-        }
-        void this.toggleInspectorDetail();
-        return;
-      case 'ctrl+e':
-        this.state = tuiUiReducer(this.state, { type: 'toggleAllToolInspectorEntries' });
-        this.paintInspector();
-        return;
-    }
-  }
-
-  private async toggleInspectorDetail(): Promise<void> {
-    const inspector = this.state.inspector;
-    const controller = this.inspectorController;
-    if (!inspector || !controller) return;
-    const { selected, detail } = controller.view(this.state.recentToolDetails, inspector);
-    if (!selected) return;
-    const wasExpanded = inspector.expandedCallIds.includes(selected.callId);
-    this.state = tuiUiReducer(this.state, {
-      type: 'toggleToolInspectorEntry',
-      callId: selected.callId,
-    });
-    this.paintInspector();
-    if (wasExpanded) {
-      controller.cancel();
-    } else if (!detail || (detail.error && !detail.content)) {
-      await controller.load(selected);
-      this.paintInspector();
-    }
-  }
-
-  private async scrollInspectorDetail(delta: number): Promise<void> {
-    const inspector = this.state.inspector;
-    const controller = this.inspectorController;
-    if (!inspector || !controller) return;
-    const view = controller.view(this.state.recentToolDetails, inspector);
-    const { selected, detail } = view;
-    if (!selected || !view.expandedCallIds.includes(selected.callId)) return;
-    const maxOffset = toolInspectorMaxOffset(view, this.width, this.height);
-    const current = Math.min(maxOffset, inspector.detailOffset);
-    const target = Math.max(0, current + delta);
-    this.state = tuiUiReducer(this.state, {
-      type: 'scrollToolInspector',
-      delta: Math.min(maxOffset, target) - inspector.detailOffset,
-    });
-    this.paintInspector();
-    if (delta > 0 && !detail?.loading && target >= maxOffset) {
-      if (!detail) await controller.load(selected);
-      else if (detail.nextOffsetBytes !== undefined) await controller.load(selected, true);
-      this.paintInspector();
-    }
-  }
-
-  private moveInspectorSelection(delta: number, wrap = false): void {
-    const inspector = this.state.inspector;
-    if (!inspector || !this.inspectorController) return;
-    const view = this.inspectorController.view(this.state.recentToolDetails, inspector);
-    if (view.entries.length === 0) return;
-    const target = wrap
-      ? (view.selectedIndex + delta + view.entries.length) % view.entries.length
-      : Math.max(0, Math.min(view.entries.length - 1, view.selectedIndex + delta));
-    this.inspectorController.cancel();
-    this.state = tuiUiReducer(this.state, { type: 'setToolInspectorSelection', index: target });
-    this.paintInspector();
-  }
-
-  private moveInspectorSelectionTo(edge: 'first' | 'last'): void {
-    const inspector = this.state.inspector;
-    if (!inspector || !this.inspectorController) return;
-    const view = this.inspectorController.view(this.state.recentToolDetails, inspector);
-    if (view.entries.length === 0) return;
-    this.inspectorController.cancel();
-    this.state = tuiUiReducer(this.state, {
-      type: 'setToolInspectorSelection',
-      index: edge === 'first' ? 0 : view.entries.length - 1,
-    });
-    this.paintInspector();
-  }
-
-  private exportInspectorResults(): void {
-    const inspector = this.state.inspector;
-    const controller = this.inspectorController;
-    if (!inspector || !controller) return;
-    const entries = controller.view(this.state.recentToolDetails, inspector).entries;
     const generation = this.state.transcriptGeneration;
-    this.closeToolInspector();
-    this.modalTransition = this.modalTransition
-      .then(async () => {
-        if (this.stopped || generation !== this.state.transcriptGeneration) return;
-        for (const entry of entries) {
-          let heading = `#${entry.sequence} ${entry.toolName}\n`;
-          for await (const page of controller.readPages(entry)) {
-            if (this.stopped || generation !== this.state.transcriptGeneration) return;
-            this.events.append({
-              role: 'tool',
-              title: 'inspector-export',
-              content: heading + page.content,
-              live: false,
-            });
-            heading = '';
-          }
-        }
-        this.dispatch({
-          type: 'setStatus',
-          message: `Exported ${entries.length} tool result${entries.length === 1 ? '' : 's'} to transcript.`,
-        });
-      })
-      .catch(error => {
-        this.dispatch({
-          type: 'setStatus',
-          message: `Inspector export failed: ${error instanceof Error ? error.message : String(error)}`,
-        });
-      });
-  }
-
-  private openSelectedInspectorDetailInEditor(): void {
-    const inspector = this.state.inspector;
-    if (!inspector || !this.inspectorController) return;
-    const selected = this.inspectorController.view(
-      this.state.recentToolDetails,
-      inspector
-    ).selected;
-    if (!selected) return;
-    if (!this.options.onOpenExternalEditor) {
-      this.state = tuiUiReducer(this.state, {
-        type: 'setStatus',
-        message: 'External editor is unavailable in this TUI environment.',
-      });
-      this.paintInspector();
-      return;
-    }
-    this.closeToolInspector();
-    this.modalTransition = this.modalTransition
-      .then(async () => {
-        const directory = await mkdtemp(join(tmpdir(), 'orion-code-tool-'));
-        const filePath = join(
-          directory,
-          `${selected.sequence}-${safeFileName(selected.toolName)}.txt`
-        );
-        try {
-          await this.inspectorController!.writeDetailToFile(selected, filePath);
-          if (this.stopped) return;
-          await this.options.onOpenExternalEditor!(filePath);
-          this.state = tuiUiReducer(this.state, {
-            type: 'setStatus',
-            message: `Viewed #${selected.sequence} ${selected.toolName} in external editor.`,
-          });
-        } finally {
-          await rm(directory, { recursive: true, force: true });
-        }
-        this.redraw();
-      })
-      .catch(error => {
-        this.state = tuiUiReducer(this.state, {
-          type: 'setStatus',
-          message: `External editor failed: ${error instanceof Error ? error.message : String(error)}`,
-        });
-        this.redraw();
-      });
-  }
-
-  private paintInspector(): void {
-    if (this.state.inspector) this.scheduler.request('immediate');
-  }
-
-  private buildInspectorFrame(): TuiFrame {
-    if (this.showingThinking) {
-      return this.thinkingHistory.render(this.state.transcript, this.thinkingGeometry);
-    }
-    const inspector = this.state.inspector;
-    const view =
-      inspector && this.inspectorController
-        ? this.inspectorController.view(this.state.recentToolDetails, inspector)
-        : {
-            entries: [],
-            selectedIndex: 0,
-            expandedCallIds: [],
-            searchQuery: '',
-            detailOffset: 0,
-          };
-    return renderTranscriptInspectorFrame(view, {
-      width: this.width,
-      height: this.height,
-      theme: this.theme,
+    this.clipboardQueue = this.clipboardQueue.then(async () => {
+      if (this.stopped || generation !== this.state.transcriptGeneration) return;
+      let failure: string | undefined;
+      try {
+        if (!this.options.copyToClipboard) throw new Error('clipboard is unavailable');
+        await this.options.copyToClipboard(markdown);
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error);
+      }
+      if (this.stopped || generation !== this.state.transcriptGeneration) return;
+      this.events.append(
+        failure === undefined
+          ? { role: 'status', content: 'Copied last message to clipboard' }
+          : { role: 'error', content: `Copy failed: ${failure}` }
+      );
     });
   }
+}
+
+function latestCompletedReply(
+  records: readonly TuiTranscriptRecord[],
+  afterOrder: number
+): string | undefined {
+  let latest: TuiTranscriptRecord | undefined;
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = records[index];
+    if (
+      !record.finalized ||
+      (record.completedOrder ?? 0) <= afterOrder ||
+      record.role !== 'assistant' ||
+      record.title === 'reasoning' ||
+      record.title?.toLowerCase() === 'tool' ||
+      record.errorLayer ||
+      record.budgetStop ||
+      record.toolActivity ||
+      record.command ||
+      (latest && (record.completedOrder ?? 0) <= (latest.completedOrder ?? 0)) ||
+      !record.content.trim()
+    )
+      continue;
+    latest = record;
+  }
+  return latest?.content;
 }
 
 function insertAtCursor(
@@ -1402,10 +1172,6 @@ function insertAtCursor(
     value: value.slice(0, safeCursor) + text + value.slice(safeCursor),
     cursor: safeCursor + text.length,
   };
-}
-
-function safeFileName(value: string): string {
-  return value.replace(/[^a-zA-Z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '') || 'tool';
 }
 
 function deleteBeforeCursor(value: string, cursor: number): { value: string; cursor: number } {

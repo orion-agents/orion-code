@@ -29,7 +29,8 @@ export interface TranscriptLayoutOptions {
   theme?: TuiTheme;
   toolOutputMode?: 'adaptive' | 'collapsed' | 'full';
   nativeWrap?: boolean;
-  thinkingShortcut?: string;
+  history?: boolean;
+  artifactOutput?: string;
 }
 
 interface StyledUnit {
@@ -55,7 +56,16 @@ export function layoutTranscriptEntry(
   } else if (entry.role === 'assistant' && entry.title === 'reasoning') {
     const content = recordedThinking(entry);
     if (!content) return [];
-    if (entry.finalized === false) {
+    if (options.history) {
+      rows = [
+        [{ text: '· Thinking', style: theme.toolName }],
+        ...layoutRichText(parseRichText(sanitizeTerminalText(content)), {
+          width,
+          indent: width > 2 ? 2 : 0,
+          theme: () => theme.toolMeta,
+        }),
+      ];
+    } else if (entry.finalized === false) {
       const preview = `· Thinking  ${sanitizeInlineText(content.slice(0, 512))}`;
       const clipped = content.length > 512 || stringWidth(preview) > width;
       rows = [
@@ -67,13 +77,10 @@ export function layoutTranscriptEntry(
         ],
       ];
     } else {
-      // The Thinking inspector expands the original summary at the current width.
-      const label = '▸ Thinking';
-      const hint = `${label}  ${options.thinkingShortcut ?? 'Ctrl+O'} → Tab`;
-      rows = [[{ text: stringWidth(hint) <= width ? hint : label, style: theme.toolMeta }]];
+      return [];
     }
   } else if (isToolEntry(entry)) {
-    rows = layoutToolEntry(entry, width, theme, options.toolOutputMode ?? 'adaptive');
+    rows = layoutToolEntry(entry, width, theme, options);
   } else {
     switch (entry.role) {
       case 'assistant':
@@ -214,8 +221,9 @@ function layoutToolEntry(
   entry: TranscriptLayoutEntry,
   width: number,
   theme: ResolvedTuiTheme,
-  viewMode: 'adaptive' | 'collapsed' | 'full'
+  options: TranscriptLayoutOptions
 ): StyledRow[] {
+  const viewMode = options.history ? 'full' : (options.toolOutputMode ?? 'adaptive');
   const activity = entry.toolActivity;
   if (!activity && entry.role === 'tool') {
     return layoutLiteralRole(entry.content, width, '• ', theme.toolName, theme.toolMeta);
@@ -256,17 +264,16 @@ function layoutToolEntry(
       );
     }
   }
-  const bodyText = outputView
-    ? viewMode === 'full'
-      ? (activity?.body ?? entry.content)
-      : viewMode === 'collapsed'
-        ? ''
-        : outputView.mode === 'inline' || outputView.mode === 'preview'
+  const fullOutput = options.artifactOutput ?? activity?.transcriptOutput ?? activity?.body;
+  const bodyText =
+    viewMode === 'full'
+      ? (fullOutput ?? outputView?.preview ?? entry.content)
+      : outputView
+        ? viewMode !== 'collapsed' &&
+          (outputView.mode === 'inline' || outputView.mode === 'preview')
           ? outputView.preview
           : ''
-    : activity?.body !== undefined
-      ? activity.body
-      : entry.content;
+        : (activity?.body ?? entry.content);
   if (bodyText) {
     const safeAnsi = retainSafeToolSgr(bodyText);
     const body = parseAnsiToStyledSpans(safeAnsi).map(span => ({
@@ -296,7 +303,7 @@ function layoutToolEntry(
       ...wrapStyledSpans(
         [
           {
-            text: `  ↳ collapsed${more} · ${omitted} · Ctrl+O details`,
+            text: `  ↳ collapsed${more} · ${omitted} · Ctrl+T history`,
             style: theme.toolMeta,
           },
         ],

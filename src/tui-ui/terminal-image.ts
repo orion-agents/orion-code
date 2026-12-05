@@ -53,7 +53,7 @@ function startupLines(options: TuiStartupBannerOptions): string[] {
     `v${version}  model ${model}`,
     `project ${cwd}`,
     ...packBannerHints(
-      ['/ commands', '@ files', '? shortcuts', 'Ctrl+O tools', 'Ctrl+T history'],
+      ['/ commands', '@ files', '? shortcuts', 'Ctrl+O copy', 'Ctrl+T history'],
       '   ',
       textWidth
     ),

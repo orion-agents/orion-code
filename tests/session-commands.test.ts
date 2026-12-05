@@ -36,6 +36,7 @@ import type { CommandContext } from '../src/commands/types';
 import type { RuntimeSessionRestoredEvent, TranscriptEntry } from '../src/runtime/ui-events';
 import { createContextUsageSnapshot } from '../src/services/model-context';
 import { materializeLegacyThreadV1 } from '../src/runtime/legacy-thread-materializer';
+import type { ThreadTranscriptHistorySource } from '../src/runtime/thread-session-index';
 import type { ThreadSessionRuntimeActivationV1 } from '../src/runtime/thread-session-view';
 import {
   getProjectDir,
@@ -453,6 +454,39 @@ describe('session commands', () => {
       transcriptTruncated: true,
     });
     expect(result.output).toContain('Display: showing recent 50');
+  });
+
+  test('/resume attaches the durable pager after replacing the byte-bounded TUI window', async () => {
+    const session = createSession(projectDir, 'gpt-4o');
+    const rawReply = '# Raw reply 🧪\n\n```text\n  indented line\n```\n';
+    const messages = Array.from({ length: 60 }, (_, index) => ({
+      role: (index === 2 ? 'assistant' : 'user') as 'assistant' | 'user',
+      content: index === 2 ? rawReply : index > 54 ? 'x'.repeat(65 * 1024) : `history-${index}`,
+      timestamp: Date.now() + index,
+    }));
+    appendSessionMessages(session.id, messages);
+    materializeLegacyThreadV1({ projectPath: projectDir, sessionId: session.id });
+    const { ctx, transcriptReplacements } = makeContext('tui');
+    ctx.uiRenderer = 'tui';
+    let source: ThreadTranscriptHistorySource | undefined;
+    ctx.onRestoreTranscriptHistory = historySource => {
+      expect(transcriptReplacements).toHaveLength(1);
+      source = historySource;
+    };
+
+    const result = await findCommand('resume')!.execute(ctx, session.id);
+
+    expect(result.success).toBe(true);
+    const visible = transcriptReplacements[0];
+    expect(visible.length).toBeLessThan(50);
+    expect(source).toMatchObject({
+      before: messages.length - visible.length,
+      latestCompletedReply: rawReply,
+    });
+    const earlier = source!.readBefore(source!.before);
+    expect(earlier.entries.at(-1)?.id).not.toBe(visible[0].id);
+    expect(earlier.before + earlier.entries.length + visible.length).toBe(messages.length);
+    expect(source!.readBefore(earlier.before).entries[2].content).toBe(rawReply);
   });
 
   test('reopening an unchanged v2 restore bundle does not rewrite its catalog metadata', () => {

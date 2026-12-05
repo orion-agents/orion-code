@@ -578,6 +578,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
       }
       this.toolReceiptFacts.delete(presentation.itemId);
       const success = receipt?.success ?? event.payload.type === 'item.completed';
+      const output = presentation.content || terminal.error;
       const verification =
         receipt?.toolName === 'exec_command'
           ? verificationToolStatus(receipt.result.metadata?.verification)
@@ -599,9 +600,12 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
           ...(terminal.summary ? { summary: terminal.summary } : {}),
           ...(terminal.error ? { error: terminal.error } : {}),
           ...(verification ? { verification } : {}),
-          ...(presentation.content
-            ? { outputBytes: Buffer.byteLength(presentation.content, 'utf8') }
-            : {}),
+          ...(receipt?.result.artifactRef ? { artifactRef: receipt.result.artifactRef } : {}),
+          ...(receipt?.result.outputBytes !== undefined
+            ? { outputBytes: receipt.result.outputBytes }
+            : presentation.content
+              ? { outputBytes: Buffer.byteLength(presentation.content, 'utf8') }
+              : {}),
           ...(receipt
             ? {
                 authorization: projectToolAuthorization(receipt),
@@ -621,10 +625,10 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
             success,
             command: presentation.command,
             output: verificationNote
-              ? [presentation.content || terminal.error, verificationNote]
-                  .filter(Boolean)
-                  .join('\n')
-              : presentation.content || terminal.error,
+              ? [output, verificationNote].filter(Boolean).join('\n')
+              : output,
+            historyOutput: receipt?.result.output || output,
+            artifactRef: receipt?.result.artifactRef,
           }),
           live: false,
         },

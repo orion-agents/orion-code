@@ -86,6 +86,10 @@ export interface StructuredToolActivity {
   outputBytes?: number;
   /** Structured display body. When present, TUI ignores legacy TranscriptEntry.content. */
   body?: string;
+  /** Bounded, terminal-safe output for the expanded transcript view. */
+  transcriptOutput?: string;
+  /** Project-local sanitized artifact, obtained from a validated durable receipt. */
+  artifactRef?: { id: string; outputBytes: number };
   error?: string;
   seq?: number;
   artifactHint?: string;

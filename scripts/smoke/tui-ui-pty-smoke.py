@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-import errno
+import base64
 import codecs
+import errno
 import fcntl
 import hashlib
 import json
@@ -27,14 +28,54 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from pty_test_config import write_mock_orion_config
-from pty_runner_identity import resolve_orion_command
+from pty_runner_identity import find_package_root, resolve_orion_command
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]")
 SLASH_CANDIDATE_RE = re.compile(r"^\s*(?:›\s*)?(/[a-z][a-z0-9-]*)(?:\s|$)")
+SYNC_FRAME_START = "\x1b[?2026h"
+SYNC_FRAME_END = "\x1b[?2026l"
 SHELL_SENTINEL = "PREVIOUS SHELL"
 PAGE_UP = b"\x1b[5~"
 PAGE_DOWN = b"\x1b[6~"
+HOME = b"\x1b[H"
+END = b"\x1b[F"
+CTRL_T = b"\x14"
+CTRL_O = b"\x0f"
+OSC_52_CLIPBOARD_RE = re.compile(rb"\x1b\]52;c;([A-Za-z0-9+/]*={0,2})(?:\x07|\x1b\\)")
+CLIPBOARD_MARKDOWN = """# Markdown Heading
+
+## Secondary Heading
+
+**bold** and *italic* 中文 🧭 with `inline code` and [docs](https://example.com)
+
+> quoted text
+
+- list item
+
+1. first ordered item
+2. second ordered item
+
+```javascript
+const answer = 42;
+```
+
+```python
+print("python block")
+```
+
+```diff
++added line
+-removed line
+@@ -1 +1 @@
+```
+
+| Key | Value | Status |
+| --- | --- | --- |
+| one | two | ready |"""
+RESUMED_CLIPBOARD_MARKDOWN = "# Persisted response\n\n**恢复会话 🧭**"
+LIVE_CLIPBOARD_PREFIX = "clipboard-live-partial"
+LIVE_CLIPBOARD_SUFFIX = "\n\nclipboard-live-final"
 
 
 class TerminalModel:
@@ -56,6 +97,15 @@ class TerminalModel:
         self.pending_escape = ""
         index = 0
         while index < len(text):
+            if text.startswith(SYNC_FRAME_START, index):
+                # A PTY read can split one DEC synchronized repaint. Publish
+                # its cells and cursor together when the terminal would.
+                start = index + len(SYNC_FRAME_START)
+                if text.find(SYNC_FRAME_END, start) == -1:
+                    self.pending_escape = text[index:]
+                    break
+                index = start
+                continue
             char = text[index]
             if char == "\x1b":
                 next_index = self._consume_escape(text, index)
@@ -117,6 +167,13 @@ class TerminalModel:
         if index + 1 >= len(text):
             return index
         marker = text[index + 1]
+        if marker == "]":
+            # OSC packets such as OSC 52 are terminal commands, not visible cells.
+            bell = text.find("\x07", index + 2)
+            st = text.find("\x1b\\", index + 2)
+            if bell >= 0 and (st < 0 or bell < st):
+                return bell + 1
+            return st + 2 if st >= 0 else index
         if marker != "[":
             return min(len(text), index + 2)
 
@@ -335,6 +392,7 @@ def assert_single_prompt_frame(visible: str, model: TerminalModel, label: str, e
 class MockOpenAIHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     slash_stream_continue = threading.Event()
+    clipboard_stream_continue = threading.Event()
 
     def log_message(self, _format: str, *_args: object) -> None:
         return
@@ -396,7 +454,8 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                     gate = shlex.quote(str(self.server.resize_tool_gate))
                     self.write_exec_tool_call(
                         "call-active-resize",
-                        f"while [ ! -f {gate} ]; do sleep 0.05; done; printf '%s\\n' resize-gate-released",
+                        f"while [ ! -f {gate} ]; do sleep 0.05; done; "
+                        "printf '%s%s\\n' resize-console -receipt resize-gate -released",
                     )
             elif has_tool_result:
                 self.write_text_stream(["tool-final-response "], delay=0.05)
@@ -423,6 +482,11 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_chunk({"content": "slash-menu-stream-first"})
                 self.slash_stream_continue.wait(10)
                 self.write_text_stream(["\nslash-menu-stream-final"], delay=0)
+            elif last_user == "clipboard active stream probe":
+                self.write_chunk({"reasoning_content": "clipboard-private-reasoning-marker"})
+                self.write_chunk({"content": LIVE_CLIPBOARD_PREFIX})
+                self.clipboard_stream_continue.wait(20)
+                self.write_text_stream([LIVE_CLIPBOARD_SUFFIX], delay=0)
             elif last_user == "thinking history resize":
                 self.write_chunk({
                     "reasoning_content": "THINKING-REFLOW-START 对话布局检查\n"
@@ -512,38 +576,7 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
         )
 
     def write_markdown_stream(self) -> None:
-        markdown = """# Markdown Heading
-
-## Secondary Heading
-
-**bold** and *italic* with `inline code` and [docs](https://example.com)
-
-> quoted text
-
-- list item
-
-1. first ordered item
-2. second ordered item
-
-```javascript
-const answer = 42;
-```
-
-```python
-print("python block")
-```
-
-```diff
-+added line
--removed line
-@@ -1 +1 @@
-```
-
-| Key | Value | Status |
-| --- | --- | --- |
-| one | two | ready |
-"""
-        self.write_text_stream([markdown], delay=0.05)
+        self.write_text_stream([CLIPBOARD_MARKDOWN], delay=0.05)
 
     def write_default_exec_stream(self) -> None:
         self.write_chunk({"reasoning_content": "Checking workspace status. " * 40})
@@ -586,7 +619,7 @@ def encode_project_path(project_path: Path) -> str:
     return f"{encoded or 'root'}-{suffix}"
 
 
-def seed_resume_sessions(config_dir: str, repo: Path) -> list[str]:
+def seed_resume_sessions(config_dir: str, repo: Path, orion_command: list[str]) -> list[str]:
     project_path = repo.resolve()
     sessions_dir = Path(config_dir) / "projects" / encode_project_path(project_path) / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -604,9 +637,9 @@ def seed_resume_sessions(config_dir: str, repo: Path) -> list[str]:
                 {
                     "role": "user",
                     "content": f"long-resume-{i:03d}",
-                    "timestamp": updated_at - (60 - i) * 1000,
+                    "timestamp": updated_at - (160 - i) * 1000,
                 }
-                for i in range(60)
+                for i in range(160)
             ]
         else:
             messages = [{
@@ -614,6 +647,12 @@ def seed_resume_sessions(config_dir: str, repo: Path) -> list[str]:
                 "content": f"resume fixture {index + 1} content",
                 "timestamp": updated_at,
             }]
+        if index == 0:
+            messages.append({
+                "role": "assistant",
+                "content": RESUMED_CLIPBOARD_MARKDOWN,
+                "timestamp": updated_at,
+            })
         meta = {
             "id": session_id,
             "projectPath": str(project_path),
@@ -637,14 +676,51 @@ def seed_resume_sessions(config_dir: str, repo: Path) -> list[str]:
             encoding="utf-8",
         )
 
+    # Test history paging and copying against the same authoritative Thread
+    # facts used by the selected runner, before Orion opens the sessions.
+    thread_sessions = [session_ids[0], session_ids[2]]
+    loader = ["node"]
+    if len(orion_command) == 1:
+        package = find_package_root(Path(orion_command[0]))
+        module = package / "dist" / "runtime" / "legacy-thread-materializer.js"
+    else:
+        loader.extend(["-r", "ts-node/register/transpile-only"])
+        module = project_path / "src" / "runtime" / "legacy-thread-materializer.ts"
+    subprocess.run(
+        [
+            *loader,
+            "-e",
+            """
+const [modulePath, projectPath, ...sessionIds] = process.argv.slice(1);
+const { materializeLegacyThreadV1 } = require(modulePath);
+for (const sessionId of sessionIds) materializeLegacyThreadV1({ projectPath, sessionId });
+""",
+            str(module),
+            str(project_path),
+            *thread_sessions,
+        ],
+        cwd=repo,
+        env={**os.environ, "ORION_CODE_CONFIG_DIR": config_dir, "ORION_CODE_DISABLE_ENV_FILES": "1"},
+        check=True,
+        timeout=15,
+    )
+    for session_id in thread_sessions:
+        (sessions_dir / f"{session_id}.jsonl").unlink()
+
     return session_ids
 
 
-def spawn_orion(repo: Path, config_dir: str, rows: int = 24, cols: int = 100) -> tuple[subprocess.Popen[bytes], int, int]:
+def spawn_orion(
+    repo: Path, config_dir: str, command: list[str], rows: int = 24, cols: int = 100
+) -> tuple[subprocess.Popen[bytes], int, int]:
     master, slave = pty.openpty()
     set_window_size(slave, rows=rows, cols=cols)
     os.write(slave, (SHELL_SENTINEL + "\n" + "shell output row\n" * rows).encode("ascii"))
     env = os.environ.copy()
+    # Request terminal-host clipboard delivery. This test only reads the OSC
+    # frame from its PTY master and leaves the system pasteboard alone.
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
     env.update(
         {
             "ORION_CODE_CONFIG_DIR": config_dir,
@@ -653,12 +729,12 @@ def spawn_orion(repo: Path, config_dir: str, rows: int = 24, cols: int = 100) ->
             "NO_COLOR": "1",
             "FORCE_COLOR": "0",
             "ORION_CODE_API_KEY": "sk-orion-code-tui-pty",
+            "SSH_CONNECTION": "127.0.0.1 62222 127.0.0.1 22",
             # Stale renderer env values must not override the product default.
             "ORION_CODE_UI": "terminal",
             "ORION_CODE_UI_RENDERER": "terminal",
         }
     )
-    command = resolve_orion_command(repo, ["npm", "run", "start"])
     process = subprocess.Popen(
         command,
         cwd=repo,
@@ -691,6 +767,7 @@ def stop_process(process: subprocess.Popen[bytes], master: int | None, slave: in
 
 def main() -> int:
     repo = Path(__file__).resolve().parents[2]
+    orion_command = resolve_orion_command(repo, ["npm", "run", "start"])
     mock_server, mock_base_url = start_mock_openai_server()
     config_dir = tempfile.mkdtemp(prefix="orion-code-tui-pty-")
     resize_tool_gate = Path(config_dir) / "release-active-resize-tool"
@@ -700,9 +777,9 @@ def main() -> int:
         base_url=mock_base_url,
         model="mock-tui-stream",
     )
-    resume_session_ids = seed_resume_sessions(config_dir, repo)
+    resume_session_ids = seed_resume_sessions(config_dir, repo, orion_command)
     target_resume_session_id = resume_session_ids[2]
-    process, master, slave = spawn_orion(repo, config_dir)
+    process, master, slave = spawn_orion(repo, config_dir, orion_command)
     output: list[bytes] = []
     model = TerminalModel(rows=24, cols=100)
     consumed = 0
@@ -749,12 +826,40 @@ def main() -> int:
         return visible
 
     def open_transcript() -> str:
-        os.write(master, b"\x14")
-        return wait_for_visible("PgUp/PgDn scroll", "Ctrl+T did not open the transcript")
+        os.write(master, CTRL_T)
+        visible = wait_for_visible("Transcript", "Ctrl+T did not open the transcript")
+        if not visible.splitlines()[0].strip().startswith("Transcript"):
+            raise AssertionError(f"Ctrl+T did not give the transcript control of the screen:\n{visible}")
+        return visible
 
-    def close_transcript(expected_input: str | None = None) -> None:
-        os.write(master, b"\x1b")
+    def close_transcript(expected_input: str | None = None, *, key: bytes = CTRL_T) -> None:
+        os.write(master, key)
         expect_prompt_frame("after closing the transcript", expected_input)
+
+    def clipboard_frames(start_offset: int) -> list[bytes]:
+        raw = b"".join(output)[start_offset:]
+        return [base64.b64decode(match, validate=True) for match in OSC_52_CLIPBOARD_RE.findall(raw)]
+
+    def expect_clipboard(expected_text: str, label: str) -> None:
+        sync_screen()
+        start = len(b"".join(output))
+        os.write(master, CTRL_O)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            sync_screen()
+            frames = clipboard_frames(start)
+            if frames:
+                if frames != [expected_text.encode("utf-8")]:
+                    raise AssertionError(f"{label}: wrong clipboard payload {frames!r}")
+                return
+        raise AssertionError(f"{label}: Ctrl+O produced no terminal clipboard payload")
+
+    def expect_no_clipboard(start_offset: int, label: str) -> None:
+        deadline = time.monotonic() + 0.25
+        while time.monotonic() < deadline:
+            sync_screen()
+            if clipboard_frames(start_offset):
+                raise AssertionError(f"{label}: sent an unexpected clipboard payload")
 
     def page_until(needle: str, key: bytes, label: str) -> list[str]:
         pages = [sync_screen()]
@@ -942,6 +1047,11 @@ def main() -> int:
             if model.shell_lines() != shell:
                 raise AssertionError("Opening the command menu wrote to the shell during streaming")
             record_screen("stream-open")
+            clipboard_start = len(b"".join(output))
+            os.write(master, CTRL_T + CTRL_O)
+            expect_no_clipboard(clipboard_start, "Ctrl+O in the slash picker")
+            wait_for_slash_draft("/resum", "/resume", working=True)
+            print("SHORTCUT_POPUP_PRECEDENCE_OK", flush=True)
         finally:
             MockOpenAIHandler.slash_stream_continue.set()
         wait_for_slash_draft("/resum", "/resume")
@@ -960,6 +1070,17 @@ def main() -> int:
         wait_for_slash_draft("")
         if model.primary is None or sum(SHELL_SENTINEL in row for row in model.shell_lines()) != 1:
             raise AssertionError("TUI did not isolate its screen from the existing shell history")
+        empty_copy_start = len(b"".join(output))
+        os.write(master, CTRL_O)
+        copy_notice = wait_for(
+            master, output, ("No agent response to copy", "Orion Code Tool Inspector"),
+            timeout=5, start_offset=empty_copy_start,
+        )
+        if copy_notice != "No agent response to copy":
+            raise AssertionError("Ctrl+O still opens the old inspector before the first response")
+        expect_no_clipboard(empty_copy_start, "Ctrl+O before the first completed reply")
+        expect_prompt_frame("after copying an empty conversation")
+        print("COPY_EMPTY_CONVERSATION_OK", flush=True)
         os.write(master, b"slash menu history probe\r")
         wait_for_visible("slash-menu-history-final", "slash menu fixture answer")
         assert_slash_menu_stays_local("short")
@@ -1112,11 +1233,11 @@ def main() -> int:
         wait_for(
             master,
             output,
-            "Restored 60 model-context messages / 60 transcript messages",
+            "Restored 160 model-context messages / 160 transcript messages",
             timeout=8,
         )
         wait_for_visible(
-            "Restored 60 model-context messages / 60 transcript messages",
+            "Restored 160 model-context messages / 160 transcript messages",
             "TUI did not retain the resume summary",
         )
         wait_for_visible(
@@ -1125,9 +1246,25 @@ def main() -> int:
         )
         expect_prompt_frame("after resume long history")
         open_transcript()
-        wait_for_visible("long-resume-059", "TUI lost the recent restored message")
-        page_until("long-resume-010", PAGE_UP, "TUI lost the oldest message in the restored window")
-        page_until("long-resume-059", PAGE_DOWN, "TUI could not return to the recent messages")
+        wait_for_visible("long-resume-159", "TUI lost the recent restored message")
+        window_frames = page_until(
+            "PgUp load earlier", PAGE_UP, "TUI did not offer older history at the resume boundary"
+        )
+        if any("long-resume-109" in frame for frame in window_frames):
+            raise AssertionError("TUI rendered records older than the initial resume window")
+        older_frame = page_until(
+            "long-resume-109", PAGE_UP, "PageUp did not load earlier persisted history"
+        )[-1]
+        if "long-resume-059" in older_frame:
+            raise AssertionError("PageUp advanced beyond the first earlier history page")
+        record_screen("resumed-transcript-earlier-page")
+        print("RESUMED_TRANSCRIPT_EARLIER_PAGE_OK", flush=True)
+        os.write(master, HOME)
+        wait_for_visible("long-resume-000", "Home did not reach the beginning across older pages")
+        record_screen("resumed-transcript-home")
+        print("RESUMED_TRANSCRIPT_HOME_OK", flush=True)
+        os.write(master, END)
+        wait_for_visible("long-resume-159", "End did not return to the recent messages")
         close_transcript()
         print("RESUMED_TRANSCRIPT_PAGER_OK", flush=True)
 
@@ -1219,16 +1356,11 @@ def main() -> int:
             "tool-intro-before-call",
             "tool-final-response",
         ])
-        # Completed tool details live in the dedicated, bounded inspector rather
-        # than being duplicated into the transcript. Exercise the real Ctrl+O
-        # interaction to prove the durable tool lifecycle reached the renderer.
-        inspector_start = len(b"".join(output))
-        os.write(master, b"\x0f")
-        wait_for(master, output, "Orion Code Tool Inspector", timeout=8, start_offset=inspector_start)
-        wait_for(master, output, "list_files", timeout=8, start_offset=inspector_start)
-        os.write(master, b"q")
-        wait_for(master, output, "BUILD", timeout=8, start_offset=inspector_start)
-        expect_prompt_frame("after tool final response")
+        open_transcript()
+        for marker in ("tool-intro-before-call", "list_files", "tool-final-response"):
+            wait_for_visible(marker, "Conversation and tool activity must share Ctrl+T")
+        record_screen("history-tool-call")
+        close_transcript(key=b"q")
 
         # Keep a real command active until the resize and native-input checks finish.
         resize_start = len(b"".join(output))
@@ -1258,24 +1390,28 @@ def main() -> int:
         if any("⚙ #" in row for row in model.lines()):
             raise AssertionError("The finished active tool left a running row behind")
         open_transcript()
+        # The command builds this marker from separate arguments, so its label
+        # cannot satisfy the stdout assertion.
+        wait_for_visible("resize-console-receipt", "Ctrl+T omitted real command output")
+        record_screen("history-tool-stdout")
         page_until("tool-final-response", PAGE_UP, "Tool resize erased prior output")
         close_transcript("拖动草稿")
+        print("TRANSCRIPT_TOOL_OUTPUT_OK", flush=True)
         os.write(master, b"\x15")
         print("ACTIVE_TOOL_RESIZE_OK", flush=True)
 
-        # Resize an expanded Thinking record in the app-owned history view.
+        # Resize a reasoning summary in the same view as messages and tools.
         thinking_start = len(b"".join(output))
         os.write(master, b"thinking history resize\r")
         wait_for(master, output, "thinking-history-final-answer", timeout=8, start_offset=thinking_start)
         wait_for_visible("thinking-history-final-answer", "Thinking turn did not finish")
         if any("THINKING-REFLOW-END" in row for row in model.lines()):
-            raise AssertionError("Finalized Thinking body escaped its collapsed marker")
+            raise AssertionError("Finalized reasoning summary appeared in the main conversation")
         os.write(master, "中文草稿".encode("utf-8"))
         expect_prompt_frame("Thinking history draft", "中文草稿")
-        os.write(master, b"\x0f\t")
-        wait_for(master, output, "Orion Code Thinking", start_offset=thinking_start)
-        if "THINKING-REFLOW-END" in sync_screen():
-            raise AssertionError("Thinking history should open collapsed")
+        open_transcript()
+        wait_for_visible("THINKING-REFLOW-END", "Ctrl+T omitted the reasoning summary")
+        wait_for_visible("thinking-history-final-answer", "Ctrl+T omitted the completed reply")
 
         def thinking_span(stage: str) -> int:
             visible = sync_screen()
@@ -1293,22 +1429,16 @@ def main() -> int:
             os.killpg(process.pid, signal.SIGWINCH)
             wait_for(master, output, "THINKING-REFLOW-END", timeout=8, start_offset=offset)
 
-        os.write(master, b"\r")
-        wait_for(master, output, "THINKING-REFLOW-END", start_offset=thinking_start)
-        wide_span = thinking_span("expanded-100-columns")
+        wide_span = thinking_span("history-100-columns")
         inspect_thinking_resize(41)
-        if thinking_span("expanded-41-columns") <= wide_span:
-            raise AssertionError("Thinking body did not wrap at the narrower terminal width")
+        if thinking_span("history-41-columns") <= wide_span:
+            raise AssertionError("Reasoning summary did not wrap at the narrower terminal width")
         inspect_thinking_resize(100)
-        if thinking_span("expanded-restored") != wide_span:
-            raise AssertionError("Thinking body did not recover its layout at the original width")
-        offset = len(b"".join(output))
-        os.write(master, b"\r")
-        wait_for(master, output, "▸ Thinking #", timeout=8, start_offset=offset)
+        if thinking_span("history-restored") != wide_span:
+            raise AssertionError("Reasoning layout did not recover at the original width")
+        close_transcript("中文草稿")
         if "THINKING-REFLOW-END" in sync_screen():
-            raise AssertionError("Closing the Thinking detail did not hide its body")
-        os.write(master, b"q")
-        expect_prompt_frame("after Thinking history", "中文草稿")
+            raise AssertionError("Closing Ctrl+T left the reasoning summary on the chat surface")
         wait_for_visible("thinking-history-final-answer", "Thinking view altered the chat history")
         os.write(master, b"\x15")
         print("THINKING_HISTORY_RESIZE_OK", flush=True)
@@ -1358,7 +1488,58 @@ def main() -> int:
                     f"TUI leaked Markdown source marker {source_marker!r}:\n"
                     f"{rendered_markdown[-4000:]}"
                 )
+        # History owns the key while it is open. A completed reply is already
+        # available, so a leaked Ctrl+O would reach the terminal clipboard.
+        copy_in_history_start = len(b"".join(output))
+        os.write(master, CTRL_O)
+        expect_no_clipboard(copy_in_history_start, "Ctrl+O in transcript history")
+        wait_for_visible("Transcript", "Copy hotkey closed the transcript")
         close_transcript()
+
+        copy_draft = "草稿🧭"
+        os.write(master, copy_draft.encode("utf-8"))
+        expect_prompt_frame("before Markdown copy", copy_draft)
+
+        def wait_for_copy_draft_caret(label: str) -> tuple[int, int]:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                visible = sync_screen()
+                _, input_rows, _ = prompt_frame_rows(visible)
+                if len(input_rows) != 1 or copy_draft not in visible.replace(" ", ""):
+                    continue
+                row = input_rows[0]
+                prompt_start = model.lines()[row].index("›") + 2
+                expected = (row, prompt_start + sum(char_width(char) for char in copy_draft))
+                if (model.row, model.col) == expected:
+                    return expected
+            raise AssertionError(
+                f"{label}: the draft caret did not settle, last cursor {(model.row, model.col)}"
+            )
+
+        draft_caret = wait_for_copy_draft_caret("Before copy")
+        expect_clipboard(CLIPBOARD_MARKDOWN, "Completed Markdown reply")
+        wait_for_visible("Copied last message to clipboard", "Copy success feedback")
+        if wait_for_copy_draft_caret("After copy") != draft_caret:
+            raise AssertionError("Copy changed the original draft caret")
+        print("COPY_MARKDOWN_BYTES_OK", flush=True)
+
+        try:
+            os.write(master, b"\x15clipboard active stream probe\r")
+            wait_for_visible(LIVE_CLIPBOARD_PREFIX, "Clipboard streaming fixture")
+            wait_for_slash_draft("", working=True)
+            open_transcript()
+            wait_for_visible(LIVE_CLIPBOARD_PREFIX, "Ctrl+T omitted the active response")
+            close_transcript()
+            expect_clipboard(CLIPBOARD_MARKDOWN, "Previous completed reply during a live turn")
+        finally:
+            MockOpenAIHandler.clipboard_stream_continue.set()
+        wait_for_visible("clipboard-live-final", "Clipboard fixture did not finish")
+        wait_for_slash_draft("")
+        expect_clipboard(
+            LIVE_CLIPBOARD_PREFIX + LIVE_CLIPBOARD_SUFFIX,
+            "Completed streaming reply",
+        )
+        print("COPY_LATEST_COMPLETED_DURING_STREAM_OK", flush=True)
 
         # Resize a command menu in place, then return to normal input without submitting.
         os.write(master, b"/resum")
@@ -1395,15 +1576,12 @@ def main() -> int:
         expect_prompt_frame("after resize to 8x24")
         draft = "draft-24"
         os.write(master, b"\x15" + draft.encode("ascii"))
-        expect_prompt_frame("before narrow inspector", draft)
-        inspector_start = len(b"".join(output))
-        os.write(master, b"\x0f")
-        wait_for(master, output, "q exit", timeout=8, start_offset=inspector_start)
-        if "q exit" not in sync_screen().splitlines()[-1]:
-            raise AssertionError("Narrow inspector lost its exit hint")
-        os.write(master, b"q")
-        expect_prompt_frame("after closing narrow inspector", draft)
-        print("NARROW_INSPECTOR_DRAFT_OK", flush=True)
+        expect_prompt_frame("before narrow transcript", draft)
+        open_transcript()
+        close_transcript(draft, key=b"\x03")
+        if process.poll() is not None:
+            raise AssertionError("Ctrl+C in the narrow transcript exited Orion")
+        print("NARROW_TRANSCRIPT_DRAFT_OK", flush=True)
         os.write(master, b"\x15")
         assert_slash_menu_stays_local("narrow")
         # Resize back to normal
@@ -1416,7 +1594,6 @@ def main() -> int:
         # The initial profile contains only model connection fields.
         exec_start = len(b"".join(output))
         os.write(master, b"\x15default exec probe\r")
-        wait_for(master, output, "Thinking", timeout=15, start_offset=exec_start)
         wait_for(master, output, "exec_command", timeout=10, start_offset=exec_start)
         wait_for(
             master,
@@ -1431,6 +1608,10 @@ def main() -> int:
         if "Tool Permission" in tool_output_plain:
             raise AssertionError("Default exec required a tool permission prompt")
         expect_prompt_frame("after default exec")
+        open_transcript()
+        wait_for_visible("Checking workspace status.", "Ctrl+T omitted command reasoning")
+        wait_for_visible("default-exec-completed", "Ctrl+T omitted the reply after the command")
+        close_transcript()
 
         config_path = Path(config_dir) / "orion.yaml"
         valid_config = config_path.read_bytes()
@@ -1451,7 +1632,7 @@ def main() -> int:
         os.write(master, b"\x15config repaired probe\r")
         wait_for(master, output, "config-repaired-answer", timeout=15, start_offset=repaired_start)
 
-        # A session without tool activity must open its own empty inspector.
+        # A resumed session must show its own transcript and copy target.
         # A visible answer can precede turn settlement. Retry only an explicit
         # busy rejection and let any other failure surface immediately.
         deadline = time.monotonic() + 10
@@ -1473,16 +1654,15 @@ def main() -> int:
                 time.sleep(0.05)
         else:
             raise AssertionError("Session did not become ready for /resume")
-        inspector_start = len(b"".join(output))
-        os.write(master, b"\x0f")
-        wait_for(master, output, "Orion Code Tool Inspector", timeout=8, start_offset=inspector_start)
-        wait_for(master, output, "No tool output recorded.", timeout=4, start_offset=inspector_start)
-        os.write(master, b"q")
-        wait_for(master, output, "BUILD", timeout=8, start_offset=inspector_start)
-        expect_prompt_frame("after switching to a session without tools")
-        if "config-repaired-answer" in sync_screen():
-            raise AssertionError("Switching sessions left the old session in the viewport")
-        print("TOOL_INSPECTOR_SESSION_SWITCH_OK", flush=True)
+        open_transcript()
+        visible = wait_for_visible("Persisted response", "Resumed Ctrl+T history")
+        if any(old in visible for old in (
+            "config-repaired-answer", "default-exec-completed", "resize-console-receipt"
+        )):
+            raise AssertionError("Resumed transcript includes the old session")
+        close_transcript()
+        expect_clipboard(RESUMED_CLIPBOARD_MARKDOWN, "Resumed session reply")
+        print("TRANSCRIPT_AND_COPY_SESSION_SWITCH_OK", flush=True)
 
         # The app pager must reach both ends of a response taller than the viewport.
         # Keep this turn in the selected session so exit replay can prove
@@ -1552,7 +1732,7 @@ def main() -> int:
         if model.primary is not None or shell.count(SHELL_SENTINEL) != 1:
             raise AssertionError("TUI did not return to the original shell screen")
         if any(marker in shell for marker in (
-            "history-draft", "Working", "│ ›", "┌─", "└─", "long-resume-059"
+            "history-draft", "Working", "│ ›", "┌─", "└─", "long-resume-"
         )):
             raise AssertionError("Shell replay contains a draft, transient UI, or previous session")
         finalized_rows = re.findall(r"end-line-([0-9]{4})", shell)

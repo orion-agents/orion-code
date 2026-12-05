@@ -359,7 +359,7 @@ function captureThreadSessionV1(
     }),
     durableHistory,
     ...(includeDurableHistory
-      ? { resumeDisplay: projectThreadResumeDisplay(projection.items) }
+      ? { resumeDisplay: projectThreadResumeDisplay(projection.items, events) }
       : {}),
     store,
     cutoverGeneration: resolution.generation,

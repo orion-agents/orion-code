@@ -41,7 +41,7 @@ describe('tui transcript layout', () => {
     expect(history.map(rowText)).toEqual([`• ${paragraph}`, '', '  ts', `  ${code}`]);
   });
 
-  it('shows a live preview and commits only a collapsed Thinking marker', () => {
+  it('shows a live preview and renders settled Thinking only in the history view', () => {
     const entry = {
       role: 'assistant' as const,
       title: 'reasoning',
@@ -62,7 +62,12 @@ describe('tui transcript layout', () => {
     expect(rowText(reasoning[0])).toMatch(/^· Thinking.*…$/u);
     expect(rowText(reasoning[0])).not.toContain('\x1b');
     expect(stringWidth(rowText(reasoning[0]))).toBeLessThanOrEqual(32);
-    expect(finalized.map(rowText)).toEqual(['▸ Thinking  Ctrl+O → Tab']);
+    const history = allText(
+      layoutTranscriptEntry({ ...entry, finalized: true }, { width: 32, history: true })
+    );
+    expect(finalized).toEqual([]);
+    expect(history).toContain('摘要末尾');
+    expect(history).not.toContain('\x1b');
     expect(allText(answer)).toBe('• Final answer');
     expect(allText(answer)).not.toContain('Thinking');
   });

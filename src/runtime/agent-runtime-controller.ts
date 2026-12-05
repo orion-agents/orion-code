@@ -23,6 +23,7 @@ import {
 } from './agent-runtime-protocol';
 import { permissionPendingStatus } from './agent-status';
 import type { AgentRuntimeRunnerV1, AgentRuntimeRunInputOptionsV1 } from './agent-runtime-runner';
+import type { ThreadTranscriptHistorySource } from './thread-session-index';
 import type { ThreadSessionRuntimeActivationV1 } from './thread-session-view';
 import type {
   OrionCodeUiRuntime,
@@ -106,6 +107,8 @@ export interface AgentRuntimeControllerOptions extends TurnControllerOptions {
   uiCapabilities?: UiRendererCapabilities;
   /** Active renderer adapter identity for renderer-layer diagnostics. */
   uiRenderer?: CommandUiRenderer;
+  /** Hand a resumed TUI its process-local durable history reader. */
+  onRestoreTranscriptHistory?: (source: ThreadTranscriptHistorySource | undefined) => void;
   echoSubmittedInput?: boolean;
   runningStatus?: string | ((input: string) => string);
   readyStatus?: string | (() => string);
@@ -905,6 +908,8 @@ export class AgentRuntimeController {
         replaceTranscript: (entries: readonly import('./ui-events').TranscriptEntry[]) =>
           this.eventSink.emit({ type: 'transcript_replace', entries: [...entries] }),
       }),
+      onRestoreTranscriptHistory:
+        renderer === 'tui' ? this.options.onRestoreTranscriptHistory : undefined,
       getSession: this.options.runtime.getSession,
       writeOutput: text => {
         if (text.trim()) this.emitAppend({ role: 'system', content: text });

@@ -36,7 +36,7 @@ describe('TUI startup banner', () => {
     expect(banner).toContain('ORION CODE | 猎户座');
     expect(banner).toContain('v0.1.0  model glm-5');
     expect(banner).toContain('project /tmp/orion-project');
-    expect(banner).toContain('/ commands   @ files   ? shortcuts   Ctrl+O tools');
+    expect(banner).toContain('/ commands   @ files   ? shortcuts   Ctrl+O copy');
     expect(banner).toContain('Ctrl+C twice exits');
 
     expect(banner).not.toContain('▐▣ ▣▌');
@@ -77,7 +77,7 @@ describe('TUI startup banner', () => {
       terminalWidth: 42,
       suppressColor: true,
     });
-    expect(banner).toContain('? shortcuts\n\rCtrl+O tools');
+    expect(banner).toContain('? shortcuts\n\rCtrl+O copy');
     expect(banner).toContain('Ctrl+C twice exits');
     expect(banner).toContain('Tab queue while working');
     expect(banner).not.toContain('…');

@@ -14,6 +14,7 @@ import type { ModelCoordinator } from '../runtime/model-coordinator';
 import type { SessionComposerControlServiceV1 } from '../runtime/session-composer-control';
 import type { SessionGoalV1 } from '../runtime/goals/types';
 import type { OrionRuntimeDiagnosticsV1 } from '../runtime/orion-runtime-v1';
+import type { ThreadTranscriptHistorySource } from '../runtime/thread-session-index';
 import type { ThreadSessionRuntimeActivationV1 } from '../runtime/thread-session-view';
 import type {
   EditPreviewRequest,
@@ -67,6 +68,8 @@ export interface CommandContext {
   sessionRestored?: (event: RuntimeSessionRestoredEvent) => void;
   /** Replace only the renderer's bounded transcript window; model context remains authoritative. */
   replaceTranscript?: (entries: readonly TranscriptEntry[]) => void;
+  /** Attach a TUI history reader after the foreground transcript has been replaced. */
+  onRestoreTranscriptHistory?: (source: ThreadTranscriptHistorySource | undefined) => void;
   /** Return the active session if one exists. */
   getSession?: () => SessionMeta | null;
   /** Current durable Goal state for compact checkpoint binding. */

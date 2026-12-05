@@ -75,16 +75,16 @@ class PtyOutput:
     def drain(self, timeout: float = 0.05) -> None:
         self.chunks.append(read_available(self.fd, timeout))
 
-    def plain(self) -> str:
-        raw = b"".join(self.chunks).decode("utf-8", errors="replace")
+    def plain(self, start: int = 0) -> str:
+        raw = b"".join(self.chunks[start:]).decode("utf-8", errors="replace")
         return strip_ansi(raw)
 
-    def wait(self, needle: str, timeout: float = 30.0) -> str:
+    def wait(self, needle: str, timeout: float = 30.0, start: int = 0) -> str:
         deadline = time.time() + timeout
         plain = ""
         while time.time() < deadline:
             self.drain()
-            plain = self.plain()
+            plain = self.plain(start)
             if needle in plain:
                 return plain
             time.sleep(0.05)
@@ -361,15 +361,15 @@ def run_pty_renderer(
             if renderer == "terminal":
                 assert_subtask_text(plain, renderer)
             else:
-                # v0.2 exposes child work as one digest-bound subtask invocation;
-                # completed details are inspected through the renderer-owned tool
-                # inspector instead of the removed legacy research packet sink.
-                os.write(master, b"\x0f")
-                output.wait("Orion Code Tool Inspector", timeout=10)
-                output.wait("subtask", timeout=10)
-                output.wait("2 result(s)", timeout=10)
-                plain = output.plain()
-                os.write(master, b"q")
+                # The transcript presents the digest-bound invocation with its results.
+                transcript_start = len(output.chunks)
+                os.write(master, b"\x14")
+                output.wait("Ctrl+T close", timeout=10, start=transcript_start)
+                output.wait("src/runtime/ui-view-model.ts", timeout=10, start=transcript_start)
+                plain = output.wait(
+                    "src/services/session-storage.ts", timeout=10, start=transcript_start
+                )
+                os.write(master, b"\x14")
             return plain
         finally:
             stop_process(process, master)
@@ -443,7 +443,7 @@ def main() -> int:
         print(
             "RESEARCH_RENDERER_PTY_SMOKE_OK "
             f"terminal_subtasks={terminal.count('Running subtask')} "
-            f"tui_inspector={'Orion Code Tool Inspector' in tui} "
+            f"tui_transcript={'Ctrl+T close' in tui} "
             f"print_tool_events={len(printed.get('toolEvents') or [])}"
         )
         return 0

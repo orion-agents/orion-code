@@ -25,7 +25,7 @@ which is **not** a pass.
 ## [0.4.9] — UNRELEASED
 
 - Rebuild TUI history from retained conversation records across terminal resizes. Keep the full-width composer, tool activity, and live Thinking on an app-owned screen while preserving shell scrollback.
-- Browse the transcript with Ctrl+T, paging, or the mouse wheel. Expand an individual Thinking record with Ctrl+O, then Tab. Exit appends the completed conversation tail to the affected terminal.
+- Use Ctrl+T for conversation history with reasoning summaries and tool output. Ctrl+O copies the latest completed reply as Markdown. Exit appends the completed conversation tail to the shell scrollback.
 - Let an agent write to, poll, or cancel the same shell process within a turn and report its actual exit independently of interactive tool receipts (#410).
 - Let Print validate the final reply against a JSON Schema and atomically save it with `--output-last-message` or `-o` (#411).
 

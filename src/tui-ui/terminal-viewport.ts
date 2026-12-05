@@ -101,6 +101,16 @@ export class TerminalViewport {
     return paint.completion;
   }
 
+  async writeClipboardControl(sequence: string): Promise<void> {
+    let delivered = false;
+    await this.enqueue(async () => {
+      if (this.phase !== 'mounted' || this.failed) return;
+      await this.write(sequence);
+      delivered = true;
+    });
+    if (!delivered) throw new Error('terminal clipboard is unavailable');
+  }
+
   /** Wait for all writes enqueued before this call. Each operation reports its own errors. */
   whenIdle(): Promise<void> {
     return this.queue;

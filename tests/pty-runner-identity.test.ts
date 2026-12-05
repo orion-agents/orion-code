@@ -113,7 +113,7 @@ describe('PTY runner identity', () => {
   it('routes both PTY acceptance scripts through the identity resolver', () => {
     for (const script of ['tui-ui-pty-smoke.py', 'target-pty-smoke.py']) {
       const source = readFileSync(resolve(__dirname, '..', 'scripts', 'smoke', script), 'utf8');
-      expect(source).toContain('from pty_runner_identity import resolve_orion_command');
+      expect(source).toMatch(/^from pty_runner_identity import [^\n]*\bresolve_orion_command\b/mu);
       expect(source).toContain('resolve_orion_command(repo');
     }
   });

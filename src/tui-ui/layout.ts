@@ -168,22 +168,76 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
 /** The full transcript view reads the same records as the chat viewport. */
 export function renderTranscriptPagerFrame(
   state: TuiUiState,
-  options: TuiLayoutOptions & { transcriptPager: TranscriptPager }
+  options: TuiLayoutOptions & {
+    transcriptPager: TranscriptPager;
+    onVisibleRecord?: (record: TuiTranscriptRecord) => void;
+    olderRecords?: readonly TuiTranscriptRecord[];
+    hasEarlierRecords?: boolean;
+    loadingEarlierRecords?: boolean;
+  }
 ): TuiFrame {
   const frame = createTuiFrame(options.width, options.height);
   const theme = options.theme ?? DEFAULT_THEME;
+  const tail: TuiTranscriptRecord[] = activeToolStarts(state).map(event => ({
+    id: `running-tool:${event.callId}`,
+    role: 'tool',
+    content: '',
+    finalized: false,
+    revision: 1,
+    toolActivity: {
+      state: 'running',
+      name: event.name,
+      detail: '',
+      command: event.command,
+      body: '',
+      callId: event.callId,
+      seq: event.sequence,
+    },
+  }));
+  const pageOptions = {
+    head: options.olderRecords,
+    tail,
+    hasEarlier: options.hasEarlierRecords,
+    onVisibleRecord: options.onVisibleRecord,
+  };
+  const historyLayout = {
+    ...options,
+    layoutTranscriptRecord:
+      options.layoutTranscriptRecord ??
+      ((entry: TuiTranscriptRecord, width: number) =>
+        layoutTranscriptEntry(entry, { width, theme, history: true })),
+  };
   if (frame.height > 2) {
     writeFrameText(frame, 0, 0, ellipsizeCells('Transcript', frame.width), theme.brand);
-    renderTranscript(frame, state, 1, frame.height - 2, options, options.transcriptPager);
+    renderTranscript(
+      frame,
+      state,
+      1,
+      frame.height - 2,
+      historyLayout,
+      options.transcriptPager,
+      pageOptions
+    );
   } else {
-    renderTranscript(frame, state, 0, frame.height, options, options.transcriptPager);
+    renderTranscript(
+      frame,
+      state,
+      0,
+      frame.height,
+      historyLayout,
+      options.transcriptPager,
+      pageOptions
+    );
   }
   if (frame.height > 2) {
+    let navigation = 'PgUp/PgDn scroll';
+    if (options.loadingEarlierRecords) navigation = 'Loading earlier messages…';
+    else if (options.transcriptPager.nearStart) navigation = 'PgUp load earlier';
     writeFrameText(
       frame,
       frame.height - 1,
       0,
-      ellipsizeCells('PgUp/PgDn scroll · Esc back', frame.width),
+      ellipsizeCells(`${navigation} · Ctrl+T close`, frame.width),
       theme.statusText
     );
   }
@@ -197,11 +251,16 @@ function renderTranscript(
   startRow: number,
   maxRows: number,
   options: TuiTranscriptLayoutOptions,
-  pager: TranscriptPager
+  pager: TranscriptPager,
+  pageOptions?: Parameters<TranscriptPager['rows']>[4]
 ): void {
   const width = resolveTranscriptWidth(frame.width, options.transcriptWidth);
-  const rows = pager.rows(state.transcript, width, maxRows, (entry, columns) =>
-    layoutRecord(entry, columns, options)
+  const rows = pager.rows(
+    state.transcript,
+    width,
+    maxRows,
+    (entry, columns) => layoutRecord(entry, columns, options),
+    pageOptions
   );
   rows.forEach((row, index) => writeStyledRowToFrame(frame, startRow + index, row));
 }
@@ -608,9 +667,9 @@ function renderOverlay(
   if (overlay.type === 'shortcuts') {
     const rows = [
       'Orion Pixel · Shortcuts',
-      '/ commands   @ files   ? help   Ctrl+O inspector',
+      '/ commands   @ files   ? help   Ctrl+O copy reply',
       'Enter send/steer   Tab complete/queue   Shift+Tab cycle mode',
-      'Ctrl+T transcript   PgUp/PgDn scroll   Ctrl+O then Tab Thinking',
+      'Ctrl+T transcript   PgUp/PgDn scroll',
       'Esc stop   Ctrl+R history   Ctrl+E editor   Ctrl+L redraw',
       'Ctrl+C interrupt / twice exits   Ctrl+D exit',
     ].map(row => truncateCells(row, frame.width));

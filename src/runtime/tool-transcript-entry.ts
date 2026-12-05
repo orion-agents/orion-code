@@ -4,6 +4,8 @@ import { sanitizeTerminalText } from '../tui-core/style';
 
 const SENSITIVE_COMMAND_ARGUMENT =
   /(?:^|\s)--(?:password|passphrase|token|api[-_]?key|secret|authorization|cookie|credentials?)(?:[=\s]|$)/iu;
+export const MAX_TOOL_TRANSCRIPT_OUTPUT_BYTES = 64 * 1024;
+const TRANSCRIPT_OMISSION = '\n… tool output omitted …\n';
 
 /** Bounded display text only. Credential-bearing invocations retain the tool name. */
 export function toolCommandForDisplay(command: unknown): string | undefined {
@@ -37,7 +39,7 @@ export function isToolTranscriptItem(kind: string): boolean {
   return kind === 'command' || kind === 'file_change' || kind === 'mcp';
 }
 
-/** A bounded transcript row. Tool details and output stay on their existing surfaces. */
+/** A compact chat row with a separate, bounded source for expanded history. */
 export function toolTranscriptEntry(input: {
   callId: string;
   sequence: number;
@@ -45,17 +47,23 @@ export function toolTranscriptEntry(input: {
   success: boolean;
   command?: string;
   output?: string;
+  historyOutput?: string;
+  artifactRef?: { id: string; outputBytes: number };
 }): TranscriptAppendEntry {
   const name = /^[A-Za-z0-9_.:/-]{1,120}$/u.test(input.name) ? input.name : 'tool';
   const command = toolCommandForDisplay(input.command);
-  const lines =
-    command && input.output
-      ? sanitizeTerminalText(redactTraceText(input.output))
-          .split('\n')
-          .filter(line => line.trim())
-      : [];
+  const displayOutput = input.command === undefined || command !== undefined;
+  const compactOutput = command && input.output ? sanitizeToolOutput(input.output) : '';
+  const history = displayOutput ? (input.historyOutput ?? input.output) : undefined;
+  const transcriptOutput = history
+    ? boundToolTranscriptOutput(
+        command && history === input.output ? compactOutput : sanitizeToolOutput(history)
+      )
+    : undefined;
   // Prefer the final lines, where test runners usually print their verdict.
-  const body = lines
+  const body = compactOutput
+    .split('\n')
+    .filter(line => line.trim())
     .slice(-2)
     .map(line => clipDisplayText(line, 120))
     .join('\n');
@@ -69,10 +77,32 @@ export function toolTranscriptEntry(input: {
       detail: '',
       ...(command ? { command } : {}),
       body,
+      ...(transcriptOutput ? { transcriptOutput } : {}),
+      ...(displayOutput && input.artifactRef ? { artifactRef: { ...input.artifactRef } } : {}),
       callId: input.callId,
       seq: input.sequence,
     },
   };
+}
+
+function sanitizeToolOutput(text: string): string {
+  return redactTraceText(sanitizeTerminalText(text));
+}
+
+function boundToolTranscriptOutput(text: string): string {
+  if (Buffer.byteLength(text, 'utf8') <= MAX_TOOL_TRANSCRIPT_OUTPUT_BYTES) return text;
+  const output = Buffer.from(text, 'utf8');
+  const bodyBudget = MAX_TOOL_TRANSCRIPT_OUTPUT_BYTES - Buffer.byteLength(TRANSCRIPT_OMISSION);
+  let headEnd = Math.floor(bodyBudget / 2);
+  let tailStart = output.length - (bodyBudget - headEnd);
+  // Both ends must land before the lead byte of a complete UTF-8 character.
+  while ((output[headEnd] & 0xc0) === 0x80) headEnd -= 1;
+  while ((output[tailStart] & 0xc0) === 0x80) tailStart += 1;
+  return (
+    output.subarray(0, headEnd).toString('utf8') +
+    TRANSCRIPT_OMISSION +
+    output.subarray(tailStart).toString('utf8')
+  );
 }
 
 function clipDisplayText(text: string, limit: number): string {

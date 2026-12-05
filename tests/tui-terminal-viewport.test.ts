@@ -187,6 +187,27 @@ describe('TUI terminal viewport', () => {
     }
   });
 
+  it('serializes clipboard output and leaves the viewport usable after an editor handoff', async () => {
+    const output = new MemoryOutput();
+    const viewport = new TerminalViewport({ output });
+    const control = '\x1b]52;c;T3Jpb24=\x07';
+    await viewport.mount();
+    const paint = viewport.render(makeFrame(80, 24, 'chat frame'));
+    const copy = viewport.writeClipboardControl(control);
+    await Promise.all([paint, copy]);
+    expect(output.text().indexOf(control)).toBeGreaterThan(output.text().indexOf('chat frame'));
+    await viewport.suspend();
+    await expect(viewport.writeClipboardControl(control)).rejects.toThrow(
+      'terminal clipboard is unavailable'
+    );
+    await viewport.restore();
+    await viewport.render(makeFrame(80, 24, 'restored frame'));
+    await viewport.writeClipboardControl(control);
+    expect(output.text()).toContain('restored frame');
+    expect(output.chunks.filter(chunk => chunk === control)).toHaveLength(2);
+    await viewport.unmount();
+  });
+
   it('stops failed paints and still releases terminal ownership without replaying history', async () => {
     const output = new BlockingOutput();
     const viewport = new TerminalViewport({ output });

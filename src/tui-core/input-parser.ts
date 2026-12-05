@@ -11,6 +11,7 @@ export type TuiKey =
   | 'escape'
   | 'backspace'
   | 'delete'
+  | 'ctrl+b'
   | 'ctrl+c'
   | 'ctrl+u'
   | 'ctrl+w'
@@ -19,6 +20,7 @@ export type TuiKey =
   | 'ctrl+r'
   | 'ctrl+t'
   | 'ctrl+e'
+  | 'ctrl+f'
   | 'ctrl+d'
   | 'newline'
   | 'left'
@@ -274,6 +276,10 @@ function controlKeyFromChar(char: string): TuiKey | null {
     case '\x7f':
     case '\b':
       return 'backspace';
+    case '\x02':
+      return 'ctrl+b';
+    case '\x06':
+      return 'ctrl+f';
     case '\x03':
       return 'ctrl+c';
     case '\x15':

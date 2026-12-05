@@ -57,13 +57,12 @@ orion doctor
 用方向键选中候选，Tab 补全命令名并保留已经输入的参数，Enter 执行。Esc 关闭候选并保留草稿。
 光标进入参数区后，可以继续编辑并直接提交。
 
-用滚轮或 PgUp／PgDn 翻阅历史。Ctrl+T 打开全屏记录，Home／End 跳到最早／最新，Esc 返回聊天。
-在翻阅期间，窗口缩放和新输出会保留当前阅读位置。回到最新位置后恢复跟随。
-TUI 退出时把当前会话最近最多 2,000 行已完成内容追加到终端的原生滚回区。更早的会话数据可通过 `/resume` 恢复，显示范围以恢复提示为准。
+Ctrl+T 打开或关闭完整会话历史。对话、Thinking 摘要及工具详情按时间顺序显示。
+用滚轮、方向键或 PgUp／PgDn 翻阅，Home／End 跳到最早／最新。回到最新位置后恢复跟随。
+恢复会话后，翻到已载记录的开头可继续加载较早记录。窗口缩放和新输出会保留当前阅读位置。TUI 退出时把当前会话最近最多 2,000 行已完成内容追加到终端的原生滚回区。
 
-Thinking 在主对话记录中默认收起。用 Ctrl+O 打开查看器，再按 Tab 切换到 Thinking 历史。
-用 ↑↓ 选中记录，Enter 或 Space 展开及收起，PgUp 和 PgDn 翻动长内容，Esc 返回草稿。
-展开后的内容会随窗口宽度重新换行。恢复会话时，查看器会提供 TUI 已加载的记录。
+在主对话按 Ctrl+O 将当前会话最近的已完成回复复制到剪贴板，保留原始 Markdown 格式。
+新回复仍在生成时，复制先前已完成的回复。恢复会话后可以复制该会话已有的回复。
 
 长草稿随终端宽度自动换行。↑／↓ 在可视行之间移动，行首尾仍沿用当前逻辑行。
 工具运行时，活动区显示工具编号和名称。命令和执行结果可在完成记录中查看。
@@ -531,8 +530,8 @@ ui:
 | `statusLine` | 有序数组，可用项为示例中的七项，省略时按终端空间展示 |
 | `keymap` | 动作到按键数组的映射；省略使用默认快捷键 |
 
-keymap 动作为 `submit / queue / interrupt / history-search / external-editor / transcript / redraw / exit`。
-允许的绑定为 `enter / tab / escape / ctrl+c / ctrl+d / ctrl+e / ctrl+l / ctrl+o / ctrl+r`；
+keymap 动作为 `submit / queue / interrupt / history-search / external-editor / transcript / copy / redraw / exit`。
+允许的绑定为 `enter / tab / escape / ctrl+c / ctrl+d / ctrl+e / ctrl+l / ctrl+o / ctrl+r / ctrl+t`；
 配置不能重复占用同一个绑定，不接受原始 ANSI escape sequence。
 `ui.renderer` 不能写入 YAML；产品默认为 TUI，诊断界面使用 `orion --ui terminal`。
 

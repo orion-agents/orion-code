@@ -399,16 +399,17 @@ describe('slice 7: lifecycle and exception recovery', () => {
     }
   });
 
-  it('SIGTERM exits an active Inspector and restores the primary screen', async () => {
+  it('SIGTERM exits the transcript pager and restores the primary screen', async () => {
     const input = new FakeTTYInput();
     const output = new FakeTTYOutput();
     const runtime = makeRuntime();
 
     const launch = launchTuiUI(runtime, { input: input as any, output: output as any });
     await tick();
-    input.emit('data', Buffer.from('\x0f'));
+    input.emit('data', Buffer.from('\x14'));
     await tick();
     await tick();
+    expect(output.text()).toContain('Transcript');
     expect(output.text()).toContain('\x1b[?1049h');
 
     process.emit('SIGTERM' as any);
