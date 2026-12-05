@@ -209,6 +209,7 @@ const DEFAULT_CORE_TOOL_IMPORTERS: FirstPartyCoreToolImporterMapV1 = Object.free
   glob: () => import('../tools/core/glob'),
   grep: () => import('../tools/core/grep'),
   list_files: () => import('../tools/core/list-files'),
+  process_session: () => import('../tools/core/process-session'),
   read_file: () => import('../tools/core/read-file'),
   write_file: () => import('../tools/core/write-file'),
 });

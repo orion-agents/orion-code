@@ -72,6 +72,7 @@ describe('BuiltinToolCatalogV1', () => {
       'glob',
       'grep',
       'list_files',
+      'process_session',
       'read_file',
       'write_file',
     ]);

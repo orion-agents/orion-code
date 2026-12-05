@@ -1,12 +1,11 @@
 import stringWidth from 'string-width';
+import { Terminal } from '@xterm/headless';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { TuiRunner } from '../src/tui-ui/runner';
-import { InlineTerminalSurface, MemoryOutput } from '../src/tui-ui/inline-surface';
-import { TranscriptInspectorSurface } from '../src/tui-ui/transcript-inspector-surface';
-import { TerminalModelOutput, TerminalStateModel } from './terminal-state-model';
-import { renderStyledFrameRow, type TuiFrame } from '../src/tui-core/frame';
+import { TerminalViewport, MemoryOutput } from '../src/tui-ui/terminal-viewport';
+import { renderFrameRows, renderStyledFrameRow, type TuiFrame } from '../src/tui-core/frame';
 import { styleKey, type StyledRow } from '../src/tui-core/style';
 import {
   makeToolStartedEvent,
@@ -41,10 +40,6 @@ function transcriptRowsFromFrame(frame: TuiFrame, count: number): StyledRow[] {
   });
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, '');
-}
-
 describe('tui-ui runner', () => {
   beforeEach(() => resetToolEventSequence());
 
@@ -58,9 +53,11 @@ describe('tui-ui runner', () => {
 
     expect(runner.getState().prompt.value).toBe('开源小？事收到');
     const frame = runner.renderFullFrame();
-    expect(frame.cursor).toEqual({
-      row: 8,
-      column: 4 + stringWidth('开源小？事收到'),
+    const rows = renderFrameRows(frame);
+    expect(rows[frame.cursor.row].trimEnd()).toBe('› 开源小？事收到');
+    expect(rows[frame.cursor.row + 1]).toMatch(/^BUILD\b/u);
+    expect(frame.cursor).toMatchObject({
+      column: 2 + stringWidth('开源小？事收到'),
       visible: true,
     });
   });
@@ -73,7 +70,7 @@ describe('tui-ui runner', () => {
     runner.feedInput(Buffer.from('\x7f'));
 
     expect(runner.getState().prompt.value).toBe('开源小？事收');
-    expect(runner.renderFullFrame().cursor.column).toBe(4 + stringWidth('开源小？事收'));
+    expect(runner.renderFullFrame().cursor.column).toBe(2 + stringWidth('开源小？事收'));
   });
 
   it('submits once, clears the prompt, and parks the cursor at prompt start', () => {
@@ -93,7 +90,9 @@ describe('tui-ui runner', () => {
 
     expect(submitted).toEqual(['hello']);
     expect(runner.getState().prompt).toEqual({ value: '', cursor: 0 });
-    expect(runner.renderFullFrame().cursor).toEqual({ row: 7, column: 4, visible: true });
+    const frame = runner.renderFullFrame();
+    expect(renderFrameRows(frame)[frame.cursor.row].trimEnd()).toBe('›');
+    expect(frame.cursor).toMatchObject({ column: 2, visible: true });
   });
 
   it('uses Tab to queue a follow-up while processing without submitting a revision', () => {
@@ -249,39 +248,38 @@ describe('tui-ui runner', () => {
     expect(onExit).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['full', 'reduced', undefined] as const)(
-    'animates with motion=%s independently of the mascot and stops when idle',
+  it.each(['full', 'reduced', 'off', undefined] as const)(
+    'updates elapsed time with motion=%s and stops painting when idle',
     motion => {
       jest.useFakeTimers();
+      const { output } = createOutput();
+      const runner = new TuiRunner({ output, width: 60, height: 10, motion });
+      const progress = () => runner.getVisibleRows().filter(row => row.includes('Working'));
       try {
-        const { output } = createOutput();
-        const runner = new TuiRunner({
-          output,
-          width: 60,
-          height: 10,
-          mascot: false,
-          motion,
-        });
         const baseline = runner.counters.paintCount;
-
         runner.events.setProcessing(true);
         runner.getScheduler().flush();
-        expect(runner.getVisibleRows().join('\n')).toContain('⠋ Working');
-        jest.advanceTimersByTime(motion === 'reduced' ? 550 : 300);
-        expect(runner.getVisibleRows().join('\n')).toContain('⠙ Working');
-        jest.advanceTimersByTime(motion === 'reduced' ? 450 : 700);
+        expect(progress()).toEqual([expect.stringContaining('⠋ Working · 0s · Esc')]);
+
+        const firstUpdate = motion === 'off' ? 1050 : motion === 'reduced' ? 550 : 300;
+        jest.advanceTimersByTime(firstUpdate);
+        expect(progress()).toEqual([
+          expect.stringContaining(motion === 'off' ? '⠋ Working · 1s · Esc' : '⠙ Working'),
+        ]);
+        jest.advanceTimersByTime(1050 - firstUpdate);
+        expect(progress()).toEqual([expect.stringContaining('Working · 1s · Esc')]);
         const activePaints = runner.counters.paintCount - baseline;
         expect(activePaints).toBeGreaterThan(0);
-        expect(activePaints).toBeLessThanOrEqual(5);
+        expect(activePaints).toBeLessThanOrEqual(motion === 'off' ? 2 : 5);
 
         runner.events.setProcessing(false);
         jest.runOnlyPendingTimers();
         const idlePaints = runner.counters.paintCount;
         jest.advanceTimersByTime(2000);
         expect(runner.counters.paintCount).toBe(idlePaints);
-        expect(runner.getVisibleRows().join('\n')).not.toContain('Working');
-        runner.stop();
+        expect(progress()).toEqual([]);
       } finally {
+        runner.stop();
         jest.useRealTimers();
       }
     }
@@ -348,126 +346,301 @@ describe('tui-ui runner', () => {
     expect(submitted).toEqual([]);
   });
 
-  it('preserves draft and parser ownership across the Ctrl+O Inspector', async () => {
+  it('shows active and completed tools in Ctrl+T while preserving draft and the terminal surface', async () => {
     const output = new MemoryOutput();
-    const inlineSurface = new InlineTerminalSurface({ output });
-    await inlineSurface.mount(80, 24);
-    const inspectorSurface = new TranscriptInspectorSurface(output);
-    const editorViews: string[] = [];
-    const repository: ToolDetailRepository = {
-      list: async () => [],
-      read: async () => ({
-        content: '完整工具输出',
-        offsetBytes: 0,
-        totalBytes: 18,
-        redacted: false,
-      }),
-    };
+    const surface = new TerminalViewport({ output });
+    await surface.mount();
+    const read = jest.fn(async () => ({
+      content: '完整工具输出',
+      offsetBytes: 0,
+      totalBytes: 18,
+      redacted: false,
+    }));
     const runner = new TuiRunner({
       output,
       width: 80,
       height: 24,
-      surface: inlineSurface,
-      inspectorSurface,
-      detailRepository: repository,
-      onOpenExternalEditor: filePath => {
-        editorViews.push(readFileSync(filePath, 'utf8'));
-      },
+      surface,
+      detailRepository: { list: async () => [], read },
     });
-    runner.events.toolFinished?.({
-      callId: 'call-inspector',
+    runner.events.toolStarted?.({
+      callId: 'call-history',
       name: 'read_file',
-      args: { path: 'README.md' },
-      success: true,
-      duration: 2,
-      summary: 'read README.md',
-      outputBytes: 18,
-      artifactRef: { id: 'artifact-inspector', outputBytes: 18 },
+      args: {},
+      command: 'benign-command-label',
       sequence: 1,
     });
-    runner.feedInput(Buffer.from('未提交草稿'));
-    runner.feedInput(Buffer.from('\x0f'));
+    runner.feedInput('未提交草稿🙂\x1b[D');
+    const draft = runner.getState().prompt;
+    runner.feedInput('\x14');
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    expect(screen()).toContain('Transcript');
+    expect(screen()).toContain('benign-command-label');
+    expect(screen()).not.toContain('未提交草稿');
+    runner.events.toolFinished?.({
+      callId: 'call-history',
+      name: 'read_file',
+      args: {},
+      success: true,
+      duration: 10,
+      sequence: 1,
+    });
+    runner.events.append({
+      role: 'tool',
+      content: 'Completed read_file',
+      live: false,
+      toolActivity: {
+        state: 'success',
+        detail: '',
+        name: 'read_file',
+        callId: 'call-history',
+        body: 'compact preview',
+        transcriptOutput: 'retained body',
+        artifactRef: { id: 'history-result', outputBytes: 18 },
+        seq: 1,
+      },
+    });
+    expect(screen()).toContain('retained body');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(screen()).toContain('完整工具输出');
+    expect(screen().match(/read_file/gu)).toHaveLength(1);
+    runner.feedInput('q');
     await runner.waitForModalSurface();
-
-    expect(inspectorSurface.isMounted).toBe(true);
-    expect(runner.getState().prompt.value).toBe('未提交草稿');
-    runner.feedInput(Buffer.from('\x05'));
-    expect(runner.getState().inspector?.expandedCallIds).toEqual(['call-inspector']);
-
-    runner.feedInput(Buffer.from('q'));
-    await runner.waitForModalSurface();
-    expect(inspectorSurface.isMounted).toBe(false);
-    expect(runner.getState().prompt.value).toBe('未提交草稿');
-    expect(output.text()).toContain('\x1b[?1049h');
-    expect(output.text()).toContain('\x1b[?1049l');
-
-    runner.feedInput(Buffer.from('\x0f'));
-    await runner.waitForModalSurface();
-    runner.feedInput(Buffer.from('['));
-    await runner.waitForModalSurface();
-    expect(output.text()).toContain('完整工具输出');
-    expect(runner.getState().statusMessage).toBe('Exported 1 tool result to scrollback.');
-
-    runner.feedInput(Buffer.from('\x0f'));
-    await runner.waitForModalSurface();
-    runner.feedInput(Buffer.from('v'));
-    await runner.waitForModalSurface();
-    expect(editorViews).toEqual(['完整工具输出']);
-    expect(runner.getState().prompt.value).toBe('未提交草稿');
+    expect(runner.getState().prompt).toEqual(draft);
+    expect(output.text().match(/\x1b\[\?1049h/gu)).toHaveLength(1);
+    expect(output.text()).not.toContain('\x1b[?1049l');
+    runner.stop();
+    await surface.unmount();
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
-  it('routes the complete Inspector keyboard navigation set', async () => {
-    const output = new MemoryOutput();
-    const inspectorSurface = new TranscriptInspectorSurface(output);
-    const repository: ToolDetailRepository = {
-      list: async () => [],
-      read: async () => ({ content: 'detail', offsetBytes: 0, totalBytes: 6, redacted: false }),
-    };
+  it('ignores an artifact result from a previous session even when its read finishes last', async () => {
+    const { output } = createOutput();
+    const record = (id: string) => ({
+      id,
+      role: 'tool' as const,
+      content: 'Tool completed',
+      toolActivity: {
+        state: 'success' as const,
+        name: 'read_file',
+        detail: '',
+        callId: id,
+        seq: 1,
+        transcriptOutput: `retained ${id}`,
+        artifactRef: { id, outputBytes: 64 },
+      },
+    });
+    type ToolPage = Awaited<ReturnType<ToolDetailRepository['read']>>;
+    let resolveOld!: (page: ToolPage) => void;
+    const old = new Promise<ToolPage>(resolve => {
+      resolveOld = resolve;
+    });
+    const page = (content: string): ToolPage => ({
+      content,
+      offsetBytes: 0,
+      totalBytes: 64,
+      redacted: true,
+    });
+    const read: ToolDetailRepository['read'] = ref =>
+      ref.artifactId === 'old' ? old : Promise.resolve(page('NEW-SESSION-OUTPUT'));
+    const runner = new TuiRunner({
+      output,
+      width: 100,
+      height: 18,
+      detailRepository: { list: async () => [], read },
+    });
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    runner.events.replaceTranscript([record('old')]);
+    runner.feedInput('\x14');
+    expect(screen()).toContain('retained old');
+    runner.events.replaceTranscript([record('new')]);
+    runner.feedInput('\x14');
+    expect(screen()).toContain('retained new');
+    resolveOld(page('STALE-SESSION-OUTPUT'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(screen()).toContain('NEW-SESSION-OUTPUT');
+    expect(screen()).not.toContain('STALE-SESSION-OUTPUT');
+    runner.stop();
+  });
+
+  it('copies the latest successful completed item by completion order and preserves its Markdown', async () => {
+    const { output } = createOutput();
+    const copy = jest.fn(async (_markdown: string) => undefined);
     const runner = new TuiRunner({
       output,
       width: 80,
-      height: 24,
-      inspectorSurface,
-      detailRepository: repository,
+      height: 18,
+      copyToClipboard: copy,
+      motion: 'off',
     });
-    ['read_file', 'exec_command', 'grep'].forEach((name, index) => {
-      runner.events.toolFinished?.({
-        callId: `call-${index}`,
-        name,
-        args: {},
-        success: true,
-        duration: 1,
-        summary: `${name} summary`,
-        outputBytes: 6,
-        sequence: index + 1,
-      });
+    runner.feedInput('\x0f');
+    expect(copy).not.toHaveBeenCalled();
+    expect(runner.getState().transcript.at(-1)?.content).toBe('No agent response to copy');
+    const markdown = '## 中文🙂\n\n```ts\nconst a = 1;\n```\n';
+    const first = runner.events.append({
+      role: 'assistant',
+      content: 'first in progress',
+      live: true,
     });
-
-    runner.feedInput(Buffer.from('\x0f'));
+    const second = runner.events.append({
+      role: 'assistant',
+      content: 'second in progress',
+      live: true,
+    });
+    runner.events.finalize(second, { content: 'second finished earlier' });
+    runner.events.finalize(first, { content: markdown });
+    runner.events.append({
+      role: 'assistant',
+      title: 'reasoning',
+      content: 'private reasoning summary',
+    });
+    runner.events.append({ role: 'assistant', errorLayer: 'runtime', content: 'failed candidate' });
+    runner.events.append({ role: 'tool', content: 'tool body', live: false });
+    runner.events.append({ role: 'assistant', content: 'latest partial', live: true });
+    runner.events.append({ role: 'assistant', content: '  ' });
+    runner.events.setProcessing(true);
+    runner.feedInput('unchanged draft\x1b[D');
+    const draft = runner.getState().prompt;
+    runner.feedInput('\x0f');
     await runner.waitForModalSurface();
-    expect(runner.getState().inspector?.selectedIndex).toBe(2);
-    runner.feedInput(Buffer.from('k'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(1);
-    runner.feedInput(Buffer.from('j'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(2);
-    runner.feedInput(Buffer.from('g'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(0);
-    runner.feedInput(Buffer.from('G'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(2);
-    runner.feedInput(Buffer.from('\x04'));
-    expect(runner.getState().inspector?.detailOffset).toBe(10);
-    runner.feedInput(Buffer.from('\x15'));
-    expect(runner.getState().inspector?.detailOffset).toBe(0);
+    expect(copy.mock.calls).toEqual([[markdown]]);
+    expect(runner.getState().prompt).toEqual(draft);
+    expect(runner.getState().transcript.at(-1)?.content).toBe('Copied last message to clipboard');
+    runner.stop();
+  });
 
-    runner.feedInput(Buffer.from('/'));
-    runner.feedInput(Buffer.from('read'));
-    runner.feedInput(Buffer.from('\r'));
-    expect(runner.getState().inspector?.searchQuery).toBe('read');
-    expect(runner.getState().inspector?.selectedIndex).toBe(0);
-    runner.feedInput(Buffer.from('n'));
-    expect(runner.getState().inspector?.selectedIndex).toBe(0);
-    runner.feedInput(Buffer.from('q'));
+  it('copies the active session only, gives modals priority, and reports clipboard failure safely', async () => {
+    const { output } = createOutput();
+    const copy = jest.fn(async (_markdown: string) => undefined);
+    const runner = new TuiRunner({ output, width: 86, height: 18, copyToClipboard: copy });
+    runner.events.append({ role: 'assistant', content: 'old session reply' });
+    runner.events.replaceTranscript([
+      { id: 'new', role: 'assistant', content: 'recovered **Markdown**' },
+      {
+        id: 'incomplete',
+        role: 'assistant',
+        errorLayer: 'runtime',
+        content: 'partial failed reply',
+      },
+    ]);
+    runner.feedInput('\x14\x0f');
     await runner.waitForModalSurface();
+    expect(copy).not.toHaveBeenCalled();
+    expect(runner.getVisibleRows().join('\n')).toContain('Transcript');
+    runner.feedInput('q');
+    runner.feedInput('/resum\x0f\x14');
+    await runner.waitForModalSurface();
+    expect(runner.getState().overlay?.type).toBe('commands');
+    expect(copy).not.toHaveBeenCalled();
+    runner.feedInput('\x15\x0f');
+    await runner.waitForModalSurface();
+    expect(copy.mock.calls).toEqual([['recovered **Markdown**']]);
+    copy.mockRejectedValueOnce(new Error('native denied'));
+    runner.feedInput('\x0f');
+    await runner.waitForModalSurface();
+    expect(runner.getState().transcript.at(-1)?.content).toBe('Copy failed: native denied');
+    runner.events.clearView?.();
+    runner.feedInput('\x0f');
+    expect(runner.getState().transcript.at(-1)?.content).toBe('No agent response to copy');
+    runner.stop();
+  });
+
+  it('lazily pages above a restored window and can copy a completed reply older than the window', async () => {
+    const { output } = createOutput();
+    const copy = jest.fn(async (_markdown: string) => undefined);
+    const runner = new TuiRunner({ output, width: 90, height: 12, copyToClipboard: copy });
+    const entries = Array.from({ length: 22 }, (_, index) => ({
+      id: `visible-${index}`,
+      role: 'status' as const,
+      content: `VISIBLE-${index}`,
+    }));
+    const readBefore = jest.fn((cursor: number) => ({
+      entries: [{ id: `older-${cursor}`, role: 'tool' as const, content: `OLDER-${cursor}` }],
+      before: cursor === 22 ? 12 : cursor === 12 ? 4 : 0,
+    }));
+    runner.events.replaceTranscript([
+      ...entries,
+      { id: 'preview', role: 'assistant', content: 'restored display preview' },
+    ]);
+    runner.setTranscriptHistorySource({
+      before: 22,
+      recentEntries: [],
+      latestCompletedReply: 'older **reply**',
+      readBefore,
+    });
+    runner.feedInput('\x0f');
+    await runner.waitForModalSurface();
+    expect(copy.mock.calls).toEqual([['older **reply**']]);
+    expect(readBefore).not.toHaveBeenCalled();
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    runner.feedInput('\x14');
+    for (let page = 0; page < 8 && !screen().includes('PgUp load earlier'); page += 1) {
+      runner.feedInput('\x1b[5~');
+    }
+    expect(screen()).toContain('PgUp load earlier');
+    expect(readBefore).not.toHaveBeenCalled();
+    runner.feedInput('\x1b[5~');
+    expect(readBefore.mock.calls).toEqual([[22]]);
+    expect(screen()).toContain('OLDER-22');
+    runner.feedInput('\x1b[H');
+    expect(screen()).toContain('Loading earlier messages');
+    await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)));
+    expect(readBefore.mock.calls).toEqual([[22], [12], [4]]);
+    expect(screen()).toContain('OLDER-4');
+    runner.feedInput('q');
+    runner.events.replaceTranscript([]);
+    runner.feedInput('\x0f');
+    await runner.waitForModalSurface();
+    expect(copy).toHaveBeenCalledTimes(1);
+    expect(runner.getState().transcript.at(-1)?.content).toBe('No agent response to copy');
+    runner.stop();
+  });
+
+  it('cancels a Home history load when the transcript closes or the session changes', async () => {
+    const { output } = createOutput();
+    const runner = new TuiRunner({ output, width: 90, height: 12 });
+    const readBefore = jest.fn(() => ({ entries: [], before: 0 }));
+
+    for (const close of [
+      () => runner.feedInput('\x14'),
+      () => runner.events.replaceTranscript([]),
+    ]) {
+      runner.events.replaceTranscript([{ id: 'current', role: 'user', content: 'CURRENT' }]);
+      runner.setTranscriptHistorySource({ before: 22, recentEntries: [], readBefore });
+      runner.feedInput('\x14\x1b[H');
+      close();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    expect(readBefore).not.toHaveBeenCalled();
+    runner.stop();
+  });
+
+  it('renders the durable reply and Thinking text behind the bounded restored chat preview', () => {
+    const { output } = createOutput();
+    const runner = new TuiRunner({ output, width: 90, height: 16 });
+    const reasoning = { id: 'summary', role: 'assistant' as const, title: 'reasoning' };
+    const answer = { id: 'reply', role: 'assistant' as const };
+    runner.events.replaceTranscript([
+      { ...reasoning, content: 'truncated summary' },
+      { ...answer, content: 'chat preview …' },
+    ]);
+    runner.setTranscriptHistorySource({
+      before: 0,
+      recentEntries: [
+        { ...reasoning, content: 'Full summary with its ending' },
+        { ...answer, content: 'Full answer with its ending' },
+      ],
+      readBefore: () => ({ entries: [], before: 0 }),
+    });
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    expect(screen()).toContain('chat preview');
+    runner.feedInput('\x14');
+    expect(screen()).toContain('Full summary with its ending');
+    expect(screen()).toContain('Full answer with its ending');
+    expect(screen()).not.toContain('chat preview');
+    runner.feedInput('\x14');
+    expect(screen()).toContain('chat preview');
+    runner.stop();
   });
 
   it('keeps unbracketed multiline paste as one prompt value instead of submitting per line', () => {
@@ -503,12 +676,11 @@ describe('tui-ui runner', () => {
     runner.events.update(liveId, { content: 'done' });
     runner.events.finalize(liveId);
 
-    const visible = runner.renderFullFrame();
-    const rows = visible.rows
-      .map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''))
-      .join('\n');
-    expect(rows).toContain('done');
-    expect(rows).toContain('model=glm-5 session=abcd');
+    const frame = runner.renderFullFrame();
+    const rows = renderFrameRows(frame);
+    expect(rows.slice(0, frame.cursor.row).join('\n')).toContain('done');
+    expect(rows[frame.cursor.row + 1]).toMatch(/^BUILD.*glm-5/u);
+    expect(rows[frame.cursor.row + 1]).not.toContain('session=');
     expect(runner.getState().transcript.map(entry => [entry.id, entry.finalized])).toEqual([
       [liveId, true],
     ]);
@@ -581,21 +753,21 @@ describe('tui-ui runner', () => {
     expect(runner.getState().transcript.map(entry => entry.id)).toEqual([toolId, assistantId]);
   });
 
-  it('navigates session picker overlay and submits the selected row with empty Enter', () => {
+  it('submits the selected ID from the filtered list and keeps the composer draft', () => {
     const { output } = createOutput();
-    const submitted: string[] = [];
+    const select = jest.fn(() => true);
     const runner = new TuiRunner({
       output,
       width: 64,
       height: 12,
-      onSubmit: input => {
-        submitted.push(input);
-      },
+      onSelectSession: select,
     });
+    runner.feedInput('saved draft\x1b[D');
 
     runner.events.showSessionPicker({
       title: 'Pick a Session',
       maxVisibleItems: 3,
+      allProjects: true,
       sessions: Array.from({ length: 5 }, (_, index) => ({
         id: `session-${index}`,
         projectPath: '/tmp/project',
@@ -604,13 +776,117 @@ describe('tui-ui runner', () => {
         tokenCount: 0,
         cost: 0,
         messageCount: 1,
+        name: index === 3 ? '中文回归' : `candidate ${index}`,
       })),
     });
 
-    runner.feedInput(Buffer.from('\x1b[B\x1b[B\r'));
+    runner.feedInput('missing\r');
+    expect(select).not.toHaveBeenCalled();
+    runner.feedInput('\x15中文\r');
+    expect(select).toHaveBeenCalledWith('session-3', true);
+    expect(runner.getState().overlay).toBeNull();
+    expect(runner.getState().prompt).toEqual({ value: 'saved draft', cursor: 10 });
+    runner.stop();
+  });
 
-    expect(runner.getState().overlay).toMatchObject({ type: 'sessions', selectedIndex: 2 });
-    expect(submitted).toEqual(['']);
+  it('ignores stale previews when focus moves away and back to the same Session', async () => {
+    jest.useFakeTimers();
+    const { output } = createOutput();
+    const finish: Array<(text: string) => void> = [];
+    const load = jest.fn(
+      () =>
+        new Promise<readonly { role: 'user'; text: string }[]>(resolve => {
+          finish.push(text => resolve([{ role: 'user', text }]));
+        })
+    );
+    const runner = new TuiRunner({ output, width: 60, height: 12, loadSessionPreview: load });
+    const sessions = ['first', 'second'].map(id => ({
+      id,
+      projectPath: '/tmp/project',
+      model: 'test',
+      startTime: 1,
+      tokenCount: 0,
+      cost: 0,
+    }));
+    try {
+      runner.events.showSessionPicker({ title: 'Resume', sessions });
+      await jest.advanceTimersByTimeAsync(100);
+      runner.feedInput('\x1b[B');
+      await jest.advanceTimersByTimeAsync(100);
+      runner.feedInput('\x1b[A');
+      await jest.advanceTimersByTimeAsync(100);
+      finish[2]('current preview');
+      finish[0]('old preview');
+      finish[1]('wrong session');
+      await Promise.resolve();
+      expect(runner.getState().overlay).toMatchObject({
+        selectedIndex: 0,
+        preview: [{ role: 'user', text: 'current preview' }],
+      });
+      runner.feedInput('\x1b');
+      await jest.advanceTimersByTimeAsync(100);
+      expect(runner.getState().overlay).toBeNull();
+    } finally {
+      runner.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it('matches a session query in one field, without joining title words to a random ID', () => {
+    const { output } = createOutput();
+    const onSelectSession = jest.fn(() => true);
+    const runner = new TuiRunner({ output, width: 60, height: 10, onSelectSession });
+    const base = {
+      projectPath: '/tmp/project',
+      model: 'test',
+      startTime: 1,
+      tokenCount: 0,
+      cost: 0,
+    };
+    runner.events.showSessionPicker({
+      title: 'Resume',
+      sessions: [
+        { ...base, id: '1001-unrelated', name: 'catalog item 0356' },
+        { ...base, id: 'the-target', name: 'catalog item 1001' },
+      ],
+    });
+    runner.feedInput('catalog   item 1001\r');
+    expect(onSelectSession).toHaveBeenCalledWith('the-target', false);
+    runner.stop();
+  });
+
+  it('preserves a queue edit across permission and retains its text after a stale save', () => {
+    const { output } = createOutput();
+    const mutate = jest.fn(() => 'Message already sent or changed.');
+    const approve = jest.fn();
+    const runner = new TuiRunner({
+      output,
+      width: 64,
+      height: 12,
+      onQueueMutation: mutate,
+      onPermissionDecision: approve,
+    });
+    runner.events.followupQueueChanged?.({
+      items: [{ id: 'last', text: 'pending', queuedAt: 0, revision: 2 }],
+      limit: 16,
+    });
+    runner.feedInput('held draft\x1b[D\x1b[1;3A\x15edited');
+    runner.events.showPermissionRequest?.({ id: 'permission', name: 'tool', args: {} });
+    runner.feedInput('y\r');
+    expect(approve).toHaveBeenCalledWith('permission', true, 'once');
+    expect(mutate).toHaveBeenCalledWith({
+      type: 'edit',
+      itemId: 'last',
+      revision: 2,
+      text: 'edited',
+    });
+    expect(runner.getState().overlay).toMatchObject({
+      type: 'queue',
+      editor: { draft: { value: 'edited' } },
+      notice: 'Message already sent or changed.',
+    });
+    expect(runner.getState().prompt).toEqual({ value: 'held draft', cursor: 9 });
+    runner.stop();
   });
 
   it('ignores permanent approval shortcuts while awaiting a tool decision', () => {
@@ -642,26 +918,41 @@ describe('tui-ui runner', () => {
     runner.feedInput(Buffer.from('resize me'));
     runner.resize(44, 12);
 
+    runner.getScheduler().flush();
     expect(runner.getLastFrame()).toMatchObject({ width: 44, height: 12 });
   });
 
-  it('opens the slash command overlay and completes with Tab', () => {
+  it('keeps slash candidates below the editor during resize and completes with Tab', () => {
     const { output } = createOutput();
     const runner = new TuiRunner({ output, width: 72, height: 12 });
 
     runner.feedInput(Buffer.from('/sta'));
 
     expect(runner.getState().overlay).toMatchObject({ type: 'commands' });
-    const frame = runner.renderFullFrame();
-    const rows = frame.rows
-      .map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''))
-      .join('\n');
-    expect(rows).toContain('› /status');
+    const wide = runner.renderFullFrame();
+    runner.resize(24, 6);
+    runner.events.append({ role: 'assistant', content: 'Incoming reply', live: true });
+    const narrow = runner.renderFullFrame();
+    runner.resize(24, 2);
+    const short = runner.renderFullFrame();
+    for (const frame of [wide, narrow, short]) {
+      const rows = renderFrameRows(frame);
+      expect(rows[frame.cursor.row].trimEnd()).toBe('› /sta');
+      expect(rows[frame.cursor.row + 1]).toMatch(/^› \/status\b/u);
+      expect(frame.cursor).toMatchObject({ column: 2 + '/sta'.length, visible: true });
+    }
+    expect(renderFrameRows(narrow).slice(0, narrow.cursor.row).join('\n')).toContain(
+      'Incoming reply'
+    );
 
     runner.feedInput(Buffer.from('\t'));
 
     expect(runner.getState().prompt.value).toBe('/status');
     expect(runner.getState().overlay).toBeNull();
+    const completed = runner.renderFullFrame();
+    expect(renderFrameRows(completed)[completed.cursor.row].trimEnd()).toBe('› /status');
+    runner.resize(24, 6);
+    expect(renderFrameRows(runner.renderFullFrame()).at(-1)).toMatch(/^BUILD\b/u);
   });
 
   it('submits an exact slash command on Enter even while the overlay is visible', () => {
@@ -753,18 +1044,23 @@ describe('tui-ui runner', () => {
       const { output } = createOutput();
       const runner = new TuiRunner({ output, width: 72, height: 12, cwd: dir });
 
-      runner.feedInput(Buffer.from('open @src/c'));
+      const draft = 'open 👩‍💻 @src/c';
+      runner.feedInput(Buffer.from(draft));
 
       expect(runner.getState().overlay).toMatchObject({ type: 'files' });
-      const fileFrame = runner.renderFullFrame();
-      const fileRows = fileFrame.rows
-        .map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''))
-        .join('\n');
-      expect(fileRows).toContain('file src/cli.ts');
+      const wide = runner.renderFullFrame();
+      runner.resize(24, 6);
+      const narrow = runner.renderFullFrame();
+      for (const frame of [wide, narrow]) {
+        const rows = renderFrameRows(frame);
+        expect(rows[frame.cursor.row].trimEnd()).toBe(`› ${draft}`);
+        expect(rows.slice(frame.cursor.row + 1).join('\n')).toContain('file src/cli.ts');
+        expect(frame.cursor).toMatchObject({ column: 2 + stringWidth(draft), visible: true });
+      }
 
       runner.feedInput(Buffer.from('\t'));
 
-      expect(runner.getState().prompt.value).toBe('open @src/cli.ts ');
+      expect(runner.getState().prompt.value).toBe('open 👩‍💻 @src/cli.ts ');
       expect(runner.getState().overlay).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -773,23 +1069,23 @@ describe('tui-ui runner', () => {
 
   // --- 切片2: prompt / input edge cases ---
 
-  it('keeps long prompt value intact in state even when truncated in viewport', () => {
+  it('keeps a long draft intact and brings the hidden start into view on Home', () => {
     const { output } = createOutput();
     const runner = new TuiRunner({ output, width: 30, height: 10 });
-    const long = 'A'.repeat(200);
+    const long = `START ${'A'.repeat(200)} TAIL`;
     runner.feedInput(Buffer.from(long));
-    // State must hold full value
     expect(runner.getState().prompt.value).toBe(long);
-    // Render full frame and check viewport truncation
-    const frame = runner.renderFullFrame();
-    const rows = frame.rows.map(row =>
-      row.map(cell => (cell.width === 0 ? '' : cell.char)).join('')
-    );
-    // Prompt box borders are intact
-    expect(rows.join('\n')).toContain('┌');
-    expect(rows.join('\n')).toContain('└');
-    // Status row is still present
-    expect(rows.join('\n')).toContain('BUILD');
+    const tail = runner.renderFullFrame();
+    const rows = renderFrameRows(tail);
+    expect(rows.join('\n')).not.toContain('START');
+    expect(rows[tail.cursor.row]).toContain('TAIL');
+    expect(rows.at(-1)).toMatch(/^BUILD\b/u);
+
+    runner.feedInput('\x1b[H');
+    const head = runner.renderFullFrame();
+    expect(renderFrameRows(head)[head.cursor.row]).toMatch(/^› START /u);
+    expect(head.cursor).toMatchObject({ column: 2, visible: true });
+    expect(runner.getState().prompt).toEqual({ value: long, cursor: 0 });
   });
 
   it('does not leak paste content past submit', () => {
@@ -831,13 +1127,10 @@ describe('tui-ui runner', () => {
       Buffer.from('This is a relatively long prompt that should not break the status line at all')
     );
     const frame = runner.renderFullFrame();
-    const rows = frame.rows
-      .map(row => row.map(cell => (cell.width === 0 ? '' : cell.char)).join(''))
-      .join('\n');
-    expect(rows).toContain('model=gpt-4o');
-    expect(rows).toContain('┌');
-    expect(rows).toContain('│ ›');
-    expect(rows).toContain('└');
+    const rows = renderFrameRows(frame);
+    expect(rows[frame.cursor.row].trimEnd()).toMatch(/\ball$/u);
+    expect(rows[frame.cursor.row + 1]).toContain('gpt-4o');
+    expect(rows[frame.cursor.row + 1]).toContain('CTX=85%');
   });
 
   // --- 切片4: overlay / picker integrity ---
@@ -1321,314 +1614,224 @@ describe('tui-ui runner', () => {
 
   // --- v0.2.22: surface integration tests ---
 
-  it('keeps the idle live frame compact when a surface is attached', async () => {
-    const out = new MemoryOutput();
-    const surface = new InlineTerminalSurface({ output: out });
-    await surface.mount(80, 24);
-
+  it('reflows full Thinking summaries in Ctrl+T and hides settled reasoning in chat', () => {
     const { output } = createOutput();
-    const runner = new TuiRunner({
-      output,
-      width: 80,
-      height: 24,
-      surface,
-    });
-
-    const frame = runner.getLastFrame();
-    expect(frame).not.toBeNull();
-    if (frame) {
-      expect(frame.width).toBe(79);
-      expect(frame.height).toBe(8);
-      expect(frame.height).toBeLessThan(surface.getLiveBandRows());
-      expect(frame.height).toBeLessThan(24);
-    }
-
-    await surface.unmount();
-  });
-
-  it('tryCommit sends finalized entries to surface scrollback', async () => {
-    const out = new MemoryOutput();
-    const surface = new InlineTerminalSurface({ output: out });
-    await surface.mount(80, 24);
-
-    const { output } = createOutput();
-    const runner = new TuiRunner({
-      output,
-      width: 80,
-      height: 24,
-      surface,
-    });
-
-    // Append a user entry (auto-finalized)
-    runner.events.append({ role: 'user', content: 'hello world' });
-    // Append an assistant entry (needs finalize)
-    const assistantId = runner.events.append({ role: 'assistant', content: 'response' });
-    runner.events.finalize(assistantId);
-
-    // The surface should have received the committed entry in its stream.
-    await runner.flushTranscriptCommits();
-    const text = out.text();
-    // User entry (role: user → prefix '› ') should be in committed output.
-    expect(stripAnsi(text)).toContain('› hello world');
-    // Assistant entry should also be there.
-    expect(text).toContain('response');
-
-    await surface.unmount();
-  });
-
-  it('retains and retries a finalized prefix after one acknowledgement mismatch', async () => {
-    const out = new MemoryOutput();
-    const surface = new InlineTerminalSurface({ output: out });
-    await surface.mount(80, 24);
-    const commit = jest.spyOn(surface, 'commit').mockImplementationOnce(async batch => ({
-      output: '',
-      committedEntries: 0,
-      batchId: `${batch.batchId}-mismatch`,
-      generation: batch.generation,
-      displayKeys: [],
-    }));
-    const { output } = createOutput();
-    const runner = new TuiRunner({ output, width: 80, height: 24, surface });
-
-    runner.events.append({ role: 'user', content: 'must survive mismatch' });
-    await new Promise<void>(resolve => setImmediate(resolve));
-    await runner.flushTranscriptCommits();
-    await new Promise<void>(resolve => setImmediate(resolve));
-
-    expect(commit).toHaveBeenCalledTimes(2);
-    expect(runner.getState().transcript).toHaveLength(0);
-    expect(runner.counters.commitCount).toBe(1);
-    expect(out.text()).toContain('must survive mismatch');
-    await surface.unmount();
-  });
-
-  it('commits replacement history even when the new generation is shorter', async () => {
-    const out = new MemoryOutput();
-    const surface = new InlineTerminalSurface({ output: out });
-    await surface.mount(80, 24);
-    const { output } = createOutput();
-    const runner = new TuiRunner({ output, width: 80, height: 24, surface });
-
-    runner.dispatch({
-      type: 'replaceTranscript',
-      entries: [
-        { id: 'old-1', role: 'user', content: 'old-one' },
-        { id: 'old-2', role: 'assistant', content: 'old-two' },
-        { id: 'old-3', role: 'user', content: 'old-three' },
-      ],
-    });
-    await runner.flushTranscriptCommits();
-    out.chunks = [];
-
-    runner.dispatch({
-      type: 'replaceTranscript',
-      entries: [{ id: 'new-1', role: 'assistant', content: 'shorter-generation' }],
-    });
-    await runner.flushTranscriptCommits();
-
-    expect(out.text()).toContain('shorter-generation');
-    await surface.unmount();
-  });
-
-  it('runner resize invalidates transcript layout cache', async () => {
-    const out = new MemoryOutput();
-    const surface = new InlineTerminalSurface({ output: out });
-    await surface.mount(80, 24);
-
-    const { output } = createOutput();
-    const runner = new TuiRunner({
-      output,
-      width: 80,
-      height: 24,
-      surface,
-    });
-
-    // Append and finalize some content.
-    runner.events.append({ role: 'user', content: 'hello' });
-
-    // Resize to new dimensions.
-    runner.resize(60, 20);
-
-    // Should not crash — resize invalidates cache and re-renders.
-    await surface.whenIdle();
-    await new Promise<void>(resolve => setImmediate(resolve));
-    await surface.whenIdle();
-    const text = out.text();
-    expect(stripAnsi(text)).toContain('› hello');
-
-    await surface.unmount();
-  });
-
-  it('invalidates a streamed reasoning preview on finalization without a content patch', async () => {
-    const out = new MemoryOutput();
-    const surface = new InlineTerminalSurface({ output: out });
-    await surface.mount(80, 24);
-    const runner = new TuiRunner({ output: out, width: 80, height: 24, surface });
+    const runner = new TuiRunner({ output, width: 80, height: 24 });
+    runner.events.append({ role: 'user', content: 'Latest turn' });
     const content =
-      'Check the configuration and test results before answering. '.repeat(12) + 'REASONING-END';
+      'REASONING-START 检查配置和构建结果。\n' +
+      'Check the configuration, dependencies and test results. '.repeat(5) +
+      '\nREASONING-END';
     const id = runner.events.append({ role: 'assistant', title: 'reasoning', content, live: true });
-    runner.getScheduler().flush();
-    await surface.whenIdle();
-    expect(runner.getVisibleRows().join('\n')).not.toContain('REASONING-END');
-    out.chunks = [];
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    expect(screen()).toContain('Thinking');
+    expect(screen()).not.toContain('REASONING-END');
     runner.events.finalize(id);
-    runner.getScheduler().flush();
-    await surface.whenIdle();
-    expect(out.text()).toContain('REASONING-END');
+    runner.events.append({ role: 'assistant', content: 'Final answer' });
+    expect(screen()).not.toContain('Thinking');
+    const measuredLines = () => {
+      const rows = renderFrameRows(runner.renderFullFrame());
+      return (
+        rows.findIndex(row => row.includes('REASONING-END')) -
+        rows.findIndex(row => row.includes('REASONING-START'))
+      );
+    };
+    runner.feedInput('还未发送🙂\x14');
+    expect(screen()).toContain('REASONING-END');
+    const wideLines = measuredLines();
+    runner.resize(33, 24);
+    expect(screen()).toContain('REASONING-END');
+    expect(measuredLines()).toBeGreaterThan(wideLines);
+    runner.feedInput('\x14');
+    expect(runner.getState().prompt.value).toBe('还未发送🙂');
+    expect(screen()).not.toContain('REASONING-END');
     runner.stop();
-    await surface.unmount();
   });
 
-  it('rebuilds retained finalized text after shrinking and widening without another input', async () => {
-    const terminal = new TerminalStateModel(80, 24);
-    const output = new TerminalModelOutput(terminal);
-    const surface = new InlineTerminalSurface({ output });
-    await surface.mount(80, 24);
-    const runner = new TuiRunner({ output, width: 80, height: 24, surface });
-    const content = 'REFLOW-START ' + 'conversation text '.repeat(6) + 'REFLOW-END';
-    const id = runner.events.append({ role: 'assistant', content, live: true });
-    runner.events.finalize(id);
-    runner.getScheduler().flush();
-    await surface.whenIdle();
-    for (const width of [42, 80]) {
-      terminal.resize(width, 24);
-      runner.resize(width, 24);
-      await surface.whenIdle();
-      await new Promise<void>(resolve => setImmediate(resolve));
-      await surface.whenIdle();
-      const visible = terminal.visibleRows().join('\n');
-      expect(visible).toContain('REFLOW-START');
-      expect(visible).toContain('REFLOW-END');
-      expect((visible.match(/┌/gu) ?? []).length).toBe(1);
-      expect((visible.match(/└/gu) ?? []).length).toBe(1);
+  it('browses a single retained transcript with Ctrl+T, paging, and split SGR wheel reports', () => {
+    const { output } = createOutput();
+    const runner = new TuiRunner({ output, width: 75, height: 12 });
+    for (let index = 0; index < 40; index += 1) {
+      runner.events.append({ role: 'assistant', content: `MESSAGE-${index}` });
     }
+    runner.feedInput('中文草稿🙂\x1b[D');
+    const draft = runner.getState().prompt;
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    expect(screen()).toContain('MESSAGE-39');
+    runner.feedInput('\x1b[5~');
+    expect(screen()).not.toContain('MESSAGE-39');
+    expect(renderFrameRows(runner.renderFullFrame()).at(-1)).toMatch(/History.*PgDn/u);
+    runner.feedInput('\x14');
+    expect(screen()).toContain('Transcript');
+    expect(screen()).toContain('MESSAGE-39');
+    runner.feedInput('\x1b[<6');
+    runner.feedInput('4;10;4M');
+    expect(screen()).not.toContain('MESSAGE-39');
+    runner.feedInput('\x1b[H');
+    expect(screen()).toContain('MESSAGE-0');
+    runner.feedInput('\x1b[F');
+    expect(screen()).toContain('MESSAGE-39');
+    runner.feedInput('\x14');
+    expect(screen()).not.toContain('Transcript');
+    expect(screen()).not.toContain('MESSAGE-39');
+    expect(runner.getState().prompt).toEqual(draft);
+    runner.feedInput('\x1b[6~');
+    expect(screen()).toContain('MESSAGE-39');
+    expect(renderFrameRows(runner.renderFullFrame()).at(-1)).not.toContain('History');
     runner.stop();
-    await surface.unmount();
   });
 
-  it('defers finalized commits until resize uses the final width', async () => {
-    const out = new MemoryOutput();
-    const surface = new InlineTerminalSurface({ output: out });
-    await surface.mount(40, 14);
-    const commit = jest.spyOn(surface, 'commit');
+  it('gives a permission decision focus even while viewing the transcript', () => {
     const { output } = createOutput();
-    const runner = new TuiRunner({ output, width: 40, height: 14, surface });
-    const content = 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(5);
-
-    runner.beginResize(20);
-    runner.events.append({ role: 'user', content });
-    expect(commit).not.toHaveBeenCalled();
-
-    runner.resize(20, 14);
-    await surface.whenIdle();
-    await new Promise<void>(resolve => setImmediate(resolve));
-    await surface.whenIdle();
-
-    expect(commit).toHaveBeenCalledTimes(1);
-    const batchText = commit.mock.calls[0][0].entries
-      .flatMap(entry => entry.rows)
-      .flatMap(row => row)
-      .map(span => span.text)
-      .join('');
-    expect(batchText.replace(/\s/gu, '')).toContain(content);
-    expect(
-      commit.mock.calls[0][0].entries[0].rows.every(
-        row => stringWidth(row.map(span => span.text).join('')) <= 19
-      )
-    ).toBe(true);
-
-    await surface.unmount();
+    const decide = jest.fn();
+    const copy = jest.fn(async (_markdown: string) => undefined);
+    const runner = new TuiRunner({
+      output,
+      width: 75,
+      height: 16,
+      onPermissionDecision: decide,
+      copyToClipboard: copy,
+    });
+    runner.events.append({ role: 'assistant', content: 'copyable answer' });
+    runner.feedInput('unsent draft\x1b[D');
+    const draft = runner.getState().prompt;
+    runner.feedInput('\x14');
+    expect(renderFrameRows(runner.renderFullFrame())[0]).toContain('Transcript');
+    runner.dispatch({
+      type: 'showPermissionRequest',
+      request: { id: 'permission-1', name: 'test-tool', args: {}, reason: 'Verify focus' },
+    });
+    runner.feedInput('\x1b[B');
+    runner.resize(24, 2);
+    const modal = runner.renderFullFrame();
+    const rows = renderFrameRows(modal);
+    expect(modal.cursor.visible).toBe(false);
+    expect(rows.some(row => row.startsWith('› Deny'))).toBe(true);
+    expect(rows.join('\n')).not.toContain('unsent draft');
+    runner.feedInput('\x0f\x14\r');
+    expect(runner.getState().overlay).toBeNull();
+    expect(runner.getState().prompt).toEqual(draft);
+    expect(decide).toHaveBeenCalledWith('permission-1', false, 'once');
+    expect(copy).not.toHaveBeenCalled();
+    runner.resize(75, 16);
+    const resumed = runner.renderFullFrame();
+    expect(renderFrameRows(resumed)[resumed.cursor.row].trimEnd()).toBe('› unsent draft');
+    expect(resumed.cursor).toMatchObject({ column: 2 + draft.cursor, visible: true });
+    runner.stop();
   });
 
-  it('commits the final styled revision after a same-length streaming update', async () => {
-    const out = new MemoryOutput();
-    const surface = new InlineTerminalSurface({ output: out });
-    await surface.mount(80, 24);
-    const commit = jest.spyOn(surface, 'commit');
-    const { output } = createOutput();
-    const runner = new TuiRunner({ output, width: 80, height: 24, surface });
+  it.each(['normal', 'legacy buffer'] as const)(
+    'keeps only finalized history after repeated resizes in the %s',
+    async mode => {
+      const terminal = new Terminal({
+        cols: 110,
+        rows: 24,
+        scrollback: 256,
+        allowProposedApi: true,
+        ...(mode === 'legacy buffer' && { windowsPty: { backend: 'winpty', buildNumber: 19044 } }),
+      });
+      const write = (text: string) => new Promise<void>(resolve => terminal.write(text, resolve));
+      const output = new MemoryOutput();
+      jest.spyOn(output, 'write').mockImplementation(chunk => {
+        terminal.write(chunk);
+        return true;
+      });
+      const surface = new TerminalViewport({ output });
+      await write('BEFORE-ORION\r\n');
+      await surface.mount();
+      const runner = new TuiRunner({ output, width: 110, height: 24, surface, motion: 'off' });
+      runner.events.setProcessing(true);
+      const thinking = runner.events.append({
+        role: 'assistant',
+        title: 'reasoning',
+        content: 'LIVE-THINKING',
+        live: true,
+      });
+      const response = runner.events.append({
+        role: 'assistant',
+        content: 'LIVE-ANSWER',
+        live: true,
+      });
+      runner.feedInput('仅草稿🙂');
+      for (const [width, height] of [
+        [52, 24],
+        [10, 4],
+        [90, 19],
+        [25, 24],
+        [110, 24],
+      ]) {
+        terminal.resize(width, height);
+        runner.resize(width, height);
+        runner.events.update(thinking, { content: 'LIVE-THINKING '.repeat(12) + width });
+        await runner.waitForModalSurface();
+        await write('');
+        expect(terminal.buffer.active.type).toBe('alternate');
+        expect(terminal.buffer.active.length).toBe(height);
+        const caret = runner.getLastFrame()!.cursor;
+        expect(caret.visible).toBe(true);
+        expect(terminal.buffer.active.cursorX).toBe(caret.column);
+        expect(terminal.buffer.active.cursorY).toBe(caret.row);
+      }
+      runner.events.finalize(thinking);
+      runner.events.finalize(response, { content: 'FINAL-ANSWER 中文 ✅' });
+      runner.events.setProcessing(false);
+      await runner.waitForModalSurface();
+      expect(runner.getState().transcript).toHaveLength(2);
+      runner.stop();
+      await surface.unmount(runner.completedHistoryRows());
+      await write('');
+      const primary = terminal.buffer.active;
+      const history = Array.from({ length: primary.length }, (_, index) =>
+        primary.getLine(index)?.translateToString(true)
+      ).join('\n');
+      expect(primary.type).toBe('normal');
+      expect(history).toContain('BEFORE-ORION');
+      expect(history).not.toContain('Thinking');
+      expect(history.match(/FINAL-ANSWER/gu)).toHaveLength(1);
+      expect(history).not.toMatch(/Working|LIVE-THINKING|LIVE-ANSWER|仅草稿/u);
+      terminal.dispose();
+    }
+  );
 
+  it('uses the final styled revision for both the viewport and exit replay', () => {
+    const { output } = createOutput();
+    const runner = new TuiRunner({ output, width: 80, height: 24 });
     const id = runner.events.append({ role: 'assistant', content: '# One', live: true });
     runner.events.update(id, { content: '# Two' });
-    runner.getScheduler().flush();
-
-    const liveFrame = runner.getLastFrame();
-    expect(liveFrame).not.toBeNull();
+    const liveFrame = runner.renderFullFrame();
     expect(runner.getVisibleRows().join('\n')).toContain('Two');
     expect(runner.getVisibleRows().join('\n')).not.toContain('# Two');
-    expect(liveFrame?.rows[0].some(cell => cell.char === 'T' && cell.style.bold)).toBe(true);
-
+    expect(runner.completedHistoryRows()).toEqual([]);
     runner.events.finalize(id);
-    await runner.flushTranscriptCommits();
-
-    const batch = commit.mock.calls.at(-1)?.[0];
-    const committedRows = batch?.entries[0]?.rows ?? [];
-    const committedText = committedRows.map(row => row.map(span => span.text).join('')).join('\n');
-    expect(committedText).toContain('Two');
-    expect(committedText).not.toContain('One');
-    expect(committedRows[0]?.some(span => span.text.includes('Two') && span.style?.bold)).toBe(
-      true
+    const rows = runner.completedHistoryRows();
+    const text = rows
+      .flat()
+      .map(span => span.text)
+      .join('');
+    expect(text).toContain('Two');
+    expect(text).not.toContain('One');
+    expect(rows.flat().some(span => span.text.includes('Two') && span.style?.bold)).toBe(true);
+    expect(transcriptRowsFromFrame(liveFrame, rows.length)).toEqual(
+      rows.map(row => row.map(span => ({ text: span.text, style: span.style ?? {} })))
     );
-    expect(transcriptRowsFromFrame(liveFrame!, committedRows.length)).toEqual(
-      committedRows.map(row => row.map(span => ({ text: span.text, style: span.style ?? {} })))
-    );
-
-    await surface.unmount();
+    runner.stop();
   });
 
-  it('uses identical live and committed rows for a multi-span user message', async () => {
-    const out = new MemoryOutput();
-    const surface = new InlineTerminalSurface({ output: out });
-    await surface.mount(40, 12);
-    const commit = jest.spyOn(surface, 'commit');
+  it('uses the same grapheme-aware multi-span user rows in the viewport and replay', () => {
     const { output } = createOutput();
-    const runner = new TuiRunner({ output, width: 40, height: 12, surface });
-
+    const runner = new TuiRunner({ output, width: 40, height: 12 });
     const id = runner.events.append({
       role: 'user',
       content: '你好 👨‍👩‍👧 multi-span question that wraps',
       live: true,
     });
-    runner.getScheduler().flush();
-    const liveFrame = runner.getLastFrame();
-    expect(liveFrame).not.toBeNull();
-
+    const frame = runner.renderFullFrame();
     runner.events.finalize(id);
-    await runner.flushTranscriptCommits();
-
-    const committedRows = commit.mock.calls.at(-1)?.[0].entries[0].rows ?? [];
-    expect(committedRows.length).toBeGreaterThan(1);
-    expect(transcriptRowsFromFrame(liveFrame!, committedRows.length)).toEqual(
-      committedRows.map(row => row.map(span => ({ text: span.text, style: span.style ?? {} })))
+    const rows = runner.completedHistoryRows();
+    expect(rows.length).toBeGreaterThan(1);
+    expect(transcriptRowsFromFrame(frame, rows.length)).toEqual(
+      rows.map(row => row.map(span => ({ text: span.text, style: span.style ?? {} })))
     );
-    await surface.unmount();
-  });
-
-  it('writes the low-contrast user surface to scrollback and resets the row', async () => {
-    const previousNoColor = process.env.NO_COLOR;
-    const previousForceColor = process.env.FORCE_COLOR;
-    delete process.env.NO_COLOR;
-    process.env.FORCE_COLOR = '1';
-    try {
-      const out = new MemoryOutput();
-      const surface = new InlineTerminalSurface({ output: out });
-      await surface.mount(40, 12);
-      const { output } = createOutput();
-      const runner = new TuiRunner({ output, width: 40, height: 12, surface });
-
-      runner.events.append({ role: 'user', content: '你好 question' });
-      await runner.flushTranscriptCommits();
-
-      expect(out.text()).toMatch(/\x1b\[[0-9;]*48;2;43;52;68m/);
-      expect(out.text()).not.toContain('48;2;218;221;226');
-      expect(out.text()).toContain('你好 question');
-      expect(out.text()).toContain('\x1b[0m\n');
-      await surface.unmount();
-    } finally {
-      if (previousNoColor === undefined) delete process.env.NO_COLOR;
-      else process.env.NO_COLOR = previousNoColor;
-      if (previousForceColor === undefined) delete process.env.FORCE_COLOR;
-      else process.env.FORCE_COLOR = previousForceColor;
-    }
+    runner.stop();
   });
 });

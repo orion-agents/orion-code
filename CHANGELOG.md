@@ -22,6 +22,14 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.4.9] — UNRELEASED
+
+- Rebuild TUI history from retained conversation records across terminal resizes. Keep the full-width composer, tool activity, and live Thinking on an app-owned screen while preserving shell scrollback.
+- Use Ctrl+T for conversation history with reasoning summaries and tool output. Ctrl+O copies the latest completed reply as Markdown. Exit appends the completed conversation tail to the shell scrollback.
+- Use a compact TUI composer with its suggestions and status below the draft. A single activity row shows the current work and interrupt shortcut while a turn is running.
+- Let an agent write to, poll, or cancel the same shell process within a turn and report its actual exit independently of interactive tool receipts (#410).
+- Let Print validate the final reply against a JSON Schema and atomically save it with `--output-last-message` or `-o` (#411).
+
 ## [0.4.8] — UNRELEASED
 
 - Report the shell exit status separately from verification. Recognizable checks in pipelines show why the result is unverified and suggest a direct, bounded command for simple output filters (#408).

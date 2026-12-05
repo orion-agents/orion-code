@@ -21,7 +21,7 @@ describe('optional semantic-memory native dependencies', () => {
       const provider = createFirstPartyCoreToolProviderV1({
         context: { cwd: process.cwd(), config: { name: 'native-lazy-test', mode: 'test' } },
       });
-      if (!Array.isArray(provider.catalog.entries) || provider.catalog.entries.length !== 7) process.exit(2);
+      if (!Array.isArray(provider.catalog.entries) || provider.catalog.entries.length !== 8) process.exit(2);
       if (provider.stats().loadedShardNames.length !== 0) process.exit(3);
       process.stdout.write('TOOLS_IMPORT_OK');
     `;

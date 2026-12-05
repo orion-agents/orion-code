@@ -28,6 +28,9 @@ export interface TranscriptLayoutOptions {
   width: number;
   theme?: TuiTheme;
   toolOutputMode?: 'adaptive' | 'collapsed' | 'full';
+  nativeWrap?: boolean;
+  history?: boolean;
+  artifactOutput?: string;
 }
 
 interface StyledUnit {
@@ -51,11 +54,19 @@ export function layoutTranscriptEntry(
   if (entry.budgetStop) {
     rows = layoutLiteralRole(entry.content, width, '⏸ ', theme.warning, theme.warning);
   } else if (entry.role === 'assistant' && entry.title === 'reasoning') {
-    const content = sanitizeTerminalText(entry.content, 2).trim();
-    if (!content || content === 'Model reasoning started') return [];
-    const label = '· Thinking';
-    if (entry.finalized === false) {
-      const preview = `${label}  ${sanitizeInlineText(content.slice(0, 512))}`;
+    const content = recordedThinking(entry);
+    if (!content) return [];
+    if (options.history) {
+      rows = [
+        [{ text: '· Thinking', style: theme.toolName }],
+        ...layoutRichText(parseRichText(sanitizeTerminalText(content)), {
+          width,
+          indent: width > 2 ? 2 : 0,
+          theme: () => theme.toolMeta,
+        }),
+      ];
+    } else if (entry.finalized === false) {
+      const preview = `· Thinking  ${sanitizeInlineText(content.slice(0, 512))}`;
       const clipped = content.length > 512 || stringWidth(preview) > width;
       rows = [
         [
@@ -66,17 +77,14 @@ export function layoutTranscriptEntry(
         ],
       ];
     } else {
-      rows = [
-        [{ text: label, style: theme.toolMeta }],
-        ...layoutLiteralRole(content, width, '  ', theme.toolMeta, theme.toolMeta),
-      ];
+      return [];
     }
   } else if (isToolEntry(entry)) {
-    rows = layoutToolEntry(entry, width, theme, options.toolOutputMode ?? 'adaptive');
+    rows = layoutToolEntry(entry, width, theme, options);
   } else {
     switch (entry.role) {
       case 'assistant':
-        rows = layoutAssistantEntry(entry.content, width, theme);
+        rows = layoutAssistantEntry(entry.content, width, theme, options.nativeWrap);
         break;
       case 'user':
         rows = layoutUserEntry(entry.content, width, theme);
@@ -114,18 +122,28 @@ export function layoutTranscriptEntry(
   }
 
   const spacedRows = entry.role === 'user' && !isToolEntry(entry) ? [[], ...rows, []] : rows;
-  return spacedRows.map(row => normalizeOutputRow(row, width));
+  return spacedRows.map(row => normalizeOutputRow(row, options.nativeWrap ? undefined : width));
+}
+
+export function recordedThinking(
+  entry: Pick<TranscriptEntry, 'role' | 'title' | 'content'>
+): string | undefined {
+  if (entry.role !== 'assistant' || entry.title !== 'reasoning') return undefined;
+  const content = entry.content.trim();
+  return content && content !== 'Model reasoning started' ? content : undefined;
 }
 
 function layoutAssistantEntry(
   content: string,
   width: number,
-  theme: ResolvedTuiTheme
+  theme: ResolvedTuiTheme,
+  nativeWrap?: boolean
 ): StyledRow[] {
   const gutter = width >= 6 ? 2 : 0;
   const rows = layoutRichText(parseRichText(content), {
     width: width - gutter,
     theme: richTextThemeResolver(theme),
+    nativeWrap,
   });
   if (!gutter) return rows;
   return rows.map((row, index) =>
@@ -203,8 +221,9 @@ function layoutToolEntry(
   entry: TranscriptLayoutEntry,
   width: number,
   theme: ResolvedTuiTheme,
-  viewMode: 'adaptive' | 'collapsed' | 'full'
+  options: TranscriptLayoutOptions
 ): StyledRow[] {
+  const viewMode = options.history ? 'full' : (options.toolOutputMode ?? 'adaptive');
   const activity = entry.toolActivity;
   if (!activity && entry.role === 'tool') {
     return layoutLiteralRole(entry.content, width, '• ', theme.toolName, theme.toolMeta);
@@ -245,17 +264,16 @@ function layoutToolEntry(
       );
     }
   }
-  const bodyText = outputView
-    ? viewMode === 'full'
-      ? (activity?.body ?? entry.content)
-      : viewMode === 'collapsed'
-        ? ''
-        : outputView.mode === 'inline' || outputView.mode === 'preview'
+  const fullOutput = options.artifactOutput ?? activity?.transcriptOutput ?? activity?.body;
+  const bodyText =
+    viewMode === 'full'
+      ? (fullOutput ?? outputView?.preview ?? entry.content)
+      : outputView
+        ? viewMode !== 'collapsed' &&
+          (outputView.mode === 'inline' || outputView.mode === 'preview')
           ? outputView.preview
           : ''
-    : activity?.body !== undefined
-      ? activity.body
-      : entry.content;
+        : (activity?.body ?? entry.content);
   if (bodyText) {
     const safeAnsi = retainSafeToolSgr(bodyText);
     const body = parseAnsiToStyledSpans(safeAnsi).map(span => ({
@@ -285,7 +303,7 @@ function layoutToolEntry(
       ...wrapStyledSpans(
         [
           {
-            text: `  ↳ collapsed${more} · ${omitted} · Ctrl+O details`,
+            text: `  ↳ collapsed${more} · ${omitted} · Ctrl+T history`,
             style: theme.toolMeta,
           },
         ],
@@ -468,16 +486,12 @@ function fillRowBackground(row: StyledRow, width: number, background: TuiStyle):
   return styled;
 }
 
-function normalizeOutputRow(row: StyledRow, width: number): StyledRow {
-  return mergeAdjacentSpans(
-    clampRow(
-      row.map(span => ({
-        text: sanitizeTerminalText(span.text, 2).replace(/\n/gu, ''),
-        style: span.style,
-      })),
-      width
-    )
-  );
+function normalizeOutputRow(row: StyledRow, width?: number): StyledRow {
+  const safeRow = row.map(span => ({
+    text: sanitizeTerminalText(span.text, 2).replace(/\n/gu, ''),
+    style: span.style,
+  }));
+  return mergeAdjacentSpans(width === undefined ? safeRow : clampRow(safeRow, width));
 }
 
 function clampRow(row: StyledRow, width: number): StyledRow {
@@ -571,7 +585,7 @@ function skipControlString(text: string, start: number): number {
   return index;
 }
 
-function truncateText(text: string, width: number): string {
+export function truncateText(text: string, width: number): string {
   let result = '';
   for (const grapheme of segmentGraphemes(text)) {
     if (stringWidth(result + grapheme.segment) > width) break;

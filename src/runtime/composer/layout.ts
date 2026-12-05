@@ -87,8 +87,14 @@ function splitByVisualWidthWithOffsets(
   return chunks;
 }
 
-export function getPromptVisualLines(value: string, width: number): PromptVisualLine[] {
-  return buildPromptVisualLines(value, width).lines;
+export function getPromptVisualLines(
+  value: string,
+  width: number,
+  reservedColumns?: number
+): PromptVisualLine[] {
+  const textWidth =
+    reservedColumns === undefined ? promptTextWidth(width) : Math.max(1, width - reservedColumns);
+  return buildPromptVisualLines(value, textWidth).lines;
 }
 
 export function getVisiblePromptVisualLines(
@@ -115,7 +121,7 @@ export function getPromptInputViewport(
   maxRows: number,
   cursor: number = value.length
 ): PromptInputViewport {
-  const layout = buildPromptVisualLines(value, width, cursor);
+  const layout = buildPromptVisualLines(value, promptTextWidth(width), cursor);
   const allLines = layout.lines;
   const rowLimit = Math.max(1, maxRows);
   const showHiddenIndicator = allLines.length > rowLimit && rowLimit > 1;
@@ -144,11 +150,10 @@ export function getPromptInputViewport(
 
 function buildPromptVisualLines(
   value: string,
-  width: number,
+  maxTextWidth: number,
   cursor: number = value.length
 ): { lines: PromptVisualLineChunk[]; cursorLineIndex: number; cursorColumn: number } {
   const logicalLines = value.length > 0 ? value.split('\n') : [''];
-  const maxTextWidth = promptTextWidth(width);
   const clampedCursor = Math.min(Math.max(0, cursor), value.length);
   const visualLines: PromptVisualLineChunk[] = [];
   let cursorLineIndex = 0;

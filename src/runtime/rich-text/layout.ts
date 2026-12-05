@@ -16,6 +16,8 @@ export interface RichTextLayoutOptions {
   theme: RichTextThemeResolver;
   /** Left indentation for the content (continuation alignment). */
   indent?: number;
+  /** Preserve logical lines for native soft wrapping in terminal scrollback. */
+  nativeWrap?: boolean;
 }
 
 interface StyledUnit {
@@ -26,13 +28,13 @@ interface StyledUnit {
 
 type WrapMode = 'hard' | 'word' | 'code';
 
-/** Every returned row has a visual width less than or equal to options.width. */
+/** Fit visual rows to the width unless the terminal owns wrapping. */
 export function layoutRichText(doc: RichTextDocument, options: RichTextLayoutOptions): StyledRow[] {
   const width = normalizeWidth(options.width);
   const indent = normalizeIndent(options.indent ?? 0, width);
   const rows: StyledRow[] = [];
   for (const block of doc.blocks) {
-    const blockRows = layoutBlock(block, width, options.theme, indent);
+    const blockRows = layoutBlock(block, width, options.theme, indent, options.nativeWrap ?? false);
     if (blockRows.length === 0) continue;
     if (rows.length > 0) rows.push([]);
     for (const row of blockRows) rows.push(row);
@@ -44,21 +46,22 @@ function layoutBlock(
   block: RichTextBlock,
   width: number,
   theme: RichTextThemeResolver,
-  indent: number
+  indent: number,
+  nativeWrap: boolean
 ): StyledRow[] {
   switch (block.type) {
     case 'paragraph':
-      return layoutInline(block.spans, width, theme, theme('assistantText'), indent);
+      return layoutInline(block.spans, width, theme, theme('assistantText'), indent, nativeWrap);
     case 'heading':
-      return layoutInline(block.spans, width, theme, theme('heading'), indent);
+      return layoutInline(block.spans, width, theme, theme('heading'), indent, nativeWrap);
     case 'list':
-      return layoutList(block, width, theme, indent);
+      return layoutList(block, width, theme, indent, nativeWrap);
     case 'quote':
-      return layoutQuote(block, width, theme, indent);
+      return layoutQuote(block, width, theme, indent, nativeWrap);
     case 'code':
-      return layoutCode(block.lines, width, theme, indent, block.language);
+      return layoutCode(block.lines, width, theme, indent, nativeWrap, block.language);
     case 'diff':
-      return layoutDiff(block.lines, width, theme, indent);
+      return layoutDiff(block.lines, width, theme, indent, nativeWrap);
     case 'table':
       return layoutTable(block, width, theme, indent);
     case 'rule': {
@@ -78,21 +81,23 @@ function layoutInline(
   width: number,
   theme: RichTextThemeResolver,
   baseStyle: TuiStyle,
-  indent: number
+  indent: number,
+  nativeWrap = false
 ): StyledRow[] {
   const prefix: StyledRow = indent > 0 ? [{ text: ' '.repeat(indent), style: baseStyle }] : [];
   const styled = spans.map(span => ({
     text: span.text,
     style: resolveSpanStyle(span, baseStyle, theme),
   }));
-  return layoutPrefixedSpans(styled, width, prefix, prefix, 'word');
+  return layoutPrefixedSpans(styled, width, prefix, prefix, 'word', nativeWrap);
 }
 
 function layoutList(
   block: Extract<RichTextBlock, { type: 'list' }>,
   width: number,
   theme: RichTextThemeResolver,
-  indent: number
+  indent: number,
+  nativeWrap: boolean
 ): StyledRow[] {
   const rows: StyledRow[] = [];
 
@@ -115,7 +120,9 @@ function layoutList(
           text: span.text,
           style: resolveSpanStyle(span, base, theme),
         }));
-        rows.push(...layoutPrefixedSpans(styled, width, firstPrefix, continuationPrefix, 'word'));
+        rows.push(
+          ...layoutPrefixedSpans(styled, width, firstPrefix, continuationPrefix, 'word', nativeWrap)
+        );
         return;
       }
 
@@ -123,7 +130,7 @@ function layoutList(
         rows.push(clampRow(firstPrefix, width));
       }
       const childIndent = normalizeIndent(markerIndent + stringWidth(marker), width);
-      rows.push(...layoutBlock(subBlock, width, theme, childIndent));
+      rows.push(...layoutBlock(subBlock, width, theme, childIndent, nativeWrap));
     });
   });
 
@@ -134,7 +141,8 @@ function layoutQuote(
   block: Extract<RichTextBlock, { type: 'quote' }>,
   width: number,
   theme: RichTextThemeResolver,
-  indent: number
+  indent: number,
+  nativeWrap: boolean
 ): StyledRow[] {
   const prefix: StyledRow = [
     {
@@ -147,10 +155,11 @@ function layoutQuote(
   const rows: StyledRow[] = [];
 
   for (const child of block.blocks) {
-    const childRows = layoutBlock(child, childWidth, theme, 0);
+    const childRows = layoutBlock(child, childWidth, theme, 0, nativeWrap);
     if (childRows.length === 0) rows.push(clampRow(prefix, width));
     for (const childRow of childRows) {
-      rows.push(clampRow([...prefix, ...childRow], width));
+      const row = [...prefix, ...childRow];
+      rows.push(nativeWrap ? row : clampRow(row, width));
     }
   }
 
@@ -162,6 +171,7 @@ function layoutCode(
   width: number,
   theme: RichTextThemeResolver,
   indent: number,
+  nativeWrap: boolean,
   language?: string
 ): StyledRow[] {
   const safeIndent = normalizeIndent(indent, width);
@@ -175,15 +185,18 @@ function layoutCode(
     const labelPrefix: StyledRow =
       safeIndent > 0 ? [{ text: ' '.repeat(safeIndent), style: labelStyle }] : [];
     const label = truncateToWidth(language, available);
-    rows.push(
-      clampRow(
-        [...labelPrefix, ...padRow([{ text: label, style: labelStyle }], available, labelStyle)],
-        width
-      )
-    );
+    const labelRow = [{ text: label, style: labelStyle }];
+    rows.push([
+      ...labelPrefix,
+      ...(nativeWrap ? labelRow : padRow(labelRow, available, labelStyle)),
+    ]);
   }
 
   for (const line of lines.length > 0 ? lines : ['']) {
+    if (nativeWrap) {
+      rows.push([...prefix, { text: line, style }]);
+      continue;
+    }
     const gutter = available >= 6 && stringWidth(line) > available ? 2 : 0;
     const wrapped = wrapStyledSpans([{ text: line, style }], available - gutter, 'code');
     wrapped.forEach((row, index) => {
@@ -202,7 +215,8 @@ function layoutDiff(
   lines: DiffLine[],
   width: number,
   theme: RichTextThemeResolver,
-  indent: number
+  indent: number,
+  nativeWrap: boolean
 ): StyledRow[] {
   const rows: StyledRow[] = [];
   const safeIndent = normalizeIndent(indent, width);
@@ -218,7 +232,8 @@ function layoutDiff(
         width,
         firstPrefix,
         continuationPrefix,
-        'hard'
+        'hard',
+        nativeWrap
       )
     );
   }
@@ -350,8 +365,15 @@ function layoutPrefixedSpans(
   width: number,
   firstPrefix: StyledRow,
   continuationPrefix: StyledRow,
-  mode: WrapMode
+  mode: WrapMode,
+  nativeWrap = false
 ): StyledRow[] {
+  if (nativeWrap) {
+    return splitStyledUnitsIntoLines(spans).map((line, index) => [
+      ...(index === 0 ? firstPrefix : continuationPrefix),
+      ...unitsToRow(line),
+    ]);
+  }
   const prefixWidth = Math.max(rowWidth(firstPrefix), rowWidth(continuationPrefix));
   if (prefixWidth >= width) {
     const prefixRow = clampRow(firstPrefix, width);

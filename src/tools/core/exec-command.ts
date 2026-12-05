@@ -1,18 +1,17 @@
-import { spawn } from 'child_process';
 import { mkdirSync } from 'fs';
 import { isAbsolute, resolve } from 'path';
 import type { Readable } from 'stream';
 
-import { buildTool, type ToolResult } from '../../framework/tool';
+import { buildTool, type ToolContext, type ToolResult } from '../../framework/tool';
 import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
+import {
+  DEFAULT_PROCESS_YIELD_MS,
+  MAX_PROCESS_YIELD_MS,
+} from '../../runtime/shell-process-sessions';
+import { signalCommandProcess, spawnCommandProcess } from '../../utils/command-process';
 import { truncateToBytes } from '../../utils/utf8';
 import { assessCommandSecurity, containsRecursiveRm, isReadOnlyCommand } from '../bash_security';
-import {
-  describeSandboxPlan,
-  planSandboxedCommand,
-  resolveSandboxSettings,
-  type SandboxConfig,
-} from '../sandbox';
+import { describeSandboxPlan, planSandboxedCommand, resolveSandboxSettings } from '../sandbox';
 import {
   compactOneLine,
   isExecCwdWithinWorkspace,
@@ -40,15 +39,7 @@ export const coreTool = buildTool({
     if (!command || typeof command !== 'string') {
       return { success: false, output: '', error: 'exec_command requires a command parameter' };
     }
-    // Issue #32 #3.2: 传递 abortSignal
-    return execCommand_(
-      command,
-      args.cwd as string | undefined,
-      args.timeout as number | undefined,
-      args.maxOutput as number | undefined,
-      context.abortSignal,
-      context.cwd
-    );
+    return execCommand(command, args, context);
   },
   validateInput: args =>
     validateOptionalSafeInteger(
@@ -64,7 +55,14 @@ export const coreTool = buildTool({
       'maxOutput',
       EXEC_COMMAND_MIN_OUTPUT_BYTES,
       EXEC_COMMAND_MAX_OUTPUT_BYTES
-    ),
+    ) ??
+    (args.interactive !== undefined && typeof args.interactive !== 'boolean'
+      ? 'exec_command interactive must be a boolean'
+      : undefined) ??
+    (args.yieldMs !== undefined && args.interactive !== true
+      ? 'exec_command yieldMs requires interactive: true'
+      : undefined) ??
+    validateOptionalSafeInteger(args, 'exec_command', 'yieldMs', 0, MAX_PROCESS_YIELD_MS),
   isDestructive: args => {
     const cmd = (args.command as string) || '';
     return containsRecursiveRm(cmd) || /(?:^|[;&|]\s*)(?:[^\s]+\/)?(?:mkfs|dd)(?:\s|$)/.test(cmd);
@@ -111,7 +109,7 @@ export const coreTool = buildTool({
       sandboxNote = ` [${describeSandboxPlan(plan)}]`;
     }
 
-    if (security.level === 'safe' && security.isReadOnly) {
+    if (security.level === 'safe' && security.isReadOnly && args.interactive !== true) {
       return { behavior: 'allow' };
     }
 
@@ -127,11 +125,11 @@ export const coreTool = buildTool({
   },
   isReadOnly: args => {
     const cmd = (args.command as string) || '';
-    return isReadOnlyCommand(cmd);
+    return args.interactive !== true && isReadOnlyCommand(cmd);
   },
   isConcurrencySafe: args => {
     const cmd = (args.command as string) || '';
-    return isReadOnlyCommand(cmd);
+    return args.interactive !== true && isReadOnlyCommand(cmd);
   },
   userFacingName: args => `Exec ${compactOneLine((args.command as string) || '', 80)}`,
   getSummary: (args, result) => {
@@ -216,18 +214,14 @@ function resolveExecCommandPaths(
   };
 }
 
-async function execCommand_(
+async function execCommand(
   command: string,
-  cwd?: string,
-  timeout?: number,
-  maxOutput?: number,
-  abortSignal?: AbortSignal,
-  baseCwd?: string,
-  sandbox?: SandboxConfig
+  args: Record<string, unknown>,
+  context: ToolContext
 ): Promise<ToolResult> {
   let paths: { workdir: string; projectRoot: string };
   try {
-    paths = resolveExecCommandPaths(cwd, baseCwd);
+    paths = resolveExecCommandPaths(args.cwd as string | undefined, context.cwd);
   } catch (error) {
     return {
       success: false,
@@ -243,7 +237,7 @@ async function execCommand_(
   const plan = planSandboxedCommand(command, {
     cwd: workdir,
     projectRoot,
-    settings: sandbox ?? resolveSandboxSettings(projectRoot),
+    settings: resolveSandboxSettings(projectRoot),
   });
   if (!plan.ok) {
     return {
@@ -255,10 +249,38 @@ async function execCommand_(
     };
   }
 
-  return new Promise(resolve => {
-    const timeoutMs = timeout ?? 30000;
-    const maxBytes = maxOutput ?? 51200; // Default 50KB, Issue #28 fix
+  const timeoutMs = (args.timeout as number | undefined) ?? 30_000;
+  const maxBytes = (args.maxOutput as number | undefined) ?? 51_200;
+  const { abortSignal } = context;
+  if (args.interactive === true) {
+    if (!context.shellProcesses) {
+      return {
+        success: false,
+        output: '',
+        error: 'Interactive processes require an active runtime turn.',
+      };
+    }
+    if (plan.backend === 'docker') {
+      return {
+        success: false,
+        output: '',
+        error: 'The Docker sandbox does not support interactive process sessions.',
+      };
+    }
+    return context.shellProcesses.start({
+      file: plan.file,
+      args: plan.args,
+      cwd: workdir,
+      projectRoot,
+      backend: plan.backend,
+      timeoutMs,
+      maxOutputBytes: maxBytes,
+      yieldMs: (args.yieldMs as number | undefined) ?? DEFAULT_PROCESS_YIELD_MS,
+      signal: abortSignal,
+    });
+  }
 
+  return new Promise(resolve => {
     // The docker backend bind-mounts `workdir` into the container; the host
     // directory must exist at container-creation time or the mount fails with a
     // confusing "nonexistent directory" error. Create it deterministically
@@ -273,11 +295,7 @@ async function execCommand_(
 
     // Use spawn for streaming output with truncation support. The user command
     // is a single argv element, so no intermediate shell re-parses it.
-    const useProcessGroup = process.platform !== 'win32';
-    const child = spawn(plan.file, plan.args, {
-      cwd: workdir,
-      detached: useProcessGroup,
-    });
+    const child = spawnCommandProcess(plan.file, plan.args, workdir);
 
     // Issue #53: exec_command runs a complete command as a single argv element
     // and never pipes input into it. If stdin stays open, stdin-reading commands
@@ -310,28 +328,9 @@ async function execCommand_(
     };
 
     const terminateChild = () => {
-      if (!child.pid || child.killed) return;
-      try {
-        if (useProcessGroup) {
-          process.kill(-child.pid, 'SIGTERM');
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        child.kill('SIGTERM');
-      }
-
+      if (killTimerId || !signalCommandProcess(child, 'SIGTERM')) return;
       killTimerId = setTimeout(() => {
-        if (!child.pid || child.killed || settled) return;
-        try {
-          if (useProcessGroup) {
-            process.kill(-child.pid, 'SIGKILL');
-          } else {
-            child.kill('SIGKILL');
-          }
-        } catch {
-          child.kill('SIGKILL');
-        }
+        if (!settled) signalCommandProcess(child, 'SIGKILL');
       }, 500);
       killTimerId.unref?.();
     };

@@ -28,6 +28,7 @@ from typing import Any
 
 from pty_test_config import write_mock_orion_config
 from pty_runner_identity import resolve_orion_command
+from pty_terminal_screen import TerminalModel
 
 
 ANSI_RE = re.compile(
@@ -63,6 +64,10 @@ class PtyOutput:
         self.fd = fd
         self.renderer = renderer
         self.chunks: list[bytes] = []
+        self.screen = None
+        if renderer == "tui":
+            size = os.get_terminal_size(fd)
+            self.screen = TerminalModel(size.lines or 24, size.columns or 80)
         self.auto_approve_permissions = True
         self.permission_pending = False
         self.permission_scan_offset = 0
@@ -72,7 +77,10 @@ class PtyOutput:
         return len(b"".join(self.chunks))
 
     def drain(self, timeout: float = 0.05) -> None:
-        self.chunks.append(read_available(self.fd, timeout))
+        chunk = read_available(self.fd, timeout)
+        self.chunks.append(chunk)
+        if self.screen:
+            self.screen.feed(chunk)
 
     def plain(self, start: int = 0) -> str:
         return strip_ansi(b"".join(self.chunks)[start:].decode("utf-8", errors="replace"))
@@ -129,10 +137,15 @@ class PtyOutput:
         time.sleep(0.15)
 
 
-def owned_draft_visible(plain: str, value: str) -> bool:
-    """Only the last owned composer row may acknowledge the current draft."""
-    rows = re.findall(r"│ › ([^\r\n]*)", plain)
-    return bool(rows) and value[-48:] in rows[-1]
+def owned_draft_visible(screen: TerminalModel, value: str) -> bool:
+    """Read past wrapped prompt rows only up to the real cursor."""
+    start = screen.composer_start()
+    if start is None:
+        return False
+    lines = screen.lines()
+    preceding = [line[2:].rstrip() for line in lines[start:screen.row]]
+    draft = "".join(preceding) + lines[screen.row][2:screen.col]
+    return "".join(draft.split()) == "".join(value.split())
 
 
 def send(output: PtyOutput, value: str, key: bytes = b"\r") -> None:
@@ -142,6 +155,8 @@ def send(output: PtyOutput, value: str, key: bytes = b"\r") -> None:
         # ownership between those events.
         os.write(output.fd, value.encode("utf-8") + key)
         return
+    screen = output.screen
+    assert screen is not None
 
     # The startup banner precedes raw mode and input ownership. Kernel echo
     # cannot acknowledge a draft, and the palette may show intermediary rows.
@@ -149,11 +164,9 @@ def send(output: PtyOutput, value: str, key: bytes = b"\r") -> None:
     while time.monotonic() < deadline:
         output.drain(0.01)
         flags = termios.tcgetattr(output.fd)[3]
-        plain = output.plain()
         if (
             not flags & (termios.ICANON | termios.ECHO)
-            and any(mode in plain for mode in ("BUILD", "PLAN", "AUTO"))
-            and "│ › " in plain
+            and screen.composer_start() is not None
         ):
             break
     else:
@@ -164,7 +177,7 @@ def send(output: PtyOutput, value: str, key: bytes = b"\r") -> None:
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         output.drain(0.01)
-        if owned_draft_visible(output.plain(mark), value):
+        if owned_draft_visible(screen, value):
             os.write(output.fd, key)
             return
     raise AssertionError(f"Current owned composer never acknowledged {value!r}: {output.plain(mark)[-1500:]}")

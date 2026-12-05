@@ -89,6 +89,7 @@ function expectNoUnselectedModules(receipt: ModuleProbeReceipt, selected: string
     'glob',
     'grep',
     'list-files',
+    'process-session',
     'read-file',
     'write-file',
   ]) {

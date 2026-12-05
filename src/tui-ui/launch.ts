@@ -1,5 +1,6 @@
 import {
   AgentRuntimeController,
+  FollowupQueueConflictError,
   type AgentRuntimeInput,
 } from '../runtime/agent-runtime-controller';
 import { format as formatConsoleMessage } from 'util';
@@ -7,22 +8,17 @@ import {
   resolveUiRendererCapabilities,
   type ModelPickerRequest,
   type OrionCodeUiRuntime,
-  type SessionPickerRequest,
   type UiEventSink,
 } from '../runtime/ui-events';
 import { contextUsageStatusText, createStatusSnapshot } from '../runtime/ui-view-model';
 import { TuiRunner } from './runner';
-import { InlineTerminalSurface } from './inline-surface';
+import { copyResponseToClipboard } from './response-clipboard';
+import { TerminalViewport, TERMINAL_RESTORE } from './terminal-viewport';
 import { FileToolDetailRepository } from '../runtime/tool-detail-repository';
-import { TranscriptInspectorSurface } from './transcript-inspector-surface';
 import { spawn } from 'child_process';
-import { renderTuiStartupBanner, shouldRenderTuiMascot } from './terminal-image';
+import { layoutTuiStartupBanner } from './terminal-image';
 import { resolveTuiThemePreference } from './theme';
-
-const DISABLE_BRACKETED_PASTE = '\x1b[?2004l';
-const SHOW_CURSOR = '\x1b[?25h';
-const ENABLE_AUTOWRAP = '\x1b[?7h';
-const EXIT_ALTERNATE_SCREEN = '\x1b[?1049l';
+import { loadSessionPickerPreview } from './session-picker-preview';
 
 export interface TuiLaunchOptions {
   input?: NodeJS.ReadStream;
@@ -45,8 +41,10 @@ export async function launchTuiUI(
 
   let runner!: TuiRunner;
   let controller!: AgentRuntimeController;
-  let surface!: InlineTerminalSurface;
+  let surface!: TerminalViewport;
   let stopping = false;
+  let rendererFailed = false;
+  let editorAbort: AbortController | undefined;
   let settled = false;
   let resolveLaunch: (() => void) | null = null;
   // Once guard: shared cleanup promise so concurrent stop calls share one execution.
@@ -54,13 +52,7 @@ export async function launchTuiUI(
   let restoreConsole: (() => void) | null = null;
   let unsubscribeRuntimeStore: (() => void) | null = null;
 
-  const dimensions = () => {
-    const size = readTtyDimensions(output);
-    return {
-      width: Math.max(24, size.width),
-      height: Math.max(8, size.height),
-    };
-  };
+  const dimensions = () => readTtyDimensions(output);
 
   const finishLaunch = (): void => {
     if (settled) return;
@@ -87,9 +79,7 @@ export async function launchTuiUI(
       /* best effort */
     }
     try {
-      output.write(
-        `${SHOW_CURSOR}${ENABLE_AUTOWRAP}${DISABLE_BRACKETED_PASTE}${EXIT_ALTERNATE_SCREEN}\n`
-      );
+      output.write(TERMINAL_RESTORE);
     } catch {
       /* best effort */
     }
@@ -111,11 +101,6 @@ export async function launchTuiUI(
     if (cleanupPromise) return cleanupPromise;
 
     cleanupPromise = (async () => {
-      // Clear any pending resize debounce timer.
-      if (resizeDebounceTimer !== null) {
-        clearTimeout(resizeDebounceTimer);
-        resizeDebounceTimer = null;
-      }
       // Remove listeners first to prevent re-entrancy.
       try {
         input.off('data', handleData);
@@ -133,6 +118,53 @@ export async function launchTuiUI(
         /* ok */
       }
       try {
+        process.off('unhandledRejection', onUnhandledRejection);
+      } catch {
+        /* ok */
+      }
+
+      unsubscribeRuntimeStore?.();
+      unsubscribeRuntimeStore = null;
+
+      // Start cancellation promptly, but release the terminal even if an active tool is slow to stop.
+      const turnStopped = controller?.stopActiveTurn().catch(() => undefined);
+      const editorWasActive = Boolean(editorAbort);
+      editorAbort?.abort();
+      runner?.stop();
+
+      try {
+        const history =
+          rendererFailed || editorWasActive
+            ? undefined
+            : runner?.completedHistoryRows(dimensions().width);
+        await surface?.unmount(history);
+      } catch {
+        emergencyRestore();
+      } finally {
+        // While replay is draining, VINTR in canonical mode can flush the shell's output queue.
+        try {
+          input.setRawMode?.(false);
+        } catch {
+          /* best effort */
+        }
+        try {
+          input.pause();
+        } catch {
+          /* best effort */
+        }
+      }
+
+      restoreConsole?.();
+      restoreConsole = null;
+
+      await turnStopped;
+      // Runtime shutdown follows terminal restoration and turn cancellation.
+      try {
+        await runtime.shutdown();
+      } catch {
+        /* best effort */
+      }
+      try {
         process.off('SIGINT', handleSigint);
       } catch {
         /* ok */
@@ -146,91 +178,6 @@ export async function launchTuiUI(
         process.off('SIGHUP', handleSighup);
       } catch {
         /* ok */
-      }
-      try {
-        process.off('unhandledRejection', onUnhandledRejection);
-      } catch {
-        /* ok */
-      }
-
-      unsubscribeRuntimeStore?.();
-      unsubscribeRuntimeStore = null;
-
-      // Stop active turn (controller may not exist if init failed).
-      if (controller) {
-        try {
-          await controller.stopActiveTurn();
-        } catch {
-          /* best effort — don't block cleanup */
-        }
-      }
-
-      if (runner) {
-        try {
-          await runner.closeModalSurface();
-          await runner.flushTranscriptCommits();
-        } catch {
-          /* best effort */
-        }
-      }
-
-      // Restore raw mode.
-      try {
-        if (typeof input.setRawMode === 'function') {
-          input.setRawMode(false);
-        }
-      } catch {
-        /* best effort */
-      }
-      try {
-        input.pause();
-      } catch {
-        /* best effort */
-      }
-
-      // Stop scheduler before surface cleanup (prevents pending renders).
-      if (runner) {
-        try {
-          runner.stop();
-        } catch {
-          /* best effort */
-        }
-      }
-
-      // Flush surface queue to ensure all pending writes complete.
-      if (surface) {
-        try {
-          await surface.flush();
-        } catch {
-          /* best effort */
-        }
-      }
-
-      // Unmount surface (clears ephemeral live region only).
-      if (surface) {
-        try {
-          await surface.unmount();
-        } catch {
-          /* best effort */
-        }
-      }
-
-      restoreConsole?.();
-      restoreConsole = null;
-
-      // Restore terminal state: cursor, autowrap, bracketed paste.
-      // NO alternate-screen exit, NO full clear, NO erasing committed scrollback.
-      try {
-        output.write(`${SHOW_CURSOR}${ENABLE_AUTOWRAP}${DISABLE_BRACKETED_PASTE}`);
-      } catch {
-        /* best effort */
-      }
-
-      // Runtime shutdown last; preserves original exit code/signal semantics.
-      try {
-        await runtime.shutdown();
-      } catch {
-        /* best effort */
       }
     })();
 
@@ -255,86 +202,26 @@ export async function launchTuiUI(
     finishLaunch();
   };
 
-  /**
-   * Handle renderer-layer errors. Emergency restore first, then report.
-   */
   const failRenderer = (error: unknown): void => {
     if (stopping) return;
     stopping = true;
-
-    // Emergency restore independent of partially-constructed objects.
-    emergencyRestore();
-
-    // Report sanitized renderer-layer error to stderr.
-    try {
-      const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`\nTUI renderer error: ${message}\n`);
-    } catch {
-      /* best effort */
-    }
-
-    // Attempt full cleanup (may partially fail — that's ok).
-    // Ensure finishLaunch() runs on both success and rejection so the error
-    // path always completes and no unhandled promise rejection escapes.
+    rendererFailed = true;
     void cleanup()
-      .catch(() => {
-        // Cleanup failure must not mask the original renderer error.
-        emergencyRestore();
-      })
+      .catch(emergencyRestore)
       .finally(() => {
-        finishLaunch();
+        try {
+          const message = error instanceof Error ? error.message : String(error);
+          process.stderr.write(`\nTUI renderer error: ${message}\n`);
+        } catch {
+          /* best effort */
+        } finally {
+          finishLaunch();
+        }
       });
   };
 
-  const consumeSessionPickerSelection = (inputValue: string): string | AgentRuntimeInput => {
-    const overlay = runner.getState().overlay;
-    if (overlay?.type !== 'sessions') return inputValue;
-
-    runner.dispatch({ type: 'closeOverlay' });
-    const request: SessionPickerRequest = overlay.request;
-    const trimmed = inputValue.trim();
-    if (!trimmed) {
-      const selected = request.sessions[overlay.selectedIndex];
-      if (!selected) {
-        runner.events.append({ role: 'error', content: 'No session selected.' });
-        return '';
-      }
-      return {
-        type: 'select_session',
-        sessionId: selected.id,
-        allProjects: request.allProjects,
-        source: 'picker',
-      };
-    }
-
-    if (trimmed.startsWith('/')) return trimmed;
-
-    const numeric = trimmed.match(/^#?(\d+)$/);
-    if (numeric) {
-      const index = Number(numeric[1]) - 1;
-      const selected = request.sessions[index];
-      if (!selected) {
-        runner.events.append({ role: 'error', content: `No session at index ${numeric[1]}.` });
-        return '';
-      }
-      return {
-        type: 'select_session',
-        sessionId: selected.id,
-        allProjects: request.allProjects,
-        source: 'picker',
-      };
-    }
-
-    return {
-      type: 'select_session',
-      sessionId: trimmed,
-      allProjects: request.allProjects,
-      source: 'picker',
-    };
-  };
-
   const submit = (rawInput: string): boolean | void => {
-    const selectedInput = consumeModelPickerSelection(consumeSessionPickerSelection(rawInput));
+    const selectedInput = consumeModelPickerSelection(rawInput);
     const runtimeInput: AgentRuntimeInput =
       typeof selectedInput === 'string'
         ? { type: 'submit', text: selectedInput.trim(), source: 'composer' }
@@ -355,10 +242,7 @@ export async function launchTuiUI(
     }
   };
 
-  const consumeModelPickerSelection = (
-    inputValue: string | AgentRuntimeInput
-  ): string | AgentRuntimeInput => {
-    if (typeof inputValue !== 'string') return inputValue;
+  const consumeModelPickerSelection = (inputValue: string): string | AgentRuntimeInput => {
     const overlay = runner.getState().overlay;
     if (overlay?.type !== 'model') return inputValue;
 
@@ -425,25 +309,14 @@ export async function launchTuiUI(
     }
   };
 
-  let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  const RESIZE_DEBOUNCE_MS = 100;
-
   const handleResize = (): void => {
     if (stopping) return;
-    runner.beginResize(dimensions().width);
-    if (resizeDebounceTimer !== null) {
-      clearTimeout(resizeDebounceTimer);
-    }
-    resizeDebounceTimer = setTimeout(() => {
-      resizeDebounceTimer = null;
-      if (stopping) return;
-      const { width, height } = dimensions();
-      runner.resize(width, height);
-    }, RESIZE_DEBOUNCE_MS);
+    const size = dimensions();
+    runner.resize(size.width, size.height);
   };
 
   const handleSigint = (): void => {
-    handleCtrlC();
+    if (!stopping && !editorAbort) handleCtrlC();
   };
 
   // SIGTERM/SIGHUP: direct cancel + cleanup (no "double Ctrl+C" product semantics).
@@ -456,41 +329,24 @@ export async function launchTuiUI(
   };
 
   try {
-    // Primary-screen inline surface: no alternate screen (1049).
+    // The same alternate-screen viewport serves chat and all history views.
     const { width, height } = dimensions();
     const startupSnapshot = runtime.store.getSnapshot();
     const suppressColor =
       Object.prototype.hasOwnProperty.call(env, 'NO_COLOR') || env.FORCE_COLOR === '0';
-    const renderMascot = shouldRenderTuiMascot({
-      suppressColor,
-      mascot: runtime.config.ui?.mascot,
-      theme: runtime.config.ui?.theme,
-    });
-    output.write(
-      renderTuiStartupBanner({
-        cwd: runtime.cwd,
-        version: runtime.version,
-        model: startupSnapshot.currentModel || runtime.config.model,
-        terminalWidth: width,
-        suppressColor,
-        mascot: runtime.config.ui?.mascot,
-        theme: runtime.config.ui?.theme,
-      })
-    );
-    surface = new InlineTerminalSurface({ output });
-    const inspectorSurface = new TranscriptInspectorSurface(output);
-    // Mount enters the same serialized queue as subsequent paints. Start it
-    // synchronously so input listeners are installed in this turn; awaiting it
-    // here creates a window where early keystrokes are dropped.
-    void surface.mount(width, height).catch(error => failRenderer(error));
-    // surface.mount() enables bracketed paste and hides cursor; no need for
-    // redundant output.write of those sequences.
+    surface = new TerminalViewport({ output });
+    // Queue mount before the first paint without delaying input listener setup.
+    void surface.mount().catch(failRenderer);
     runner = new TuiRunner({
       output,
       width,
       height,
       cwd: runtime.cwd,
       onSubmit: submit,
+      onSelectSession: (sessionId, allProjects) =>
+        controller.handle({ type: 'select_session', sessionId, allProjects, source: 'picker' })
+          .type === 'command_handled',
+      loadSessionPreview: loadSessionPickerPreview,
       onQueueSubmit: text =>
         controller.handle({ type: 'queue_followup', text, source: 'composer' }).type ===
         'followup_queued',
@@ -509,6 +365,24 @@ export async function launchTuiUI(
       },
       onQueueClear: () => {
         controller.handle({ type: 'manage_followup_queue', action: 'clear', source: 'command' });
+      },
+      onQueueMutation: mutation => {
+        const { itemId, revision } = mutation;
+        try {
+          if (mutation.type === 'move') {
+            controller.moveFollowupQueueItem(itemId, revision, mutation.index);
+          } else if (mutation.type === 'remove') {
+            controller.removeFollowupQueueItem(itemId, revision);
+          } else {
+            const result = controller.editFollowupQueueItem(itemId, revision, mutation.text);
+            if (result.type === 'empty') return 'Enter a message to save.';
+            if (result.type !== 'followup_queue_changed') return 'Message exceeds the queue limit.';
+          }
+        } catch (error) {
+          if (error instanceof FollowupQueueConflictError)
+            return 'Message already sent or changed.';
+          throw error;
+        }
       },
       onPermissionDecision: (requestId, approved, scope) => {
         controller.handle({
@@ -530,29 +404,61 @@ export async function launchTuiUI(
       theme: resolveTuiThemePreference(runtime.config.ui?.theme ?? 'orion-pixel'),
       themeId: runtime.config.ui?.theme ?? 'orion-pixel',
       statusLine: runtime.config.ui?.statusLine,
-      mascot: renderMascot,
+      startupRows: terminalWidth =>
+        layoutTuiStartupBanner({
+          cwd: runtime.cwd,
+          version: runtime.version,
+          terminalWidth,
+          suppressColor,
+          mascot: runtime.config.ui?.mascot,
+          theme: runtime.config.ui?.theme,
+        }),
       keymap: runtime.config.ui?.keymap,
       motion: runtime.config.ui?.motion,
       onSurfaceError: failRenderer,
       detailRepository: new FileToolDetailRepository(),
-      inspectorSurface,
+      copyToClipboard: markdown =>
+        copyResponseToClipboard(markdown, {
+          env,
+          writeTerminal: sequence => surface.writeClipboardControl(sequence),
+        }),
       onOpenExternalEditor: async filePath => {
-        await surface.suspend();
+        if (stopping) return;
+        editorAbort = new AbortController();
         input.off('data', handleData);
         try {
+          await surface.suspend().catch(error => {
+            failRenderer(error);
+            throw error;
+          });
+          if (stopping) return;
           if (typeof input.setRawMode === 'function') input.setRawMode(false);
           input.pause();
-          await launchExternalEditor(filePath);
+          await launchExternalEditor(filePath, editorAbort.signal);
         } finally {
+          editorAbort = undefined;
           if (!stopping) {
-            input.resume();
-            if (typeof input.setRawMode === 'function') input.setRawMode(true);
-            input.on('data', handleData);
-            await surface.restore(() => null, dimensions().width, dimensions().height);
+            try {
+              await surface.restore();
+              const { width, height } = dimensions();
+              runner.resize(width, height);
+              runner.redraw();
+              if (typeof input.setRawMode === 'function') input.setRawMode(true);
+              input.on('data', handleData);
+              input.resume();
+            } catch (error) {
+              failRenderer(error);
+              throw error;
+            }
           }
         }
       },
     });
+    if (stopping) {
+      await cleanup();
+      return;
+    }
+
     restoreConsole = installTuiConsoleBridge(runner.events, () => stopping);
     const dispatchStatusSnapshot = (phase: 'ready' | 'running'): string => {
       const runtimeSnapshot = runtime.store.getSnapshot();
@@ -581,6 +487,7 @@ export async function launchTuiUI(
     });
     controller = new AgentRuntimeController({
       runtime,
+      onRestoreTranscriptHistory: source => runner.setTranscriptHistorySource(source),
       events: runner.events,
       uiCapabilities: resolveUiRendererCapabilities(undefined, 'tui'),
       uiRenderer: 'tui',
@@ -588,6 +495,8 @@ export async function launchTuiUI(
       // OrionSessionRunner projects the durable Thread user item. A second
       // controller-owned optimistic append would render every submission twice.
       echoSubmittedInput: false,
+      revisionStatus: 'Steer received',
+      restartingStatus: 'Applying steer',
       runningStatus: () => dispatchStatusSnapshot('running'),
       readyStatus: () => dispatchStatusSnapshot('ready'),
     });
@@ -607,10 +516,12 @@ export async function launchTuiUI(
     process.on('unhandledRejection', onUnhandledRejection);
 
     await new Promise<void>(resolve => {
-      resolveLaunch = resolve;
+      if (settled) resolve();
+      else resolveLaunch = resolve;
     });
   } catch (error) {
     failRenderer(error);
+    await cleanup().catch(emergencyRestore);
     throw error;
   }
 }
@@ -663,14 +574,14 @@ export function parseExternalEditorCommand(commandLine: string): string[] {
   return args;
 }
 
-function launchExternalEditor(filePath: string): Promise<void> {
+function launchExternalEditor(filePath: string, signal: AbortSignal): Promise<void> {
   const editorCommand = process.env.VISUAL || process.env.EDITOR || 'vi';
   const [editor, ...editorArgs] = parseExternalEditorCommand(editorCommand);
   if (!editor) {
     return Promise.reject(new Error('$VISUAL/$EDITOR does not name an executable'));
   }
   return new Promise((resolve, reject) => {
-    const child = spawn(editor, [...editorArgs, filePath], { stdio: 'inherit' });
+    const child = spawn(editor, [...editorArgs, filePath], { stdio: 'inherit', signal });
     child.once('error', reject);
     child.once('exit', (code, signal) => {
       if (code === 0) {

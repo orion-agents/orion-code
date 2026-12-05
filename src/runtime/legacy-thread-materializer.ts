@@ -12,6 +12,7 @@ import { basename, join, resolve } from 'path';
 
 import { atomicWriteFileSync } from '../services/atomic-write';
 import { withFileLockSync } from '../services/file-lock';
+import { readBoundedRegularFileSync } from '../utils/bounded-file';
 import {
   getProjectSessionMetaPath,
   getProjectThreadV2ImportReceiptPath,
@@ -269,10 +270,49 @@ export function openSessionCheckpointStorageV1(
   const index = readThreadCutoverIndex(indexPath);
   const entry = index.sessions[sessionId];
   if (!entry) return undefined;
+  return openBoundSessionCheckpoint(projectPath, sessionId, entry, index.generation);
+}
+
+/** Classify the storage binding even when its cached checkpoint is unavailable. */
+export function peekSessionCheckpointStorageV1(
+  projectPathInput: string,
+  sessionId: string,
+  maxBytes: number
+):
+  | { readonly kind: 'legacy' }
+  | {
+      readonly kind: 'thread';
+      readonly checkpoint: OpenedSessionCheckpointStorageV1 | undefined;
+    } {
+  const projectPath = resolve(projectPathInput);
+  const index = readThreadCutoverIndex(getProjectThreadsV2IndexPath(projectPath), maxBytes);
+  if (!Object.prototype.hasOwnProperty.call(index.sessions, sessionId)) return { kind: 'legacy' };
+  return {
+    kind: 'thread',
+    checkpoint: openBoundSessionCheckpoint(
+      projectPath,
+      sessionId,
+      index.sessions[sessionId],
+      index.generation,
+      maxBytes
+    ),
+  };
+}
+
+function openBoundSessionCheckpoint(
+  projectPath: string,
+  sessionId: string,
+  entry: ThreadCutoverIndexEntryV1,
+  generation: number,
+  maxBytes?: number
+): OpenedSessionCheckpointStorageV1 | undefined {
   const store = new ThreadEventStore(getProjectThreadsV2Dir(projectPath), entry.threadId, {
     maxReplayEvents: Math.max(10_000, entry.cursor),
   });
-  const head = store.capturePersistedCheckpointHead();
+  const head =
+    maxBytes === undefined
+      ? store.capturePersistedCheckpointHead()
+      : store.peekPersistedCheckpointHead(maxBytes);
   if (
     !head ||
     head.cursor < entry.cursor ||
@@ -295,7 +335,7 @@ export function openSessionCheckpointStorageV1(
       threadId: entry.threadId,
       cursor: head.cursor,
       projectionDigest: head.projectionDigest,
-      generation: index.generation,
+      generation,
     }),
     store,
     head,
@@ -916,12 +956,20 @@ function assertSourceUnchanged(
   }
 }
 
-function readThreadCutoverIndex(path: string): ThreadCutoverIndexV1 {
-  if (!existsSync(path)) return emptyIndex();
+function readThreadCutoverIndex(path: string, maxBytes?: number): ThreadCutoverIndexV1 {
+  if (maxBytes === undefined && !existsSync(path)) return emptyIndex();
   let index: ThreadCutoverIndexV1;
   try {
-    index = JSON.parse(readFileSync(path, 'utf8')) as ThreadCutoverIndexV1;
-  } catch {
+    const contentText =
+      maxBytes === undefined
+        ? readFileSync(path, 'utf8')
+        : readBoundedRegularFileSync(path, maxBytes)?.toString('utf8');
+    if (contentText === undefined) throw new Error('Thread cutover index exceeds preview limits');
+    index = JSON.parse(contentText) as ThreadCutoverIndexV1;
+  } catch (error) {
+    if (maxBytes !== undefined && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return emptyIndex();
+    }
     throw indexCorrupt(`Thread cutover index is unreadable: ${path}`);
   }
   const { digest: _digest, ...content } = index;

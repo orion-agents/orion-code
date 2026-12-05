@@ -1,5 +1,9 @@
 import { verificationToolStatus } from '../framework/verification-command';
-import type { AgentRuntimeRunnerV1, AgentRuntimeRunInputOptionsV1 } from './agent-runtime-runner';
+import {
+  PendingFollowupChangedError,
+  type AgentRuntimeRunnerV1,
+  type AgentRuntimeRunInputOptionsV1,
+} from './agent-runtime-runner';
 import {
   createAgentRuntimeEventSinkFromUiEvents,
   type AgentRuntimeEvent,
@@ -273,7 +277,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
     await this.runtime.waitForIdle();
     this.assertOpen();
     throwIfAborted(signal);
-    if (!pending.isPending()) throw new ThreadUiAdmissionError('pending follow-up changed');
+    if (!pending.isPending()) throw new PendingFollowupChangedError();
     return this.runtime.startPendingFollowup(pending.id, input, mode);
   }
 
@@ -578,6 +582,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
       }
       this.toolReceiptFacts.delete(presentation.itemId);
       const success = receipt?.success ?? event.payload.type === 'item.completed';
+      const output = presentation.content || terminal.error;
       const verification =
         receipt?.toolName === 'exec_command'
           ? verificationToolStatus(receipt.result.metadata?.verification)
@@ -599,9 +604,12 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
           ...(terminal.summary ? { summary: terminal.summary } : {}),
           ...(terminal.error ? { error: terminal.error } : {}),
           ...(verification ? { verification } : {}),
-          ...(presentation.content
-            ? { outputBytes: Buffer.byteLength(presentation.content, 'utf8') }
-            : {}),
+          ...(receipt?.result.artifactRef ? { artifactRef: receipt.result.artifactRef } : {}),
+          ...(receipt?.result.outputBytes !== undefined
+            ? { outputBytes: receipt.result.outputBytes }
+            : presentation.content
+              ? { outputBytes: Buffer.byteLength(presentation.content, 'utf8') }
+              : {}),
           ...(receipt
             ? {
                 authorization: projectToolAuthorization(receipt),
@@ -616,15 +624,16 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
         entry: {
           ...toolTranscriptEntry({
             callId: presentation.itemId,
+            turnId: event.turnId,
             sequence: presentation.sequence,
             name: presentation.name,
             success,
             command: presentation.command,
             output: verificationNote
-              ? [presentation.content || terminal.error, verificationNote]
-                  .filter(Boolean)
-                  .join('\n')
-              : presentation.content || terminal.error,
+              ? [output, verificationNote].filter(Boolean).join('\n')
+              : output,
+            historyOutput: receipt?.result.output || output,
+            artifactRef: receipt?.result.artifactRef,
           }),
           live: false,
         },

@@ -2,7 +2,7 @@
 
 面向终端、本地优先的目标驱动 Coding Agent（CLI/TUI）。
 
-> v0.4.8 候选版让模型决定回合结束，并单独报告命令验证结果。
+> v0.4.9 候选版修复终端缩放时 TUI 回复重复及输入框重绘问题。
 > 全局配置使用 `orion.yaml`，可恢复 v0.4.7 创建的会话。
 > 源码版本号、本地可运行、候选包验收与 npm 发布分别记录，不互相替代。
 
@@ -28,15 +28,15 @@
 用构建产出的候选包安装，请替换为实际路径。
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.8.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.4.9.tgz
 orion --version
 orion doctor
 ```
 
-确认 npm 已有 0.4.8 后，可按固定版本安装。
+确认 npm 已有 0.4.9 后，可按固定版本安装。
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.8
+npm install -g @orion-agents/orion-code@0.4.9
 ```
 
 从源码运行：
@@ -104,7 +104,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.4.8
+npm run release:check -- --expected-version 0.4.9
 ```
 
 准出需绑定同一 tarball 的 SHA-256 与源码身份，在三个 Node floor 验证安装后的 CLI、TUI、

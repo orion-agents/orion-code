@@ -13,8 +13,9 @@ import { hasVisibleAssistantText } from '../utils/terminal-text';
 import { supportsExecutionChecklist } from '../harness/task-checklist';
 import { createLoopBudgetStopView } from './ui-view-model';
 import type { OrionCodeTool, ToolContext } from '../framework/tool';
+import { TurnShellProcesses } from './shell-process-sessions';
 import { serializeToolResult } from '../framework/tool-serializer';
-import type { LLMService, Message, StreamCallbacks } from '../services/llm';
+import type { LLMService, Message, StreamCallbacks, StructuredOutputSchema } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
 import { isReadOnlyCommand } from '../tools/bash_security';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
@@ -99,6 +100,7 @@ export function serializeAgentLoopOutcome(
 
 export interface AgentLoopOptionsV1 {
   readonly llm: LLMService;
+  readonly outputSchema?: StructuredOutputSchema;
   readonly taskContext: TaskContextService;
   readonly steps: AgentLoopStepFactoryV1;
   readonly gateway: ToolGateway;
@@ -140,6 +142,18 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
   constructor(private readonly options: AgentLoopOptionsV1) {}
 
   async run(context: ThreadTurnExecutionContextV1): Promise<ThreadTurnOutcomeV1> {
+    const shellProcesses = new TurnShellProcesses(context.abortSignal);
+    try {
+      return await this.runTurn(context, shellProcesses);
+    } finally {
+      await shellProcesses.close();
+    }
+  }
+
+  private async runTurn(
+    context: ThreadTurnExecutionContextV1,
+    shellProcesses: TurnShellProcesses
+  ): Promise<ThreadTurnOutcomeV1> {
     const progressAtAdmission = this.options.taskContext.progressState();
     const bindRecovery = this.options.previousCommitDigest
       ? createTaskRecoveryBinder(
@@ -272,6 +286,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
                 toolExecutor: (name, args, abortSignal, metadata) =>
                   this.invokeTool(
                     context,
+                    shellProcesses,
                     activeStep!,
                     name,
                     args,
@@ -285,6 +300,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
           };
         },
         llm: this.options.llm,
+        outputSchema: this.options.outputSchema,
         abortSignal: context.abortSignal,
         streamCallbacks,
         harness,
@@ -445,6 +461,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
 
   private async invokeTool(
     context: ThreadTurnExecutionContextV1,
+    shellProcesses: TurnShellProcesses,
     snapshot: StepSnapshotV1,
     name: string,
     args: Record<string, unknown>,
@@ -458,13 +475,11 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       this.options.enableTaskTodos === true && supportsExecutionChecklist(context.mode);
     const descriptor = snapshot.toolRouter.resolveDescriptor(name);
     const workspaceWrite = mayChangeWorkspace(descriptor, args);
+    const readOnlyShellCall =
+      (descriptor?.name === 'exec_command' || descriptor?.name === 'process_session') &&
+      !workspaceWrite;
     let prerequisiteFailure: string | undefined;
-    if (
-      answeringQuestion &&
-      descriptor &&
-      !descriptor.risk.readOnly &&
-      (descriptor.name !== 'exec_command' || workspaceWrite)
-    ) {
+    if (answeringQuestion && descriptor && !descriptor.risk.readOnly && !readOnlyShellCall) {
       prerequisiteFailure = 'Answer the current question without modifying the task or workspace.';
     } else if (executionChecklist && workspaceWrite) {
       prerequisiteFailure = this.options.taskContext.deferredWorkspaceWriteReason({
@@ -497,7 +512,7 @@ export class AgentLoopV1 implements ThreadTurnRunnerV1 {
       snapshot,
       toolName: name,
       args,
-      context: toolContext,
+      context: { ...toolContext, shellProcesses },
       abortSignal,
       prerequisiteFailure,
       taskRecovery: answeringQuestion
@@ -530,9 +545,10 @@ function mayChangeWorkspace(
   args: Record<string, unknown>
 ): boolean {
   if (descriptor?.risk.effect !== 'workspace_write') return false;
+  if (descriptor.name === 'process_session') return args.action === 'write';
   if (descriptor.name === 'edit_file' && args.preview === true) return false;
   if (descriptor.name === 'exec_command' && typeof args.command === 'string') {
-    return !isReadOnlyCommand(args.command);
+    return args.interactive === true || !isReadOnlyCommand(args.command);
   }
   return true;
 }

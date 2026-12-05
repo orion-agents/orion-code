@@ -10,6 +10,54 @@ import { isToolExternalAssertion } from './external-assertion';
 
 export const TOOL_RESULT_SCHEMA_VERSION = 1;
 
+const PROCESS_STATUSES = [
+  'running',
+  'exited',
+  'failed',
+  'cancelled',
+  'timed_out',
+  'aborted',
+] as const;
+
+export interface ProcessToolMetadata {
+  processId: string;
+  processStatus: (typeof PROCESS_STATUSES)[number];
+  outputTruncated: boolean;
+  exitCode?: number;
+  signal?: string;
+  inputQueued?: true;
+}
+
+/** Keep only bounded lifecycle fields when projecting a first-party process receipt. */
+export function projectProcessMetadata(
+  metadata?: Record<string, unknown>
+): ProcessToolMetadata | undefined {
+  if (!metadata) return undefined;
+  const { processId, processStatus, outputTruncated, exitCode, signal, inputQueued } = metadata;
+  if (
+    typeof processId !== 'string' ||
+    !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u.test(processId) ||
+    !PROCESS_STATUSES.includes(processStatus as ProcessToolMetadata['processStatus'])
+  )
+    return undefined;
+  return {
+    processId,
+    processStatus: processStatus as ProcessToolMetadata['processStatus'],
+    outputTruncated: outputTruncated === true,
+    ...(processStatus !== 'running' &&
+    typeof exitCode === 'number' &&
+    Number.isSafeInteger(exitCode)
+      ? { exitCode }
+      : {}),
+    ...(processStatus !== 'running' &&
+    typeof signal === 'string' &&
+    /^SIG[A-Z0-9]{1,12}$/u.test(signal)
+      ? { signal }
+      : {}),
+    ...(inputQueued === true ? { inputQueued } : {}),
+  };
+}
+
 /**
  * Serialize a ToolResult to a JSON string with schema version.
  */

@@ -1,5 +1,6 @@
 import type {
   EditPreviewRequest,
+  FollowupQueueItem,
   FollowupQueueSnapshot,
   ModelPickerRequest,
   RuntimeSubtaskEvent,
@@ -31,16 +32,23 @@ import {
 } from '../runtime/ui-view-model';
 import type { TuiPickerItem } from './pickers';
 import type { AgentModeSnapshot } from '../framework/agent-mode';
+import {
+  openSessionPicker,
+  searchSessionPicker,
+  type SessionPickerOverlay,
+} from './session-picker';
+import type { SessionPickerPreviewMessage } from './session-picker-preview';
 
 /** Maximum subtask timeline entries (bounded for long-session safety). */
 const MAX_SUBTASK_TIMELINE = 100;
-const MAX_RECENT_TOOL_DETAILS = 512;
+const MAX_RUNTIME_TOOL_EVENTS = 1024;
 
 export type TuiPromptState = Pick<PromptState, 'value' | 'cursor'>;
 
 export interface TuiTranscriptRecord extends TranscriptEntry {
   finalized: boolean;
   revision: number;
+  completedOrder?: number;
 }
 
 interface TranscriptOverlay {
@@ -55,7 +63,7 @@ interface TranscriptOverlay {
  * in the shared base and only the handful of live indexes are copied.
  *
  * The proxy target is still an Array, so existing read-only consumers (`slice`,
- * `map`, iteration, Jest assertions) keep the public contract. Append/evict
+ * `map`, iteration, Jest assertions) keep the public contract. Structural
  * operations materialize a flat array at their existing lifecycle boundaries.
  */
 const transcriptOverlays = new WeakMap<TuiTranscriptRecord[], TranscriptOverlay>();
@@ -111,18 +119,19 @@ function overlayTranscriptRecord(
   return proxy;
 }
 
+function materializeTranscript(transcript: TuiTranscriptRecord[]): TuiTranscriptRecord[] {
+  const overlay = transcriptOverlays.get(transcript);
+  const records = (overlay?.base ?? transcript).slice();
+  for (const [index, record] of overlay?.patches ?? []) records[index] = record;
+  return records;
+}
+
 function findTranscriptRecordIndex(state: TuiUiState, id: string): number {
-  // Live records are always at/after the committable boundary. Search that
-  // small tail first so a delayed surface acknowledgement cannot make token
-  // updates scan thousands of finalized prefix records.
-  for (
-    let index = state.transcript.length - 1;
-    index >= state.committableTranscriptCount;
-    index--
-  ) {
+  // Look in the active tail first so streaming updates do not scan history.
+  for (let index = state.transcript.length - 1; index >= state.completedTranscriptCount; index--) {
     if (state.transcript[index]?.id === id) return index;
   }
-  for (let index = state.committableTranscriptCount - 1; index >= 0; index--) {
+  for (let index = state.completedTranscriptCount - 1; index >= 0; index--) {
     if (state.transcript[index]?.id === id) return index;
   }
   return -1;
@@ -135,35 +144,34 @@ export interface TuiStatusState {
   message?: string;
   activeTools: number;
   activeSubtasks: number;
-  committedTranscriptEntries: number;
 }
 
 export type TuiRuntimeToolEvent =
   | ({ type: 'started' } & RuntimeToolStartedEvent)
   | ({ type: 'finished' } & RuntimeToolFinishedEvent);
 
+export interface FollowupQueueOverlay {
+  type: 'queue';
+  selectedIndex: number;
+  editor?: { itemId: string; revision: number; draft: TuiPromptState };
+  notice?: string;
+}
+
 export type TuiOverlayState =
-  | { type: 'sessions'; request: SessionPickerRequest; selectedIndex: number }
+  | SessionPickerOverlay
+  | FollowupQueueOverlay
   | { type: 'model'; request: ModelPickerRequest; selectedIndex: number }
   | { type: 'edit'; request: EditPreviewRequest; selectedIndex: number }
-  | { type: 'permission'; request: ToolPermissionRequest; selectedIndex: number }
+  | {
+      type: 'permission';
+      request: ToolPermissionRequest;
+      selectedIndex: number;
+      resumeQueue?: FollowupQueueOverlay;
+    }
   | { type: 'commands'; query: string; items: TuiPickerItem[]; selectedIndex: number }
   | { type: 'files'; base: string; query: string; items: TuiPickerItem[]; selectedIndex: number }
   | { type: 'shortcuts' }
   | null;
-
-// --- v0.2.23: Tool Inspector state ---
-
-export interface ToolInspectorState {
-  selectedIndex: number;
-  expandedCallIds: string[];
-  listOffset: number;
-  detailOffset: number;
-  searchQuery: string;
-  searchDirection: 1 | -1;
-  loadingCallIds: string[];
-  error?: string;
-}
 
 export interface TuiUiState {
   transcript: TuiTranscriptRecord[];
@@ -174,9 +182,9 @@ export interface TuiUiState {
   researchEvents: ResearchLifecycleEvent[];
   /** Renderer-neutral projection of the latest research packet. */
   research: ResearchStatusProjection | null;
-  committableTranscriptCount: number;
-  queuedTranscriptCount: number;
-  committedTranscriptCount: number;
+  /** The finalized prefix; records after this index can still change or finish out of order. */
+  completedTranscriptCount: number;
+  latestCompletionOrder: number;
   transcriptGeneration: number;
   prompt: TuiPromptState;
   statusMessage: string;
@@ -188,24 +196,10 @@ export interface TuiUiState {
   agentMode: AgentModeSnapshot;
   /** v0.2.23: Tool output view mode for adaptive collapse. */
   toolOutputViewMode: 'adaptive' | 'collapsed' | 'full';
-  /** v0.2.23: Bounded recent tool detail summaries (max 512). */
-  recentToolDetails: TuiToolDetailSummary[];
-  /** v0.2.23: Inspector state (null when closed). */
-  inspector: ToolInspectorState | null;
   /** Shared runtime Goal projection. Null when the session has no goal. */
   goal: RuntimeGoalSnapshot | null;
   effort: import('../runtime/ui-events').RuntimeEffortEvent | null;
   followupQueue: FollowupQueueSnapshot;
-}
-
-export interface TuiToolDetailSummary {
-  callId: string;
-  sequence: number;
-  toolName: string;
-  outputBytes: number;
-  state: 'success' | 'error' | 'skipped';
-  summary?: string;
-  artifactId?: string;
 }
 
 export type TuiUiAction =
@@ -226,6 +220,16 @@ export type TuiUiAction =
     }
   | { type: 'setProcessing'; processing: boolean }
   | { type: 'showSessionPicker'; request: SessionPickerRequest }
+  | {
+      type: 'setSessionPreview';
+      sessionId: string;
+      messages: readonly SessionPickerPreviewMessage[];
+    }
+  | { type: 'setModalPrompt'; prompt: TuiPromptState }
+  | { type: 'showFollowupQueue'; selectedIndex?: number }
+  | { type: 'beginFollowupEdit' }
+  | { type: 'endFollowupEdit' }
+  | { type: 'setFollowupNotice'; message: string }
   | { type: 'showModelPicker'; request: ModelPickerRequest }
   | { type: 'showEditPreview'; request: EditPreviewRequest }
   | { type: 'showPermissionRequest'; request: ToolPermissionRequest }
@@ -242,18 +246,7 @@ export type TuiUiAction =
   | { type: 'moveOverlaySelection'; delta: number }
   | { type: 'closeOverlay' }
   | { type: 'agentModeChanged'; snapshot: AgentModeSnapshot }
-  // --- v0.2.23: Tool Inspector actions ---
-  | { type: 'setToolOutputViewMode'; mode: 'adaptive' | 'collapsed' | 'full' }
-  | { type: 'openToolInspector' }
-  | { type: 'closeToolInspector' }
-  | { type: 'moveToolInspectorSelection'; delta: number }
-  | { type: 'setToolInspectorSelection'; index: number }
-  | { type: 'toggleToolInspectorEntry'; callId: string }
-  | { type: 'toggleAllToolInspectorEntries' }
-  | { type: 'scrollToolInspector'; delta: number }
-  | { type: 'setToolInspectorSearch'; query: string }
-  | { type: 'toolDetailLoaded'; callId: string }
-  | { type: 'toolDetailLoadFailed'; callId: string; error: string };
+  | { type: 'setToolOutputViewMode'; mode: 'adaptive' | 'collapsed' | 'full' };
 
 export const initialTuiUiState: TuiUiState = {
   transcript: [],
@@ -263,9 +256,8 @@ export const initialTuiUiState: TuiUiState = {
   research: null,
   effort: null,
   followupQueue: { items: [], limit: 16 },
-  committableTranscriptCount: 0,
-  queuedTranscriptCount: 0,
-  committedTranscriptCount: 0,
+  completedTranscriptCount: 0,
+  latestCompletionOrder: 0,
   transcriptGeneration: 0,
   prompt: { value: '', cursor: 0 },
   statusMessage: '',
@@ -274,15 +266,12 @@ export const initialTuiUiState: TuiUiState = {
     snapshot: null,
     activeTools: 0,
     activeSubtasks: 0,
-    committedTranscriptEntries: 0,
   },
   processing: false,
   overlay: null,
   agentMode: { baseMode: 'interactive', pendingBaseMode: null },
   // v0.2.23
   toolOutputViewMode: 'adaptive',
-  recentToolDetails: [],
-  inspector: null,
   goal: null,
 };
 
@@ -291,17 +280,16 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
     case 'appendTranscript': {
       const { live: _live, ...entry } = action.entry;
       void _live;
-      return commitStaticTranscriptPrefix({
-        ...state,
-        transcript: [
-          ...state.transcript,
-          {
-            ...entry,
-            finalized: !isLiveTranscriptAppend(action.entry),
-            revision: 1,
-          },
-        ],
+      const transcript = materializeTranscript(state.transcript);
+      const finalized = !isLiveTranscriptAppend(action.entry);
+      const latestCompletionOrder = state.latestCompletionOrder + Number(finalized);
+      transcript.push({
+        ...entry,
+        finalized,
+        revision: 1,
+        ...(finalized ? { completedOrder: latestCompletionOrder } : {}),
       });
+      return advanceCompletedTranscriptPrefix({ ...state, transcript, latestCompletionOrder });
     }
 
     case 'updateTranscript': {
@@ -322,41 +310,40 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       const index = findTranscriptRecordIndex(state, action.id);
       if (index < 0) return state;
       const entry = state.transcript[index];
-      return commitStaticTranscriptPrefix({
+      const completedOrder = entry.completedOrder ?? state.latestCompletionOrder + 1;
+      return advanceCompletedTranscriptPrefix({
         ...state,
+        latestCompletionOrder: Math.max(completedOrder, state.latestCompletionOrder),
         transcript: overlayTranscriptRecord(state.transcript, index, {
           ...entry,
           ...action.patch,
           finalized: true,
+          completedOrder,
           revision: entry.revision + 1,
         }),
       });
     }
 
     case 'removeTranscript':
-      return recomputeStaticTranscriptPrefix({
+      return recomputeCompletedTranscriptPrefix({
         ...state,
-        transcript: state.transcript.filter(entry => entry.id !== action.id),
+        transcript: materializeTranscript(state.transcript).filter(entry => entry.id !== action.id),
       });
 
     case 'replaceTranscript': {
       // Restore the target session's finalized history and tool activity together.
       return updateStatusCounts({
         ...state,
-        transcript: action.entries.map(entry => ({
+        transcript: action.entries.map((entry, index) => ({
           ...entry,
           finalized: true,
           revision: 1,
+          completedOrder: index + 1,
         })),
-        committableTranscriptCount: action.entries.length,
-        queuedTranscriptCount: 0,
-        committedTranscriptCount: 0,
+        completedTranscriptCount: action.entries.length,
+        latestCompletionOrder: action.entries.length,
         transcriptGeneration: state.transcriptGeneration + 1,
         runtimeToolEvents: [],
-        recentToolDetails: mergeRecentToolDetails(
-          [],
-          action.entries.flatMap(toolDetailsFromTranscriptEntry)
-        ),
       });
     }
 
@@ -383,9 +370,8 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       return {
         ...state,
         transcript: [],
-        committableTranscriptCount: 0,
-        queuedTranscriptCount: 0,
-        committedTranscriptCount: 0,
+        completedTranscriptCount: 0,
+        latestCompletionOrder: 0,
         transcriptGeneration: state.transcriptGeneration + 1,
       };
 
@@ -451,7 +437,6 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
           message: action.message ?? state.statusState.message,
           activeTools,
           activeSubtasks,
-          committedTranscriptEntries: state.committedTranscriptCount,
         },
       };
     }
@@ -467,10 +452,67 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       };
 
     case 'showSessionPicker':
+      return { ...state, overlay: openSessionPicker(action.request) };
+
+    case 'setSessionPreview': {
+      const overlay = state.overlay;
+      if (
+        overlay?.type !== 'sessions' ||
+        overlay.matches[overlay.selectedIndex]?.id !== action.sessionId
+      ) {
+        return state;
+      }
+      return { ...state, overlay: { ...overlay, preview: action.messages } };
+    }
+
+    case 'setModalPrompt': {
+      const overlay = state.overlay;
+      if (overlay?.type === 'sessions') {
+        return { ...state, overlay: searchSessionPicker(overlay, action.prompt) };
+      }
+      if (overlay?.type === 'queue' && overlay.editor) {
+        return {
+          ...state,
+          overlay: { ...overlay, editor: { ...overlay.editor, draft: action.prompt } },
+        };
+      }
+      return state;
+    }
+
+    case 'showFollowupQueue':
       return {
         ...state,
-        overlay: { type: 'sessions', request: action.request, selectedIndex: 0 },
+        overlay: { type: 'queue', selectedIndex: action.selectedIndex ?? 0 },
       };
+
+    case 'beginFollowupEdit': {
+      const overlay = state.overlay;
+      if (overlay?.type !== 'queue') return state;
+      const item = state.followupQueue.items[overlay.selectedIndex];
+      if (!item) return state;
+      return {
+        ...state,
+        overlay: {
+          ...overlay,
+          notice: undefined,
+          editor: {
+            itemId: item.id,
+            revision: item.revision,
+            draft: { value: item.text, cursor: item.text.length },
+          },
+        },
+      };
+    }
+
+    case 'endFollowupEdit':
+      return state.overlay?.type === 'queue'
+        ? { ...state, overlay: { ...state.overlay, editor: undefined, notice: undefined } }
+        : state;
+
+    case 'setFollowupNotice':
+      return state.overlay?.type === 'queue'
+        ? { ...state, overlay: { ...state.overlay, notice: action.message } }
+        : state;
 
     case 'showModelPicker':
       return {
@@ -487,7 +529,17 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
     case 'showPermissionRequest':
       return {
         ...state,
-        overlay: { type: 'permission', request: action.request, selectedIndex: 0 },
+        overlay: {
+          type: 'permission',
+          request: action.request,
+          selectedIndex: 0,
+          resumeQueue:
+            state.overlay?.type === 'queue'
+              ? state.overlay
+              : state.overlay?.type === 'permission'
+                ? state.overlay.resumeQueue
+                : undefined,
+        },
       };
 
     case 'agentModeChanged':
@@ -498,26 +550,10 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       return updateStatusCounts(next);
     }
 
-    case 'toolFinished': {
-      const event = action.event;
-      const detail: TuiToolDetailSummary = {
-        callId: event.callId,
-        sequence: event.sequence,
-        toolName: event.name,
-        outputBytes: event.outputBytes ?? 0,
-        state: event.skipped ? 'skipped' : event.success ? 'success' : 'error',
-        summary: event.summary ?? event.error,
-        artifactId: event.artifactRef?.id,
-      };
-      const next = appendRuntimeToolEvent(
-        {
-          ...state,
-          recentToolDetails: mergeRecentToolDetails(state.recentToolDetails, [detail]),
-        },
-        { type: 'finished', ...event }
+    case 'toolFinished':
+      return updateStatusCounts(
+        appendRuntimeToolEvent(state, { type: 'finished', ...action.event })
       );
-      return updateStatusCounts(next);
-    }
 
     case 'subtaskEvent': {
       // R8: update the typed timeline, keyed by taskId (last write wins so
@@ -558,8 +594,22 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       };
     }
 
-    case 'followupQueueChanged':
-      return { ...state, followupQueue: action.snapshot };
+    case 'followupQueueChanged': {
+      const overlay = state.overlay;
+      const queue =
+        overlay?.type === 'queue'
+          ? overlay
+          : overlay?.type === 'permission'
+            ? overlay.resumeQueue
+            : undefined;
+      if (!queue) return { ...state, followupQueue: action.snapshot };
+      const next = retainQueueSelection(queue, state.followupQueue.items, action.snapshot.items);
+      return {
+        ...state,
+        followupQueue: action.snapshot,
+        overlay: overlay?.type === 'permission' ? { ...overlay, resumeQueue: next } : next,
+      };
+    }
 
     case 'showCommandPalette': {
       const previous = state.overlay;
@@ -601,216 +651,34 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       return { ...state, overlay: { type: 'shortcuts' } };
 
     case 'moveOverlaySelection': {
-      if (!state.overlay || state.overlay.type === 'shortcuts') return state;
-      const lastIndex = Math.max(0, overlayItemCount(state.overlay) - 1);
-      const selectedIndex = clampNumber(state.overlay.selectedIndex + action.delta, 0, lastIndex);
+      const overlay = state.overlay;
+      if (!overlay || overlay.type === 'shortcuts') return state;
+      const lastIndex = Math.max(
+        0,
+        overlayItemCount(overlay, state.followupQueue.items.length) - 1
+      );
+      const selectedIndex = clampNumber(overlay.selectedIndex + action.delta, 0, lastIndex);
+      if (selectedIndex === overlay.selectedIndex) return state;
       return {
         ...state,
-        overlay: { ...state.overlay, selectedIndex },
+        overlay:
+          overlay.type === 'sessions'
+            ? { ...overlay, selectedIndex, preview: undefined }
+            : overlay.type === 'queue'
+              ? { ...overlay, selectedIndex, notice: undefined }
+              : { ...overlay, selectedIndex },
       };
     }
 
     case 'closeOverlay':
-      return { ...state, overlay: null };
-
-    // --- v0.2.23: Tool Inspector actions ---
+      return {
+        ...state,
+        overlay: (state.overlay?.type === 'permission' && state.overlay.resumeQueue) || null,
+      };
 
     case 'setToolOutputViewMode':
       return { ...state, toolOutputViewMode: action.mode };
-
-    case 'openToolInspector':
-      return {
-        ...state,
-        inspector: {
-          selectedIndex: Math.max(0, state.recentToolDetails.length - 1),
-          expandedCallIds: [],
-          listOffset: 0,
-          detailOffset: 0,
-          searchQuery: '',
-          searchDirection: 1,
-          loadingCallIds: [],
-        },
-      };
-
-    case 'closeToolInspector':
-      return { ...state, inspector: null };
-
-    case 'moveToolInspectorSelection': {
-      if (!state.inspector) return state;
-      const newIndex = clampNumber(
-        state.inspector.selectedIndex + action.delta,
-        0,
-        Math.max(0, state.recentToolDetails.length - 1)
-      );
-      return {
-        ...state,
-        inspector: { ...state.inspector, selectedIndex: newIndex, detailOffset: 0 },
-      };
-    }
-
-    case 'setToolInspectorSelection': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          selectedIndex: Math.max(0, action.index),
-          detailOffset: 0,
-        },
-      };
-    }
-
-    case 'toggleToolInspectorEntry': {
-      if (!state.inspector) return state;
-      const expanded = state.inspector.expandedCallIds.includes(action.callId)
-        ? state.inspector.expandedCallIds.filter(id => id !== action.callId)
-        : [...state.inspector.expandedCallIds, action.callId];
-      return {
-        ...state,
-        inspector: { ...state.inspector, expandedCallIds: expanded },
-      };
-    }
-
-    case 'toggleAllToolInspectorEntries': {
-      if (!state.inspector) return state;
-      const allExpanded = state.inspector.expandedCallIds.length === state.recentToolDetails.length;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          expandedCallIds: allExpanded ? [] : state.recentToolDetails.map(e => e.callId),
-        },
-      };
-    }
-
-    case 'scrollToolInspector': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          detailOffset: Math.max(0, state.inspector.detailOffset + action.delta),
-        },
-      };
-    }
-
-    case 'setToolInspectorSearch': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          searchQuery: action.query,
-          searchDirection:
-            action.query === state.inspector.searchQuery
-              ? ((state.inspector.searchDirection === 1 ? -1 : 1) as 1 | -1)
-              : 1,
-          selectedIndex: 0,
-          detailOffset: 0,
-        },
-      };
-    }
-
-    case 'toolDetailLoaded': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          loadingCallIds: state.inspector.loadingCallIds.filter(id => id !== action.callId),
-          error: undefined,
-        },
-      };
-    }
-
-    case 'toolDetailLoadFailed': {
-      if (!state.inspector) return state;
-      return {
-        ...state,
-        inspector: {
-          ...state.inspector,
-          loadingCallIds: state.inspector.loadingCallIds.filter(id => id !== action.callId),
-          error: action.error,
-        },
-      };
-    }
   }
-}
-
-export function staticTuiTranscriptEntries(state: TuiUiState): TranscriptEntry[] {
-  return staticTuiTranscriptRecords(state).map(stripRecord);
-}
-
-export function liveTuiTranscriptEntries(state: TuiUiState): TranscriptEntry[] {
-  return liveTuiTranscriptRecords(state).map(stripRecord);
-}
-
-/** Entries ready to commit (committable but not yet queued). */
-export function pendingCommitEntries(state: TuiUiState): TranscriptEntry[] {
-  return pendingCommitRecords(state).map(stripRecord);
-}
-
-/** Renderer-local records retain revision/finalized metadata for styled layout and caching. */
-export function staticTuiTranscriptRecords(state: TuiUiState): TuiTranscriptRecord[] {
-  return state.transcript.slice(0, state.committableTranscriptCount);
-}
-
-export function liveTuiTranscriptRecords(state: TuiUiState): TuiTranscriptRecord[] {
-  return state.transcript.slice(state.committableTranscriptCount);
-}
-
-/** Renderer-local records ready to commit (committable but not yet queued). */
-export function pendingCommitRecords(state: TuiUiState): TuiTranscriptRecord[] {
-  return state.transcript.slice(state.queuedTranscriptCount, state.committableTranscriptCount);
-}
-
-/** Advance the queued boundary after enqueueing a commit batch. */
-export function markTranscriptQueued(state: TuiUiState, count: number): TuiUiState {
-  return { ...state, queuedTranscriptCount: state.queuedTranscriptCount + count };
-}
-
-/** Advance the committed boundary after successful surface write. */
-export function markTranscriptCommitted(state: TuiUiState, count: number): TuiUiState {
-  return { ...state, committedTranscriptCount: state.committedTranscriptCount + count };
-}
-
-export interface TranscriptCommitAcknowledgement {
-  generation: number;
-  recordIds: string[];
-}
-
-/** Release only the exact finalized prefix confirmed by the surface write. */
-export function acknowledgeTranscriptCommit(
-  state: TuiUiState,
-  acknowledgement: TranscriptCommitAcknowledgement
-): { state: TuiUiState; accepted: boolean } {
-  if (acknowledgement.generation !== state.transcriptGeneration) {
-    return { state, accepted: false };
-  }
-  const count = acknowledgement.recordIds.length;
-  if (
-    count === 0 ||
-    count > state.queuedTranscriptCount ||
-    count > state.committableTranscriptCount
-  ) {
-    return { state, accepted: false };
-  }
-  const prefix = state.transcript.slice(0, count);
-  if (
-    prefix.some((entry, index) => !entry.finalized || entry.id !== acknowledgement.recordIds[index])
-  ) {
-    return { state, accepted: false };
-  }
-  return {
-    accepted: true,
-    state: {
-      ...state,
-      transcript: state.transcript.slice(count),
-      committableTranscriptCount: state.committableTranscriptCount - count,
-      queuedTranscriptCount: state.queuedTranscriptCount - count,
-      committedTranscriptCount: 0,
-    },
-  };
 }
 
 export function createTuiUiEventSink(
@@ -903,45 +771,8 @@ function appendRuntimeToolEvent(state: TuiUiState, event: TuiRuntimeToolEvent): 
   const next = [...withoutDuplicate, event];
   return {
     ...state,
-    runtimeToolEvents: next.slice(-MAX_RECENT_TOOL_DETAILS * 2),
+    runtimeToolEvents: next.slice(-MAX_RUNTIME_TOOL_EVENTS),
   };
-}
-
-function mergeRecentToolDetails(
-  current: TuiToolDetailSummary[],
-  incoming: TuiToolDetailSummary[]
-): TuiToolDetailSummary[] {
-  const byCallId = new Map(current.map(detail => [detail.callId, detail]));
-  for (const detail of incoming) {
-    byCallId.delete(detail.callId);
-    byCallId.set(detail.callId, detail);
-  }
-  return Array.from(byCallId.values()).slice(-MAX_RECENT_TOOL_DETAILS);
-}
-
-function toolDetailsFromTranscriptEntry(entry: TranscriptEntry): TuiToolDetailSummary[] {
-  const activity = entry.toolActivity;
-  if (
-    !activity ||
-    (activity.state !== 'success' && activity.state !== 'error' && activity.state !== 'skipped')
-  ) {
-    return [];
-  }
-  const detailRef = activity.outputView?.detailRef;
-  const callId = detailRef?.callId ?? activity.callId;
-  const sequence = detailRef?.sequence ?? activity.seq;
-  if (!callId || sequence === undefined) return [];
-  return [
-    {
-      callId,
-      sequence,
-      toolName: activity.name,
-      outputBytes: detailRef?.outputBytes ?? activity.outputBytes ?? 0,
-      state: activity.state,
-      summary: activity.summary ?? activity.outputView?.summary ?? (activity.body || undefined),
-      artifactId: detailRef?.artifactId,
-    },
-  ];
 }
 
 /** Count tools with a 'started' event but no matching 'finished' event. */
@@ -974,7 +805,6 @@ function updateStatusCounts(state: TuiUiState): TuiUiState {
       ...state.statusState,
       activeTools: countActiveTools(state.runtimeToolEvents),
       activeSubtasks: countActiveSubtasks(state.subtaskTimeline),
-      committedTranscriptEntries: state.committedTranscriptCount,
     },
   };
 }
@@ -983,41 +813,53 @@ function isLiveTranscriptAppend(entry: TranscriptAppendEntry): boolean {
   return entry.live ?? entry.role === 'tool';
 }
 
-function commitStaticTranscriptPrefix(state: TuiUiState): TuiUiState {
-  let committableTranscriptCount = state.committableTranscriptCount;
+function advanceCompletedTranscriptPrefix(state: TuiUiState): TuiUiState {
+  let completedTranscriptCount = state.completedTranscriptCount;
   while (
-    committableTranscriptCount < state.transcript.length &&
-    state.transcript[committableTranscriptCount]?.finalized
+    completedTranscriptCount < state.transcript.length &&
+    state.transcript[completedTranscriptCount]?.finalized
   ) {
-    committableTranscriptCount += 1;
+    completedTranscriptCount += 1;
   }
-  return committableTranscriptCount === state.committableTranscriptCount
+  return completedTranscriptCount === state.completedTranscriptCount
     ? state
-    : { ...state, committableTranscriptCount };
+    : { ...state, completedTranscriptCount };
 }
 
-function recomputeStaticTranscriptPrefix(state: TuiUiState): TuiUiState {
-  let committableTranscriptCount = 0;
+function recomputeCompletedTranscriptPrefix(state: TuiUiState): TuiUiState {
+  let completedTranscriptCount = 0;
   while (
-    committableTranscriptCount < state.transcript.length &&
-    state.transcript[committableTranscriptCount]?.finalized
+    completedTranscriptCount < state.transcript.length &&
+    state.transcript[completedTranscriptCount]?.finalized
   ) {
-    committableTranscriptCount += 1;
+    completedTranscriptCount += 1;
   }
-  return { ...state, committableTranscriptCount };
+  return { ...state, completedTranscriptCount };
 }
 
-function stripRecord(entry: TuiTranscriptRecord): TranscriptEntry {
-  const { finalized: _finalized, revision: _revision, ...rest } = entry;
-  void _finalized;
-  void _revision;
-  return rest;
+function retainQueueSelection(
+  overlay: FollowupQueueOverlay,
+  before: readonly FollowupQueueItem[],
+  after: readonly FollowupQueueItem[]
+): FollowupQueueOverlay {
+  const focusedId = before[overlay.selectedIndex]?.id;
+  const index = after.findIndex(item => item.id === focusedId);
+  return {
+    ...overlay,
+    selectedIndex:
+      index < 0 ? Math.max(0, Math.min(overlay.selectedIndex, after.length - 1)) : index,
+  };
 }
 
-function overlayItemCount(overlay: Exclude<TuiOverlayState, null | { type: 'shortcuts' }>): number {
+function overlayItemCount(
+  overlay: Exclude<TuiOverlayState, null | { type: 'shortcuts' }>,
+  queueLength: number
+): number {
   switch (overlay.type) {
     case 'sessions':
-      return overlay.request.sessions.length;
+      return overlay.matches.length;
+    case 'queue':
+      return queueLength;
     case 'model':
       return overlay.request.models.length;
     case 'edit':

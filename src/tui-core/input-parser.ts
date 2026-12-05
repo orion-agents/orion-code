@@ -1,6 +1,7 @@
 export type TuiInputEvent =
   | { type: 'text'; value: string }
   | { type: 'paste'; value: string }
+  | { type: 'wheel'; direction: -1 | 1 }
   | { type: 'key'; key: TuiKey; raw: string };
 
 export type TuiKey =
@@ -10,18 +11,22 @@ export type TuiKey =
   | 'escape'
   | 'backspace'
   | 'delete'
+  | 'ctrl+b'
   | 'ctrl+c'
   | 'ctrl+u'
   | 'ctrl+w'
   | 'ctrl+l'
   | 'ctrl+o'
   | 'ctrl+r'
+  | 'ctrl+t'
   | 'ctrl+e'
+  | 'ctrl+f'
   | 'ctrl+d'
   | 'newline'
   | 'left'
   | 'right'
   | 'up'
+  | 'alt+up'
   | 'down'
   | 'home'
   | 'end'
@@ -52,6 +57,7 @@ const PASTE_END = '\x1b[201~';
 const CSI_KEYS: Record<string, TuiKey> = {
   '\x1b[Z': 'shift+tab',
   '\x1b[A': 'up',
+  '\x1b[1;3A': 'alt+up',
   '\x1b[B': 'down',
   '\x1b[C': 'right',
   '\x1b[D': 'left',
@@ -169,6 +175,18 @@ export class TuiInputParser {
         continue;
       }
 
+      const mouse = /^\x1b\[<(\d{1,5});\d{1,5};\d{1,5}([Mm])/u.exec(slice);
+      if (mouse) {
+        const button = Number(mouse[1]) & ~28; // Ignore Shift, Alt and Ctrl modifier bits.
+        if (this.state.mode === 'paste') {
+          this.state.pasteBuffer += mouse[0];
+        } else if (mouse[2] === 'M' && (button === 64 || button === 65)) {
+          events.push({ type: 'wheel', direction: button === 64 ? -1 : 1 });
+        }
+        index += mouse[0].length;
+        continue;
+      }
+
       const csiKey = readCsiKey(slice);
       if (csiKey) {
         if (this.state.mode === 'paste') {
@@ -235,6 +253,9 @@ export class TuiInputParser {
 function readIncompleteEscapePrefix(value: string): string | null {
   if (!value.startsWith('\x1b')) return null;
 
+  // Mouse reports may be split across input chunks, like bracketed paste and CSI keys.
+  if (/^\x1b\[<(?:\d{1,5};){0,2}\d{0,5}$/u.test(value)) return value;
+
   const knownSequences = [PASTE_START, PASTE_END, ...Object.keys(CSI_KEYS)];
   return knownSequences.some(sequence => sequence.startsWith(value)) ? value : null;
 }
@@ -257,6 +278,10 @@ function controlKeyFromChar(char: string): TuiKey | null {
     case '\x7f':
     case '\b':
       return 'backspace';
+    case '\x02':
+      return 'ctrl+b';
+    case '\x06':
+      return 'ctrl+f';
     case '\x03':
       return 'ctrl+c';
     case '\x15':
@@ -269,6 +294,8 @@ function controlKeyFromChar(char: string): TuiKey | null {
       return 'ctrl+o';
     case '\x12':
       return 'ctrl+r';
+    case '\x14':
+      return 'ctrl+t';
     case '\x05':
       return 'ctrl+e';
     case '\x04':

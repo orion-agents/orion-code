@@ -407,6 +407,14 @@ function main(): void {
         join(smokeRoot, filename),
         join(smokeRoot, 'pty_runner_identity.py'),
         join(smokeRoot, 'pty_test_config.py'),
+        ...([
+          'tui-ui-pty-smoke.py',
+          'goal-lifecycle-pty-smoke.py',
+          'compact-resume-pty-smoke.py',
+          'background-compact-pty-smoke.py',
+        ].includes(filename)
+          ? [join(smokeRoot, 'pty_terminal_screen.py')]
+          : []),
         ...(filename === 'compact-resume-pty-smoke.py'
           ? [join(smokeRoot, 'goal-lifecycle-pty-smoke.py')]
           : []),

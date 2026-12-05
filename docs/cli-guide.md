@@ -53,11 +53,29 @@ orion doctor
 
 ## TUI 命令与会话
 
-从 v0.4.6 起，在输入框开头键入 `/` 可查看命令。候选根据命令名和别名筛选，并贴近输入框显示。
-用方向键选中候选，Tab 补全命令名并保留已经输入的参数，Enter 执行。Esc 关闭候选并保留草稿。
+在输入框开头键入 `/` 查看命令，键入 `@` 选择文件。候选在输入框下方显示。
+用方向键选中候选，Tab 补全并保留已经输入的参数，Enter 执行命令。Esc 关闭候选并保留草稿。
 光标进入参数区后，可以继续编辑并直接提交。
 
-- `/new` 创建独立会话，`/resume` 可回到原会话。进行中的回合结束后即可切换。
+Ctrl+T 打开或关闭完整会话历史。对话、Thinking 摘要及工具详情按时间顺序显示。
+用滚轮、方向键或 PgUp／PgDn 翻阅，Home／End 跳到最早／最新。回到最新位置后恢复跟随。
+恢复会话后，翻到已载记录的开头可继续加载较早记录。窗口缩放和新输出会保留当前阅读位置。TUI 退出时把当前会话最近最多 2,000 行已完成内容追加到终端的原生滚回区。
+
+在主对话按 Ctrl+O 将当前会话最近的已完成回复复制到剪贴板，保留原始 Markdown 格式。
+新回复仍在生成时，复制先前已完成的回复。恢复会话后可以复制该会话已有的回复。
+
+长草稿随终端宽度自动换行。↑／↓ 在可视行之间移动，行首尾仍沿用当前逻辑行。`?` 打开快捷键说明。
+运行信息位于输入框上方，显示执行阶段、中断键和可容纳的工具详情。模式、模型和上下文显示在下方。
+同一轮里连续成功的读取、搜索和目录浏览合并为一条探索记录。失败、写入和命令各自显示。
+用 Ctrl+T 查看逐条调用和输出，或用 `/tool-output full` 在主对话显示明细。
+
+运行中按 Enter 补充当前任务，按 Tab 将消息排到下一轮。输入框上方的 `Next turn` 预览显示待发数量和前两条消息。
+用 `/queue` 打开管理视图。↑／↓ 选中条目，Enter 编辑，`[`／`]` 移动，Delete 撤回。
+编辑时 Enter 保存，Ctrl+J 换行，Esc 返回。支持 Alt+↑ 的终端可直接编辑最后一条待发消息，主输入草稿会保留。
+用 `/queue resume` 继续已暂停的队列，`/queue clear` 清空。
+
+- `/new` 创建独立会话。回合结束后用 `/resume` 搜索当前项目，或用 `/resume --all` 查全部项目。
+  支持按标题、摘要、项目和 ID 筛选。方向键切换预览，Enter 恢复选中会话，Esc 返回。
 - `/rename <name>` 重命名当前会话，`/session rename` 仍支持指定其他会话。
 - `/quit` 退出，`/memories` 查看本地记忆状态。旧拼写 `/exit` 和 `/memory` 仍可输入。
 
@@ -102,6 +120,32 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 
 在原工作目录和 profile 下传入 `--resume`，通过新提示继续已保存的会话。新进程使用之前的
 历史与工具回执，JSONL 流只发出本次请求的事件。也可通过 stdin 管道传入新提示。
+
+### 按 JSON Schema 校验并保存最终回复
+
+```bash
+orion -p --output-format jsonl --output-schema ./report.schema.json -o ./report.json -- "输出本次审查结果"
+orion -p --output-last-message ./summary.txt -- "用三句话总结当前计划"
+```
+
+- `--output-schema` 支持 JSON Schema Draft 7 和 2020-12，可使用同一文件内的引用。CLI 在请求模型前编译
+  Schema，并在当前回合完成后校验最终回复。兼容路由在 Provider 明确拒绝原生结构化输出时改用提示指引，始终执行本地校验。
+- `-o` 和 `--output-last-message` 含义相同，只保存本回合最终模型回复。路径相对当前目录，目标父目录须已存在。
+  文件通过原子替换写入，正文以换行结尾。旧文件在失败或中断时保留。
+- 使用任一交付参数即启用严格退出状态。JSONL 会返回单一的 `result`，例如
+  `invalid_output_schema`、`invalid_final_json`、`output_schema_mismatch` 或 `output_write_failed`。
+  text 和 JSON 模式维持原有 stdout 格式，交付错误写入 stderr。
+
+### 在回合内继续操作 Shell 进程
+
+Agent 可以用 `exec_command` 的 `interactive: true` 启动需要 stdin 或持续输出的命令。
+`yieldMs` 控制单次等待，`timeout` 控制进程总时限。工具通过 `processId` 返回句柄。
+后续调用 `process_session`，以 `poll` 读新增输出、以 `write` 向 stdin 写入 `input`、以
+`cancel` 停止进程。需要换行的命令须在 `input` 中包含换行。交互进程由当前回合持有，回合结束或中断会回收。
+
+JSONL 的交互工具终态会带上 `processId`、`processStatus` 和 `outputTruncated`，
+实际退出时可带 `exitCode`。默认一次性命令继续在完成后返回输出，并在启动时关闭 stdin。
+交互方式使用管道，适用于行式程序，当前不支持 Docker sandbox 或要求 PTY 的程序。
 
 ## ACP 接入
 
@@ -490,12 +534,12 @@ ui:
 | --- | --- |
 | `theme` | `orion-pixel / classic / high-contrast / auto`；默认 `orion-pixel` |
 | `motion` | `full / reduced / off`；默认 `reduced` |
-| `mascot` | 布尔值，默认 `true` |
+| `mascot` | 布尔值，默认 `false`，设为 `true` 可在启动区显示 Orion 像素形象 |
 | `statusLine` | 有序数组，可用项为示例中的七项，省略时按终端空间展示 |
 | `keymap` | 动作到按键数组的映射；省略使用默认快捷键 |
 
-keymap 动作为 `submit / queue / interrupt / history-search / external-editor / transcript / redraw / exit`。
-允许的绑定为 `enter / tab / escape / ctrl+c / ctrl+d / ctrl+e / ctrl+l / ctrl+o / ctrl+r`；
+keymap 动作为 `submit / queue / interrupt / history-search / external-editor / transcript / copy / redraw / exit`。
+允许的绑定为 `enter / tab / escape / ctrl+c / ctrl+d / ctrl+e / ctrl+l / ctrl+o / ctrl+r / ctrl+t`；
 配置不能重复占用同一个绑定，不接受原始 ANSI escape sequence。
 `ui.renderer` 不能写入 YAML；产品默认为 TUI，诊断界面使用 `orion --ui terminal`。
 

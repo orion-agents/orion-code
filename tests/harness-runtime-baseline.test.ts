@@ -173,7 +173,7 @@ describe('HarnessBenchmarkReceiptV1', () => {
   test('candidate worker uses direct v0.2.0 schemas and descriptor-only lazy runtimes', async () => {
     const probe = await runHarnessRuntimeWorkerProbe('candidate');
 
-    expect(probe.toolSchema).toMatchObject({ count: 7 });
+    expect(probe.toolSchema).toMatchObject({ count: 8 });
     expect(probe.toolSchema.bytes).toBeLessThanOrEqual(BASELINE_SCHEMA.bytes / 2);
     expect(probe.firstParty).toMatchObject({
       monolithicModuleLoads: 0,

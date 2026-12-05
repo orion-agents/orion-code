@@ -147,11 +147,19 @@ describe('ThreadUiAdapterV1', () => {
       'Failed mcp__docs__search',
     ]);
     expect(new Set(liveTools.map(entry => entry.toolActivity?.callId)).size).toBe(3);
+    const [turn] = Object.values(runtime.getProjection().turns);
+    expect(liveTools.map(entry => entry.toolActivity?.turnId)).toEqual([
+      turn.turnId,
+      turn.turnId,
+      turn.turnId,
+    ]);
     const items = runtime.getProjection().items;
     const restored = projectThreadResumeDisplay(items).entries;
-    expect(restored.filter(entry => entry.role === 'tool').map(entry => entry.content)).toEqual(
-      liveTools.map(entry => entry.content)
-    );
+    expect(
+      restored
+        .filter(entry => entry.role === 'tool')
+        .map(entry => [entry.content, entry.toolActivity?.turnId])
+    ).toEqual(liveTools.map(entry => [entry.content, entry.toolActivity?.turnId]));
     expect(restored).toContainEqual(
       expect.objectContaining({ title: 'reasoning', content: 'inspect carefully' })
     );
@@ -199,7 +207,7 @@ describe('ThreadUiAdapterV1', () => {
     adapter.close();
   });
 
-  test('projects policy and receipt digests only from a validated durable ToolGateway receipt', async () => {
+  test('projects matching tool details live and on restore from a verified ToolGateway receipt', async () => {
     const store = createStore();
     const { events, sink } = collectAgentEvents();
     let committedReceipt: ToolInvocationReceiptV1 | undefined;
@@ -227,7 +235,12 @@ describe('ThreadUiAdapterV1', () => {
                 network: 'none',
               },
             },
-            execute: async () => ({ success: true, output: 'written' }),
+            execute: async () => ({
+              success: true,
+              output: 'written\n\x1b[31mDETAIL_FIXTURE\x1b[0m\ntoken=fixture-history-secret',
+              summary: 'wrote the fixture',
+              artifactRef: { id: 'write_file-fixture', outputBytes: 12_000 },
+            }),
           };
           const executionPolicy = createExecutionPolicySnapshotV1({
             policyId: 'settings-policy-fixture',
@@ -317,6 +330,7 @@ describe('ThreadUiAdapterV1', () => {
     expect(finished?.event).toMatchObject({
       name: 'write_file',
       success: true,
+      artifactRef: { id: 'write_file-fixture', outputBytes: 12_000 },
       authorization: {
         approved: true,
         behavior: 'ask',
@@ -327,6 +341,24 @@ describe('ThreadUiAdapterV1', () => {
     });
     expect(finished?.event.receiptDigest).toBe(committedReceipt?.digest);
     expect(finished?.event.executionPolicyDigest).toBe(committedReceipt?.executionPolicyDigest);
+    const detail = {
+      name: 'write_file',
+      transcriptOutput: 'written\nDETAIL_FIXTURE\ntoken=[REDACTED_SECRET]',
+      artifactRef: { id: 'write_file-fixture', outputBytes: 12_000 },
+    };
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'transcript_append',
+        entry: expect.objectContaining({ toolActivity: expect.objectContaining(detail) }),
+      })
+    );
+    const restored = projectThreadResumeDisplay(
+      store.loadProjection().items,
+      store.replay(0).events
+    );
+    expect(restored.entries.find(entry => entry.role === 'tool')?.toolActivity).toMatchObject(
+      detail
+    );
     adapter.close();
   });
 
@@ -358,6 +390,16 @@ describe('ThreadUiAdapterV1', () => {
       expect(thrown).toBeInstanceOf(ThreadUiAdapterError);
       expect((thrown as Error).message).toContain(expectedMessage);
       expect(events).not.toContainEqual(expect.objectContaining({ type: 'tool_finished' }));
+      const restored = projectThreadResumeDisplay(
+        store.loadProjection().items,
+        store.replay(0).events
+      );
+      expect(restored.entries.find(entry => entry.role === 'tool')?.toolActivity).toMatchObject({
+        transcriptOutput: 'ok',
+      });
+      expect(
+        restored.entries.find(entry => entry.role === 'tool')?.toolActivity
+      ).not.toHaveProperty('artifactRef');
     }
   );
 
@@ -721,6 +763,7 @@ function createToolReceiptFixture(input: {
     output: 'ok',
     summary: 'ok',
     outputBytes: 2,
+    artifactRef: { id: 'unverified-tool-detail', outputBytes: 12_000 },
   };
   const policyContent = { behavior: 'allow' as const, source: 'allowlist:fixture' };
   const policy = { ...policyContent, digest: digestRuntimeValue(policyContent) };

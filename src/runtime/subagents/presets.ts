@@ -30,6 +30,7 @@ export const READ_ONLY_INVESTIGATION_TOOLS = [
  */
 export const SUBAGENT_FORBIDDEN_TOOLS = [
   'exec_command',
+  'process_session',
   'edit_file',
   'write_file',
   'memory_save',

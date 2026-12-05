@@ -1,11 +1,6 @@
 import {
   createTuiUiEventSink,
   initialTuiUiState,
-  liveTuiTranscriptEntries,
-  liveTuiTranscriptRecords,
-  pendingCommitRecords,
-  staticTuiTranscriptEntries,
-  staticTuiTranscriptRecords,
   tuiUiReducer,
   type TuiUiAction,
   type TuiUiState,
@@ -37,20 +32,29 @@ describe('tui-ui state', () => {
       },
     ]);
 
-    expect(staticTuiTranscriptEntries(state).map(entry => entry.id)).toEqual(['u1']);
-    expect(liveTuiTranscriptEntries(state).map(entry => entry.id)).toEqual(['a1', 't1']);
-    expect(staticTuiTranscriptRecords(state)[0]).toMatchObject({
+    expect(
+      state.transcript.slice(0, state.completedTranscriptCount).map(entry => entry.id)
+    ).toEqual(['u1']);
+    expect(state.transcript.slice(state.completedTranscriptCount).map(entry => entry.id)).toEqual([
+      'a1',
+      't1',
+    ]);
+    expect(state.transcript.slice(0, state.completedTranscriptCount)[0]).toMatchObject({
       id: 'u1',
       finalized: true,
       revision: 1,
     });
-    expect(liveTuiTranscriptRecords(state).map(entry => [entry.id, entry.revision])).toEqual([
+    expect(
+      state.transcript
+        .slice(state.completedTranscriptCount)
+        .map(entry => [entry.id, entry.revision])
+    ).toEqual([
       ['a1', 1],
       ['t1', 1],
     ]);
   });
 
-  it('commits live entries when finalized without reordering transcript history', () => {
+  it('keeps completed records without reordering transcript history', () => {
     const state = reduce([
       { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'hello' } },
       {
@@ -61,18 +65,26 @@ describe('tui-ui state', () => {
       { type: 'finalizeTranscript', id: 'a1' },
     ]);
 
-    expect(staticTuiTranscriptEntries(state).map(entry => [entry.id, entry.content])).toEqual([
+    expect(
+      state.transcript
+        .slice(0, state.completedTranscriptCount)
+        .map(entry => [entry.id, entry.content])
+    ).toEqual([
       ['u1', 'hello'],
       ['a1', 'hello back'],
     ]);
-    expect(liveTuiTranscriptEntries(state)).toEqual([]);
-    expect(pendingCommitRecords(state).map(entry => [entry.id, entry.revision])).toEqual([
+    expect(state.transcript.slice(state.completedTranscriptCount)).toEqual([]);
+    expect(
+      state.transcript
+        .slice(0, state.completedTranscriptCount)
+        .map(entry => [entry.id, entry.revision])
+    ).toEqual([
       ['u1', 1],
       ['a1', 3],
     ]);
   });
 
-  it('commits an already completed tool row and the subsequent answer to scrollback', () => {
+  it('keeps an already completed tool row and subsequent answer in the finalized prefix', () => {
     const state = reduce([
       {
         type: 'appendTranscript',
@@ -83,8 +95,10 @@ describe('tui-ui state', () => {
         entry: { id: 'a1', role: 'assistant', content: 'follow-up answer' },
       },
     ]);
-    expect(pendingCommitRecords(state).map(entry => entry.id)).toEqual(['t1', 'a1']);
-    expect(liveTuiTranscriptEntries(state)).toEqual([]);
+    expect(
+      state.transcript.slice(0, state.completedTranscriptCount).map(entry => entry.id)
+    ).toEqual(['t1', 'a1']);
+    expect(state.transcript.slice(state.completedTranscriptCount)).toEqual([]);
   });
 
   it('increments revision when finalization applies a content patch', () => {
@@ -99,7 +113,7 @@ describe('tui-ui state', () => {
       patch: { content: 'final' },
     });
 
-    expect(staticTuiTranscriptRecords(state)[0]).toMatchObject({
+    expect(state.transcript.slice(0, state.completedTranscriptCount)[0]).toMatchObject({
       content: 'final',
       finalized: true,
       revision: 2,
@@ -267,8 +281,15 @@ describe('tui-ui state', () => {
     sink.setProcessing(false);
 
     expect(assistantId).toBe('fixed-1');
-    expect(staticTuiTranscriptEntries(state)).toEqual([
-      { id: 'fixed-1', role: 'assistant', content: 'done' },
+    expect(state.transcript.slice(0, state.completedTranscriptCount)).toEqual([
+      {
+        id: 'fixed-1',
+        role: 'assistant',
+        content: 'done',
+        finalized: true,
+        revision: 3,
+        completedOrder: 1,
+      },
     ]);
     expect(state.statusMessage).toBe('ready');
     expect(state.processing).toBe(false);
@@ -297,7 +318,7 @@ describe('tui-ui state', () => {
       warnings: ['Recovered incomplete tool-call results as cancelled entries.'],
     });
 
-    expect(staticTuiTranscriptEntries(state)).toEqual([
+    expect(state.transcript.slice(0, state.completedTranscriptCount)).toEqual([
       expect.objectContaining({
         role: 'status',
         title: 'resume',

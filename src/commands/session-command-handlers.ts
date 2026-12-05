@@ -87,11 +87,11 @@ function createResumeTranscriptWindow(
     contentTruncated ||= projected.truncated;
     const display = 'id' in message ? message : undefined;
     const entry: TranscriptEntry = {
-      id: `resume:${sessionId}:${index + 1}`,
+      ...display,
+      id: display?.id ?? `resume:${sessionId}:${index + 1}`,
       role: message.role,
       content: projected.value,
       title: display?.title ?? (message.role === 'user' ? 'you' : undefined),
-      ...(display?.toolActivity ? { toolActivity: display.toolActivity } : {}),
     };
     entries.unshift(entry);
     bytes += Buffer.byteLength(projected.value, 'utf8') + RESUME_TRANSCRIPT_ENTRY_OVERHEAD_BYTES;
@@ -459,7 +459,7 @@ async function handleResume(ctx: CommandContext, args: string): Promise<CommandR
       };
     }
 
-    if (scope.last || scopedSessions.length === 1) {
+    if (scope.last || (scopedSessions.length === 1 && ctx.uiRenderer !== 'tui')) {
       return restoreSession(ctx, lastSession, true);
     }
 
@@ -589,6 +589,13 @@ async function restoreSession(
   const resumed = resumeSession(selected.id) ?? selected;
   Object.assign(selected, resumed);
   ctx.replaceTranscript?.(transcriptWindow.entries);
+  if (ctx.onRestoreTranscriptHistory) {
+    const source = restoredView.resumeDisplay?.historySource;
+    const before = transcriptDisplayCount - transcriptWindow.entries.length;
+    ctx.onRestoreTranscriptHistory(
+      source && before !== source.before ? { ...source, before } : source
+    );
+  }
   if (history.length > 0) {
     const eventSummary = checkpoint?.summary.text ?? generateRestoredSessionEventSummary(history);
     ctx.sessionRestored?.({

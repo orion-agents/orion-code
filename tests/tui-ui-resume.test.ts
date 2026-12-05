@@ -1,12 +1,12 @@
-/** Regression tests for shell-native `/resume` history ownership. */
+/** Regression tests for source-backed `/resume` history ownership. */
 
-import { InlineTerminalSurface } from '../src/tui-ui/inline-surface';
+import { MemoryOutput, TerminalViewport } from '../src/tui-ui/terminal-viewport';
+import { Terminal } from '@xterm/headless';
 import { initialTuiUiState, tuiUiReducer, type TuiUiState } from '../src/tui-ui/state';
-import { renderTuiLiveFrame } from '../src/tui-ui/layout';
+import { renderTuiUiFrame } from '../src/tui-ui/layout';
 import { renderFrameRows } from '../src/tui-core/frame';
 import { TuiRunner } from '../src/tui-ui/runner';
 import type { TranscriptEntry } from '../src/runtime/ui-events';
-import { TerminalModelOutput, TerminalStateModel } from './terminal-state-model';
 
 function makeEntries(count: number): TranscriptEntry[] {
   return Array.from({ length: count }, (_, i) => ({
@@ -25,14 +25,12 @@ function resumeState(count: number): TuiUiState {
   });
 }
 
-describe('resume: replaceTranscript creates an append-only committed prefix', () => {
-  it.each([30, 60, 500])('marks all %i restored entries finalized and committable', count => {
+describe('resume: replaceTranscript creates an canonical finalized prefix', () => {
+  it.each([30, 60, 500])('marks all %i restored entries finalized ', count => {
     const state = resumeState(count);
     expect(state.transcript).toHaveLength(count);
     expect(state.transcript.every(entry => entry.finalized)).toBe(true);
-    expect(state.committableTranscriptCount).toBe(count);
-    expect(state.committedTranscriptCount).toBe(0);
-    expect(state.queuedTranscriptCount).toBe(0);
+    expect(state.completedTranscriptCount).toBe(count);
   });
 
   it('does not let restored entries block a subsequent finalized turn', () => {
@@ -41,45 +39,60 @@ describe('resume: replaceTranscript creates an append-only committed prefix', ()
       type: 'appendTranscript',
       entry: { id: 'new-user', role: 'user', content: 'new turn' },
     });
-    expect(next.committableTranscriptCount).toBe(61);
+    expect(next.completedTranscriptCount).toBe(61);
   });
 });
 
 describe('resume: live frame geometry after restore', () => {
-  it('keeps the latest restored lines reflowable above the prompt and status', () => {
+  it('renders restored history above the prompt and status together', () => {
     const state = resumeState(60);
-    const frame = renderTuiLiveFrame(state, { width: 100, height: 8 });
+    const frame = renderTuiUiFrame(state, { width: 100, height: 8 });
     const rows = renderFrameRows(frame);
     const joined = rows.join('\n');
-    expect(joined).not.toContain('restored-000');
     expect(joined).toContain('restored-059');
     expect(joined).toContain('BUILD');
-    expect(joined).toContain('┌');
-    expect(joined).toContain('└');
+    expect(joined).toContain('›');
   });
 });
 
-describe('resume: end-to-end through TuiRunner + InlineTerminalSurface', () => {
-  it('retains all restored history without leaking the prompt frame into scrollback', async () => {
-    const terminal = new TerminalStateModel(100, 24);
-    const output = new TerminalModelOutput(terminal);
-    const surface = new InlineTerminalSurface({ output });
-    await surface.mount(100, 24);
+describe('resume: app history and shell replay', () => {
+  it('keeps the earliest restored record browsable and replays completed records only', async () => {
+    const terminal = new Terminal({ cols: 100, rows: 24, scrollback: 300, allowProposedApi: true });
+    const output = new MemoryOutput();
+    jest.spyOn(output, 'write').mockImplementation(chunk => {
+      terminal.write(chunk);
+      return true;
+    });
+    const surface = new TerminalViewport({ output });
+    const write = (text: string) => new Promise<void>(resolve => terminal.write(text, resolve));
+    await write('shell-before\r\n');
+    await surface.mount();
     const runner = new TuiRunner({ output, width: 100, height: 24, surface });
-
-    runner.dispatch({ type: 'replaceTranscript', entries: makeEntries(60) });
-    runner.getScheduler().flush();
-    await surface.whenIdle();
-
-    expect(terminal.text()).toContain('restored-000');
-    expect(terminal.text()).toContain('restored-059');
-    expect(terminal.visibleRows().join('\n')).toContain('┌');
-    expect(terminal.visibleRows().join('\n')).toContain('└');
-    expect(terminal.scrollback.join('\n')).not.toContain('┌');
-    expect(terminal.scrollback.join('\n')).not.toContain('└');
-
+    runner.events.replaceTranscript(makeEntries(60));
+    runner.feedInput('unsent after resume');
+    runner.feedInput('\x14\x1b[H');
+    await runner.waitForModalSurface();
+    expect(runner.getVisibleRows().join('\n')).toContain('restored-000');
+    expect(runner.getVisibleRows().join('\n')).not.toContain('unsent after resume');
+    runner.feedInput('\x1b[F');
+    await runner.waitForModalSurface();
+    expect(runner.getVisibleRows().join('\n')).toContain('restored-059');
     runner.events.append({ role: 'user', content: 'new-after-resume' });
-    await surface.whenIdle();
-    expect(terminal.text()).toContain('new-after-resume');
+    runner.events.append({ role: 'assistant', content: 'active-not-saved', live: true });
+    runner.stop();
+    await surface.unmount(runner.completedHistoryRows());
+    await write('');
+    const buffer = terminal.buffer.active;
+    const history = Array.from({ length: buffer.length }, (_, index) =>
+      buffer.getLine(index)?.translateToString(true)
+    ).join('\n');
+    expect(buffer.type).toBe('normal');
+    expect(history).toContain('shell-before');
+    expect(history).toContain('restored-000');
+    expect(history.match(/restored-059/gu)).toHaveLength(1);
+    expect(history).toContain('new-after-resume');
+    expect(history).not.toContain('unsent after resume');
+    expect(history).not.toContain('active-not-saved');
+    terminal.dispose();
   });
 });

@@ -1,10 +1,12 @@
 import stringWidth from 'string-width';
-import { renderFrameRows } from '../src/tui-core/frame';
+import { renderFrameRows, trimFrameRow } from '../src/tui-core/frame';
+import { TuiInputParser } from '../src/tui-core/input-parser';
 import {
-  measureTuiLiveFrameHeight,
-  renderTuiLiveFrame,
+  moveTuiPromptVisualCursor,
+  renderTranscriptPagerFrame,
   renderTuiUiFrame,
 } from '../src/tui-ui/layout';
+import { TranscriptPager } from '../src/tui-ui/transcript-pager';
 import { initialTuiUiState, tuiUiReducer, type TuiUiAction } from '../src/tui-ui/state';
 import { createStatusSnapshot } from '../src/runtime/ui-view-model';
 import type { SessionMeta } from '../src/services/session-storage';
@@ -18,10 +20,14 @@ function reduce(actions: TuiUiAction[]) {
   return actions.reduce(tuiUiReducer, initialTuiUiState);
 }
 
+function footer(state: ReturnType<typeof reduce>, width: number) {
+  return renderFrameRows(renderTuiUiFrame(state, { width, height: 8 })).at(-1)!;
+}
+
 describe('tui-ui layout', () => {
   beforeEach(() => resetToolEventSequence());
 
-  it('renders transcript tail, status, and prompt into one frame with owned cursor', () => {
+  it('renders the transcript, a single composer row, and the footer in order', () => {
     const state = reduce([
       { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: '你好' } },
       { type: 'appendTranscript', entry: { id: 'a1', role: 'assistant', content: '收到' } },
@@ -32,23 +38,23 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width: 32, height: 10 });
     const rows = renderFrameRows(frame);
 
-    expect(rows[0].trim()).toBe('');
-    expect(rows[1]).toContain('› 你好');
-    expect(rows[2].trim()).toBe('');
-    expect(rows[3]).toContain('收到');
-    expect(rows[6]).toContain('BUILD');
-    expect(rows[6]).toContain('model=glm-5');
-    expect(rows[7]).toBe('┌──────────────────────────────┐');
-    expect(rows[8]).toContain('│ › 开源小？事收到');
-    expect(rows[9]).toBe('└──────────────────────────────┘');
+    const editorRow = frame.cursor.row;
+    expect(rows.slice(0, editorRow).filter(row => row.trim())).toEqual([
+      expect.stringContaining('› 你好'),
+      expect.stringContaining('收到'),
+    ]);
+    expect(rows[editorRow].trimEnd()).toBe('› 开源小？事收到');
+    expect(rows.slice(editorRow + 1)).toEqual([expect.stringContaining('BUILD')]);
+    expect(rows.at(-1)).toContain('glm-5');
+    expect(rows.at(-1)).not.toContain('model=');
     expect(frame.cursor).toEqual({
-      row: 8,
-      column: 4 + 8,
+      row: frame.height - 2,
+      column: 2 + stringWidth('开源小？'),
       visible: true,
     });
   });
 
-  it('keeps the mode name first without a MODE prefix even when statusLine omits it or the terminal is narrow', () => {
+  it('keeps BUILD first and the pending mode visible at 24 columns', () => {
     const state = reduce([
       { type: 'setStatus', message: 'model=very-long-model-name' },
       {
@@ -60,8 +66,8 @@ describe('tui-ui layout', () => {
       renderTuiUiFrame(state, { width: 24, height: 8, statusLine: ['model'] })
     );
 
-    expect(rows[4]).toMatch(/^BUILD → PLAN NEXT/u);
-    expect(rows[4]).not.toContain('MODE');
+    expect(rows.at(-1)).toMatch(/^BUILD\b/u);
+    expect(footer(state, 24)).toContain('PLAN next');
   });
 
   it('keeps the CTX percentage ahead of lower-priority activity on a bounded status line', () => {
@@ -87,13 +93,13 @@ describe('tui-ui layout', () => {
       { type: 'setStatus', message: 'Running a deliberately verbose background activity' },
     ]);
 
-    const status = renderFrameRows(renderTuiUiFrame(state, { width: 78, height: 8 }))[4];
+    const status = footer(state, 78);
     expect(status).toContain('BUILD');
-    expect(status).toContain('model=ark-code-latest');
+    expect(status).toContain('ark-code-latest');
     expect(status).toContain('CTX=14%');
   });
 
-  it('keeps live activity and context visible with a long model name at 42 columns', () => {
+  it.each([24, 42])('keeps one activity row, Esc and context at %i columns', width => {
     const state = reduce([
       { type: 'setProcessing', processing: true },
       {
@@ -116,12 +122,13 @@ describe('tui-ui layout', () => {
       },
       { type: 'setStatus', message: 'A verbose activity update\nmust stay inside its row' },
     ]);
-    const rows = renderFrameRows(renderTuiUiFrame(state, { width: 42, height: 8 }));
-    expect(rows[3]).toContain('⠋ Working · Esc to interrupt');
-    expect(rows[4]).toContain('BUILD │ Working │ CTX=6%');
-    expect(rows[4]).toContain('model=');
-    expect(rows[4]).toContain('…');
-    expect(rows[5]).toBe(`┌${'─'.repeat(40)}┐`);
+    const frame = renderTuiUiFrame(state, { width, height: 8 });
+    const rows = renderFrameRows(frame);
+    expect(rows[frame.cursor.row - 1]).toMatch(/Working.*\bEsc\b/u);
+    expect(rows.filter(row => /\bWorking\b/u.test(row))).toHaveLength(1);
+    expect(rows[frame.cursor.row + 1]).toContain('BUILD');
+    expect(rows[frame.cursor.row + 1]).toContain('CTX=6%');
+    expect(rows.every(row => stringWidth(row) === width)).toBe(true);
   });
 
   it('keeps compaction visible alongside the live request in a narrow frame', () => {
@@ -137,9 +144,10 @@ describe('tui-ui layout', () => {
         }),
       },
     ]);
-    const status = renderFrameRows(renderTuiLiveFrame(state, { width: 41, height: 8 }))[4];
-    expect(status).toContain('COMPACTING');
-    expect(status).toContain('Working');
+    const frame = renderTuiUiFrame(state, { width: 41, height: 8 });
+    const rows = renderFrameRows(frame);
+    expect(rows[frame.cursor.row - 1]).toContain('Working');
+    expect(rows[frame.cursor.row + 1]).toContain('COMPACTING');
   });
 
   it('keeps wide graphemes on both sides of a middle cursor in a long draft', () => {
@@ -147,14 +155,65 @@ describe('tui-ui layout', () => {
     const after = '👩‍💻右边文字 ' + '后续 '.repeat(25);
     const value = before + after;
     const state = reduce([{ type: 'setPrompt', value, cursor: before.length }]);
-    const frame = renderTuiLiveFrame(state, { width: 42, height: 8 });
-    const prompt = renderFrameRows(frame)[frame.cursor.row];
+    const frame = renderTuiUiFrame(state, { width: 42, height: 8 });
+    const prompt = renderFrameRows(frame)
+      .slice(0, -1)
+      .map(row => row.slice(2).trimEnd())
+      .join('');
 
-    expect(prompt).toContain('…');
     expect(prompt).toContain('LEFT👩‍💻右边');
-    expect(prompt.trimEnd()).toMatch(/…\s*│$/u);
     expect(frame.rows[frame.cursor.row][frame.cursor.column].char).toBe('👩‍💻');
     expect(state.prompt.value).toBe(value);
+  });
+
+  it('wraps pasted text without losing glyphs and reflows the same draft and caret on resize', () => {
+    const parser = new TuiInputParser();
+    const [paste] = parser.feed('\x1b[200~0123456789ABCDEF中文👩‍💻末尾\r\n第二行\x1b[201~');
+    if (paste?.type !== 'paste') throw new Error('expected the bracketed paste event');
+    const draft = '0123456789ABCDEF中文👩‍💻末尾\n第二行';
+    expect(paste.value).toBe(draft);
+    const cursor = draft.indexOf('👩‍💻');
+    const state = reduce([
+      { type: 'appendTranscript', entry: { id: 'prior', role: 'assistant', content: 'History' } },
+      { type: 'setPrompt', value: paste.value, cursor },
+    ]);
+    const view = (width: number, height = 14) => renderTuiUiFrame(state, { width, height });
+    const composerLines = (frame: ReturnType<typeof view>) => {
+      const rows = renderFrameRows(frame);
+      const top = rows.findIndex(row => row.startsWith('› 0123456789'));
+      return rows.slice(top, -1).map(row => row.slice(2).trimEnd());
+    };
+    const wide = view(40);
+    const narrow = view(18);
+    expect(composerLines(wide)).toEqual(draft.split('\n'));
+    const narrowLines = composerLines(narrow);
+    expect(narrowLines.length).toBeGreaterThan(2);
+    expect(narrowLines.slice(0, -1).join('') + '\n' + narrowLines.at(-1)).toBe(draft);
+    const tiny = view(10, 4);
+    for (const frame of [wide, narrow, tiny, view(40)]) {
+      expect(frame.cursor.visible).toBe(true);
+      expect(frame.rows[frame.cursor.row][frame.cursor.column].char).toBe('👩‍💻');
+      expect(state.prompt).toMatchObject({ value: draft, cursor });
+    }
+    expect(renderFrameRows(narrow).at(-1)).toContain('BUILD');
+    expect(renderFrameRows(narrow).join('\n')).toContain('History');
+  });
+
+  it('moves the cursor between visual and explicit rows at Unicode boundaries', () => {
+    const draft = 'abcdefA👩‍💻B\n中';
+    const draftWidth = 9;
+    const emojiStart = draft.indexOf('👩‍💻');
+    const afterEmoji = emojiStart + '👩‍💻'.length;
+    expect(moveTuiPromptVisualCursor(draft, afterEmoji, draftWidth, -1)).toBe(3);
+    expect(moveTuiPromptVisualCursor(draft, 5, draftWidth, 1)).toBe(draft.indexOf('\n'));
+    expect(moveTuiPromptVisualCursor(draft, draft.length, draftWidth, -1)).toBe(emojiStart);
+    expect(moveTuiPromptVisualCursor(draft, 0, draftWidth, -1)).toBeUndefined();
+    expect(moveTuiPromptVisualCursor(draft, draft.length, draftWidth, 1)).toBeUndefined();
+
+    const uneven = 'abcdx中yz12';
+    // The caret after 'x' belongs to the second visual row, so an Up
+    // motion from that row may land at the 'x' but never immediately after it.
+    expect(moveTuiPromptVisualCursor(uneven, uneven.length, draftWidth, -1)).toBe(4);
   });
 
   it.each([
@@ -162,7 +221,7 @@ describe('tui-ui layout', () => {
     ['plan', 'PLAN', { r: 88, g: 190, b: 255 }],
     ['auto', 'AUTO', { r: 255, g: 189, b: 92 }],
   ] as const)(
-    'renders %s mode badge, border and marker with a transparent input body',
+    'renders %s mode in the footer and colors the composer marker',
     (mode, label, rgb) => {
       const state = reduce([
         { type: 'agentModeChanged', snapshot: { baseMode: mode, pendingBaseMode: null } },
@@ -172,12 +231,17 @@ describe('tui-ui layout', () => {
       const rows = renderFrameRows(frame);
       const expected = { kind: 'rgb', ...rgb };
 
-      expect(rows[4]).toContain(label);
-      expect(frame.rows[4][0].style.foreground).toEqual(expected);
-      expect(frame.rows[5][0].style.foreground).toEqual(expected);
-      expect(frame.rows[6][0].style.foreground).toEqual(expected);
-      expect(frame.rows[6][2].style.foreground).toEqual(expected);
-      expect(frame.rows[6][4].style.background).toBeUndefined();
+      const editorRow = frame.cursor.row;
+      expect(rows[editorRow + 1]).toMatch(new RegExp(`^${label}\\b`, 'u'));
+      expect(frame.rows[editorRow + 1][0].style.foreground).toEqual(expected);
+      expect(frame.rows[editorRow][0]).toMatchObject({
+        char: '›',
+        style: { foreground: expected },
+      });
+      expect(frame.rows[editorRow][2].style.background).toEqual(
+        frame.rows[editorRow][39].style.background
+      );
+      expect(frame.rows[editorRow][39].style.background).toBeDefined();
     }
   );
 
@@ -219,8 +283,9 @@ describe('tui-ui layout', () => {
     const rows = renderFrameRows(frame);
 
     expect(rows[0]).toContain('Sessions: Resume (1/1)');
-    expect(rows[1]).toContain('›  1 12345678  demo session');
-    expect(rows[1]).toContain('2.0 KB');
+    expect(rows[1]).toContain('Search sessions');
+    expect(rows[2]).toContain('›  1 12345678  demo session');
+    expect(rows[2]).toContain('2.0 KB');
     expect(state.transcript.map(entry => entry.content)).toEqual(['old transcript']);
   });
 
@@ -269,12 +334,33 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width: 72, height: 10 });
     const rows = renderFrameRows(frame).join('\n');
 
+    expect(frame.cursor.visible).toBe(false);
     expect(rows).toContain('Tool Permission: exec_command');
     expect(rows).toContain('npm publish --dry-run');
     expect(rows).toContain('requires confirmation');
     expect(rows).toContain('› Deny exec_command');
     expect(rows).not.toContain('Always allow');
     expect(state.transcript.map(entry => entry.content)).toEqual(['old transcript']);
+  });
+
+  it.each([1, 2, 3])('shows the selected permission action in a 24x%i frame', height => {
+    const state = reduce([
+      { type: 'setPrompt', value: 'unsent draft', cursor: 6 },
+      { type: 'setProcessing', processing: true },
+      {
+        type: 'showPermissionRequest',
+        request: { id: 'permission-1', name: 'read_file', args: {} },
+      },
+      { type: 'moveOverlaySelection', delta: 1 },
+    ]);
+    const frame = renderTuiUiFrame(state, { width: 24, height });
+    const rows = renderFrameRows(frame);
+
+    expect(frame.cursor.visible).toBe(false);
+    expect(rows).toHaveLength(height);
+    expect(rows.some(row => row.startsWith('› Deny'))).toBe(true);
+    expect(rows.join('\n')).not.toContain('unsent draft');
+    expect(state.prompt).toEqual({ value: 'unsent draft', cursor: 6 });
   });
 
   it('renders command, file, and shortcut overlays without writing transcript entries', () => {
@@ -289,8 +375,9 @@ describe('tui-ui layout', () => {
       { width: 72, height: 10 }
     );
     const commandRows = renderFrameRows(commandFrame);
-    expect(commandRows[5]).toContain('› /status');
-    expect(commandRows[6]).toContain('BUILD');
+    expect(commandFrame.cursor.visible).toBe(true);
+    expect(commandRows[commandFrame.cursor.row + 1]).toMatch(/^› \/status\b/u);
+    expect(commandRows.join('\n')).not.toContain('BUILD');
 
     const fileFrame = renderTuiUiFrame(
       reduce([
@@ -303,8 +390,12 @@ describe('tui-ui layout', () => {
       ]),
       { width: 72, height: 10 }
     );
-    expect(renderFrameRows(fileFrame).join('\n')).toContain('Files "src/c"');
-    expect(renderFrameRows(fileFrame).join('\n')).toContain('file src/cli.ts');
+    const fileRows = renderFrameRows(fileFrame);
+    expect(fileFrame.cursor.visible).toBe(true);
+    expect(fileRows.slice(fileFrame.cursor.row + 1)).toEqual([
+      expect.stringContaining('Files "src/c"'),
+      expect.stringContaining('file src/cli.ts'),
+    ]);
 
     const shortcutFrame = renderTuiUiFrame(reduce([{ type: 'showShortcuts' }]), {
       width: 72,
@@ -314,7 +405,7 @@ describe('tui-ui layout', () => {
     expect(renderFrameRows(shortcutFrame).join('\n')).toContain('Ctrl+C interrupt');
   });
 
-  it('overwrites only the rows occupied by a composer picker and restores the live transcript', () => {
+  it('reserves rows for candidates below the composer and restores the same history when closed', () => {
     const state = reduce([
       {
         type: 'appendTranscript',
@@ -325,29 +416,32 @@ describe('tui-ui layout', () => {
     const opened = tuiUiReducer(state, {
       type: 'showCommandPalette',
       query: 'resum',
-      items: [{ value: 'resume', label: '/resume', description: 'Resume a saved session' }],
+      items: [
+        { value: 'resume', label: '/resume', description: 'Resume a saved session' },
+        { value: 'resume-first', label: '/resume-first' },
+        { value: 'resume-last', label: '/resume-last' },
+      ],
     });
     const width = 48;
     const layoutTranscriptRecord = () =>
       Array.from({ length: 7 }, (_, index) => [
         { text: `Earlier row ${index} ${'历史'.repeat(8)}`, style: {} },
       ]);
-    const height = measureTuiLiveFrameHeight(state, width, 20, { layoutTranscriptRecord });
-    expect(measureTuiLiveFrameHeight(opened, width, 20, { layoutTranscriptRecord })).toBe(height);
+    const height = 11;
     const options = { width, height, layoutTranscriptRecord };
-    const base = renderTuiLiveFrame(state, options);
-    const menu = renderTuiLiveFrame(opened, options);
-    const menuRow = height - 5;
+    const base = renderTuiUiFrame(state, options);
+    const menu = renderTuiUiFrame(opened, options);
     const menuRows = renderFrameRows(menu);
-    expect(menuRows[menuRow]).toMatch(/^› \/resume +Resume a saved session/u);
-    expect(menuRows[menuRow]).not.toContain('历史');
-    expect(menu.rows.filter((row, index) => index !== menuRow)).toEqual(
-      base.rows.filter((row, index) => index !== menuRow)
-    );
-    expect(menu.cursor).toEqual(base.cursor);
-    expect(renderTuiLiveFrame(tuiUiReducer(opened, { type: 'closeOverlay' }), options)).toEqual(
-      base
-    );
+    expect(menu.cursor).toMatchObject({ column: base.cursor.column, visible: true });
+    expect(menu.cursor.row).toBeLessThan(base.cursor.row);
+    expect(menuRows[menu.cursor.row].trimEnd()).toBe('› /resum');
+    expect(menuRows.slice(menu.cursor.row + 1)).toEqual([
+      expect.stringMatching(/^› \/resume +Resume a saved session/u),
+      expect.stringContaining('/resume-first'),
+      expect.stringContaining('/resume-last'),
+    ]);
+    expect(menuRows[menu.cursor.row - 1]).toContain('Earlier row 6');
+    expect(renderTuiUiFrame(tuiUiReducer(opened, { type: 'closeOverlay' }), options)).toEqual(base);
   });
 
   it('keeps only the visible transcript tail above the prompt', () => {
@@ -368,7 +462,7 @@ describe('tui-ui layout', () => {
     expect(rows.join('\n')).not.toContain('line-0');
   });
 
-  it('renders tool timeline transcript rows without disturbing status or prompt', () => {
+  it('renders completed tool transcript rows above the composer and footer', () => {
     const state = reduce([
       {
         type: 'appendTranscript',
@@ -381,27 +475,37 @@ describe('tui-ui layout', () => {
       { type: 'setStatus', message: 'model=gpt-4o' },
     ]);
 
-    const rows = renderFrameRows(renderTuiUiFrame(state, { width: 72, height: 10 }));
+    const frame = renderTuiUiFrame(state, { width: 72, height: 10 });
+    const rows = renderFrameRows(frame);
 
-    expect(rows.join('\n')).toContain('• #1 read_file src/index.ts (12 ms)');
-    expect(rows.join('\n')).toContain('artifact tool-1');
-    expect(rows[6]).toContain('model=gpt-4o');
-    expect(rows[8]).toContain('│ ›');
+    const history = rows.slice(0, frame.cursor.row).join('\n');
+    expect(history).toContain('• #1 read_file src/index.ts (12 ms)');
+    expect(history).toContain('artifact tool-1');
+    expect(rows[frame.cursor.row]).toMatch(/^› /u);
+    expect(rows[frame.cursor.row + 1]).toContain('gpt-4o');
   });
 
-  it('shows only active tools in the live timeline and removes them after finish', () => {
+  it.each([24, 72])('shows a single tool progress row and preserves Esc at %i columns', width => {
     const started = reduce([
+      { type: 'setProcessing', processing: true },
       {
         type: 'toolStarted',
         event: makeToolStartedEvent({
           callId: 'call_00_shared-prefix-a',
           name: 'exec_command',
+          args: { command: 'npm test' },
           sequence: 7,
         }),
       },
     ]);
-    const runningRows = renderFrameRows(renderTuiLiveFrame(started, { width: 72, height: 10 }));
-    expect(runningRows.join('\n')).toContain('⚙ #7 exec_command running');
+    const running = renderTuiUiFrame(started, { width, height: 10 });
+    const runningRows = renderFrameRows(running);
+    const progress = runningRows[running.cursor.row - 1];
+    expect(progress).toMatch(/Running tools.*\bEsc\b/u);
+    if (width === 72) expect(progress).toMatch(/\b(?:exec_command|npm test)\b/u);
+    expect(runningRows.filter(row => /Working|Running tools|⚙|Tools \d/u.test(row))).toEqual([
+      progress,
+    ]);
     expect(runningRows.join('\n')).not.toContain('call_00_');
 
     const finished = tuiUiReducer(started, {
@@ -413,14 +517,16 @@ describe('tui-ui layout', () => {
         success: true,
       }),
     });
-    const readyRows = renderFrameRows(renderTuiLiveFrame(finished, { width: 72, height: 10 }));
-    expect(readyRows.join('\n')).not.toContain('exec_command running');
+    const afterTool = renderTuiUiFrame(finished, { width, height: 10 });
+    expect(renderFrameRows(afterTool)[afterTool.cursor.row - 1]).toContain('Working');
+    const ready = tuiUiReducer(finished, { type: 'setProcessing', processing: false });
+    expect(renderFrameRows(renderTuiUiFrame(ready, { width, height: 10 })).join('\n')).not.toMatch(
+      /Working|Running tools|⚙|Tools \d/u
+    );
     expect(finished.statusState.activeTools).toBe(0);
   });
 
-  // --- 切片1: golden frame tests ---
-
-  it('renders correctly at minimum supported dimensions (24x8)', () => {
+  it('keeps a one-row empty composer and footer at 24x8', () => {
     const state = reduce([
       { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'hello' } },
       { type: 'appendTranscript', entry: { id: 'a1', role: 'assistant', content: 'ok' } },
@@ -428,12 +534,9 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width: 24, height: 8 });
     const rows = renderFrameRows(frame);
     expect(rows).toHaveLength(8);
-    // Prompt box must occupy the bottom 3 rows
-    expect(rows[5]).toBe('┌──────────────────────┐');
-    expect(rows[6]).toContain('│ ›');
-    expect(rows[7]).toBe('└──────────────────────┘');
-    // Status row is above prompt (height=8 → status row = 4)
-    expect(rows[4]).toContain('BUILD');
+    expect(rows[frame.cursor.row].trimEnd()).toBe('›');
+    expect(rows.slice(frame.cursor.row + 1)).toEqual([expect.stringContaining('BUILD')]);
+    expect(frame.cursor).toMatchObject({ column: 2, visible: true });
   });
 
   it.each([24, 30, 40, 60, 80, 120, 154])(
@@ -457,8 +560,9 @@ describe('tui-ui layout', () => {
       const rows = renderFrameRows(frame);
       expect(rows).toHaveLength(12);
       expect(rows.every(row => stringWidth(row) === width)).toBe(true);
-      expect(rows.at(-4)).toBe(`┌${'─'.repeat(width - 2)}┐`);
-      expect(rows.at(-1)).toBe(`└${'─'.repeat(width - 2)}┘`);
+      expect(rows[frame.cursor.row - 1].trimEnd()).toBe('› 第一行 🚀');
+      expect(rows[frame.cursor.row].trimEnd()).toBe('  second line 日本語');
+      expect(rows[frame.cursor.row + 1]).toContain('BUILD');
       expect(frame.cursor.visible).toBe(true);
       expect(frame.cursor.row).toBeGreaterThanOrEqual(0);
       expect(frame.cursor.row).toBeLessThan(frame.height);
@@ -496,8 +600,7 @@ describe('tui-ui layout', () => {
         },
       },
     ]);
-    const rows = renderFrameRows(renderTuiUiFrame(state, { width: 120, height: 8 }));
-    const status = rows[4];
+    const status = footer(state, 120);
 
     expect(status).toContain('goal:active 1/3');
     expect(status).toContain('Ship typed Goal run');
@@ -535,7 +638,7 @@ describe('tui-ui layout', () => {
       },
     ]);
 
-    const status = renderFrameRows(renderTuiUiFrame(state, { width: 120, height: 8 }))[4];
+    const status = footer(state, 120);
     expect(status).toContain(expected);
     expect(status).not.toContain(String(Number.MAX_SAFE_INTEGER));
     expect(status).not.toContain('/');
@@ -583,8 +686,9 @@ describe('tui-ui layout', () => {
         },
       ]);
 
-      const status = renderFrameRows(renderTuiUiFrame(state, { width, height: 8 }))[4];
-      expect(status).toContain('GOAL · BUILD');
+      const status = footer(state, width);
+      expect(status).toMatch(/^BUILD\b/u);
+      expect(status).toContain('goal:active');
       expect(status).toContain('tokens:581.6K');
       expect(status).not.toContain(String(Number.MAX_SAFE_INTEGER));
     }
@@ -614,7 +718,7 @@ describe('tui-ui layout', () => {
         },
       },
     ]);
-    const status = renderFrameRows(renderTuiUiFrame(state, { width: 180, height: 8 }))[4];
+    const status = footer(state, 180);
 
     expect(status).toContain('audit:criterion:release');
     expect(status).toContain('next:Run npm test -- release');
@@ -654,7 +758,7 @@ describe('tui-ui layout', () => {
         },
       },
     ]);
-    const status = renderFrameRows(renderTuiUiFrame(state, { width: 220, height: 8 }))[4];
+    const status = footer(state, 220);
 
     expect(status).toContain(`Goal audit failed (completion): ${requirement}`);
     expect(status).not.toContain('audit:criterion:release');
@@ -683,7 +787,7 @@ describe('tui-ui layout', () => {
       { type: 'setStatus', message: 'Goal evidence failed: lifecycle-test-check' },
     ]);
 
-    const status = renderFrameRows(renderTuiUiFrame(state, { width: 80, height: 8 }))[4];
+    const status = footer(state, 80);
     expect(status).toContain('Goal evidence failed');
   });
 
@@ -713,11 +817,9 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width, height: 8 });
     const rows = renderFrameRows(frame);
 
-    expect(rows[4]).toContain('goal:paused');
-    expect(rows[5]).toBe(`┌${'─'.repeat(width - 2)}┐`);
-    expect(rows[6]).toContain('│ › 继续验证');
-    expect(rows[7]).toBe(`└${'─'.repeat(width - 2)}┘`);
-    expect(frame.cursor.visible).toBe(true);
+    expect(rows[frame.cursor.row].trimEnd()).toBe('› 继续验证');
+    expect(rows[frame.cursor.row + 1]).toContain('goal:paused');
+    expect(frame.cursor).toMatchObject({ column: 2 + stringWidth('继续验证'), visible: true });
   });
 
   it('uses a purple Goal override while preserving and restoring the underlying base mode', () => {
@@ -742,8 +844,10 @@ describe('tui-ui layout', () => {
     ]);
     const activeFrame = renderTuiUiFrame(active, { width: 80, height: 8 });
 
-    expect(renderFrameRows(activeFrame)[4]).toContain('GOAL · AUTO');
-    expect(activeFrame.rows[4][0].style.foreground).toEqual({
+    const status = renderFrameRows(activeFrame).at(-1);
+    expect(status).toMatch(/^AUTO\b/u);
+    expect(status).toContain('goal:active');
+    expect(activeFrame.rows.at(-1)?.[0].style.foreground).toEqual({
       kind: 'rgb',
       r: 196,
       g: 144,
@@ -754,9 +858,15 @@ describe('tui-ui layout', () => {
       type: 'goalEvent',
       event: { type: 'goal_cleared', goalId: 'goal-mode-overlay', reason: 'done' },
     });
-    expect(renderFrameRows(renderTuiUiFrame(cleared, { width: 80, height: 8 }))[4]).toContain(
-      'AUTO'
-    );
+    const clearedFrame = renderTuiUiFrame(cleared, { width: 80, height: 8 });
+    expect(renderFrameRows(clearedFrame).at(-1)).toMatch(/^AUTO\b/u);
+    expect(renderFrameRows(clearedFrame).at(-1)).not.toContain('goal:active');
+    expect(clearedFrame.rows.at(-1)?.[0].style.foreground).toEqual({
+      kind: 'rgb',
+      r: 255,
+      g: 189,
+      b: 92,
+    });
   });
 
   it.each([80, 120])('keeps the #150 Goal escape commands visible at %i columns', width => {
@@ -783,7 +893,7 @@ describe('tui-ui layout', () => {
       },
     ]);
 
-    const status = renderFrameRows(renderTuiUiFrame(state, { width, height: 8 }))[4];
+    const status = footer(state, width);
     expect(status).toContain('goal:paused');
     expect(status).toContain('/goal resume');
     expect(status).toContain('/goal clear');
@@ -810,31 +920,34 @@ describe('tui-ui layout', () => {
         },
       },
     ]);
-    const status = renderFrameRows(renderTuiUiFrame(state, { width: 80, height: 8 }))[4];
+    const status = footer(state, 80);
     expect(status).toContain('BUILD');
     expect(status).toContain('goal:budget_limited /goal budget');
     expect(status).toContain('tokens:60/50');
   });
 
-  it('keeps a long multi-line prompt inside a bounded, closed viewport', () => {
-    const value = Array.from({ length: 20 }, (_, index) => `line-${index}`).join('\n');
-    const state = reduce([{ type: 'setPrompt', value, cursor: value.length }]);
-    const frame = renderTuiUiFrame(state, { width: 30, height: 8 });
-    const rows = renderFrameRows(frame);
+  it.each([
+    [14, 6],
+    [8, 4],
+    [4, 2],
+  ])('keeps %i terminal rows bounded to %i visible composer rows', (height, editorHeight) => {
+    const lines = Array.from({ length: 20 }, (_, index) => `line-${index}`);
+    const value = lines.join('\n');
+    const view = (cursor: number) =>
+      renderTuiUiFrame(reduce([{ type: 'setPrompt', value, cursor }]), { width: 30, height });
+    const tail = view(value.length);
+    const tailRows = renderFrameRows(tail);
+    const editor = (rows: string[]) =>
+      rows.slice(-editorHeight - 1, -1).map(row => row.slice(2).trimEnd());
 
-    expect(rows[0]).toContain('BUILD');
-    expect(rows.filter(row => row.startsWith('┌'))).toHaveLength(1);
-    expect(rows.filter(row => row.startsWith('└'))).toHaveLength(1);
-    expect(rows[1]).toBe('┌────────────────────────────┐');
-    expect(rows[7]).toBe('└────────────────────────────┘');
-    for (const row of rows.slice(2, 7)) {
-      expect(row.startsWith('│')).toBe(true);
-      expect(row.endsWith('│')).toBe(true);
-    }
-    expect(rows.join('\n')).toContain('line-19');
-    expect(frame.cursor.row).toBeGreaterThanOrEqual(2);
-    expect(frame.cursor.row).toBeLessThan(7);
-    expect(frame.cursor.column).toBeLessThan(29);
+    expect(editor(tailRows)).toEqual(lines.slice(-editorHeight));
+    expect(tailRows[tail.cursor.row]).toContain('line-19');
+    expect(tailRows.at(-1)).toMatch(/^BUILD\b/u);
+    expect(tail.cursor).toMatchObject({ column: 2 + 'line-19'.length, visible: true });
+
+    const head = view(0);
+    expect(editor(renderFrameRows(head))).toEqual(lines.slice(0, editorHeight));
+    expect(head.rows[head.cursor.row][head.cursor.column].char).toBe('l');
   });
 
   it('renders correctly at narrow width 30', () => {
@@ -844,18 +957,13 @@ describe('tui-ui layout', () => {
     ]);
     const frame = renderTuiUiFrame(state, { width: 30, height: 10 });
     const rows = renderFrameRows(frame);
-    // Prompt box must be at fixed offset from bottom
-    expect(rows[7]).toBe('┌────────────────────────────┐');
-    expect(rows[8]).toContain('│ ›');
-    expect(rows[9]).toBe('└────────────────────────────┘');
-    // Status row must be above prompt
-    expect(rows[6]).toContain('BUILD');
-    expect(rows[6]).toContain('model=gpt-4o');
+    expect(rows[frame.cursor.row].trimEnd()).toBe('›');
+    expect(rows[frame.cursor.row + 1]).toMatch(/^BUILD\b/u);
+    expect(rows[frame.cursor.row + 1]).toContain('gpt-4o');
+    expect(rows[frame.cursor.row + 1]).toContain('CTX=50%');
   });
 
-  it('does not overlap status, prompt, and overlay regions', () => {
-    // If an overlay is active, it must be rendered in the transcript area,
-    // not overwriting the prompt or status rows.
+  it('puts the caret in the modal search field while the session chooser is open', () => {
     const session: SessionMeta = {
       id: '12345678-aaaa-bbbb-cccc-123456789000',
       projectPath: '/tmp/project',
@@ -873,23 +981,43 @@ describe('tui-ui layout', () => {
     ]);
     const frame = renderTuiUiFrame(state, { width: 72, height: 10 });
     const rows = renderFrameRows(frame);
-    // Overlay occupies transcript rows, not status/prompt rows
-    expect(rows[6]).toContain('BUILD'); // status
-    expect(rows[7]).toContain('┌'); // prompt top border
-    expect(rows[8]).toContain('│ ›'); // prompt input
-    expect(rows[9]).toContain('└'); // prompt bottom border
-    // Overlay is in the transcript area
-    expect(rows[0]).toContain('Sessions');
+    expect(rows.slice(0, frame.cursor.row).join('\n')).toContain('Sessions: Resume');
+    expect(rows[frame.cursor.row]).toContain('› Search sessions');
+    expect(rows[frame.cursor.row + 1]).toContain('demo session');
+    expect(rows.at(-1)).toContain('Enter resume');
+    expect(frame.cursor.visible).toBe(true);
   });
 
-  it('clamps dimensions below minimum gracefully', () => {
+  it.each([
+    [10, 4],
+    [5, 3],
+    [2, 2],
+    [1, 1],
+  ])('fits the real %i×%i terminal with an owned editing cursor', (width, height) => {
+    const draft = 'draft line\n第二行 x';
     const state = reduce([
       { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'hello' } },
+      { type: 'setPrompt', value: draft, cursor: draft.length },
+      { type: 'setProcessing', processing: true },
     ]);
-    const frame = renderTuiUiFrame(state, { width: 5, height: 3 });
-    // Must not crash; frame has at least MIN_WIDTH x MIN_HEIGHT
-    expect(frame.width).toBeGreaterThanOrEqual(24);
-    expect(frame.height).toBeGreaterThanOrEqual(8);
+    const frame = renderTuiUiFrame(state, { width, height });
+    expect(frame).toMatchObject({ width, height });
+    expect(frame.cursor.row).toBeGreaterThanOrEqual(0);
+    expect(frame.cursor.row).toBeLessThan(height);
+    expect(frame.cursor.column).toBeLessThan(width);
+    expect(frame.cursor.visible).toBe(true);
+    expect(renderFrameRows(frame).every(row => stringWidth(row) === width)).toBe(true);
+    expect(state.prompt.value).toBe(draft);
+  });
+
+  it('keeps double-width draft glyphs inside a one-column frame', () => {
+    const draft = '第一行\n第二行';
+    const state = reduce([{ type: 'setPrompt', value: draft, cursor: draft.length }]);
+    const frame = renderTuiUiFrame(state, { width: 1, height: 6 });
+
+    expect(renderFrameRows(frame).every(row => stringWidth(row) === 1)).toBe(true);
+    expect(frame.cursor).toMatchObject({ column: 0, visible: true });
+    expect(state.prompt.value).toBe(draft);
   });
 
   it('handles wrap for entries containing CJK characters', () => {
@@ -906,17 +1034,31 @@ describe('tui-ui layout', () => {
   });
 
   it('preserves prompt cursor position after resize', () => {
-    const state = reduce([{ type: 'setPrompt', value: 'hello world', cursor: 5 }]);
-    // Simulate two consecutive renders at different sizes
-    const frame1 = renderTuiUiFrame(state, { width: 40, height: 12 });
-    const frame2 = renderTuiUiFrame(state, { width: 80, height: 24 });
-    // Cursor should be visible and on the prompt row in both frames
-    expect(frame1.cursor.visible).toBe(true);
-    expect(frame2.cursor.visible).toBe(true);
-    // Prompt row is at height - 2 in both layouts
-    expect(frame1.cursor.row).toBe(10); // 12 - 2
-    expect(frame2.cursor.row).toBe(22); // 24 - 2
+    const state = reduce([{ type: 'setPrompt', value: 'hello world', cursor: 6 }]);
+    for (const [width, height] of [
+      [40, 12],
+      [80, 24],
+    ]) {
+      const frame = renderTuiUiFrame(state, { width, height });
+      const { row, column, visible } = frame.cursor;
+      expect(visible).toBe(true);
+      expect(frame.rows[row][column].char).toBe('w');
+      expect(renderFrameRows(frame)[row + 1]).toMatch(/^BUILD\b/u);
+    }
   });
+
+  it.each([24, 62, 154])(
+    'fills an empty composer to %i columns without printable padding',
+    width => {
+      const frame = renderTuiUiFrame(initialTuiUiState, { width, height: 8 });
+      const row = frame.rows[frame.cursor.row];
+      const background = row[width - 1].style.background;
+      expect(background).toBeDefined();
+      expect(row[0].style.background).toEqual(background);
+      expect(row[0].char).toBe('›');
+      expect(trimFrameRow(row).length).toBeLessThanOrEqual(2);
+    }
+  );
 
   // --- v0.2.19 completion: long status truncation ---
 
@@ -931,37 +1073,15 @@ describe('tui-ui layout', () => {
     ]);
     const frame = renderTuiUiFrame(state, { width: 30, height: 10 });
     const rows = renderFrameRows(frame);
-    // Status row must not exceed frame width
-    const statusRow = rows[6];
-    expect(statusRow.length).toBeLessThanOrEqual(30);
-    // Status row must still contain the key prefix
-    expect(statusRow).toContain('model=');
-    // Prompt box must be intact
-    expect(rows[7]).toBe('┌────────────────────────────┐');
-    expect(rows[9]).toBe('└────────────────────────────┘');
+    const statusRow = rows[frame.cursor.row + 1];
+    expect(stringWidth(statusRow)).toBe(30);
+    expect(statusRow).toContain('CTX=85%');
+    expect(statusRow).toContain('gpt-4o');
+    expect(statusRow).toContain('…');
+    expect(rows[frame.cursor.row].trimEnd()).toBe('›');
   });
 
-  // --- v0.2.19 completion: rapid consecutive resize ---
-
-  // --- v0.2.22: renderTuiLiveFrame bandRows-aware tests ---
-
-  it('measures an idle shell-like live block without reserving 75% of the viewport', () => {
-    expect(measureTuiLiveFrameHeight(initialTuiUiState, 120, 23)).toBe(8);
-
-    const streaming = reduce([
-      {
-        type: 'appendTranscript',
-        entry: {
-          id: 'live',
-          role: 'tool',
-          content: Array.from({ length: 30 }, (_, i) => `line-${i}`).join('\n'),
-        },
-      },
-    ]);
-    expect(measureTuiLiveFrameHeight(streaming, 120, 23)).toBe(23);
-  });
-
-  it('renders live frame with prompt at bandRows-relative positions', () => {
+  it('renders the active transcript and prompt at viewport-relative positions', () => {
     const state = reduce([
       // Tool entries are LIVE (not auto-finalized) — they appear in the live region.
       { type: 'appendTranscript', entry: { id: 't1', role: 'tool', content: '#1 grep pattern' } },
@@ -969,54 +1089,75 @@ describe('tui-ui layout', () => {
       { type: 'setPrompt', value: 'test', cursor: 4 },
     ]);
 
-    // 24-row terminal → bandRows = round(24*0.75) = 18
-    const bandRows = 18;
-    const frame = renderTuiLiveFrame(state, { width: 40, height: bandRows });
+    const height = 18;
+    const frame = renderTuiUiFrame(state, { width: 40, height });
     const rows = renderFrameRows(frame);
 
-    expect(frame.height).toBe(bandRows);
-    // prompt at bandRows-3 = 15
-    expect(rows[15]).toBe('┌──────────────────────────────────────┐');
-    expect(rows[16]).toContain('│ › test');
-    expect(rows[17]).toBe('└──────────────────────────────────────┘');
-    // status at bandRows-4 = 14
-    expect(rows[14]).toContain('BUILD');
-    expect(rows[14]).toContain('model=glm-5');
-    // live transcript visible in rows above status
-    expect(rows[0]).toContain('• #1 grep pattern');
-    expect(frame.cursor.visible).toBe(true);
-    expect(frame.cursor.row).toBe(16);
+    expect(frame.height).toBe(height);
+    const { row } = frame.cursor;
+    expect(rows.slice(0, row).join('\n')).toContain('• #1 grep pattern');
+    expect(rows[row].trimEnd()).toBe('› test');
+    expect(rows.slice(row + 1)).toEqual([expect.stringContaining('BUILD')]);
+    expect(rows[row + 1]).toContain('glm-5');
+    expect(frame.cursor).toMatchObject({ column: 6, visible: true });
   });
 
-  it('renderTuiLiveFrame handles minimum band size (8 rows)', () => {
-    const state = reduce([{ type: 'setPrompt', value: 'min', cursor: 3 }]);
-
-    // Very small terminal → band = max(8, round(8*0.75)) = 8
-    const bandRows = 8;
-    const frame = renderTuiLiveFrame(state, { width: 24, height: bandRows });
-
-    expect(frame.height).toBe(8);
-    const rows = renderFrameRows(frame);
-    // prompt at bandRows-3 = 5
-    expect(rows[5]).toContain('┌');
-    expect(rows[6]).toContain('│ › min');
-    expect(rows[7]).toContain('└');
-    // status at bandRows-4 = 4
-    expect(rows[4]).toContain('BUILD');
-  });
-
-  it('keeps finalized history in the live frame until queued for scrollback', () => {
+  it('keeps a bounded queue preview above the activity and composer while working', () => {
     const state = reduce([
-      { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'queued entry' } },
-      { type: 'appendTranscript', entry: { id: 'u2', role: 'user', content: 'recent entry' } },
+      { type: 'setProcessing', processing: true },
+      { type: 'setStatus', message: 'model=a-very-long-model-name-for-the-footer' },
+      {
+        type: 'followupQueueChanged',
+        snapshot: {
+          items: [{ id: 'q1', text: 'private follow-up', queuedAt: 0, revision: 1 }],
+          limit: 16,
+        },
+      },
     ]);
-    const frame = renderTuiLiveFrame(
-      { ...state, queuedTranscriptCount: 1 },
-      { width: 40, height: 18 }
-    );
-    const rows = renderFrameRows(frame).join('\n');
-    expect(rows).not.toContain('queued entry');
-    expect(rows).toContain('recent entry');
-    expect(rows).toContain('BUILD');
+    const frame = renderTuiUiFrame(state, { width: 24, height: 8 });
+    const rows = renderFrameRows(frame);
+    expect(rows[frame.cursor.row - 1]).toContain('Working');
+    expect(rows[frame.cursor.row - 2]).toContain('Next turn 1/16 · pri');
+    expect(rows[frame.cursor.row + 1]).not.toContain('QUEUE 1/16');
+    const tiny = renderFrameRows(renderTuiUiFrame(state, { width: 24, height: 3 }));
+    expect(tiny.at(-1)).toContain('QUEUE 1/16');
+  });
+
+  it('displays finalized history and a mutable tail from the same records', () => {
+    const state = reduce([
+      { type: 'appendTranscript', entry: { id: 'u1', role: 'user', content: 'first entry' } },
+      { type: 'appendTranscript', entry: { id: 'u2', role: 'user', content: 'recent entry' } },
+      {
+        type: 'appendTranscript',
+        entry: { id: 'a1', role: 'assistant', content: 'streaming entry', live: true },
+      },
+    ]);
+    const opts = { width: 40, height: 18, transcriptPager: new TranscriptPager() };
+    const chat = renderFrameRows(renderTuiUiFrame(state, opts)).join('\n');
+    const history = renderTranscriptPagerFrame(state, opts);
+    expect(chat).toContain('first entry');
+    expect(chat).toContain('recent entry');
+    expect(chat).toContain('streaming entry');
+    expect(chat).toContain('BUILD');
+    expect(history.cursor.visible).toBe(false);
+    expect(renderFrameRows(history).join('\n')).toContain('streaming entry');
+  });
+
+  it('fits the startup banner in its own rows until the first transcript entry', () => {
+    const startupRows = [
+      [{ text: 'Standalone banner that is much longer than this terminal', style: {} }],
+    ];
+    const options = { width: 24, height: 8, startupRows };
+    const initial = renderFrameRows(renderTuiUiFrame(initialTuiUiState, options));
+    expect(initial[0]).toBe('Standalone banner that i');
+    expect(initial[1].trim()).toBe('');
+
+    const state = reduce([
+      {
+        type: 'appendTranscript',
+        entry: { id: 'start', role: 'assistant', content: 'First answer' },
+      },
+    ]);
+    expect(renderFrameRows(renderTuiUiFrame(state, options)).join('\n')).not.toContain('banner');
   });
 });

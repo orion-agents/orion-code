@@ -71,7 +71,7 @@ export function createSystemCommands(
       execute: () => ({
         success: true,
         output:
-          'Enter send/steer · Tab queue while working · Esc stop · Ctrl+R history · Ctrl+E editor · Ctrl+O tools · Ctrl+L redraw · Ctrl+D exit',
+          'Enter send/steer · Tab queue while working · Esc stop · Ctrl+R history · Ctrl+E editor · Ctrl+T transcript · Ctrl+O copy reply · Ctrl+L redraw · Ctrl+D exit',
       }),
     },
     {
@@ -100,8 +100,8 @@ export function createSystemCommands(
     },
     {
       name: 'queue',
-      description: 'Show or clear queued follow-up messages',
-      argumentHint: '[clear]',
+      description: 'Edit, reorder, or remove queued follow-up messages',
+      argumentHint: '[resume|clear]',
       category: 'system',
       priority: 34,
       type: 'builtin',

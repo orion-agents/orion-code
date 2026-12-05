@@ -271,8 +271,11 @@ export interface StreamCallbacks {
   onThinkingText?: StreamCallback;
 }
 
+export type StructuredOutputSchema = boolean | Readonly<Record<string, unknown>>;
+
 export interface StreamOptions {
   abortSignal?: AbortSignal;
+  outputSchema?: StructuredOutputSchema;
 }
 
 export interface ProviderRequestPreflightContext {
@@ -611,6 +614,20 @@ function normalizeCompleteStreamToolCall(call: StreamToolCall): boolean {
   return true;
 }
 
+function rejectsStructuredOutput(error: unknown): boolean {
+  if (!(error instanceof OpenAI.APIError) || (error.status !== 400 && error.status !== 422)) {
+    return false;
+  }
+  return (
+    error.param === 'response_format' ||
+    error.param?.startsWith('response_format.') === true ||
+    error.code === 'unsupported_response_format' ||
+    /(?:response[_ ]format|json_schema).{0,100}(?:unsupported|not supported|not recognized|unknown)|(?:unsupported|unknown).{0,100}(?:response[_ ]format|json_schema)/iu.test(
+      error.message
+    )
+  );
+}
+
 export class LLMService {
   private client: OpenAI;
   private providerKey = 'default';
@@ -629,6 +646,7 @@ export class LLMService {
   private consecutive529Errors = 0;
   private usingFallback = false;
   private lastRequestDiagnostics: LLMRequestDiagnostics;
+  private readonly structuredOutputFallbackRoutes = new Set<string>();
   private usageObservers = new Set<(event: LLMUsageEvent) => void>();
   private providerRequestPreflight?: ProviderRequestPreflight;
   private effortContext: {
@@ -893,6 +911,7 @@ export class LLMService {
     const readAttempt = async (
       route: RequestModelRoute,
       model: string,
+      attempt: number,
       signal?: AbortSignal,
       reporter?: ProviderAttemptReporter
     ) => {
@@ -906,11 +925,47 @@ export class LLMService {
         ...buildProviderEffortParams(route.effort),
         ...(tools?.length ? { tools: tools as ChatCompletionTool[] } : {}),
       };
+      const schema = options?.outputSchema;
+      const routeKey =
+        typeof schema === 'object' &&
+        schema.type === 'object' &&
+        route.effort.protocol === 'openai-completions'
+          ? JSON.stringify([route.providerKey, model])
+          : undefined;
+      if (routeKey !== undefined && !this.structuredOutputFallbackRoutes.has(routeKey)) {
+        params.response_format = {
+          type: 'json_schema',
+          json_schema: { name: 'orion_print_result', schema, strict: false },
+        };
+      }
+
       onThinking?.();
-      const stream = (await route.client.chat.completions.create(
-        params as unknown as ChatCompletionCreateParams,
-        { ...(signal ? { signal } : {}), __streamClass: ChatCompletionSseStream }
-      )) as unknown as AsyncIterable<WireStreamChunk>;
+      const openStream = async () =>
+        (await route.client.chat.completions.create(
+          params as unknown as ChatCompletionCreateParams,
+          {
+            ...(signal ? { signal } : {}),
+            __streamClass: ChatCompletionSseStream,
+          }
+        )) as unknown as AsyncIterable<WireStreamChunk>;
+      let stream: AsyncIterable<WireStreamChunk>;
+      try {
+        stream = await openStream();
+      } catch (error) {
+        if (routeKey === undefined || !params.response_format || !rejectsStructuredOutput(error)) {
+          throw error;
+        }
+        this.structuredOutputFallbackRoutes.add(routeKey);
+        delete params.response_format;
+        throwIfAborted(signal);
+        await this.assertProviderRequestAllowed('chat_stream', attempt + 1, messages, model);
+        const diagnostic = diagnoseProviderError(error);
+        requestDiagnostics.retryCount++;
+        requestDiagnostics.retryErrorTypes.push(diagnostic.type);
+        requestDiagnostics.lastRetryErrorType = diagnostic.type;
+        requestDiagnostics.lastRetryStatus = diagnostic.status;
+        stream = await openStream();
+      }
 
       let content = '';
       let usedModel = model;
@@ -1079,7 +1134,7 @@ export class LLMService {
             await this.assertProviderRequestAllowed('chat_stream', attempt, messages, model);
             const route = this.requestRoute(modelSnapshot, model, providerKey);
 
-            return readAttempt(route, model, signal, reporter);
+            return readAttempt(route, model, attempt, signal, reporter);
           }
         );
 
@@ -1105,7 +1160,12 @@ export class LLMService {
               ? modelSnapshot.fallback
               : this.requestRoute(modelSnapshot, this.config.model);
 
-          const { response } = await readAttempt(route, this.config.model, options?.abortSignal);
+          const { response } = await readAttempt(
+            route,
+            this.config.model,
+            attempt,
+            options?.abortSignal
+          );
           this.consecutive529Errors = 0;
           return response;
         }, retryConfig);

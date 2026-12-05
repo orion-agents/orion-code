@@ -29,7 +29,19 @@ function toolActivity(
 }
 
 describe('tui transcript layout', () => {
-  it('shows a one-row preview while reasoning streams and the full wrapped block after finalization', () => {
+  it('preserves logical prose and code lines for native scrollback reflow', () => {
+    const paragraph = '这里是可重排的段落 ✅ '.repeat(4).trimEnd();
+    const code = 'const label = "中文与较长的 identifier";';
+    const content = `${paragraph}\n\n\`\`\`ts\n${code}\n\`\`\``;
+    const entry = { role: 'assistant' as const, content };
+    const screen = layoutTranscriptEntry(entry, { width: 24 });
+    const history = layoutTranscriptEntry(entry, { width: 24, nativeWrap: true });
+
+    expect(screen.every(row => stringWidth(rowText(row)) <= 24)).toBe(true);
+    expect(history.map(rowText)).toEqual([`• ${paragraph}`, '', '  ts', `  ${code}`]);
+  });
+
+  it('shows a live preview and renders settled Thinking only in the history view', () => {
     const entry = {
       role: 'assistant' as const,
       title: 'reasoning',
@@ -38,7 +50,10 @@ describe('tui transcript layout', () => {
     const reasoning = layoutTranscriptEntry({ ...entry, finalized: false }, { width: 32 }).filter(
       row => rowText(row).trim()
     );
-    const finalized = layoutTranscriptEntry({ ...entry, finalized: true }, { width: 24 });
+    const finalized = layoutTranscriptEntry(
+      { ...entry, finalized: true },
+      { width: 32, nativeWrap: true }
+    );
     const answer = layoutTranscriptEntry(
       { role: 'assistant', content: '**Final answer**' },
       { width: 32 }
@@ -47,10 +62,12 @@ describe('tui transcript layout', () => {
     expect(rowText(reasoning[0])).toMatch(/^· Thinking.*…$/u);
     expect(rowText(reasoning[0])).not.toContain('\x1b');
     expect(stringWidth(rowText(reasoning[0]))).toBeLessThanOrEqual(32);
-    expect(rowText(finalized[0])).toBe('· Thinking');
-    expect(allText(finalized)).toContain('摘要末尾');
-    expect(allText(finalized)).not.toContain('\x1b');
-    expect(finalized.every(row => stringWidth(rowText(row)) <= 24)).toBe(true);
+    const history = allText(
+      layoutTranscriptEntry({ ...entry, finalized: true }, { width: 32, history: true })
+    );
+    expect(finalized).toEqual([]);
+    expect(history).toContain('摘要末尾');
+    expect(history).not.toContain('\x1b');
     expect(allText(answer)).toBe('• Final answer');
     expect(allText(answer)).not.toContain('Thinking');
   });

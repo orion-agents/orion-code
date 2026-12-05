@@ -342,8 +342,11 @@ export class ExecutionService {
           { ...request.context, abortSignal: timeoutController.signal }
         );
       const descriptor = request.snapshot.toolRouter.resolveDescriptor(request.toolName);
+      const workspaceWrite =
+        descriptor?.risk.effect === 'workspace_write' &&
+        (descriptor.name !== 'process_session' || request.args.action === 'write');
       const result =
-        descriptor?.risk.effect === 'workspace_write' && this.workspaceMutations
+        workspaceWrite && this.workspaceMutations
           ? await this.workspaceMutations.runWorkspaceMutation(
               {
                 workspaceId: request.snapshot.authority.projectRoot,
@@ -363,6 +366,7 @@ export class ExecutionService {
           : 'failed';
       const command =
         descriptor?.executorId === 'builtin:exec_command:v1' &&
+        request.args.interactive !== true &&
         typeof request.args.command === 'string'
           ? request.args.command
           : undefined;

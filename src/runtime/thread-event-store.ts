@@ -13,6 +13,7 @@ import { dirname, join } from 'path';
 
 import { atomicWriteFileSync } from '../services/atomic-write';
 import { withFileLockSync } from '../services/file-lock';
+import { readBoundedRegularFileSync } from '../utils/bounded-file';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import {
   assertRuntimeEventEnvelopeV1,
@@ -583,28 +584,37 @@ export class ThreadEventStore {
    * receipt is missing, stale, or lacks their required cutover proof.
    */
   capturePersistedCheckpointHead(): ThreadCheckpointHeadV1 | undefined {
-    return this.withLogLock(() => {
-      const identity = readFileIdentity(this.logPath);
-      const cached = this.cachedHead;
-      if (cached?.logFingerprint === identity.fingerprint) {
-        return checkpointHead(cached);
-      }
-      const stored = readStoredThreadHead(this.headPath, this.threadId);
-      if (
-        !stored ||
-        !sameStoredLogIdentity(stored.log, identity) ||
-        stored.safeByteLength + stored.discardedTailBytes !== identity.bytes
-      ) {
-        return undefined;
-      }
-      return deepFreeze({
-        cursor: stored.cursor,
-        projectionDigest: stored.projectionDigest,
-        lastEventTimestamp: stored.lastEventTimestamp,
-        lastRecordHash: stored.lastRecordHash,
-        log: { ...stored.log },
-        verifiedPrefixes: stored.verifiedPrefixes.map(prefix => ({ ...prefix })),
-      });
+    return this.withLogLock(() => this.readPersistedCheckpointHead());
+  }
+
+  /** A best-effort read for previews that must never wait for the writer lock. */
+  peekPersistedCheckpointHead(maxBytes: number): ThreadCheckpointHeadV1 | undefined {
+    return this.readPersistedCheckpointHead(maxBytes);
+  }
+
+  private readPersistedCheckpointHead(maxBytes?: number): ThreadCheckpointHeadV1 | undefined {
+    const identity = readFileIdentity(this.logPath);
+    const cached = this.cachedHead;
+    if (cached?.logFingerprint === identity.fingerprint) {
+      return checkpointHead(cached);
+    }
+    const stored = readStoredThreadHead(this.headPath, this.threadId, maxBytes);
+    if (
+      !stored ||
+      !sameStoredLogIdentity(stored.log, identity) ||
+      stored.safeByteLength + stored.discardedTailBytes !== identity.bytes ||
+      (maxBytes !== undefined &&
+        readFileIdentity(this.logPath).fingerprint !== identity.fingerprint)
+    ) {
+      return undefined;
+    }
+    return deepFreeze({
+      cursor: stored.cursor,
+      projectionDigest: stored.projectionDigest,
+      lastEventTimestamp: stored.lastEventTimestamp,
+      lastRecordHash: stored.lastRecordHash,
+      log: { ...stored.log },
+      verifiedPrefixes: stored.verifiedPrefixes.map(prefix => ({ ...prefix })),
     });
   }
 
@@ -1151,10 +1161,19 @@ function projectionFileMatches(path: string, expected: ThreadProjectionV1): bool
   );
 }
 
-function readStoredThreadHead(path: string, threadId: string): ThreadHeadV1 | null {
+function readStoredThreadHead(
+  path: string,
+  threadId: string,
+  maxBytes?: number
+): ThreadHeadV1 | null {
   if (!existsSync(path)) return null;
   try {
-    const value = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    const contentText =
+      maxBytes === undefined
+        ? readFileSync(path, 'utf8')
+        : readBoundedRegularFileSync(path, maxBytes)?.toString('utf8');
+    if (contentText === undefined) return null;
+    const value = JSON.parse(contentText) as unknown;
     if (!isRecord(value)) return null;
     const { digest: _digest, ...content } = value;
     void _digest;

@@ -321,6 +321,7 @@ export function classifyGoalEvidenceKind(
   // never become evidence for its own success.
   if (normalizedName === 'get_goal' || normalizedName === 'update_goal_plan') return 'runtime';
   if (normalizedName === 'exec_command') {
+    if (args.interactive === true) return null;
     const command = typeof args.command === 'string' ? args.command : '';
     if (hasStatusMaskingControlFlow(command)) return null;
     for (const segment of shellSegments(command)) {

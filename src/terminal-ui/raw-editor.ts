@@ -278,7 +278,7 @@ export class RawTerminalEditor {
       }
       return;
     }
-    this.applyKey(event.key);
+    if (event.type === 'key') this.applyKey(event.key);
   }
 
   private emitPasteNotice(value: string): void {

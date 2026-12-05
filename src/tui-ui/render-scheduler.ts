@@ -2,13 +2,10 @@
  * TuiRenderScheduler — coalesces redundant renders and caps stream paint rate.
  *
  * Priority model:
- * - `immediate`: input, permission, cursor, overlay, resize. At most one
+ * - `immediate`: input, permission, cursor, overlay. At most one
  *   paint per event-loop tick (multiple immediate requests merge).
- * - `stream`: streaming assistant/tool deltas. Capped at ~30 FPS; multiple
+ * - `stream`: resize and streaming assistant/tool deltas. Capped at ~30 FPS; multiple
  *   deltas between frames are merged (latest state wins).
- *
- * Commit effects bypass the scheduler entirely; they go through the surface
- * FIFO queue. After a commit, an immediate live paint is requested.
  *
  * Timer deps are injectable for fake-timer testing. No real sleeps.
  */
@@ -52,7 +49,7 @@ export function createTuiRenderScheduler(
 
   let pendingImmediate = false;
   let pendingStreamTimer: unknown = null;
-  let lastStreamPaintTime = 0;
+  let lastPaintTime = 0;
   let stopped = false;
 
   const counters: TuiRenderSchedulerCounters = {
@@ -64,9 +61,11 @@ export function createTuiRenderScheduler(
   function doPaint(): void {
     counters.paintCount += 1;
     paint();
+    lastPaintTime = now();
   }
 
   function executeImmediate(): void {
+    if (!pendingImmediate || stopped) return;
     pendingImmediate = false;
     // Cancel any pending stream paint — immediate supersedes it.
     if (pendingStreamTimer !== null) {
@@ -78,8 +77,7 @@ export function createTuiRenderScheduler(
 
   function executeStream(): void {
     pendingStreamTimer = null;
-    lastStreamPaintTime = now();
-    doPaint();
+    if (!stopped) doPaint();
   }
 
   const scheduler: TuiRenderScheduler = {
@@ -111,11 +109,11 @@ export function createTuiRenderScheduler(
         return;
       }
 
-      const elapsed = now() - lastStreamPaintTime;
+      const elapsed = now() - lastPaintTime;
       const remaining = STREAM_FRAME_MS - elapsed;
 
       if (remaining <= 0) {
-        // Enough time has passed; paint on next microtask.
+        // Enough time has passed; paint on the next timer tick.
         pendingStreamTimer = setTimeoutFn(executeStream, 0);
       } else {
         pendingStreamTimer = setTimeoutFn(executeStream, remaining);

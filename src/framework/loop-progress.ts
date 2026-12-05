@@ -31,7 +31,12 @@ export class LoopProgress {
 
   observe(observation: LoopObservation): void {
     const { name, args, output, fileEdit, assertion } = observation;
-    if (name === 'todo_write') return;
+    if (
+      name === 'todo_write' ||
+      name === 'process_session' ||
+      (name === 'exec_command' && args.interactive === true)
+    )
+      return;
     const verified = assertion?.status === 'passed' ? assertion : undefined;
     const command = typeof args.command === 'string' ? args.command.trim() : '';
     const direct = name === 'exec_command' && !SHELL_CONTROL_OPERATOR.test(command);
