@@ -483,6 +483,11 @@ describe('session commands', () => {
       before: messages.length - visible.length,
       latestCompletedReply: rawReply,
     });
+    expect(visible.at(-1)?.content).toContain('[display truncated; full content remains durable]');
+    expect(source!.recentEntries.at(-1)).toMatchObject({
+      id: visible.at(-1)?.id,
+      content: messages.at(-1)?.content,
+    });
     const earlier = source!.readBefore(source!.before);
     expect(earlier.entries.at(-1)?.id).not.toBe(visible[0].id);
     expect(earlier.before + earlier.entries.length + visible.length).toBe(messages.length);

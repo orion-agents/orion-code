@@ -561,6 +561,7 @@ describe('tui-ui runner', () => {
     ]);
     runner.setTranscriptHistorySource({
       before: 22,
+      recentEntries: [],
       latestCompletedReply: 'older **reply**',
       readBefore,
     });
@@ -602,12 +603,40 @@ describe('tui-ui runner', () => {
       () => runner.events.replaceTranscript([]),
     ]) {
       runner.events.replaceTranscript([{ id: 'current', role: 'user', content: 'CURRENT' }]);
-      runner.setTranscriptHistorySource({ before: 22, readBefore });
+      runner.setTranscriptHistorySource({ before: 22, recentEntries: [], readBefore });
       runner.feedInput('\x14\x1b[H');
       close();
       await new Promise<void>(resolve => setImmediate(resolve));
     }
     expect(readBefore).not.toHaveBeenCalled();
+    runner.stop();
+  });
+
+  it('renders the durable reply and Thinking text behind the bounded restored chat preview', () => {
+    const { output } = createOutput();
+    const runner = new TuiRunner({ output, width: 90, height: 16 });
+    const reasoning = { id: 'summary', role: 'assistant' as const, title: 'reasoning' };
+    const answer = { id: 'reply', role: 'assistant' as const };
+    runner.events.replaceTranscript([
+      { ...reasoning, content: 'truncated summary' },
+      { ...answer, content: 'chat preview …' },
+    ]);
+    runner.setTranscriptHistorySource({
+      before: 0,
+      recentEntries: [
+        { ...reasoning, content: 'Full summary with its ending' },
+        { ...answer, content: 'Full answer with its ending' },
+      ],
+      readBefore: () => ({ entries: [], before: 0 }),
+    });
+    const screen = () => renderFrameRows(runner.renderFullFrame()).join('\n');
+    expect(screen()).toContain('chat preview');
+    runner.feedInput('\x14');
+    expect(screen()).toContain('Full summary with its ending');
+    expect(screen()).toContain('Full answer with its ending');
+    expect(screen()).not.toContain('chat preview');
+    runner.feedInput('\x14');
+    expect(screen()).toContain('chat preview');
     runner.stop();
   });
 

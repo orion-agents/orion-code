@@ -73,7 +73,13 @@ print("python block")
 | Key | Value | Status |
 | --- | --- | --- |
 | one | two | ready |"""
-RESUMED_CLIPBOARD_MARKDOWN = "# Persisted response\n\n**恢复会话 🧭**"
+RESUMED_DURABLE_TAIL = "FULL-RESTORED-REPLY-TAIL"
+# Cross the 64 KiB chat preview limit while fitting the rendered reply in one screen.
+RESUMED_CLIPBOARD_MARKDOWN = (
+    "# Persisted response\n\n**恢复会话 🧭**\n"
+    + "\n" * (65 * 1024)
+    + RESUMED_DURABLE_TAIL
+)
 LIVE_CLIPBOARD_PREFIX = "clipboard-live-partial"
 LIVE_CLIPBOARD_SUFFIX = "\n\nclipboard-live-final"
 
@@ -1654,12 +1660,18 @@ def main() -> int:
                 time.sleep(0.05)
         else:
             raise AssertionError("Session did not become ready for /resume")
+        wait_for_visible(
+            "display truncated; full content remains durable",
+            "Chat did not preserve the bounded resume preview",
+        )
         open_transcript()
         visible = wait_for_visible("Persisted response", "Resumed Ctrl+T history")
         if any(old in visible for old in (
             "config-repaired-answer", "default-exec-completed", "resize-console-receipt"
         )):
             raise AssertionError("Resumed transcript includes the old session")
+        wait_for_visible(RESUMED_DURABLE_TAIL, "Ctrl+T reused the clipped chat preview")
+        print("RESTORED_DURABLE_REPLY_TAIL_OK", flush=True)
         close_transcript()
         expect_clipboard(RESUMED_CLIPBOARD_MARKDOWN, "Resumed session reply")
         print("TRANSCRIPT_AND_COPY_SESSION_SWITCH_OK", flush=True)

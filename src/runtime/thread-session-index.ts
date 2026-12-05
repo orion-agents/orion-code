@@ -60,6 +60,7 @@ export const RESUME_TRANSCRIPT_WINDOW_MESSAGES = 50;
 /** Process-local history reader bound to the verified snapshot captured at resume. */
 export interface ThreadTranscriptHistorySource {
   readonly before: number;
+  readonly recentEntries: readonly TranscriptEntry[];
   readonly latestCompletedReply?: string;
   readBefore(cursor: number): {
     readonly entries: readonly TranscriptEntry[];
@@ -105,7 +106,14 @@ export function projectThreadResumeDisplay(
     totalEntries: ordered.length,
     entries,
     ...(ordered.length > 0
-      ? { historySource: Object.freeze({ before, readBefore, latestCompletedReply }) }
+      ? {
+          historySource: Object.freeze({
+            before,
+            recentEntries: entries,
+            readBefore,
+            latestCompletedReply,
+          }),
+        }
       : {}),
   };
 }

@@ -593,13 +593,7 @@ async function restoreSession(
     const source = restoredView.resumeDisplay?.historySource;
     const before = transcriptDisplayCount - transcriptWindow.entries.length;
     ctx.onRestoreTranscriptHistory(
-      source && before !== source.before
-        ? {
-            before,
-            readBefore: source.readBefore,
-            latestCompletedReply: source.latestCompletedReply,
-          }
-        : source
+      source && before !== source.before ? { ...source, before } : source
     );
   }
   if (history.length > 0) {

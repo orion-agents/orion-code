@@ -202,7 +202,6 @@ export class TuiRunner {
     if (this.state.overlay) this.closeTranscriptPager();
     if (this.state.transcriptGeneration !== previous.transcriptGeneration) {
       this.toolOutput?.reset();
-      this.historyLayoutCache.clear();
       this.setTranscriptHistorySource(undefined);
       this.closeTranscriptPager();
       this.chatPager.reset();
@@ -237,6 +236,7 @@ export class TuiRunner {
   }
 
   setTranscriptHistorySource(source?: ThreadTranscriptHistorySource): void {
+    this.historyLayoutCache.clear();
     this.historySource = source;
     this.earlierRecords = [];
     this.earlierCursor = source?.before ?? 0;
@@ -314,7 +314,14 @@ export class TuiRunner {
     );
     if (cached) return cached;
 
-    const rows = layoutTranscriptEntry(entry, {
+    // The chat stays byte-bounded on resume. The pager can render the retained entry on demand.
+    const durableContent =
+      history && entry.revision === 1
+        ? this.historySource?.recentEntries.find(recent => recent.id === entry.id)?.content
+        : undefined;
+    const displayEntry =
+      durableContent === undefined ? entry : { ...entry, content: durableContent };
+    const rows = layoutTranscriptEntry(displayEntry, {
       width,
       theme: this.theme,
       toolOutputMode: this.state.toolOutputViewMode,
