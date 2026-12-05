@@ -1,5 +1,9 @@
 import { verificationToolStatus } from '../framework/verification-command';
-import type { AgentRuntimeRunnerV1, AgentRuntimeRunInputOptionsV1 } from './agent-runtime-runner';
+import {
+  PendingFollowupChangedError,
+  type AgentRuntimeRunnerV1,
+  type AgentRuntimeRunInputOptionsV1,
+} from './agent-runtime-runner';
 import {
   createAgentRuntimeEventSinkFromUiEvents,
   type AgentRuntimeEvent,
@@ -273,7 +277,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
     await this.runtime.waitForIdle();
     this.assertOpen();
     throwIfAborted(signal);
-    if (!pending.isPending()) throw new ThreadUiAdmissionError('pending follow-up changed');
+    if (!pending.isPending()) throw new PendingFollowupChangedError();
     return this.runtime.startPendingFollowup(pending.id, input, mode);
   }
 
@@ -620,6 +624,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
         entry: {
           ...toolTranscriptEntry({
             callId: presentation.itemId,
+            turnId: event.turnId,
             sequence: presentation.sequence,
             name: presentation.name,
             success,

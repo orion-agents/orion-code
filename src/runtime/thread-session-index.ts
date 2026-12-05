@@ -3,6 +3,7 @@ import { basename, join } from 'path';
 
 import { atomicWriteFileSync } from '../services/atomic-write';
 import type { Message } from '../services/llm';
+import { readBoundedRegularFileSync } from '../utils/bounded-file';
 import { hasVisibleAssistantText } from '../utils/terminal-text';
 import { canonicalRuntimeJson, digestRuntimeValue } from './protocol/canonical';
 import type { RuntimeEventEnvelopeV1 } from './protocol/runtime-protocol-v1';
@@ -171,6 +172,7 @@ function projectResumeTranscriptEntry(
     ...toolTranscriptEntry({
       name: item.name ?? item.kind,
       callId: item.itemId,
+      turnId: item.turnId,
       sequence: item.startedSeq,
       success: receipt?.success ?? !failure,
       command: toolCommandFromIntent(item.intent),
@@ -414,9 +416,10 @@ export function advanceThreadSessionIndexV1(input: {
 export function loadThreadSessionIndexManifestV1(
   rootDir: string,
   threadId: string,
-  head: ThreadSessionIndexHeadV1
+  head: ThreadSessionIndexHeadV1,
+  maxFileBytes?: number
 ): ThreadSessionIndexManifestV1 | undefined {
-  const manifest = readManifest(manifestPath(rootDir, threadId), threadId);
+  const manifest = readManifest(manifestPath(rootDir, threadId), threadId, maxFileBytes);
   return manifest && manifestMatchesHead(manifest, head) ? manifest : undefined;
 }
 
@@ -426,6 +429,7 @@ export function loadThreadSessionIndexedPageV1(input: {
   readonly head: ThreadSessionIndexHeadV1;
   readonly cursor?: string;
   readonly pageSize?: number;
+  readonly maxFileBytes?: number;
 }): ThreadSessionIndexedPageV1 | undefined {
   const pageSize = input.pageSize ?? 50;
   if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > TRANSCRIPT_PAGE_ITEMS) {
@@ -434,14 +438,19 @@ export function loadThreadSessionIndexedPageV1(input: {
       'Transcript pageSize must be an integer from 1 through 100.'
     );
   }
-  const manifest = loadThreadSessionIndexManifestV1(input.rootDir, input.threadId, input.head);
+  const manifest = loadThreadSessionIndexManifestV1(
+    input.rootDir,
+    input.threadId,
+    input.head,
+    input.maxFileBytes
+  );
   if (!manifest) return undefined;
   const end = input.cursor ? decodeCursor(input.cursor, manifest) : manifest.messageCount;
   const offset = Math.max(0, end - pageSize);
   const items: ThreadSessionTranscriptMessageV1[] = [];
   for (const pointer of manifest.pages) {
     if (pointer.end <= offset || pointer.start >= end) continue;
-    const page = readPage(input.rootDir, input.threadId, pointer);
+    const page = readPage(input.rootDir, input.threadId, pointer, input.maxFileBytes);
     const from = Math.max(offset, pointer.start) - pointer.start;
     const to = Math.min(end, pointer.end) - pointer.start;
     items.push(...page.items.slice(from, to));
@@ -608,8 +617,12 @@ function writeManifest(rootDir: string, manifest: ThreadSessionIndexManifestV1):
   fsyncDirectory(rootDir);
 }
 
-function readManifest(path: string, threadId: string): ThreadSessionIndexManifestV1 | null {
-  const value = readRegularJson(path, 'manifest');
+function readManifest(
+  path: string,
+  threadId: string,
+  maxFileBytes?: number
+): ThreadSessionIndexManifestV1 | null {
+  const value = readRegularJson(path, 'manifest', maxFileBytes);
   if (!isRecord(value)) return null;
   const { digest: _digest, ...content } = value;
   void _digest;
@@ -682,10 +695,15 @@ function isLatestTurn(value: unknown): value is ThreadSessionLatestTurnV1 {
 function readPage(
   rootDir: string,
   threadId: string,
-  pointer: StoredTranscriptPagePointerV1
+  pointer: StoredTranscriptPagePointerV1,
+  maxFileBytes?: number
 ): StoredTranscriptPageV1 {
   if (basename(pointer.file) !== pointer.file) throw indexCorrupt('Transcript page path escaped.');
-  const page = readStoredPage(join(pagesDir(rootDir, threadId), pointer.file), threadId);
+  const page = readStoredPage(
+    join(pagesDir(rootDir, threadId), pointer.file),
+    threadId,
+    maxFileBytes
+  );
   if (
     !page ||
     page.start !== pointer.start ||
@@ -697,8 +715,12 @@ function readPage(
   return page;
 }
 
-function readStoredPage(path: string, threadId: string): StoredTranscriptPageV1 | null {
-  const value = readRegularJson(path, 'page');
+function readStoredPage(
+  path: string,
+  threadId: string,
+  maxFileBytes?: number
+): StoredTranscriptPageV1 | null {
+  const value = readRegularJson(path, 'page', maxFileBytes);
   if (!isRecord(value)) return null;
   const { digest: _digest, ...content } = value;
   void _digest;
@@ -910,15 +932,21 @@ function isMessageRole(value: unknown): value is Message['role'] {
   return value === 'system' || value === 'user' || value === 'assistant' || value === 'tool';
 }
 
-function readRegularJson(path: string, kind: 'manifest' | 'page'): unknown {
+function readRegularJson(path: string, kind: 'manifest' | 'page', maxFileBytes?: number): unknown {
   let fd: number | undefined;
   try {
-    fd = openSync(
-      path,
-      constants.O_RDONLY | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0)
-    );
-    if (!fstatSync(fd).isFile()) return undefined;
-    const bytes = readFileSync(fd);
+    let bytes: Buffer | undefined;
+    if (maxFileBytes === undefined) {
+      fd = openSync(
+        path,
+        constants.O_RDONLY | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0)
+      );
+      if (!fstatSync(fd).isFile()) return undefined;
+      bytes = readFileSync(fd);
+    } else {
+      bytes = readBoundedRegularFileSync(path, maxFileBytes);
+    }
+    if (!bytes) return undefined;
     threadSessionIndexPerformance.bytesRead += bytes.byteLength;
     if (kind === 'manifest') threadSessionIndexPerformance.manifestReads += 1;
     else threadSessionIndexPerformance.pageReads += 1;

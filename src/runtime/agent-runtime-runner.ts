@@ -4,6 +4,14 @@ import type { ThreadSessionRuntimeActivationV1 } from './thread-session-view';
 import type { PlanReviewActionV1, PlanReviewResolutionReceiptV1 } from './plan-review';
 import type { PlanReviewProjectionV1 } from './thread-projection';
 
+/** The queue changed before this selection crossed the durable admission boundary. */
+export class PendingFollowupChangedError extends Error {
+  constructor() {
+    super('Pending follow-up changed before admission.');
+    this.name = 'PendingFollowupChangedError';
+  }
+}
+
 /** Renderer-neutral options for one admitted runtime request. */
 export interface AgentRuntimeRunInputOptionsV1 {
   readonly abortSignal?: AbortSignal;

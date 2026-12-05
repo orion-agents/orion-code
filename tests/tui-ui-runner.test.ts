@@ -753,21 +753,21 @@ describe('tui-ui runner', () => {
     expect(runner.getState().transcript.map(entry => entry.id)).toEqual([toolId, assistantId]);
   });
 
-  it('navigates session picker overlay and submits the selected row with empty Enter', () => {
+  it('submits the selected ID from the filtered list and keeps the composer draft', () => {
     const { output } = createOutput();
-    const submitted: string[] = [];
+    const select = jest.fn(() => true);
     const runner = new TuiRunner({
       output,
       width: 64,
       height: 12,
-      onSubmit: input => {
-        submitted.push(input);
-      },
+      onSelectSession: select,
     });
+    runner.feedInput('saved draft\x1b[D');
 
     runner.events.showSessionPicker({
       title: 'Pick a Session',
       maxVisibleItems: 3,
+      allProjects: true,
       sessions: Array.from({ length: 5 }, (_, index) => ({
         id: `session-${index}`,
         projectPath: '/tmp/project',
@@ -776,13 +776,117 @@ describe('tui-ui runner', () => {
         tokenCount: 0,
         cost: 0,
         messageCount: 1,
+        name: index === 3 ? '中文回归' : `candidate ${index}`,
       })),
     });
 
-    runner.feedInput(Buffer.from('\x1b[B\x1b[B\r'));
+    runner.feedInput('missing\r');
+    expect(select).not.toHaveBeenCalled();
+    runner.feedInput('\x15中文\r');
+    expect(select).toHaveBeenCalledWith('session-3', true);
+    expect(runner.getState().overlay).toBeNull();
+    expect(runner.getState().prompt).toEqual({ value: 'saved draft', cursor: 10 });
+    runner.stop();
+  });
 
-    expect(runner.getState().overlay).toMatchObject({ type: 'sessions', selectedIndex: 2 });
-    expect(submitted).toEqual(['']);
+  it('ignores stale previews when focus moves away and back to the same Session', async () => {
+    jest.useFakeTimers();
+    const { output } = createOutput();
+    const finish: Array<(text: string) => void> = [];
+    const load = jest.fn(
+      () =>
+        new Promise<readonly { role: 'user'; text: string }[]>(resolve => {
+          finish.push(text => resolve([{ role: 'user', text }]));
+        })
+    );
+    const runner = new TuiRunner({ output, width: 60, height: 12, loadSessionPreview: load });
+    const sessions = ['first', 'second'].map(id => ({
+      id,
+      projectPath: '/tmp/project',
+      model: 'test',
+      startTime: 1,
+      tokenCount: 0,
+      cost: 0,
+    }));
+    try {
+      runner.events.showSessionPicker({ title: 'Resume', sessions });
+      await jest.advanceTimersByTimeAsync(100);
+      runner.feedInput('\x1b[B');
+      await jest.advanceTimersByTimeAsync(100);
+      runner.feedInput('\x1b[A');
+      await jest.advanceTimersByTimeAsync(100);
+      finish[2]('current preview');
+      finish[0]('old preview');
+      finish[1]('wrong session');
+      await Promise.resolve();
+      expect(runner.getState().overlay).toMatchObject({
+        selectedIndex: 0,
+        preview: [{ role: 'user', text: 'current preview' }],
+      });
+      runner.feedInput('\x1b');
+      await jest.advanceTimersByTimeAsync(100);
+      expect(runner.getState().overlay).toBeNull();
+    } finally {
+      runner.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it('matches a session query in one field, without joining title words to a random ID', () => {
+    const { output } = createOutput();
+    const onSelectSession = jest.fn(() => true);
+    const runner = new TuiRunner({ output, width: 60, height: 10, onSelectSession });
+    const base = {
+      projectPath: '/tmp/project',
+      model: 'test',
+      startTime: 1,
+      tokenCount: 0,
+      cost: 0,
+    };
+    runner.events.showSessionPicker({
+      title: 'Resume',
+      sessions: [
+        { ...base, id: '1001-unrelated', name: 'catalog item 0356' },
+        { ...base, id: 'the-target', name: 'catalog item 1001' },
+      ],
+    });
+    runner.feedInput('catalog   item 1001\r');
+    expect(onSelectSession).toHaveBeenCalledWith('the-target', false);
+    runner.stop();
+  });
+
+  it('preserves a queue edit across permission and retains its text after a stale save', () => {
+    const { output } = createOutput();
+    const mutate = jest.fn(() => 'Message already sent or changed.');
+    const approve = jest.fn();
+    const runner = new TuiRunner({
+      output,
+      width: 64,
+      height: 12,
+      onQueueMutation: mutate,
+      onPermissionDecision: approve,
+    });
+    runner.events.followupQueueChanged?.({
+      items: [{ id: 'last', text: 'pending', queuedAt: 0, revision: 2 }],
+      limit: 16,
+    });
+    runner.feedInput('held draft\x1b[D\x1b[1;3A\x15edited');
+    runner.events.showPermissionRequest?.({ id: 'permission', name: 'tool', args: {} });
+    runner.feedInput('y\r');
+    expect(approve).toHaveBeenCalledWith('permission', true, 'once');
+    expect(mutate).toHaveBeenCalledWith({
+      type: 'edit',
+      itemId: 'last',
+      revision: 2,
+      text: 'edited',
+    });
+    expect(runner.getState().overlay).toMatchObject({
+      type: 'queue',
+      editor: { draft: { value: 'edited' } },
+      notice: 'Message already sent or changed.',
+    });
+    expect(runner.getState().prompt).toEqual({ value: 'held draft', cursor: 9 });
+    runner.stop();
   });
 
   it('ignores permanent approval shortcuts while awaiting a tool decision', () => {

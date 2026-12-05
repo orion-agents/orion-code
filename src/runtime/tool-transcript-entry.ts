@@ -42,6 +42,7 @@ export function isToolTranscriptItem(kind: string): boolean {
 /** A compact chat row with a separate, bounded source for expanded history. */
 export function toolTranscriptEntry(input: {
   callId: string;
+  turnId?: string;
   sequence: number;
   name: string;
   success: boolean;
@@ -80,6 +81,7 @@ export function toolTranscriptEntry(input: {
       ...(transcriptOutput ? { transcriptOutput } : {}),
       ...(displayOutput && input.artifactRef ? { artifactRef: { ...input.artifactRef } } : {}),
       callId: input.callId,
+      ...(input.turnId ? { turnId: input.turnId } : {}),
       seq: input.sequence,
     },
   };

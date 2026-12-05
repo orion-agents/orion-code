@@ -35,6 +35,9 @@ SLASH_CANDIDATE_RE = re.compile(r"^\s*(?:›\s*)?(/[a-z][a-z0-9-]*)(?:\s|$)")
 RUNNING_PHASE_RE = re.compile(r"\b(?:Working|Running tools|Running agents)\b")
 ELAPSED_RE = re.compile(r"\b[0-9]+s\b")
 SHELL_SENTINEL = "PREVIOUS SHELL"
+ALT_UP = b"\x1b[1;3A"
+DOWN = b"\x1b[B"
+DELETE = b"\x1b[3~"
 PAGE_UP = b"\x1b[5~"
 PAGE_DOWN = b"\x1b[6~"
 HOME = b"\x1b[H"
@@ -83,6 +86,8 @@ LIVE_CLIPBOARD_PREFIX = "clipboard-live-partial"
 LIVE_CLIPBOARD_SUFFIX = "\n\nclipboard-live-final"
 MULTILINE_DRAFT = "line one\n第二行 🧭\nline three"
 MULTILINE_SUBMISSION = "line one\n第二行 🧭\nline mid three"
+V4_QUEUE_ORIGIN = "v4 exploration and queue fixture"
+V4_QUEUE_PREFIX = "v4-queued-"
 
 
 def strip_ansi(value: str) -> str:
@@ -236,7 +241,35 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             has_tool_result = any(
                 message.get("role") == "tool" for message in messages[last_user_index + 1 :]
             )
-            if "default exec probe" in last_user and has_tool_result:
+            if last_user == V4_QUEUE_ORIGIN:
+                results = [
+                    json.loads(message["content"])
+                    for message in messages[last_user_index + 1 :]
+                    if message.get("role") == "tool"
+                ]
+                if not results:
+                    self.write_fixture_tool_calls([
+                        ("read_file", {"path": ".prettierrc", "maxLines": 5}),
+                        ("glob", {"pattern": "cli-guide.md", "path": "docs"}),
+                    ])
+                elif len(results) == 2:
+                    gate = shlex.quote(str(self.server.v4_tool_gate))
+                    self.write_exec_tool_call(
+                        "call-v4-gated-tool",
+                        f"until test -f {gate}; do sleep 0.05; done; printf '%s%s\\n' v4-gated -tool-output",
+                    )
+                elif len(results) == 3:
+                    self.write_fixture_tool_calls([
+                        ("read_file", {"path": "does-not-exist-orion-v4-pty.txt"}),
+                    ], first_id=3)
+                else:
+                    successful = [result.get("success") for result in results]
+                    marker = "v4-tools-ok" if successful == [True, True, True, False] else "v4-tools-failed"
+                    self.write_text_stream([marker], delay=0.04)
+            elif last_user.startswith(V4_QUEUE_PREFIX):
+                self.server.v4_user_requests.append(last_user)
+                self.write_text_stream([f"v4-ack {last_user}"], delay=0.04)
+            elif "default exec probe" in last_user and has_tool_result:
                 receipt = next(
                     message for message in messages[last_user_index + 1 :]
                     if message.get("role") == "tool"
@@ -410,6 +443,24 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             usage={"prompt_tokens": 12, "completion_tokens": 4},
         )
 
+    def write_fixture_tool_calls(self, calls: list[tuple[str, dict]], first_id: int = 0) -> None:
+        self.write_chunk({
+            "tool_calls": [
+                {
+                    "index": index,
+                    "id": f"call-v4-{first_id + index}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)},
+                }
+                for index, (name, args) in enumerate(calls)
+            ],
+        })
+        self.write_chunk(
+            {},
+            finish_reason="tool_calls",
+            usage={"prompt_tokens": 12, "completion_tokens": 4},
+        )
+
 
 def start_mock_openai_server() -> tuple[ThreadingHTTPServer, str]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), MockOpenAIHandler)
@@ -430,13 +481,24 @@ def seed_resume_sessions(config_dir: str, repo: Path, orion_command: list[str]) 
     project_path = repo.resolve()
     sessions_dir = Path(config_dir) / "projects" / encode_project_path(project_path) / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
+    foreign_project = Path(config_dir).resolve() / "v4-foreign-project"
+    foreign_project.mkdir()
+    foreign_sessions = Path(config_dir) / "projects" / encode_project_path(foreign_project) / "sessions"
+    foreign_sessions.mkdir(parents=True)
     session_ids: list[str] = []
     base_time = int(time.time() * 1000)
 
-    for index in range(12):
+    for index in range(1013):
         session_id = str(uuid.uuid4())
         session_ids.append(session_id)
         updated_at = base_time - index * 1000
+        foreign = index == 1012
+        label = (
+            "跨项目预览"
+            if foreign
+            else f"resume fixture {index + 1}" if index < 12 else f"catalog item {index:04d}"
+        )
+        project = foreign_project if foreign else project_path
         # A long restored session exercises the visible tail and the older
         # records in the renderer's bounded resume window.
         if index == 2:
@@ -451,7 +513,7 @@ def seed_resume_sessions(config_dir: str, repo: Path, orion_command: list[str]) 
         else:
             messages = [{
                 "role": "user",
-                "content": f"resume fixture {index + 1} content",
+                "content": f"{label} " + ("V4-FOREIGN-CONTENT" if foreign else "content"),
                 "timestamp": updated_at,
             }]
         if index == 0:
@@ -462,9 +524,9 @@ def seed_resume_sessions(config_dir: str, repo: Path, orion_command: list[str]) 
             })
         meta = {
             "id": session_id,
-            "projectPath": str(project_path),
-            "projectKey": encode_project_path(project_path),
-            "cwd": str(project_path),
+            "projectPath": str(project),
+            "projectKey": encode_project_path(project),
+            "cwd": str(project),
             "model": "mock-tui-stream",
             "startTime": updated_at,
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(updated_at / 1000)),
@@ -474,11 +536,12 @@ def seed_resume_sessions(config_dir: str, repo: Path, orion_command: list[str]) 
             "historySizeBytes": sum(len(json.dumps(m)) for m in messages),
             "tokenCount": 0,
             "cost": 0,
-            "name": f"resume fixture {index + 1}",
-            "taskSummary": f"resume fixture {index + 1}",
+            "name": label,
+            "taskSummary": label,
         }
-        (sessions_dir / f"{session_id}.json").write_text(json.dumps(meta), encoding="utf-8")
-        (sessions_dir / f"{session_id}.jsonl").write_text(
+        directory = foreign_sessions if foreign else sessions_dir
+        (directory / f"{session_id}.json").write_text(json.dumps(meta), encoding="utf-8")
+        (directory / f"{session_id}.jsonl").write_text(
             "\n".join(json.dumps(message) for message in messages) + "\n",
             encoding="utf-8",
         )
@@ -500,7 +563,15 @@ def seed_resume_sessions(config_dir: str, repo: Path, orion_command: list[str]) 
             """
 const [modulePath, projectPath, ...sessionIds] = process.argv.slice(1);
 const { materializeLegacyThreadV1 } = require(modulePath);
-for (const sessionId of sessionIds) materializeLegacyThreadV1({ projectPath, sessionId });
+const { loadThreadSessionSnapshotPageV1 } = require(
+  modulePath.replace('legacy-thread-materializer', 'thread-session-view')
+);
+for (const sessionId of sessionIds) {
+  materializeLegacyThreadV1({ projectPath, sessionId });
+  if (!loadThreadSessionSnapshotPageV1(projectPath, sessionId, undefined, 40)) {
+    throw new Error('Could not seed authoritative index for PTY preview');
+  }
+}
 """,
             str(module),
             str(project_path),
@@ -579,6 +650,8 @@ def main() -> int:
     config_dir = tempfile.mkdtemp(prefix="orion-code-tui-pty-")
     resize_tool_gate = Path(config_dir) / "release-active-resize-tool"
     mock_server.resize_tool_gate = resize_tool_gate
+    mock_server.v4_tool_gate = Path(config_dir) / "release-v4-tool"
+    mock_server.v4_user_requests = []
     write_mock_orion_config(
         config_dir,
         base_url=mock_base_url,
@@ -586,6 +659,7 @@ def main() -> int:
     )
     resume_session_ids = seed_resume_sessions(config_dir, repo, orion_command)
     target_resume_session_id = resume_session_ids[2]
+    launched_at = time.monotonic()
     process, master, slave = spawn_orion(repo, config_dir, orion_command)
     output: list[bytes] = []
     model = TerminalModel(rows=24, cols=100)
@@ -743,6 +817,16 @@ def main() -> int:
             "\n".join((model.primary or model).scrollback_lines()) + "\n", encoding="utf-8"
         )
 
+    def resize_screen(rows: int, cols: int) -> None:
+        sync_screen()
+        model.resize(rows=rows, cols=cols)
+        set_window_size(slave, rows=rows, cols=cols)
+        os.killpg(process.pid, signal.SIGWINCH)
+
+    def last_active(project: Path) -> bytes | None:
+        path = Path(config_dir) / "projects" / encode_project_path(project.resolve()) / "last-active-session.json"
+        return path.read_bytes() if path.exists() else None
+
     def assert_slash_menu_stays_local(label: str) -> None:
         before = wait_for_slash_draft("")
         shell = model.shell_lines()
@@ -877,6 +961,17 @@ def main() -> int:
         wait_for_slash_draft("")
         if model.primary is None or sum(SHELL_SENTINEL in row for row in model.shell_lines()) != 1:
             raise AssertionError("TUI did not isolate its screen from the existing shell history")
+        cold_picker_started = time.monotonic()
+        os.write(master, b"/resume\r")
+        wait_for_visible("Search sessions", "The first session picker did not open")
+        cold_visible_at = time.monotonic()
+        print(
+            f"V4_COLD_PICKER_OK launch_to_picker_ms={(cold_visible_at - launched_at) * 1000:.0f} "
+            f"command_to_picker_ms={(cold_visible_at - cold_picker_started) * 1000:.0f}",
+            flush=True,
+        )
+        os.write(master, b"\x1b")
+        wait_for_composer("after closing the first session picker", "")
         empty_copy_start = len(b"".join(output))
         os.write(master, CTRL_O)
         copy_notice = wait_for(
@@ -1061,10 +1156,47 @@ def main() -> int:
             raise AssertionError(f"File picker is not attached below the composer:\n{visible}")
         tab_complete("file picker", "@README.md")
 
+        active_before = last_active(repo)
+        foreign_project = Path(config_dir).resolve() / "v4-foreign-project"
+        foreign_before = last_active(foreign_project)
+        picker_started = time.monotonic()
         os.write(master, b"\x15/resume\r")
-        wait_for(master, output, "Sessions: Pick a Session", timeout=8)
-        wait_for(master, output, "resume fixture 3", timeout=8)
-        os.write(master, target_resume_session_id.encode("ascii") + b"\r")
+        listing = wait_for_visible("Search sessions", "Session search did not open")
+        open_ms = (time.monotonic() - picker_started) * 1000
+        count_match = re.search(r"/(\d+)\)", listing.splitlines()[0])
+        if not count_match or int(count_match[1]) < 1000:
+            raise AssertionError(f"Expected the large Session catalog in the picker:\n{listing}")
+        search_started = time.monotonic()
+        os.write(master, b"catalog item 1001")
+        wait_for_visible("(1/1)", "The old picker page did not become one filtered result")
+        filter_ms = (time.monotonic() - search_started) * 1000
+        wait_for_visible("catalog item 1001 content", "Filtered Session did not load its preview")
+        search_ms = (time.monotonic() - search_started) * 1000
+        record_screen("v4-session-search")
+        os.write(master, b"\x15" + "跨项目预览".encode("utf-8") + b"\r")
+        wait_for_visible("No matching sessions.", "Current scope leaked another project")
+        os.write(master, b"\x1b")
+        wait_for_composer("after cancelling local search", "")
+
+        os.write(master, b"/resume --all\r")
+        wait_for_visible("all projects", "All-projects Session search did not open")
+        os.write(master, "跨项目预览".encode("utf-8"))
+        wait_for_visible("V4-FOREIGN-CONTENT", "Cross-project preview did not render")
+        if last_active(repo) != active_before or last_active(foreign_project) != foreign_before:
+            raise AssertionError("Moving through previews changed the active Session on disk")
+        record_screen("v4-session-search-all")
+        os.write(master, b"\x1b")
+        wait_for_composer("after cancelling all-projects search", "")
+
+        os.write(master, b"/resume\r")
+        wait_for_visible("Search sessions", "Could not reopen Session selector")
+        os.write(master, target_resume_session_id.encode("ascii"))
+        preview = wait_for_visible("long-resume-159", "Indexed tail is missing from Session preview")
+        if "long-resume-000" in preview or last_active(repo) != active_before:
+            raise AssertionError(f"Session preview loaded the wrong history or activated it:\n{preview}")
+        record_screen("v4-indexed-preview")
+        print(f"V4_SESSION_SEARCH_OK count={count_match[1]} open_ms={open_ms:.0f} filter_ms={filter_ms:.0f} search_with_preview_ms={search_ms:.0f}", flush=True)
+        os.write(master, b"\r")
         wait_for(master, output, "Resumed session", timeout=8)
         wait_for(
             master,
@@ -1128,7 +1260,7 @@ def main() -> int:
         os.write(master, "修正目标".encode("utf-8"))
         wait_for(master, output, "修正目标", timeout=5)
         os.write(master, b"\r")
-        wait_for(master, output, "已接收补充，正在中断当前轮…", timeout=8)
+        wait_for(master, output, ("Steer received", "Applying steer"), timeout=8)
         wait_for(master, output, "revision-final-response", timeout=10)
         wait_for(
             master,
@@ -1152,9 +1284,7 @@ def main() -> int:
         os.write(master, b"queued follow-up")
         wait_for(master, output, "queued follow-up", timeout=5, start_offset=queue_start)
         os.write(master, b"\t")
-        # Queue state is a durable status-line segment; the transient prose
-        # notification may be replaced by the next renderer frame immediately.
-        wait_for(master, output, "QUEUE 1/16", timeout=8, start_offset=queue_start)
+        wait_for(master, output, "Next turn 1/16", timeout=8, start_offset=queue_start)
         wait_for(master, output, "queued-followup-response", timeout=12, start_offset=queue_start)
         wait_for(master, output, "BUILD", timeout=5, start_offset=queue_start)
         wait_for_composer("after queued follow-up")
@@ -1525,6 +1655,95 @@ def main() -> int:
         expect_clipboard(RESUMED_CLIPBOARD_MARKDOWN, "Resumed session reply")
         print("TRANSCRIPT_AND_COPY_SESSION_SWITCH_OK", flush=True)
 
+        # Explore the real workspace, then hold a real command open while the
+        # TUI manages a durable queue. The provider only chooses tool calls.
+        os.write(master, V4_QUEUE_ORIGIN.encode("ascii") + b"\r")
+        wait_for_visible("Explored 2 calls · 1 read · 1 search", "Read and search were not grouped")
+        wait_for_visible("Running tools", "The gated shell command did not start")
+        for cols in (90, 42, 24, 100):
+            resize_screen(24, cols)
+            row = wait_for_composer(f"V4 tool and grouping at {cols} columns", "", working=True)
+            visible = "\n".join(model.lines())
+            if len(RUNNING_PHASE_RE.findall(visible)) != 1 or "Esc" not in activity_above_composer(visible, row):
+                raise AssertionError(f"Duplicated or hidden activity at {cols} columns:\n{visible}")
+        record_screen("v4-exploration-live")
+
+        for index, message in enumerate((
+            "v4-queued-one-old", "v4-queued-two-keep", "v4-queued-three-remove"
+        ), start=1):
+            os.write(master, message.encode("ascii") + b"\t")
+            wait_for_visible(f"Next turn {index}/16", f"Queued message {index} never appeared")
+        draft = "held queue draft"
+        os.write(master, draft.encode("ascii") + b"\x1b[D")
+        wait_for_composer("draft while tool is running", draft, working=True)
+        draft_column = model.col
+        os.write(master, ALT_UP)
+        wait_for_visible("Edit queued message", "Alt+Up did not recall the last queued message")
+        wait_for_visible("› v4-queued-three-remove", "Alt+Up recalled the wrong message")
+        os.write(master, b"\x1b")
+        wait_for_visible("Queue · Next turn (3/16)", "Cancelling edit did not return to the queue")
+        os.write(master, b"\x1b[A\x1b[A\r")
+        wait_for_visible("› v4-queued-one-old", "Wrong message selected for editing")
+        os.write(master, b"\x15v4-queued-one-edited")
+        resize_screen(9, 32)
+        wait_for_visible("› v4-queued-one-edited", "Shrinking the editor lost the edited text")
+        record_screen("v4-queue-edit-narrow")
+        resize_screen(24, 100)
+        os.write(master, b"\r")
+        wait_for_visible("Queue · Next turn (3/16)", "Saving edit did not return to the queue")
+        os.write(master, DOWN + b"[")
+        wait_for_visible("› 1. v4-queued-two-keep", "Reorder did not keep and select the moved item")
+        os.write(master, DOWN + DOWN + DELETE)
+        wait_for_visible("Queue · Next turn (2/16)", "The removed message stayed queued")
+        record_screen("v4-queue-order")
+
+        project_storage = Path(config_dir) / "projects" / encode_project_path(repo.resolve())
+        queue_path = project_storage / "sessions" / f"{resume_session_ids[0]}.followups.v1.json"
+        submitted_queue = ["v4-queued-two-keep", "v4-queued-one-edited"]
+        stored = json.loads(queue_path.read_text(encoding="utf-8"))
+        if [item["text"] for item in stored["items"]] != submitted_queue:
+            raise AssertionError("Queue order or edited text was not written to disk")
+        os.write(master, b"\x1b")
+        wait_for_composer("after closing queue", draft, working=True)
+        if model.col != draft_column:
+            raise AssertionError("The original draft lost its caret during queue editing")
+        mock_server.v4_tool_gate.touch()
+        wait_for_visible("v4-ack v4-queued-one-edited", "Edited message did not run exactly in its turn")
+        wait_for_composer("after queue admission", draft, working=False)
+        if mock_server.v4_user_requests != submitted_queue:
+            raise AssertionError(f"Wrong requests reached the provider: {mock_server.v4_user_requests!r}")
+        binding_path = project_storage / "threads-v2" / "index.v1.json"
+        binding = json.loads(binding_path.read_text(encoding="utf-8"))
+        thread_id = binding["sessions"][resume_session_ids[0]]["threadId"]
+        log = project_storage / "threads-v2" / f"{thread_id}.events.v1.jsonl"
+        persisted = []
+        for line in log.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            payload = record.get("event", record)["payload"]
+            text = payload["data"].get("input", "") if payload["type"] == "turn.started" else ""
+            if text.startswith(V4_QUEUE_PREFIX):
+                persisted.append(text)
+        if persisted != submitted_queue:
+            raise AssertionError(f"Wrong queued messages were committed to the Thread: {persisted!r}")
+        print("V4_EDITABLE_QUEUE_OK", flush=True)
+
+        visible = wait_for_visible("v4-tools-ok", "Real tool outcomes did not match")
+        if "✗ read_file" not in visible or visible.count("Explored 2 calls") != 1:
+            raise AssertionError(f"The failure or the group was not individually visible:\n{visible}")
+        open_transcript()
+        for marker in ("✓ glob", "cli-guide.md", "v4-gated-tool-output", "✗ read_file"):
+            wait_for_visible(marker, "Ctrl+T lost a raw tool detail")
+        page_until("✓ read_file", PAGE_UP, "Ctrl+T lost the earlier read call")
+        record_screen("v4-exploration-details")
+        close_transcript(draft)
+        os.write(master, b"\x15/new\r")
+        wait_for_visible("New session", "Could not leave the grouped transcript")
+        os.write(master, resume_input)
+        wait_for_visible("Explored 2 calls · 1 read · 1 search", "Restored session lost the tool group")
+        wait_for_composer("after restoring grouped session", "")
+        record_screen("v4-exploration-restored")
+        print("V4_TOOL_GROUPING_OK", flush=True)
+
         # The app pager must reach both ends of a response taller than the viewport.
         # Keep this turn in the selected session so exit replay can prove
         # every row remains available exactly once after returning to shell.
@@ -1601,6 +1820,10 @@ def main() -> int:
             raise AssertionError(f"Exited transcript lost or duplicated long output rows: {finalized_rows}")
         if "resume fixture 1 content" not in shell:
             raise AssertionError("Exit replay omitted restored records from the current session")
+        if any(shell.count(marker) != 1 for marker in ("✓ read_file", "✓ glob", "✗ read_file", "v4-gated-tool-output")):
+            raise AssertionError("Exit replay lost or duplicated an underlying V4 tool record")
+        if "Explored 2 calls" in shell or "Next turn" in shell:
+            raise AssertionError("Exit replay contains a transient tool group or queue preview")
         if screen_dir:
             (Path(screen_dir) / "transcript-shell-exit.txt").write_text(shell, encoding="utf-8")
         print("TRANSCRIPT_SHELL_REPLAY_OK", flush=True)

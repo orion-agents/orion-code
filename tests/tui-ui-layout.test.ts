@@ -283,8 +283,9 @@ describe('tui-ui layout', () => {
     const rows = renderFrameRows(frame);
 
     expect(rows[0]).toContain('Sessions: Resume (1/1)');
-    expect(rows[1]).toContain('›  1 12345678  demo session');
-    expect(rows[1]).toContain('2.0 KB');
+    expect(rows[1]).toContain('Search sessions');
+    expect(rows[2]).toContain('›  1 12345678  demo session');
+    expect(rows[2]).toContain('2.0 KB');
     expect(state.transcript.map(entry => entry.content)).toEqual(['old transcript']);
   });
 
@@ -962,7 +963,7 @@ describe('tui-ui layout', () => {
     expect(rows[frame.cursor.row + 1]).toContain('CTX=50%');
   });
 
-  it('keeps the session chooser above the composer and footer', () => {
+  it('puts the caret in the modal search field while the session chooser is open', () => {
     const session: SessionMeta = {
       id: '12345678-aaaa-bbbb-cccc-123456789000',
       projectPath: '/tmp/project',
@@ -981,8 +982,10 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width: 72, height: 10 });
     const rows = renderFrameRows(frame);
     expect(rows.slice(0, frame.cursor.row).join('\n')).toContain('Sessions: Resume');
-    expect(rows[frame.cursor.row].trimEnd()).toBe('›');
-    expect(rows[frame.cursor.row + 1]).toMatch(/^BUILD\b/u);
+    expect(rows[frame.cursor.row]).toContain('› Search sessions');
+    expect(rows[frame.cursor.row + 1]).toContain('demo session');
+    expect(rows.at(-1)).toContain('Enter resume');
+    expect(frame.cursor.visible).toBe(true);
   });
 
   it.each([
@@ -1099,7 +1102,7 @@ describe('tui-ui layout', () => {
     expect(frame.cursor).toMatchObject({ column: 6, visible: true });
   });
 
-  it('retains the follow-up queue count below the composer while working', () => {
+  it('keeps a bounded queue preview above the activity and composer while working', () => {
     const state = reduce([
       { type: 'setProcessing', processing: true },
       { type: 'setStatus', message: 'model=a-very-long-model-name-for-the-footer' },
@@ -1114,8 +1117,10 @@ describe('tui-ui layout', () => {
     const frame = renderTuiUiFrame(state, { width: 24, height: 8 });
     const rows = renderFrameRows(frame);
     expect(rows[frame.cursor.row - 1]).toContain('Working');
-    expect(rows[frame.cursor.row + 1]).toContain('QUEUE 1/16');
-    expect(rows.join('\n')).not.toContain('private follow-up');
+    expect(rows[frame.cursor.row - 2]).toContain('Next turn 1/16 · pri');
+    expect(rows[frame.cursor.row + 1]).not.toContain('QUEUE 1/16');
+    const tiny = renderFrameRows(renderTuiUiFrame(state, { width: 24, height: 3 }));
+    expect(tiny.at(-1)).toContain('QUEUE 1/16');
   });
 
   it('displays finalized history and a mutable tail from the same records', () => {

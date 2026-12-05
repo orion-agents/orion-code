@@ -153,6 +153,88 @@ describe('durable follow-up queue', () => {
     );
   });
 
+  test.each(['edit', 'move', 'remove'] as const)(
+    'reselects the pending queue after a concurrent %s just before durable admission',
+    async action => {
+      const session = createSession(project, 'test-model', {});
+      const store = new ThreadEventStore(join(root, 'thread'), randomUUID());
+      const executed: string[] = [];
+      const runtime = new ThreadRuntimeV1({
+        store,
+        runner: {
+          run: async request => {
+            executed.push(request.input);
+            return { status: 'completed' };
+          },
+        },
+      });
+      const events: AgentRuntimeEvent[] = [];
+      const adapter = new ThreadUiAdapterV1({ runtime, eventSink: { emit: () => undefined } });
+      let enterInitial!: () => void;
+      let releaseInitial!: () => void;
+      let enterPending!: () => void;
+      let releasePending!: () => void;
+      const initialStarted = new Promise<void>(done => (enterInitial = done));
+      const holdInitial = new Promise<void>(done => (releaseInitial = done));
+      const pendingSelected = new Promise<void>(done => (enterPending = done));
+      const holdPending = new Promise<void>(done => (releasePending = done));
+      let firstSelection = true;
+      const controller = controllerFor(
+        session,
+        {
+          runInput: (input, options) => adapter.runInput(input, options),
+          runRequest: async (request, options) => {
+            if (!options?.followup) {
+              enterInitial();
+              await holdInitial;
+            } else if (firstSelection) {
+              firstSelection = false;
+              enterPending();
+              await holdPending;
+            }
+            await adapter.runRequest(request, options);
+          },
+        },
+        events
+      );
+      try {
+        expect(controller.submit('initial')).toEqual({ type: 'started' });
+        await initialStarted;
+        controller.handle({ type: 'queue_followup', text: 'old first' });
+        controller.handle({ type: 'queue_followup', text: 'second' });
+        const [first] = controller.getFollowupQueue();
+        releaseInitial();
+        await pendingSelected;
+        if (action === 'edit')
+          controller.editFollowupQueueItem(first.id, first.revision, 'edited first');
+        if (action === 'move') controller.moveFollowupQueueItem(first.id, first.revision, 1);
+        if (action === 'remove') controller.removeFollowupQueueItem(first.id, first.revision);
+        releasePending();
+        await controller.waitForIdle();
+        const expected = {
+          edit: ['initial', 'edited first', 'second'],
+          move: ['initial', 'second', 'old first'],
+          remove: ['initial', 'second'],
+        }[action];
+        expect(executed).toEqual(expected);
+        expect(
+          store.replay(0).events.filter(event => event.payload.type === 'turn.started')
+        ).toHaveLength(expected.length);
+        expect(sessionFollowupQueueStore.load(session)).toEqual([]);
+        expect(events).not.toContainEqual(
+          expect.objectContaining({
+            type: 'transcript_append',
+            entry: expect.objectContaining({ role: 'error' }),
+          })
+        );
+      } finally {
+        releaseInitial();
+        releasePending();
+        adapter.close();
+      }
+    }
+  );
+
   test('does not execute the same user input after a crash following durable admission', async () => {
     const storeRoot = join(root, 'thread');
     const threadId = randomUUID();

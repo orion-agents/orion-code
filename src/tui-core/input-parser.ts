@@ -26,6 +26,7 @@ export type TuiKey =
   | 'left'
   | 'right'
   | 'up'
+  | 'alt+up'
   | 'down'
   | 'home'
   | 'end'
@@ -56,6 +57,7 @@ const PASTE_END = '\x1b[201~';
 const CSI_KEYS: Record<string, TuiKey> = {
   '\x1b[Z': 'shift+tab',
   '\x1b[A': 'up',
+  '\x1b[1;3A': 'alt+up',
   '\x1b[B': 'down',
   '\x1b[C': 'right',
   '\x1b[D': 'left',

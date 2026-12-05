@@ -1,5 +1,6 @@
 import {
   AgentRuntimeController,
+  FollowupQueueConflictError,
   type AgentRuntimeInput,
 } from '../runtime/agent-runtime-controller';
 import { format as formatConsoleMessage } from 'util';
@@ -7,7 +8,6 @@ import {
   resolveUiRendererCapabilities,
   type ModelPickerRequest,
   type OrionCodeUiRuntime,
-  type SessionPickerRequest,
   type UiEventSink,
 } from '../runtime/ui-events';
 import { contextUsageStatusText, createStatusSnapshot } from '../runtime/ui-view-model';
@@ -18,6 +18,7 @@ import { FileToolDetailRepository } from '../runtime/tool-detail-repository';
 import { spawn } from 'child_process';
 import { layoutTuiStartupBanner } from './terminal-image';
 import { resolveTuiThemePreference } from './theme';
+import { loadSessionPickerPreview } from './session-picker-preview';
 
 export interface TuiLaunchOptions {
   input?: NodeJS.ReadStream;
@@ -219,55 +220,8 @@ export async function launchTuiUI(
       });
   };
 
-  const consumeSessionPickerSelection = (inputValue: string): string | AgentRuntimeInput => {
-    const overlay = runner.getState().overlay;
-    if (overlay?.type !== 'sessions') return inputValue;
-
-    runner.dispatch({ type: 'closeOverlay' });
-    const request: SessionPickerRequest = overlay.request;
-    const trimmed = inputValue.trim();
-    if (!trimmed) {
-      const selected = request.sessions[overlay.selectedIndex];
-      if (!selected) {
-        runner.events.append({ role: 'error', content: 'No session selected.' });
-        return '';
-      }
-      return {
-        type: 'select_session',
-        sessionId: selected.id,
-        allProjects: request.allProjects,
-        source: 'picker',
-      };
-    }
-
-    if (trimmed.startsWith('/')) return trimmed;
-
-    const numeric = trimmed.match(/^#?(\d+)$/);
-    if (numeric) {
-      const index = Number(numeric[1]) - 1;
-      const selected = request.sessions[index];
-      if (!selected) {
-        runner.events.append({ role: 'error', content: `No session at index ${numeric[1]}.` });
-        return '';
-      }
-      return {
-        type: 'select_session',
-        sessionId: selected.id,
-        allProjects: request.allProjects,
-        source: 'picker',
-      };
-    }
-
-    return {
-      type: 'select_session',
-      sessionId: trimmed,
-      allProjects: request.allProjects,
-      source: 'picker',
-    };
-  };
-
   const submit = (rawInput: string): boolean | void => {
-    const selectedInput = consumeModelPickerSelection(consumeSessionPickerSelection(rawInput));
+    const selectedInput = consumeModelPickerSelection(rawInput);
     const runtimeInput: AgentRuntimeInput =
       typeof selectedInput === 'string'
         ? { type: 'submit', text: selectedInput.trim(), source: 'composer' }
@@ -288,10 +242,7 @@ export async function launchTuiUI(
     }
   };
 
-  const consumeModelPickerSelection = (
-    inputValue: string | AgentRuntimeInput
-  ): string | AgentRuntimeInput => {
-    if (typeof inputValue !== 'string') return inputValue;
+  const consumeModelPickerSelection = (inputValue: string): string | AgentRuntimeInput => {
     const overlay = runner.getState().overlay;
     if (overlay?.type !== 'model') return inputValue;
 
@@ -392,6 +343,10 @@ export async function launchTuiUI(
       height,
       cwd: runtime.cwd,
       onSubmit: submit,
+      onSelectSession: (sessionId, allProjects) =>
+        controller.handle({ type: 'select_session', sessionId, allProjects, source: 'picker' })
+          .type === 'command_handled',
+      loadSessionPreview: loadSessionPickerPreview,
       onQueueSubmit: text =>
         controller.handle({ type: 'queue_followup', text, source: 'composer' }).type ===
         'followup_queued',
@@ -410,6 +365,24 @@ export async function launchTuiUI(
       },
       onQueueClear: () => {
         controller.handle({ type: 'manage_followup_queue', action: 'clear', source: 'command' });
+      },
+      onQueueMutation: mutation => {
+        const { itemId, revision } = mutation;
+        try {
+          if (mutation.type === 'move') {
+            controller.moveFollowupQueueItem(itemId, revision, mutation.index);
+          } else if (mutation.type === 'remove') {
+            controller.removeFollowupQueueItem(itemId, revision);
+          } else {
+            const result = controller.editFollowupQueueItem(itemId, revision, mutation.text);
+            if (result.type === 'empty') return 'Enter a message to save.';
+            if (result.type !== 'followup_queue_changed') return 'Message exceeds the queue limit.';
+          }
+        } catch (error) {
+          if (error instanceof FollowupQueueConflictError)
+            return 'Message already sent or changed.';
+          throw error;
+        }
       },
       onPermissionDecision: (requestId, approved, scope) => {
         controller.handle({
@@ -522,6 +495,8 @@ export async function launchTuiUI(
       // OrionSessionRunner projects the durable Thread user item. A second
       // controller-owned optimistic append would render every submission twice.
       echoSubmittedInput: false,
+      revisionStatus: 'Steer received',
+      restartingStatus: 'Applying steer',
       runningStatus: () => dispatchStatusSnapshot('running'),
       readyStatus: () => dispatchStatusSnapshot('ready'),
     });

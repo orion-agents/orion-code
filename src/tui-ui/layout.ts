@@ -14,9 +14,10 @@ import {
   createPermissionDecisionPickerState,
 } from '../runtime/ui-view-model';
 import { formatBytes } from '../services/format';
-import type { TuiTranscriptRecord, TuiUiState } from './state';
+import type { FollowupQueueOverlay, TuiTranscriptRecord, TuiUiState } from './state';
+import type { SessionPickerOverlay } from './session-picker';
 import { layoutTranscriptEntry, writeStyledRowToFrame } from './transcript-layout';
-import { TranscriptPager } from './transcript-pager';
+import { TranscriptPager, type ExplorationCounts } from './transcript-pager';
 import { createTuiChromeViewModel } from './chrome-view-model';
 import type { TuiStatusItem } from '../services/global-config';
 import type { TuiStyle } from '../tui-core/style';
@@ -54,6 +55,7 @@ type ComposerPicker = Extract<NonNullable<TuiUiState['overlay']>, { type: 'comma
 interface TuiLayoutBudget {
   promptRows: number;
   activityRows: number;
+  queueRows: number;
   footerRows: number;
   transcriptRows: number;
 }
@@ -85,11 +87,18 @@ function computeBudget(
     Math.max(1, Math.floor(height / 2)),
     bottomRows - footerRows
   );
+  const queueRows = picker
+    ? 0
+    : Math.max(
+        0,
+        Math.min(2, state.followupQueue.items.length, bottomRows - promptRows - footerRows)
+      );
   return {
     promptRows,
     activityRows,
+    queueRows,
     footerRows,
-    transcriptRows: available - promptRows - footerRows,
+    transcriptRows: available - promptRows - footerRows - queueRows,
   };
 }
 
@@ -109,6 +118,14 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
   if (overlay?.type === 'permission') {
     renderPermissionPicker(frame, overlay, theme);
     setFrameCursor(frame, 0, 0, false);
+    return frame;
+  }
+  if (overlay?.type === 'sessions') {
+    renderSessionPicker(frame, state, overlay, theme);
+    return frame;
+  }
+  if (overlay?.type === 'queue') {
+    renderFollowupQueue(frame, state, overlay, theme);
     return frame;
   }
 
@@ -140,14 +157,25 @@ export function renderTuiUiFrame(state: TuiUiState, options: TuiLayoutOptions): 
         writeStyledRowToFrame(frame, index, clipped);
       });
     } else {
-      renderTranscript(frame, state, 0, transcriptRows, options, pager);
+      const toolOutputMode = options.toolOutputMode ?? state.toolOutputViewMode;
+      renderTranscript(frame, state, 0, transcriptRows, { ...options, toolOutputMode }, pager, {
+        layoutExploration:
+          toolOutputMode === 'full'
+            ? undefined
+            : (counts, width) => layoutExplorationGroup(counts, width, theme),
+      });
     }
   }
-  if (budget.activityRows) renderActivity(frame, state, budget.transcriptRows, options);
+  if (budget.queueRows) {
+    renderFollowupPreview(frame, state, budget.transcriptRows, budget.queueRows, theme);
+  }
+  if (budget.activityRows) {
+    renderActivity(frame, state, budget.transcriptRows + budget.queueRows, options);
+  }
   renderPrompt(frame, state, prompt, promptTop, budget.promptRows, theme);
   if (budget.footerRows) {
     if (picker) renderComposerPicker(frame, picker, footerTop, budget.footerRows, theme);
-    else renderStatus(frame, state, footerTop, options, !pager.isFollowing);
+    else renderStatus(frame, state, footerTop, options, !pager.isFollowing, budget.queueRows > 0);
   }
 
   return frame;
@@ -253,19 +281,50 @@ function renderTranscript(
   rows.forEach((row, index) => writeStyledRowToFrame(frame, startRow + index, row));
 }
 
+function layoutExplorationGroup(
+  { reads, searches, listings }: ExplorationCounts,
+  width: number,
+  theme: TuiTheme
+): StyledRow[] {
+  const calls = reads + searches + listings;
+  const label = `• Explored ${calls} calls`;
+  const labelWidth = stringWidth(label);
+  const labelStyle = theme.toolName ?? theme.assistantText;
+  if (width < labelWidth) {
+    const compact = `Explored ${calls}`;
+    const text = ellipsizeCells(stringWidth(compact) <= width ? compact : `${calls} calls`, width);
+    return [[{ text, style: labelStyle }]];
+  }
+  const details = [
+    reads && `${reads} ${reads === 1 ? 'read' : 'reads'}`,
+    searches && `${searches} ${searches === 1 ? 'search' : 'searches'}`,
+    listings && `${listings} ${listings === 1 ? 'listing' : 'listings'}`,
+  ].filter(Boolean);
+  return [
+    [
+      { text: label, style: labelStyle },
+      {
+        text: ellipsizeCells(` · ${details.join(' · ')}`, width - labelWidth),
+        style: theme.toolMeta ?? theme.muted,
+      },
+    ],
+  ];
+}
+
 /** Render the activity timeline (subtasks + running tools) just above status. */
 function renderStatus(
   frame: TuiFrame,
   state: TuiUiState,
   row: number,
   options: TuiTranscriptLayoutOptions,
-  readingHistory: boolean
+  readingHistory: boolean,
+  queuePreviewVisible: boolean
 ): void {
   if (row < 0) return;
   const chrome = createTuiChromeViewModel(state, options.statusLine);
   const mode = chrome.segments.find(segment => segment.id === 'mode');
   const secondary = chrome.segments
-    .filter(segment => segment.id !== 'mode')
+    .filter(segment => segment.id !== 'mode' && (!queuePreviewVisible || segment.id !== 'queue'))
     .sort((a, b) => b.priority - a.priority);
   const theme = options.theme ?? DEFAULT_THEME;
   const separator = ' · ';
@@ -493,41 +552,6 @@ function segmentStyle(
 function renderOverlay(frame: TuiFrame, overlay: TuiUiState['overlay'], maxRows: number): void {
   if (!overlay || maxRows <= 0) return;
 
-  if (overlay.type === 'sessions') {
-    const request = overlay.request;
-    const visibleCount = Math.max(
-      0,
-      Math.min(maxRows - 1, request.maxVisibleItems ?? maxRows - 1, request.sessions.length)
-    );
-    const start = sessionPickerStartIndex(
-      overlay.selectedIndex,
-      visibleCount,
-      request.sessions.length
-    );
-    const visibleSessions = request.sessions.slice(start, start + visibleCount);
-    const rows = [
-      `Sessions: ${request.title} (${overlay.selectedIndex + 1}/${request.sessions.length})`,
-      ...visibleSessions.map((session, offset) => {
-        const index = start + offset;
-        const marker = index === overlay.selectedIndex ? '›' : ' ';
-        const label = session.name || session.taskSummary || session.id.slice(0, 8);
-        const size = formatBytes(session.historySizeBytes ?? 0);
-        const messages = `${session.messageCount ?? 0} msgs`;
-        const project = request.showProject ? `  ${session.projectPath}` : '';
-        return `${marker} ${String(index + 1).padStart(2, ' ')} ${session.id.slice(0, 8)}  ${label}  ${messages}  ${size}  ${session.model}${project}`;
-      }),
-    ].map(row => truncateCells(row, frame.width));
-
-    rows.slice(0, maxRows).forEach((line, index) => {
-      writeFrameText(frame, index, 0, line);
-    });
-    // Clear any remaining transcript rows below overlay content
-    for (let i = rows.length; i < maxRows; i++) {
-      writeFrameText(frame, i, 0, '');
-    }
-    return;
-  }
-
   if (overlay.type === 'model') {
     const request = overlay.request;
     const pickerState = createModelPickerState({ ...request, visibleStart: 0 });
@@ -604,6 +628,7 @@ function renderOverlay(frame: TuiFrame, overlay: TuiUiState['overlay'], maxRows:
       'Enter send/steer   Tab complete/queue   Shift+Tab cycle mode',
       'Ctrl+T transcript   PgUp/PgDn scroll',
       'Esc stop   Ctrl+R history   Ctrl+E editor   Ctrl+L redraw',
+      '/resume find sessions   /queue manage   Alt+↑ edit last queued',
       'Ctrl+C interrupt / twice exits   Ctrl+D exit',
     ].map(row => truncateCells(row, frame.width));
 
@@ -611,6 +636,173 @@ function renderOverlay(frame: TuiFrame, overlay: TuiUiState['overlay'], maxRows:
       writeFrameText(frame, index, 0, line);
     });
   }
+}
+
+function renderSessionPicker(
+  frame: TuiFrame,
+  state: TuiUiState,
+  { query, matches, preview, request, selectedIndex }: SessionPickerOverlay,
+  theme: TuiTheme
+): void {
+  const headingRows = Number(frame.height >= 3);
+  const hintRows = Number(frame.height >= 5);
+  const bodyStart = headingRows + 1;
+  const bodyRows = frame.height - bodyStart - hintRows;
+  const active = matches[selectedIndex];
+  if (headingRows) {
+    const position = active ? selectedIndex + 1 : 0;
+    writeModalLine(
+      frame,
+      0,
+      `Sessions: ${request.title} (${position}/${matches.length})`,
+      theme.brand
+    );
+  }
+  if (hintRows) {
+    writeModalLine(
+      frame,
+      frame.height - 1,
+      '↑↓ select · Enter resume · Esc close',
+      theme.statusText
+    );
+  }
+
+  const visualQuery = layoutPrompt(query.value, query.cursor, frame.width);
+  renderPrompt(frame, state, visualQuery, headingRows, 1, theme);
+  if (!query.value && frame.width > visualQuery.textStart) {
+    writeFrameText(
+      frame,
+      headingRows,
+      visualQuery.textStart,
+      ellipsizeCells('Search sessions', frame.width - visualQuery.textStart),
+      { ...theme.statusText, background: theme.userBackground?.background }
+    );
+  }
+  if (!active) {
+    if (bodyRows) writeModalLine(frame, bodyStart, 'No matching sessions.', theme.statusText);
+    return;
+  }
+
+  const previewRows = bodyRows >= 3 ? Math.min(4, Math.floor(bodyRows / 2)) : 0;
+  const count = Math.min(matches.length, request.maxVisibleItems ?? 10, bodyRows - previewRows);
+  const start = pickerStartIndex(selectedIndex, count, matches.length);
+  matches.slice(start, start + count).forEach((session, offset) => {
+    const index = start + offset;
+    const selected = index === selectedIndex;
+    const marker = selected ? '›' : ' ';
+    const label = session.name || session.taskSummary || session.id.slice(0, 8);
+    const project = request.showProject ? `  ${session.projectPath}` : '';
+    const metadata = `${session.messageCount ?? 0} msgs  ${formatBytes(session.historySizeBytes ?? 0)}  ${session.model}${project}`;
+    const text =
+      frame.width < 36
+        ? `${marker} ${label}`
+        : `${marker} ${String(index + 1).padStart(2, ' ')} ${session.id.slice(0, 8)}  ${label}  ${metadata}`;
+    writeModalLine(frame, bodyStart + offset, text, selected ? theme.brand : theme.statusText);
+  });
+  if (!previewRows) return;
+  const previewStart = bodyStart + count;
+  const heading = preview?.length
+    ? 'Preview'
+    : preview === undefined
+      ? 'Preview · loading…'
+      : 'Preview · no recent messages';
+  writeModalLine(frame, previewStart, heading, theme.brand);
+  if (preview?.length) {
+    preview.slice(Math.max(0, preview.length - previewRows + 1)).forEach((message, index) => {
+      const role = message.role === 'user' ? 'You' : 'Orion';
+      writeModalLine(
+        frame,
+        previewStart + index + 1,
+        `${role} · ${message.text}`,
+        theme.statusText
+      );
+    });
+  } else if (active.taskSummary && active.taskSummary !== active.name && previewRows >= 2) {
+    writeModalLine(frame, previewStart + 1, active.taskSummary, theme.statusText);
+  }
+}
+
+function renderFollowupPreview(
+  frame: TuiFrame,
+  state: TuiUiState,
+  top: number,
+  rows: number,
+  theme: TuiTheme
+): void {
+  const { items, limit } = state.followupQueue;
+  items.slice(0, rows).forEach((item, index) => {
+    const label = index === 0 ? `Next turn ${items.length}/${limit} · ` : '  2. ';
+    writeModalLine(frame, top + index, label + item.text, theme.queueBadge ?? theme.statusText);
+  });
+}
+
+function renderFollowupQueue(
+  frame: TuiFrame,
+  state: TuiUiState,
+  { editor, selectedIndex, notice }: FollowupQueueOverlay,
+  theme: TuiTheme
+): void {
+  const { items, limit } = state.followupQueue;
+  if (editor) {
+    const headingRows = Number(frame.height >= 2);
+    const hintRows = Number(frame.height >= 3);
+    const { value, cursor } = editor.draft;
+    const prompt = layoutPrompt(value, cursor, frame.width);
+    const inputRows = Math.min(
+      prompt.lines.length,
+      MAX_PROMPT_ROWS,
+      frame.height - headingRows - hintRows
+    );
+    if (headingRows) writeModalLine(frame, 0, 'Edit queued message', theme.brand);
+    renderPrompt(frame, state, prompt, headingRows, inputRows, theme);
+    if (hintRows) {
+      const current = items.find(item => item.id === editor.itemId);
+      const status =
+        notice ??
+        (current?.revision !== editor.revision ? 'Message already sent or changed.' : undefined);
+      const hint = status ?? 'Enter save · Ctrl+J newline · Esc back';
+      writeModalLine(
+        frame,
+        headingRows + inputRows,
+        hint,
+        status ? theme.warning : theme.statusText
+      );
+    }
+    return;
+  }
+
+  const headingRows = Number(frame.height >= 2);
+  const hintRows = Number(frame.height >= 4);
+  const count = Math.min(8, items.length, frame.height - headingRows - hintRows);
+  const start = pickerStartIndex(selectedIndex, count, items.length);
+  if (headingRows)
+    writeModalLine(frame, 0, `Queue · Next turn (${items.length}/${limit})`, theme.brand);
+  items.slice(start, start + count).forEach((item, offset) => {
+    const index = start + offset;
+    const selected = index === selectedIndex;
+    const marker = selected ? '›' : ' ';
+    writeModalLine(
+      frame,
+      headingRows + offset,
+      `${marker} ${index + 1}. ${item.text}`,
+      selected ? theme.brand : theme.statusText
+    );
+  });
+  if (!items.length && headingRows < frame.height) {
+    writeModalLine(frame, headingRows, 'No messages queued.', theme.statusText);
+  }
+  if (hintRows) {
+    const hint = notice || 'Enter edit · [ ] move · Del remove · Esc close';
+    writeModalLine(frame, frame.height - 1, hint, notice ? theme.warning : theme.statusText);
+  }
+  setFrameCursor(frame, 0, 0, false);
+}
+
+function writeModalLine(frame: TuiFrame, row: number, text: string, style?: TuiStyle): void {
+  const line = sanitizeTerminalText(text)
+    .replace(/[\r\n\t]+/gu, ' ')
+    .trimEnd();
+  writeFrameText(frame, row, 0, ellipsizeCells(line, frame.width), style);
 }
 
 function renderPermissionPicker(

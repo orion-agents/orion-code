@@ -27,6 +27,9 @@ import {
   initialTuiUiState,
   tuiUiReducer,
   type TuiUiAction,
+  type FollowupQueueOverlay,
+  type TuiOverlayState,
+  type TuiPromptState,
   type TuiTranscriptRecord,
   type TuiUiState,
 } from './state';
@@ -46,8 +49,18 @@ import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { AgentModeSnapshot } from '../framework/agent-mode';
+import type { SessionMeta } from '../services/session-storage';
+import type { SessionPickerPreviewMessage } from './session-picker-preview';
+import type { SessionPickerOverlay } from './session-picker';
 
 const EXIT_HISTORY_ROWS = 2_000;
+const PREVIEW_DEBOUNCE_MS = 75;
+const MAX_SESSION_QUERY_LENGTH = 512;
+
+export type FollowupMutation =
+  | { type: 'edit'; itemId: string; revision: number; text: string }
+  | { type: 'move'; itemId: string; revision: number; index: number }
+  | { type: 'remove'; itemId: string; revision: number };
 
 /** Actions that should use 'stream' priority (FPS-capped). */
 const STREAM_ACTIONS: ReadonlySet<string> = new Set([
@@ -73,6 +86,9 @@ export interface TuiRunnerOptions {
   onExit?: () => void | Promise<void>;
   onQueueClear?: () => void | Promise<void>;
   onQueueResume?: () => void;
+  onQueueMutation?: (mutation: FollowupMutation) => string | undefined;
+  onSelectSession?: (sessionId: string, allProjects: boolean) => boolean;
+  loadSessionPreview?: (session: SessionMeta) => Promise<readonly SessionPickerPreviewMessage[]>;
   onPermissionDecision?: (
     requestId: string,
     approved: boolean,
@@ -108,6 +124,8 @@ export class TuiRunner {
   readonly events: UiEventSink;
   private readonly parser = new TuiInputParser();
   private escapeTimer?: ReturnType<typeof setTimeout>;
+  private previewTimer?: ReturnType<typeof setTimeout>;
+  private previewGeneration = 0;
   private readonly scheduler: TuiRenderScheduler;
   private readonly surface: TerminalViewport | null;
   private readonly transcriptCache = new TranscriptLayoutCache();
@@ -186,6 +204,7 @@ export class TuiRunner {
     this.closeTranscriptPager();
     this.toolOutput?.reset();
     clearTimeout(this.escapeTimer);
+    clearTimeout(this.previewTimer);
     this.stopActivity();
     this.scheduler.stop();
   }
@@ -201,6 +220,7 @@ export class TuiRunner {
     if (this.stopped) return;
     const previous = this.state;
     this.state = tuiUiReducer(previous, action);
+    if (previous.overlay !== this.state.overlay) this.updateSessionPreview(previous.overlay);
     if (this.state.overlay) this.closeTranscriptPager();
     if (this.state.transcriptGeneration !== previous.transcriptGeneration) {
       this.toolOutput?.reset();
@@ -219,6 +239,41 @@ export class TuiRunner {
 
     const priority = STREAM_ACTIONS.has(action.type) ? 'stream' : 'immediate';
     this.scheduler.request(priority);
+  }
+
+  private updateSessionPreview(previous: TuiOverlayState): void {
+    const overlay = this.state.overlay;
+    const session =
+      overlay?.type === 'sessions' ? overlay.matches[overlay.selectedIndex] : undefined;
+    const prior =
+      previous?.type === 'sessions' ? previous.matches[previous.selectedIndex] : undefined;
+    if (
+      (overlay?.type !== 'sessions' && previous?.type !== 'sessions') ||
+      (overlay?.type === 'sessions' &&
+        previous?.type === 'sessions' &&
+        overlay.request === previous.request &&
+        session === prior)
+    )
+      return;
+
+    clearTimeout(this.previewTimer);
+    const generation = ++this.previewGeneration;
+    const load = this.options.loadSessionPreview;
+    if (!session || !load) return;
+    this.previewTimer = setTimeout(() => {
+      void (async () => {
+        let messages: readonly SessionPickerPreviewMessage[] = [];
+        try {
+          messages = await load(session);
+        } catch {
+          // An unreadable preview must not prevent an explicit resume.
+        }
+        if (!this.stopped && generation === this.previewGeneration) {
+          this.dispatch({ type: 'setSessionPreview', sessionId: session.id, messages });
+        }
+      })();
+    }, PREVIEW_DEBOUNCE_MS);
+    this.previewTimer.unref?.();
   }
 
   feedInput(chunk: Buffer | string): TuiInputEvent[] {
@@ -388,6 +443,11 @@ export class TuiRunner {
       this.applyTranscriptInput(event);
       return;
     }
+    const overlay = this.state.overlay;
+    if (overlay?.type === 'sessions' || overlay?.type === 'queue') {
+      this.applyWorkbenchModalInput(event, overlay);
+      return;
+    }
     if (this.state.overlay?.type === 'permission') {
       if (event.type === 'text') {
         const answer = event.value.trim().toLowerCase();
@@ -428,6 +488,137 @@ export class TuiRunner {
     }
   }
 
+  private applyWorkbenchModalInput(
+    event: TuiInputEvent,
+    overlay: SessionPickerOverlay | FollowupQueueOverlay
+  ): void {
+    if (event.type === 'key' && event.key === 'ctrl+c') {
+      this.options.onCtrlC?.();
+      return;
+    }
+    if (event.type === 'key' && event.key === 'ctrl+l') {
+      this.redraw();
+      return;
+    }
+    if (overlay.type === 'sessions') {
+      this.applySessionPickerInput(event, overlay);
+      return;
+    }
+    this.applyFollowupQueueInput(event, overlay);
+  }
+
+  private applySessionPickerInput(event: TuiInputEvent, overlay: SessionPickerOverlay): void {
+    const { query } = overlay;
+    if (event.type === 'text' || event.type === 'paste') {
+      const text = event.value
+        .replace(/\s/gu, ' ')
+        .slice(0, MAX_SESSION_QUERY_LENGTH - query.value.length);
+      if (text)
+        this.dispatch({
+          type: 'setModalPrompt',
+          prompt: insertAtCursor(query.value, query.cursor, text),
+        });
+      return;
+    }
+    const pageSize = overlay.request.maxVisibleItems ?? 10;
+    const delta = pickerMovement(event, pageSize);
+    if (delta) {
+      this.dispatch({ type: 'moveOverlaySelection', delta });
+      return;
+    }
+    if (event.type !== 'key') return;
+    if (event.key === 'escape') {
+      this.dispatch({ type: 'closeOverlay' });
+      return;
+    }
+    if (event.key === 'enter') {
+      const selected = overlay.matches[overlay.selectedIndex];
+      if (
+        selected &&
+        this.options.onSelectSession?.(selected.id, Boolean(overlay.request.allProjects))
+      ) {
+        this.dispatch({ type: 'closeOverlay' });
+      }
+      return;
+    }
+    if (event.key === 'newline') return;
+    const next = editPromptText(query, event.key);
+    if (next) this.dispatch({ type: 'setModalPrompt', prompt: next });
+  }
+
+  private applyFollowupQueueInput(event: TuiInputEvent, overlay: FollowupQueueOverlay): void {
+    const { editor } = overlay;
+    if (event.type === 'key' && event.key === 'escape') {
+      this.dispatch({ type: editor ? 'endFollowupEdit' : 'closeOverlay' });
+      return;
+    }
+    if (editor) {
+      const { value, cursor } = editor.draft;
+      if (event.type === 'text' || event.type === 'paste') {
+        this.dispatch({
+          type: 'setModalPrompt',
+          prompt: insertAtCursor(value, cursor, event.value),
+        });
+      } else if (event.type === 'key' && event.key === 'enter') {
+        if (
+          this.mutateFollowupQueue({
+            type: 'edit',
+            itemId: editor.itemId,
+            revision: editor.revision,
+            text: value,
+          })
+        ) {
+          this.dispatch({ type: 'endFollowupEdit' });
+        }
+      } else if (event.type === 'key') {
+        const key = event.key;
+        const moved =
+          key === 'up' || key === 'down'
+            ? moveTuiPromptVisualCursor(value, cursor, this.width, key === 'up' ? -1 : 1)
+            : undefined;
+        const next =
+          moved === undefined ? editPromptText(editor.draft, key) : { value, cursor: moved };
+        if (next) this.dispatch({ type: 'setModalPrompt', prompt: next });
+      }
+      return;
+    }
+    const delta = pickerMovement(event, 8);
+    if (delta) {
+      this.dispatch({ type: 'moveOverlaySelection', delta });
+      return;
+    }
+    const items = this.state.followupQueue.items;
+    const selected = items[overlay.selectedIndex];
+    if (!selected) return;
+    const target = { itemId: selected.id, revision: selected.revision };
+    if (event.type === 'key' && event.key === 'enter') {
+      this.dispatch({ type: 'beginFollowupEdit' });
+    } else if (event.type === 'key' && event.key === 'delete') {
+      this.mutateFollowupQueue({ type: 'remove', ...target });
+    } else if (event.type === 'text' && (event.value === '[' || event.value === ']')) {
+      const index = overlay.selectedIndex + (event.value === '[' ? -1 : 1);
+      if (index >= 0 && index < items.length)
+        this.mutateFollowupQueue({ type: 'move', ...target, index });
+    }
+  }
+
+  private mutateFollowupQueue(mutation: FollowupMutation): boolean {
+    let notice: string | undefined;
+    try {
+      notice = this.options.onQueueMutation
+        ? this.options.onQueueMutation(mutation)
+        : 'Queue editing is unavailable.';
+    } catch {
+      notice = 'Could not update the queue. Try again.';
+    }
+    if (notice) {
+      this.dispatch({ type: 'setFollowupNotice', message: notice });
+      return false;
+    }
+    this.dispatch({ type: 'setFollowupNotice', message: '' });
+    return true;
+  }
+
   private applyKey(key: TuiKey): void {
     const { value, cursor } = this.state.prompt;
     const overlay = this.state.overlay;
@@ -438,33 +629,6 @@ export class TuiRunner {
       // leaves the current turn/overlay untouched.
       void this.options.onCycleAgentMode?.();
       return;
-    }
-
-    if (overlay?.type === 'sessions') {
-      switch (key) {
-        case 'up':
-          this.dispatch({ type: 'moveOverlaySelection', delta: -1 });
-          return;
-        case 'down':
-        case 'tab':
-          this.dispatch({ type: 'moveOverlaySelection', delta: 1 });
-          return;
-        case 'pageup':
-          this.dispatch({
-            type: 'moveOverlaySelection',
-            delta: -Math.max(1, overlay.request.maxVisibleItems ?? 10),
-          });
-          return;
-        case 'pagedown':
-          this.dispatch({
-            type: 'moveOverlaySelection',
-            delta: Math.max(1, overlay.request.maxVisibleItems ?? 10),
-          });
-          return;
-        case 'enter':
-          this.submitPrompt({ allowEmpty: true });
-          return;
-      }
     }
 
     if (overlay?.type === 'model') {
@@ -665,34 +829,29 @@ export class TuiRunner {
       case 'enter':
         this.submitPrompt();
         return;
+      case 'alt+up':
+        if (!overlay && this.state.followupQueue.items.length > 0) {
+          this.dispatch({
+            type: 'showFollowupQueue',
+            selectedIndex: this.state.followupQueue.items.length - 1,
+          });
+          this.dispatch({ type: 'beginFollowupEdit' });
+        }
+        return;
       case 'newline':
-        this.updatePrompt(insertAtCursor(value, cursor, '\n'));
-        return;
       case 'backspace':
-        this.updatePrompt(deleteBeforeCursor(value, cursor));
-        return;
       case 'delete':
-        this.updatePrompt(deleteAfterCursor(value, cursor));
-        return;
       case 'left':
-        this.updatePrompt({ value, cursor: previousBoundary(value, cursor) });
-        return;
       case 'right':
-        this.updatePrompt({ value, cursor: nextBoundary(value, cursor) });
-        return;
       case 'home':
-        this.moveCursorLineHome();
-        return;
       case 'end':
-        this.moveCursorLineEnd();
-        return;
       case 'ctrl+u':
-        this.updatePrompt({ value: '', cursor: 0 });
-        this.dispatch({ type: 'closeOverlay' });
+      case 'ctrl+w': {
+        const next = editPromptText({ value, cursor }, key);
+        if (next) this.updatePrompt(next);
+        if (key === 'ctrl+u') this.dispatch({ type: 'closeOverlay' });
         return;
-      case 'ctrl+w':
-        this.updatePrompt(deleteWordBeforeCursor(value, cursor));
-        return;
+      }
       case 'ctrl+c':
         this.options.onCtrlC?.();
         return;
@@ -829,24 +988,6 @@ export class TuiRunner {
     else this.historyForward();
   }
 
-  /** Home: move to the start of the current logical line (not whole buffer). */
-  private moveCursorLineHome(): void {
-    const { value, cursor } = this.state.prompt;
-    const { line } = lineColOfCursor(value, cursor);
-    this.updatePrompt({ value, cursor: cursorOfLineCol(value, line, 0) });
-  }
-
-  /** End: move to the end of the current logical line (not whole buffer). */
-  private moveCursorLineEnd(): void {
-    const { value, cursor } = this.state.prompt;
-    const { line } = lineColOfCursor(value, cursor);
-    const lines = value.split('\n');
-    this.updatePrompt({
-      value,
-      cursor: cursorOfLineCol(value, line, lines[line].length),
-    });
-  }
-
   private submitPrompt(options: { allowEmpty?: boolean } = {}): void {
     const { value: input, cursor } = this.state.prompt;
     if (!input.trim() && !options.allowEmpty) return;
@@ -878,15 +1019,7 @@ export class TuiRunner {
   private handleLocalCommand(input: string): boolean {
     const command = input.trim();
     if (command === '/queue') {
-      const items = this.state.followupQueue.items;
-      this.dispatch({
-        type: 'setStatus',
-        message: items.length
-          ? `Queue ${items.length}/${this.state.followupQueue.limit}: ${items
-              .map((item, index) => `${index + 1}. ${item.text.replace(/\s+/gu, ' ').slice(0, 28)}`)
-              .join(' · ')}`
-          : 'Follow-up queue is empty.',
-      });
+      this.dispatch({ type: 'showFollowupQueue' });
       return true;
     }
     if (command === '/queue resume') {
@@ -1211,6 +1344,50 @@ function deleteWordBeforeCursor(value: string, cursor: number): { value: string;
     value: before + value.slice(safeCursor),
     cursor: before.length,
   };
+}
+
+function editPromptText(prompt: TuiPromptState, key: TuiKey): TuiPromptState | undefined {
+  const { value, cursor } = prompt;
+  switch (key) {
+    case 'newline':
+      return insertAtCursor(value, cursor, '\n');
+    case 'backspace':
+      return deleteBeforeCursor(value, cursor);
+    case 'delete':
+      return deleteAfterCursor(value, cursor);
+    case 'left':
+      return { value, cursor: previousBoundary(value, cursor) };
+    case 'right':
+      return { value, cursor: nextBoundary(value, cursor) };
+    case 'ctrl+u':
+      return { value: '', cursor: 0 };
+    case 'ctrl+w':
+      return deleteWordBeforeCursor(value, cursor);
+    case 'home':
+    case 'end': {
+      const { line } = lineColOfCursor(value, cursor);
+      const column = key === 'home' ? 0 : value.split('\n')[line].length;
+      return { value, cursor: cursorOfLineCol(value, line, column) };
+    }
+  }
+}
+
+function pickerMovement(event: TuiInputEvent, pageSize: number): number {
+  if (event.type === 'wheel') return event.direction * 3;
+  if (event.type !== 'key') return 0;
+  switch (event.key) {
+    case 'up':
+      return -1;
+    case 'down':
+    case 'tab':
+      return 1;
+    case 'pageup':
+      return -pageSize;
+    case 'pagedown':
+      return pageSize;
+    default:
+      return 0;
+  }
 }
 
 function previousBoundary(value: string, cursor: number): number {

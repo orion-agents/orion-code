@@ -1,5 +1,6 @@
 import type {
   EditPreviewRequest,
+  FollowupQueueItem,
   FollowupQueueSnapshot,
   ModelPickerRequest,
   RuntimeSubtaskEvent,
@@ -31,6 +32,12 @@ import {
 } from '../runtime/ui-view-model';
 import type { TuiPickerItem } from './pickers';
 import type { AgentModeSnapshot } from '../framework/agent-mode';
+import {
+  openSessionPicker,
+  searchSessionPicker,
+  type SessionPickerOverlay,
+} from './session-picker';
+import type { SessionPickerPreviewMessage } from './session-picker-preview';
 
 /** Maximum subtask timeline entries (bounded for long-session safety). */
 const MAX_SUBTASK_TIMELINE = 100;
@@ -143,11 +150,24 @@ export type TuiRuntimeToolEvent =
   | ({ type: 'started' } & RuntimeToolStartedEvent)
   | ({ type: 'finished' } & RuntimeToolFinishedEvent);
 
+export interface FollowupQueueOverlay {
+  type: 'queue';
+  selectedIndex: number;
+  editor?: { itemId: string; revision: number; draft: TuiPromptState };
+  notice?: string;
+}
+
 export type TuiOverlayState =
-  | { type: 'sessions'; request: SessionPickerRequest; selectedIndex: number }
+  | SessionPickerOverlay
+  | FollowupQueueOverlay
   | { type: 'model'; request: ModelPickerRequest; selectedIndex: number }
   | { type: 'edit'; request: EditPreviewRequest; selectedIndex: number }
-  | { type: 'permission'; request: ToolPermissionRequest; selectedIndex: number }
+  | {
+      type: 'permission';
+      request: ToolPermissionRequest;
+      selectedIndex: number;
+      resumeQueue?: FollowupQueueOverlay;
+    }
   | { type: 'commands'; query: string; items: TuiPickerItem[]; selectedIndex: number }
   | { type: 'files'; base: string; query: string; items: TuiPickerItem[]; selectedIndex: number }
   | { type: 'shortcuts' }
@@ -200,6 +220,16 @@ export type TuiUiAction =
     }
   | { type: 'setProcessing'; processing: boolean }
   | { type: 'showSessionPicker'; request: SessionPickerRequest }
+  | {
+      type: 'setSessionPreview';
+      sessionId: string;
+      messages: readonly SessionPickerPreviewMessage[];
+    }
+  | { type: 'setModalPrompt'; prompt: TuiPromptState }
+  | { type: 'showFollowupQueue'; selectedIndex?: number }
+  | { type: 'beginFollowupEdit' }
+  | { type: 'endFollowupEdit' }
+  | { type: 'setFollowupNotice'; message: string }
   | { type: 'showModelPicker'; request: ModelPickerRequest }
   | { type: 'showEditPreview'; request: EditPreviewRequest }
   | { type: 'showPermissionRequest'; request: ToolPermissionRequest }
@@ -422,10 +452,67 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       };
 
     case 'showSessionPicker':
+      return { ...state, overlay: openSessionPicker(action.request) };
+
+    case 'setSessionPreview': {
+      const overlay = state.overlay;
+      if (
+        overlay?.type !== 'sessions' ||
+        overlay.matches[overlay.selectedIndex]?.id !== action.sessionId
+      ) {
+        return state;
+      }
+      return { ...state, overlay: { ...overlay, preview: action.messages } };
+    }
+
+    case 'setModalPrompt': {
+      const overlay = state.overlay;
+      if (overlay?.type === 'sessions') {
+        return { ...state, overlay: searchSessionPicker(overlay, action.prompt) };
+      }
+      if (overlay?.type === 'queue' && overlay.editor) {
+        return {
+          ...state,
+          overlay: { ...overlay, editor: { ...overlay.editor, draft: action.prompt } },
+        };
+      }
+      return state;
+    }
+
+    case 'showFollowupQueue':
       return {
         ...state,
-        overlay: { type: 'sessions', request: action.request, selectedIndex: 0 },
+        overlay: { type: 'queue', selectedIndex: action.selectedIndex ?? 0 },
       };
+
+    case 'beginFollowupEdit': {
+      const overlay = state.overlay;
+      if (overlay?.type !== 'queue') return state;
+      const item = state.followupQueue.items[overlay.selectedIndex];
+      if (!item) return state;
+      return {
+        ...state,
+        overlay: {
+          ...overlay,
+          notice: undefined,
+          editor: {
+            itemId: item.id,
+            revision: item.revision,
+            draft: { value: item.text, cursor: item.text.length },
+          },
+        },
+      };
+    }
+
+    case 'endFollowupEdit':
+      return state.overlay?.type === 'queue'
+        ? { ...state, overlay: { ...state.overlay, editor: undefined, notice: undefined } }
+        : state;
+
+    case 'setFollowupNotice':
+      return state.overlay?.type === 'queue'
+        ? { ...state, overlay: { ...state.overlay, notice: action.message } }
+        : state;
 
     case 'showModelPicker':
       return {
@@ -442,7 +529,17 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
     case 'showPermissionRequest':
       return {
         ...state,
-        overlay: { type: 'permission', request: action.request, selectedIndex: 0 },
+        overlay: {
+          type: 'permission',
+          request: action.request,
+          selectedIndex: 0,
+          resumeQueue:
+            state.overlay?.type === 'queue'
+              ? state.overlay
+              : state.overlay?.type === 'permission'
+                ? state.overlay.resumeQueue
+                : undefined,
+        },
       };
 
     case 'agentModeChanged':
@@ -497,8 +594,22 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       };
     }
 
-    case 'followupQueueChanged':
-      return { ...state, followupQueue: action.snapshot };
+    case 'followupQueueChanged': {
+      const overlay = state.overlay;
+      const queue =
+        overlay?.type === 'queue'
+          ? overlay
+          : overlay?.type === 'permission'
+            ? overlay.resumeQueue
+            : undefined;
+      if (!queue) return { ...state, followupQueue: action.snapshot };
+      const next = retainQueueSelection(queue, state.followupQueue.items, action.snapshot.items);
+      return {
+        ...state,
+        followupQueue: action.snapshot,
+        overlay: overlay?.type === 'permission' ? { ...overlay, resumeQueue: next } : next,
+      };
+    }
 
     case 'showCommandPalette': {
       const previous = state.overlay;
@@ -540,17 +651,30 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       return { ...state, overlay: { type: 'shortcuts' } };
 
     case 'moveOverlaySelection': {
-      if (!state.overlay || state.overlay.type === 'shortcuts') return state;
-      const lastIndex = Math.max(0, overlayItemCount(state.overlay) - 1);
-      const selectedIndex = clampNumber(state.overlay.selectedIndex + action.delta, 0, lastIndex);
+      const overlay = state.overlay;
+      if (!overlay || overlay.type === 'shortcuts') return state;
+      const lastIndex = Math.max(
+        0,
+        overlayItemCount(overlay, state.followupQueue.items.length) - 1
+      );
+      const selectedIndex = clampNumber(overlay.selectedIndex + action.delta, 0, lastIndex);
+      if (selectedIndex === overlay.selectedIndex) return state;
       return {
         ...state,
-        overlay: { ...state.overlay, selectedIndex },
+        overlay:
+          overlay.type === 'sessions'
+            ? { ...overlay, selectedIndex, preview: undefined }
+            : overlay.type === 'queue'
+              ? { ...overlay, selectedIndex, notice: undefined }
+              : { ...overlay, selectedIndex },
       };
     }
 
     case 'closeOverlay':
-      return { ...state, overlay: null };
+      return {
+        ...state,
+        overlay: (state.overlay?.type === 'permission' && state.overlay.resumeQueue) || null,
+      };
 
     case 'setToolOutputViewMode':
       return { ...state, toolOutputViewMode: action.mode };
@@ -713,10 +837,29 @@ function recomputeCompletedTranscriptPrefix(state: TuiUiState): TuiUiState {
   return { ...state, completedTranscriptCount };
 }
 
-function overlayItemCount(overlay: Exclude<TuiOverlayState, null | { type: 'shortcuts' }>): number {
+function retainQueueSelection(
+  overlay: FollowupQueueOverlay,
+  before: readonly FollowupQueueItem[],
+  after: readonly FollowupQueueItem[]
+): FollowupQueueOverlay {
+  const focusedId = before[overlay.selectedIndex]?.id;
+  const index = after.findIndex(item => item.id === focusedId);
+  return {
+    ...overlay,
+    selectedIndex:
+      index < 0 ? Math.max(0, Math.min(overlay.selectedIndex, after.length - 1)) : index,
+  };
+}
+
+function overlayItemCount(
+  overlay: Exclude<TuiOverlayState, null | { type: 'shortcuts' }>,
+  queueLength: number
+): number {
   switch (overlay.type) {
     case 'sessions':
-      return overlay.request.sessions.length;
+      return overlay.matches.length;
+    case 'queue':
+      return queueLength;
     case 'model':
       return overlay.request.models.length;
     case 'edit':

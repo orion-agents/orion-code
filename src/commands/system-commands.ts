@@ -100,8 +100,8 @@ export function createSystemCommands(
     },
     {
       name: 'queue',
-      description: 'Show or clear queued follow-up messages',
-      argumentHint: '[clear]',
+      description: 'Edit, reorder, or remove queued follow-up messages',
+      argumentHint: '[resume|clear]',
       category: 'system',
       priority: 34,
       type: 'builtin',

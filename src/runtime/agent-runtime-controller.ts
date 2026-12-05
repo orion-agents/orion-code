@@ -22,7 +22,11 @@ import {
   createUiEventSinkFromAgentRuntimeEvents,
 } from './agent-runtime-protocol';
 import { permissionPendingStatus } from './agent-status';
-import type { AgentRuntimeRunnerV1, AgentRuntimeRunInputOptionsV1 } from './agent-runtime-runner';
+import {
+  PendingFollowupChangedError,
+  type AgentRuntimeRunnerV1,
+  type AgentRuntimeRunInputOptionsV1,
+} from './agent-runtime-runner';
 import type { ThreadTranscriptHistorySource } from './thread-session-index';
 import type { ThreadSessionRuntimeActivationV1 } from './thread-session-view';
 import type {
@@ -63,6 +67,8 @@ export type {
 
 export type AgentRuntimeRunner = AgentRuntimeRunnerV1;
 export type RunInputOptions = AgentRuntimeRunInputOptionsV1;
+
+type PendingFollowup = Pick<QueuedFollowupItem, 'id' | 'revision'>;
 
 export interface AgentRuntimeToolPermissionRequest {
   name: string;
@@ -515,12 +521,12 @@ export class AgentRuntimeController {
     this.emitStatus(`Follow-up queue: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  private nextPendingFollowup(): { request: AgentTurnRequest; id: string } | undefined {
+  private nextPendingFollowup(): { request: AgentTurnRequest; item: PendingFollowup } | undefined {
     const sessionId = this.options.runtime.getSession()?.id;
     const item = this.followupQueue[0];
     if (this.followupsPaused || !item || sessionId !== this.followupSessionId) return;
     return {
-      id: item.id,
+      item,
       request: {
         inputKind: 'user',
         text: item.resolvedText,
@@ -545,7 +551,7 @@ export class AgentRuntimeController {
       }
       this.followupsPaused = false;
       const pending = this.nextPendingFollowup();
-      if (pending) return this.submitTurnRequest(pending.request, pending.id);
+      if (pending) return this.submitTurnRequest(pending.request, pending.item);
     } else if (this.followupQueue.length > 0) {
       try {
         this.saveFollowupQueue(
@@ -729,7 +735,7 @@ export class AgentRuntimeController {
     }
     if (!this.stopping) {
       const pending = this.nextPendingFollowup();
-      if (pending) await this.runTurn(pending.request, pending.id);
+      if (pending) await this.runTurn(pending.request, pending.item);
     }
   }
 
@@ -796,7 +802,7 @@ export class AgentRuntimeController {
 
     if (command.name === 'compact' && !this.stopping) {
       const pending = this.nextPendingFollowup();
-      if (pending) await this.runTurn(pending.request, pending.id);
+      if (pending) await this.runTurn(pending.request, pending.item);
     }
 
     if (result.continueAsChat) {
@@ -939,12 +945,12 @@ export class AgentRuntimeController {
 
   private submitTurnRequest(
     request: AgentTurnRequest,
-    followupId?: string
+    followup?: PendingFollowup
   ): AgentRuntimeSubmitResult {
     if (this.hasActiveTurn()) return { type: 'command_ignored' };
     if (!this.requestIsCurrent(request)) return { type: 'command_ignored' };
 
-    this.activeRun = this.runTurn(request, followupId)
+    this.activeRun = this.runTurn(request, followup)
       .catch(error => {
         this.handleRunLoopError(error);
       })
@@ -994,7 +1000,7 @@ export class AgentRuntimeController {
     }
     const result = await this.runTrackedCompact({});
     const pending = this.nextPendingFollowup();
-    if (pending && !this.stopping) this.submitTurnRequest(pending.request, pending.id);
+    if (pending && !this.stopping) this.submitTurnRequest(pending.request, pending.item);
     return result;
   }
 
@@ -1038,20 +1044,36 @@ export class AgentRuntimeController {
     return this.runner.reviewPlan(input);
   }
 
-  private async runTurn(firstRequest: AgentTurnRequest, firstFollowupId?: string): Promise<void> {
+  private async runTurn(
+    firstRequest: AgentTurnRequest,
+    firstFollowup?: PendingFollowup
+  ): Promise<void> {
     let nextRequest: AgentTurnRequest | undefined = firstRequest;
-    let nextFollowupId = firstFollowupId;
+    let nextFollowup = firstFollowup;
 
     while (nextRequest && !this.stopping) {
       if (!this.requestIsCurrent(nextRequest)) break;
       const request: AgentTurnRequest = nextRequest;
-      const followupId = nextFollowupId;
-      nextFollowupId = undefined;
+      const followup = nextFollowup;
+      nextFollowup = undefined;
       let followupAdmitted = false;
+      let followupChangedBeforeAdmission = false;
+      const isPending = () => {
+        const first = this.followupQueue[0];
+        return Boolean(
+          followup &&
+          first &&
+          !this.stopping &&
+          !this.followupsPaused &&
+          this.requestIsCurrent(request) &&
+          first.id === followup.id &&
+          first.revision === followup.revision
+        );
+      };
       const onFollowupAdmitted = () => {
         if ((this.followupSessionId ?? 'pending-session') !== request.sessionId) return;
         try {
-          this.saveFollowupQueue(this.followupQueue.filter(item => item.id !== followupId));
+          this.saveFollowupQueue(this.followupQueue.filter(item => item.id !== followup?.id));
           followupAdmitted = true;
         } catch (error) {
           this.reportFollowupFailure(error);
@@ -1075,23 +1097,20 @@ export class AgentRuntimeController {
           settingsReady = await this.synchronizeSettingsAtLogicalBoundary();
           if (!settingsReady) break;
         }
+        if (followup && !isPending()) throw new PendingFollowupChangedError();
         this.options.runtime.store.setProcessing(true);
         this.emitProcessing(true);
         const runningStatus = statusText(this.options.runningStatus, nextInput);
         if (runningStatus) this.emitStatus(runningStatus);
-        const durableFollowup = followupId && this.options.runtime.followupQueueStore;
+        const durableFollowup = followup && this.options.runtime.followupQueueStore;
         const options: AgentRuntimeRunInputOptionsV1 = {
           abortSignal: turn.abortSignal,
           turnId: turn.id,
           ...(durableFollowup && {
             followup: {
-              id: followupId,
+              id: followup.id,
               sessionId: request.sessionId,
-              isPending: () =>
-                !this.stopping &&
-                this.requestIsCurrent(request) &&
-                this.followupQueue[0]?.id === followupId &&
-                this.followupQueue[0].resolvedText === request.text,
+              isPending,
               onAdmitted: onFollowupAdmitted,
             },
           }),
@@ -1105,9 +1124,10 @@ export class AgentRuntimeController {
             inputKind: request.inputKind,
           });
         }
-        if (followupId && !durableFollowup) onFollowupAdmitted();
+        if (followup && !durableFollowup) onFollowupAdmitted();
       } catch (error) {
-        if (!turn.abortSignal.aborted) {
+        followupChangedBeforeAdmission = error instanceof PendingFollowupChangedError;
+        if (!turn.abortSignal.aborted && !followupChangedBeforeAdmission) {
           if (this.options.onTurnError) this.options.onTurnError(error);
           else {
             const message = error instanceof Error ? error.message : String(error);
@@ -1116,7 +1136,9 @@ export class AgentRuntimeController {
         }
       } finally {
         const revision = this.turnController.finishTurn(turn.id);
-        if (followupId && !followupAdmitted) this.followupsPaused = true;
+        if (followup && !followupAdmitted && !followupChangedBeforeAdmission) {
+          this.followupsPaused = true;
+        }
         if (settingsReady) {
           // Durable request runners commit and enqueue Plan execution at the Thread boundary.
           // The legacy runInput path still needs the controller-owned compatibility follow-up.
@@ -1162,7 +1184,7 @@ export class AgentRuntimeController {
           } else {
             const queuedCommand = this.queuedCommands.shift();
             const pending = queuedCommand ? undefined : this.nextPendingFollowup();
-            nextFollowupId = pending?.id;
+            nextFollowup = pending?.item;
             nextRequest = queuedCommand
               ? {
                   inputKind: 'user',

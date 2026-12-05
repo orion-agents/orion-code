@@ -15,11 +15,42 @@ interface TranscriptAnchor extends RowPosition {
 
 type LayoutRecord = (record: TuiTranscriptRecord, width: number) => StyledRow[];
 
+export interface ExplorationCounts {
+  reads: number;
+  searches: number;
+  listings: number;
+}
+
 interface TranscriptPageOptions {
   head?: readonly TuiTranscriptRecord[];
   tail?: readonly TuiTranscriptRecord[];
   hasEarlier?: boolean;
   onVisibleRecord?: (record: TuiTranscriptRecord) => void;
+  layoutExploration?: (counts: ExplorationCounts, width: number) => StyledRow[];
+}
+
+const explorationTools = new Map<string, keyof ExplorationCounts>([
+  ['read_file', 'reads'],
+  ['glob', 'searches'],
+  ['grep', 'searches'],
+  ['list_files', 'listings'],
+]);
+
+function completedExploration(record: TuiTranscriptRecord | undefined) {
+  const activity = record?.toolActivity;
+  if (
+    !record?.finalized ||
+    record.role !== 'tool' ||
+    record.errorLayer ||
+    activity?.state !== 'success' ||
+    !activity.turnId ||
+    activity.command ||
+    activity.error
+  ) {
+    return undefined;
+  }
+  const kind = explorationTools.get(activity.name);
+  return kind ? { kind, turnId: activity.turnId } : undefined;
 }
 
 /**
@@ -88,7 +119,8 @@ export class TranscriptPager {
       records,
       options.tail ?? [],
       width,
-      layout
+      layout,
+      options.layoutExploration
     );
     if (height <= 0 || history.length === 0) return [];
     const { onVisibleRecord } = options;
@@ -147,7 +179,8 @@ class TranscriptRows {
     private readonly records: readonly TuiTranscriptRecord[],
     private readonly tail: readonly TuiTranscriptRecord[],
     private readonly width: number,
-    private readonly layout: LayoutRecord
+    private readonly layout: LayoutRecord,
+    private readonly layoutExploration?: TranscriptPageOptions['layoutExploration']
   ) {}
 
   get length(): number {
@@ -274,10 +307,29 @@ class TranscriptRows {
   private at(index: number): StyledRow[] {
     let rows = this.cache.get(index);
     if (!rows) {
-      rows = this.layout(this.entry(index), this.width);
+      rows = this.explorationRows(index) ?? this.layout(this.entry(index), this.width);
       this.cache.set(index, rows);
     }
     return rows;
+  }
+
+  /** Keep the first call as the visible anchor. Detail and replay still work on raw records. */
+  private explorationRows(index: number): StyledRow[] | undefined {
+    if (!this.layoutExploration) return undefined;
+    const first = completedExploration(this.entry(index));
+    if (!first) return undefined;
+    if (index > 0 && completedExploration(this.entry(index - 1))?.turnId === first.turnId) {
+      return [];
+    }
+    const counts: ExplorationCounts = { reads: 0, searches: 0, listings: 0 };
+    counts[first.kind] = 1;
+    let end = index + 1;
+    for (; end < this.length; end += 1) {
+      const next = completedExploration(this.entry(end));
+      if (next?.turnId !== first.turnId) break;
+      counts[next.kind] += 1;
+    }
+    return end > index + 1 ? this.layoutExploration(counts, this.width) : undefined;
   }
 }
 

@@ -459,7 +459,7 @@ async function handleResume(ctx: CommandContext, args: string): Promise<CommandR
       };
     }
 
-    if (scope.last || scopedSessions.length === 1) {
+    if (scope.last || (scopedSessions.length === 1 && ctx.uiRenderer !== 'tui')) {
       return restoreSession(ctx, lastSession, true);
     }
 

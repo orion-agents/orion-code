@@ -147,11 +147,19 @@ describe('ThreadUiAdapterV1', () => {
       'Failed mcp__docs__search',
     ]);
     expect(new Set(liveTools.map(entry => entry.toolActivity?.callId)).size).toBe(3);
+    const [turn] = Object.values(runtime.getProjection().turns);
+    expect(liveTools.map(entry => entry.toolActivity?.turnId)).toEqual([
+      turn.turnId,
+      turn.turnId,
+      turn.turnId,
+    ]);
     const items = runtime.getProjection().items;
     const restored = projectThreadResumeDisplay(items).entries;
-    expect(restored.filter(entry => entry.role === 'tool').map(entry => entry.content)).toEqual(
-      liveTools.map(entry => entry.content)
-    );
+    expect(
+      restored
+        .filter(entry => entry.role === 'tool')
+        .map(entry => [entry.content, entry.toolActivity?.turnId])
+    ).toEqual(liveTools.map(entry => [entry.content, entry.toolActivity?.turnId]));
     expect(restored).toContainEqual(
       expect.objectContaining({ title: 'reasoning', content: 'inspect carefully' })
     );
