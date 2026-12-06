@@ -12,7 +12,7 @@ export const SUPPORTED_RELEASE_NODE_FLOORS_V1: Readonly<
 });
 /** CLI-only V2 intentionally rejects retired browser/runtime receipt envelopes. */
 export const CLI_RELEASE_RECEIPT_VERSION_V2 = 2 as const;
-export const SUPPORTED_RELEASE_VERSION_LINE_V2 = '0.4.x' as const;
+const STABLE_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
 export const CLI_RUNTIME_PROBE_IDS_V2 = Object.freeze([
   'clean_install',
   'package_identity',
@@ -322,11 +322,12 @@ export function createReleaseReceiptV2(input: {
     artifact.package.name === '@orion-agents/orion-code',
     'candidate must be the Orion Code CLI package'
   );
-  check(
-    'release_version',
-    /^0[.]4[.](0|[1-9][0-9]*)$/.test(artifact.package.version),
-    `expected=${SUPPORTED_RELEASE_VERSION_LINE_V2} observed=${artifact.package.version}`
-  );
+  const version = artifact.package.version;
+  const stable = STABLE_RELEASE_VERSION.exec(version);
+  const supported = stable !== null && (stable[1] !== '0' || Number(stable[2]) >= 4);
+  // Preserve published 0.4.x receipt digests when verifying archived releases.
+  const expectedVersion = stable?.[1] === '0' && stable[2] === '4' ? '0.4.x' : 'stable >=0.4.0';
+  check('release_version', supported, `expected=${expectedVersion} observed=${version}`);
   check(
     'runtime_matrix_complete',
     majors.length === 3 &&

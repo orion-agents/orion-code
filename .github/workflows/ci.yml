@@ -307,7 +307,7 @@ jobs:
           retention-days: 14
 
   release-receipt:
-    name: Aggregate fail-closed CLI-only v0.4.x release receipt
+    name: Aggregate fail-closed Orion CLI release receipt
     needs:
       - verify
       - typecheck
