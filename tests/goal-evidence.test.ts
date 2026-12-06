@@ -367,6 +367,8 @@ describe('Goal evidence and terminal audit', () => {
       kind: 'external',
       subject: 'Registry reports the released package',
       sourceRef: 'registry:@orion-agents/orion-code',
+      // The registry observation precedes the completion request and stays fresh until expiry.
+      expiresAt: runtimeEvidence.capturedAt + 60_000,
     };
 
     coord.finalizeTurn(
