@@ -22,6 +22,11 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.5.0] — UNRELEASED
+
+- Add a desktop VS Code extension with ACP conversations, tool activity, model setup, and session resume.
+- Advertise interactive model setup to ACP clients and prepare the official ACP Registry entry for Orion Code.
+
 ## [0.4.9] — UNRELEASED
 
 - Rebuild TUI history from retained conversation records across terminal resizes. Keep the full-width composer, tool activity, and live Thinking on an app-owned screen while preserving shell scrollback.

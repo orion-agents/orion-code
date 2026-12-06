@@ -1,9 +1,32 @@
-import { agent, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
+import {
+  agent,
+  ndJsonStream,
+  PROTOCOL_VERSION,
+  type AuthMethod,
+  type ClientCapabilities,
+} from '@agentclientprotocol/sdk';
 import { Readable, Writable } from 'node:stream';
 
 import { DISPLAY_NAME, PRODUCT_ID } from '../product/identity';
 import { PACKAGE_VERSION } from '../product/version';
 import { AcpSessions } from './sessions';
+
+function authMethods(capabilities: ClientCapabilities | undefined): AuthMethod[] {
+  // The ACP Registry validator still opts in through the original capability key.
+  const terminal =
+    capabilities?.auth?.terminal === true || capabilities?._meta?.['terminal-auth'] === true;
+  return terminal
+    ? [
+        {
+          id: 'orion-init',
+          name: 'Set up Orion Code',
+          description: 'Configure a model and its API key environment variable in a terminal.',
+          type: 'terminal',
+          args: ['init'],
+        },
+      ]
+    : [];
+}
 
 /** Own stdout for ACP frames for the lifetime of this CLI subcommand. */
 export async function runAcpStdio(): Promise<void> {
@@ -17,11 +40,11 @@ export async function runAcpStdio(): Promise<void> {
   const sessions = new AcpSessions();
   try {
     const app = agent()
-      .onRequest('initialize', () => ({
+      .onRequest('initialize', ({ params }) => ({
         protocolVersion: PROTOCOL_VERSION,
         agentInfo: { name: PRODUCT_ID, title: DISPLAY_NAME, version: PACKAGE_VERSION },
         agentCapabilities: { loadSession: true },
-        authMethods: [],
+        authMethods: authMethods(params.clientCapabilities),
       }))
       .onRequest('session/new', async ({ params, client, signal }) => {
         const session = await sessions.open(params, client, signal);

@@ -330,7 +330,10 @@ export class AcpSessions {
           active.thread.observeCommittedEvents(events => session?.observe(events)),
       });
       if (!runtime.isConfigured || !runtime.createAgentRunner) {
-        throw RequestError.authRequired(undefined, `Configure a model in ${CONFIG_FILE_NAME}`);
+        throw RequestError.authRequired(
+          undefined,
+          `Run orion init to configure a model, or check the API key environment variable in ${CONFIG_FILE_NAME}`
+        );
       }
       if (signal.aborted || this.closing) throw RequestError.requestCancelled();
       if (saved) runtime.setSession(saved);

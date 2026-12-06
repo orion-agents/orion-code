@@ -61,6 +61,14 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Test and build the VS Code extension
+        if: ${{ matrix.node-version == '22' }}
+        working-directory: extensions/vscode
+        run: |
+          npm ci
+          npm test
+          npm run build
+
       - name: Test with machine-readable release evidence
         # v0.3.20 — the step id lets the receipt upload distinguish "the gate
         # ran and failed" (receipt exists, fail-closed) from "a prior step

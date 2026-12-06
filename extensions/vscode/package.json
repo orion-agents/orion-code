@@ -1,0 +1,104 @@
+{
+  "name": "orion-code",
+  "displayName": "Orion Code",
+  "description": "Use the Orion Code coding agent in your VS Code workspace via ACP.",
+  "version": "0.5.0",
+  "publisher": "orion-agents",
+  "license": "MIT",
+  "icon": "media/marketplace-icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/orion-agents/orion-code",
+    "directory": "extensions/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/orion-agents/orion-code/issues"
+  },
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "orion",
+          "title": "Orion Code",
+          "icon": "media/orion.svg"
+        }
+      ]
+    },
+    "views": {
+      "orion": [
+        {
+          "id": "orion.chat",
+          "name": "Orion Code",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "orion.newSession",
+        "title": "Orion Code: New Session"
+      },
+      {
+        "command": "orion.resumeSession",
+        "title": "Orion Code: Resume Last Session"
+      },
+      {
+        "command": "orion.sendSelection",
+        "title": "Orion Code: Send Selection"
+      },
+      {
+        "command": "orion.cancel",
+        "title": "Orion Code: Cancel Turn"
+      },
+      {
+        "command": "orion.setup",
+        "title": "Orion Code: Configure Model"
+      },
+      {
+        "command": "orion.showOutput",
+        "title": "Orion Code: Show Diagnostics"
+      }
+    ],
+    "configuration": {
+      "title": "Orion Code",
+      "properties": {
+        "orion.executable": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to Orion Code. By default the extension finds orion on PATH."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.cjs",
+    "build": "esbuild src/extension.js --bundle --platform=node --target=node20 --external:vscode --outfile=dist/extension.js",
+    "vscode:prepublish": "npm run build"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.12.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

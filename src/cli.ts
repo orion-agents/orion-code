@@ -220,7 +220,11 @@ async function main(): Promise<void> {
     await runAcpStdio();
     return;
   }
-  if (args[0] === 'init' && args.length === 1) {
+  // ACP clients append the Terminal Auth arguments to the usual agent launch command.
+  if (
+    (args[0] === 'init' && args.length === 1) ||
+    (args[0] === 'acp' && args[1] === 'init' && args.length === 2)
+  ) {
     const { runInitCommand } = await import('./commands/init-command');
     process.exitCode = await runInitCommand();
     return;
