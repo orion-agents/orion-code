@@ -1,3 +1,4 @@
+import type { ClientCapabilities, InitializeResponse } from '@agentclientprotocol/sdk';
 import { execFile, spawn } from 'node:child_process';
 import {
   existsSync,
@@ -460,8 +461,12 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     return peer;
   }
 
-  function initialize(peer: AcpClient, protocolVersion = 1) {
-    return peer.request<{ protocolVersion: number }>('initialize', { protocolVersion });
+  function initialize(
+    peer: AcpClient,
+    protocolVersion = 1,
+    clientCapabilities?: ClientCapabilities
+  ) {
+    return peer.request<InitializeResponse>('initialize', { protocolVersion, clientCapabilities });
   }
 
   async function newSession(peer: AcpClient, cwd = project) {
@@ -482,6 +487,38 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(peer.frames.every(frame => frame.jsonrpc === '2.0')).toBe(true);
   }
 
+  test.each<{ name: string; capabilities: ClientCapabilities }>([
+    { name: 'ACP v1', capabilities: { auth: { terminal: true } } },
+    { name: 'Registry validator', capabilities: { terminal: true, _meta: { 'terminal-auth': true } } },
+  ])('advertises Terminal Auth to the $name client', async ({ capabilities }) => {
+    rmSync(join(configDir, 'orion.yaml'));
+    const peer = client();
+    await expect(initialize(peer, 1, capabilities)).resolves.toMatchObject({
+      authMethods: [
+        { id: 'orion-init', name: 'Set up Orion Code', type: 'terminal', args: ['init'] },
+      ],
+    });
+    await expect(newSession(peer)).rejects.toMatchObject({
+      code: -32000,
+      message: expect.stringContaining('orion init'),
+    });
+    assertProtocol(peer);
+  });
+
+  test('runs the Terminal Auth command when the client appends the setup argument', async () => {
+    rmSync(join(configDir, 'orion.yaml'));
+    await expect(
+      execFileAsync(process.execPath, [entry, 'acp', 'init'], {
+        cwd: project,
+        env: { ...process.env, ORION_CODE_CONFIG_DIR: configDir },
+        timeout: 12_000,
+      })
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining('Run orion init in an interactive terminal'),
+    });
+  });
+
   test('drives real file tools, streams UTF-8, and restores full same-session history after restart', async () => {
     const peer = client();
     await expect(
@@ -490,6 +527,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     await expect(initialize(peer, 9)).resolves.toMatchObject({
       protocolVersion: 1,
       agentCapabilities: { loadSession: true },
+      authMethods: [],
     });
     await expect(newSession(peer, './relative')).rejects.toMatchObject({ code: -32602 });
     const id = await newSession(peer);

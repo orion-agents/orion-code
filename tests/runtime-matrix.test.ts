@@ -39,7 +39,7 @@ function artifact(options: { dirty?: boolean; version?: string } = {}) {
     source: { gitSha: GIT, dirty: options.dirty ?? false },
     package: { name: '@orion-agents/orion-code', version: options.version ?? '0.4.0' },
     tarball: {
-      filename: 'orion-code-0.4.0.tgz',
+      filename: `orion-code-${options.version ?? '0.4.0'}.tgz`,
       sha256: HASH,
       npmIntegrity: 'sha512-fixture',
       bytes: 100,
@@ -351,6 +351,18 @@ describe('CLI-only release receipts V2', () => {
       expect(
         release(packaged, [runtime(22), runtime(24, packaged, overrides), runtime(26)]).decision
       ).toBe('NO_GO');
+  });
+
+  test.each([
+    ['0.4.9', 'GO'],
+    ['0.5.0', 'GO'],
+    ['0.10.1', 'GO'],
+    ['0.5.0-rc.1', 'NO_GO'],
+    ['0.05.0', 'NO_GO'],
+  ])('decides the exact version %s as %s', (version, decision) => {
+    const receipt = release(artifact({ version }));
+    expect(receipt.decision).toBe(decision);
+    expect(verifyReleaseReceiptV2(receipt)).toEqual(receipt);
   });
 
   test('is NO_GO for dirty candidate, wrong version or failed required evidence', () => {

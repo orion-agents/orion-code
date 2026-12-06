@@ -2,7 +2,7 @@
 
 Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
-> v0.4.9 is a candidate for reliable TUI transcript and composer reflow during terminal resizing.
+> v0.5.0 adds editor integrations for Zed and VS Code through ACP. See the [editor release plan](https://github.com/orion-agents/orion-code/blob/main/docs/plan/v0.5.0-plan.md) for listing and verification status.
 > Orion uses `orion.yaml` and can resume sessions created by v0.4.7.
 > A version number or local installation is not proof of release qualification or npm publication.
 
@@ -29,15 +29,15 @@ The exact package qualification floors are 22.12.0 / 24.0.0 / 26.0.0.
 Install the exact candidate tarball from the path where it was built.
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.4.9.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.5.0.tgz
 orion --version
 orion doctor
 ```
 
-Use the following command once version 0.4.9 is available on npm.
+Use the following command once version 0.5.0 is available on npm.
 
 ```bash
-npm install -g @orion-agents/orion-code@0.4.9
+npm install -g @orion-agents/orion-code@0.5.0
 ```
 
 From a source checkout:
@@ -107,7 +107,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.4.9
+npm run release:check -- --expected-version 0.5.0
 ```
 
 Qualification binds one exact tarball's SHA-256 and source identity to installed CLI, TUI, terminal,
