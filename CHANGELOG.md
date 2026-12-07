@@ -22,7 +22,10 @@ which is **not** a pass.
 
 ## [Unreleased]
 
-## [0.5.1] — UNRELEASED
+## [0.5.1] — 2026-12-07 (Published)
+
+The npm package was built from `6165760f0e3898ca0eafc5c5ccb16d7be5c1f6a0` and published by
+[GitHub Actions](https://github.com/orion-agents/orion-code/actions/runs/47755205128).
 
 - Add editor selections, grouped tool activity, recent drafts, and streamable Markdown to Orion's VS Code extension.
 - Offer VS Code file diffs sourced from successful Orion text writes. The ACP client negotiates this capability.

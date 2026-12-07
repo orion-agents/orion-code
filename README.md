@@ -26,7 +26,7 @@ does not prove that a particular model or coding task passed quality evaluation.
 Supported Node.js: **22.x (22.12+), 24.x or 26.x**.
 The exact package qualification floors are 22.12.0 / 24.0.0 / 26.0.0.
 
-Install the exact candidate tarball from the path where it was built.
+Install from a downloaded release tarball using its local path.
 
 ```bash
 npm install -g /absolute/path/orion-agents-orion-code-0.5.1.tgz
@@ -34,7 +34,7 @@ orion --version
 orion doctor
 ```
 
-Use the following command once version 0.5.1 is available on npm.
+Install the published version from npm.
 
 ```bash
 npm install -g @orion-agents/orion-code@0.5.1

@@ -25,7 +25,7 @@
 支持 **Node.js 22.x（至少 22.12）、24.x 或 26.x**。
 精确候选包的验收 floor 为 22.12.0 / 24.0.0 / 26.0.0。
 
-用构建产出的候选包安装，请替换为实际路径。
+使用下载的发布包安装时，请替换为实际路径。
 
 ```bash
 npm install -g /absolute/path/orion-agents-orion-code-0.5.1.tgz
@@ -33,7 +33,7 @@ orion --version
 orion doctor
 ```
 
-确认 npm 已有 0.5.1 后，可按固定版本安装。
+从 npm 安装已发布的固定版本。
 
 ```bash
 npm install -g @orion-agents/orion-code@0.5.1
