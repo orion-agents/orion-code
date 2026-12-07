@@ -11,6 +11,7 @@ const MAX_PROMPT = 64000;
 const MAX_CONTEXT = 32000;
 const UNTITLED = 'new';
 const DIFF_SCHEME = 'orion-review';
+const MAX_QUEUE = 20;
 const SELECT_FOLDER = 'Choose a local folder to start a conversation.';
 const keyFor = folder => folder.uri.toString();
 const blank = () => ({ text: '', refs: [] });
@@ -23,9 +24,29 @@ class OrionChat {
     this.records = new Map();
     this.snapshots = new Map();
     this.submitted = new Set();
-    this.state = { transcript: new Transcript() };
-    this.looseDraft = blank();
-    this.phase = 'idle';
+    this.approvals = Promise.resolve();
+    this.states = new Set();
+    this.state = this.createState();
+  }
+
+  createState(folder, id) {
+    const state = {
+      folder, id, untitledDraft: blank(), key: randomUUID(), transcript: new Transcript(folder?.uri.fsPath), queue: [],
+    };
+    this.states.add(state);
+    return state;
+  }
+
+  get busy() {
+    return this.switching || Boolean(this.state.configuring);
+  }
+
+  get phase() {
+    const { state } = this;
+    if (state.turn?.stopping) return 'stopping';
+    if (state.connecting || this.switching) return 'connecting';
+    if (state.turn) return 'running';
+    return 'idle';
   }
 
   resolveWebviewView(view) {
@@ -59,13 +80,42 @@ class OrionChat {
           }
           break;
         case 'send':
-          if (this.busy || !this.isCurrentDraft(message.key) || !this.validText(message.text) ||
-              typeof message.requestId !== 'string' || message.requestId.length > 100 ||
-              this.submitted.has(message.requestId)) return;
-          this.submitted.add(message.requestId);
-          if (this.submitted.size > 32) this.submitted.delete(this.submitted.values().next().value);
-          this.saveDraft({ ...this.draft(), text: message.text });
-          await this.run(() => this.send());
+          await this.submit(message);
+          break;
+        case 'removeQueued': {
+          if (!this.isCurrentDraft(message.key)) break;
+          this.state.queue = this.state.queue.filter(job => job.id !== message.id);
+          this.render();
+          break;
+        }
+        case 'resumeQueue':
+          if (this.isCurrentDraft(message.key) && !this.state.turn && !this.state.uncertain) {
+            this.state.paused = false;
+            this.drain(this.state);
+            this.render();
+          }
+          break;
+        case 'recover':
+          if (this.isCurrentDraft(message.key) && this.state.uncertain && this.state.folder) {
+            await this.run(() => this.startSession(this.state.folder, this.state.id));
+          }
+          break;
+        case 'restoreUnconfirmed':
+          if (this.isCurrentDraft(message.key) && !this.state.uncertain && this.state.recoveryDraft) {
+            if (this.restoreDraft(this.state.recoveryDraft)) this.state.recoveryDraft = undefined;
+            this.render(false, true);
+          }
+          break;
+        case 'restoreMessage': {
+          if (!this.isCurrentDraft(message.key)) break;
+          const turn = this.state.transcript.turns.find(row => row.id === message.id && row.status === 'failed');
+          if (!turn) break;
+          this.restoreDraft({ text: turn.text, refs: turn.refs });
+          this.render(false, true);
+          break;
+        }
+        case 'configure':
+          if (this.isCurrentDraft(message.key)) await this.configure(message.id);
           break;
         case 'cancel':
           await this.cancel();
@@ -126,7 +176,7 @@ class OrionChat {
   }
 
   draftKey(state = this.state) {
-    return state.folder ? keyFor(state.folder) + '#' + (state.id || UNTITLED) : 'unbound';
+    return state.key;
   }
 
   isCurrentDraft(key) {
@@ -134,19 +184,34 @@ class OrionChat {
   }
 
   draft(state = this.state) {
-    return state.folder ? this.record(state.folder).drafts[state.id || UNTITLED] || blank() : this.looseDraft;
+    return !state.id ? state.untitledDraft : this.record(state.folder).drafts[state.id] || blank();
   }
 
   saveDraft(value, state = this.state) {
-    if (!state.folder) {
-      this.looseDraft = value;
+    if (!state.id) {
+      state.untitledDraft = value;
+      if (state.persistUntitled && state.folder) {
+        const drafts = this.record(state.folder).drafts;
+        if (value.text || value.refs.length) drafts[UNTITLED] = value;
+        else delete drafts[UNTITLED];
+        this.persist(state.folder);
+      }
       return;
     }
     const drafts = this.record(state.folder).drafts;
-    const id = state.id || UNTITLED;
+    const id = state.id;
     if (value.text || value.refs.length) drafts[id] = value;
     else delete drafts[id];
     this.persist(state.folder);
+  }
+
+  restoreDraft(draft) {
+    if (this.draft().text || this.draft().refs.length) {
+      this.report(new Error('Clear or send the current draft before restoring this message.'));
+      return false;
+    }
+    this.saveDraft(draft);
+    return true;
   }
 
   remember(state, prompt) {
@@ -165,15 +230,15 @@ class OrionChat {
     }
     record.recent = recent;
     this.persist(state.folder);
-    this.store('orion.active-folder', keyFor(state.folder));
+    if (state === this.state) this.store('orion.active-folder', keyFor(state.folder));
   }
 
   render(full = false, includeDraft = false) {
     if (!this.view) return;
     const { state } = this;
-    const last = state.transcript.turns.at(-1);
-    const activeTool = this.turn && last?.items.find(item => item.status === 'pending' || item.status === 'in_progress');
-    const message = this.notice || (
+    const last = state.turn?.entry;
+    const activeTool = last?.items.find(item => item.status === 'pending' || item.status === 'in_progress');
+    const message = this.notice || state.notice || (
       this.phase === 'connecting' ? 'Connecting to Orion…' :
       this.phase === 'stopping' ? 'Stopping…' :
       this.phase === 'running' ? (
@@ -187,10 +252,16 @@ class OrionChat {
       title: state.id ? this.record(state.folder).recent.find(row => row.id === state.id)?.title : undefined,
       folder: state.folder?.name,
       model: state.model,
+      configOptions: state.configOptions || [],
+      canSteer: Boolean(state.turn?.turnId && state.link?.supportsSteer && !state.turn.stopping),
+      queue: state.queue.map(job => ({ id: job.id, text: job.draft.text })),
+      queuePaused: Boolean(state.paused),
+      needsRecovery: Boolean(state.uncertain),
+      hasUnconfirmed: Boolean(state.recoveryDraft),
       phase: this.phase,
       message,
       busy: Boolean(this.busy),
-      needsSetup: this.needsSetup,
+      needsSetup: state.needsSetup,
       turns: state.transcript.read(full),
       draft: includeDraft || full ? this.draftView() : undefined,
     });
@@ -232,7 +303,10 @@ class OrionChat {
       folders.length === 1 ? folders[0] : undefined
     );
     if (!folder) return;
-    this.state = { folder, transcript: new Transcript(folder.uri.fsPath) };
+    this.states.delete(this.state);
+    this.state = this.createState(folder);
+    this.state.persistUntitled = true;
+    this.state.untitledDraft = this.record(folder).drafts[UNTITLED] || blank();
     this.render(true, true);
     const recent = this.record(folder).recent[0];
     if (savedFolder && recent) await this.run(() => this.startSession(folder, recent.id));
@@ -242,69 +316,106 @@ class OrionChat {
     return launchCommand(vscode.workspace.getConfiguration('orion').get('executable', '').trim());
   }
 
-  async startSession(folder, id, adoptDraft = false) {
-    if (id && id === this.state.id && this.state.link && keyFor(folder) === keyFor(this.state.folder)) {
-      return this.state;
-    }
+  async startSession(folder, id) {
     const previous = this.state;
-    const launch = this.launcher();
-    const next = { folder, id, transcript: new Transcript(await realpath(folder.uri.fsPath)) };
-    this.phase = 'connecting';
-    this.render();
+    let next = id && [...this.states].find(state => state.id === id && keyFor(state.folder) === keyFor(folder));
+    if (!next) next = this.createState(folder, id);
     try {
-      next.link = await connect({
-        launch,
-        cwd: folder.uri.fsPath,
-        output: chunk => this.output.append(chunk),
-        onUpdate: ({ sessionId, update }) => {
-          if (sessionId !== next.id) return;
-          if (this.state === next) {
-            const turn = this.turn;
-            if (turn?.state === next && this.isAcceptance(update)) this.accept(turn);
-            next.transcript.update(update);
-            this.scheduleRender();
-          } else if (next.loading) {
-            next.transcript.update(update, true);
-          }
-        },
-        onPermission: (params, signal) => this.permission(next, params, signal),
-        onClose: error => {
-          next.link = undefined;
-          if (next !== this.state) return;
-          if (this.turn?.state === next) {
-            next.transcript.settle(this.turn.entry, 'interrupted', 'Connection lost');
-            next.uncertain = !this.turn.accepted;
-            this.turn.controller.abort();
-          }
-          this.report(new Error('Connection lost. Your conversation and draft are available to recover.'));
-          this.output.appendLine(String(error.message || error));
-        },
-      });
-      const params = { cwd: folder.uri.fsPath, mcpServers: [] };
-      const options = { cancellationSignal: AbortSignal.timeout(30000), stopWaitingOnCancel: true };
-      next.loading = Boolean(id);
-      const result = id
-        ? await next.link.agent.request('session/load', { ...params, sessionId: id }, options)
-        : await next.link.agent.request('session/new', params, options);
-      if (!next.link || this.disposed || !vscode.workspace.isTrusted || !vscode.workspace.getWorkspaceFolder(folder.uri)) {
-        throw new Error('The Orion workspace closed during connection.');
-      }
-      next.loading = false;
-      next.id = id || result.sessionId;
-      next.model = typeof result._meta?.orion?.model === 'string' ? result._meta.orion.model : undefined;
-      if (adoptDraft) {
-        const draft = this.draft(previous);
-        this.saveDraft(draft, next);
-        this.saveDraft(blank(), previous);
-      }
+      await this.ensureConnection(next);
       this.state = next;
-      previous.link?.dispose();
       this.remember(next);
-      this.phase = 'idle';
+      this.releaseBackground(previous);
       this.render(true, true);
       return next;
     } catch (error) {
-      next.link?.dispose();
+      this.releaseBackground(next);
+      throw error;
+    }
+  }
+
+  async ensureConnection(state) {
+    if (!state.link && !state.connecting) {
+      state.connecting = this.connectSession(state).finally(() => { state.connecting = undefined; });
+    }
+    await state.connecting;
+  }
+
+  async connectSession(state) {
+    const localDraft = this.draft(state);
+    if (!state.folder) {
+      state.folder = await this.pickFolder();
+      if (!state.folder) throw new Error('No workspace folder selected.');
+      this.saveDraft(localDraft, state);
+    }
+    const folder = state.folder;
+    const root = await realpath(folder.uri.fsPath);
+    const replay = state.id ? new Transcript(root) : undefined;
+    state.transcript.root = root;
+    let loading = Boolean(replay);
+    let link;
+    try {
+      link = await connect({
+        launch: this.launcher(),
+        cwd: root,
+        output: chunk => this.output.append(chunk),
+        onUpdate: ({ sessionId, update }) => {
+          if (sessionId !== state.id) return;
+          if (loading) {
+            replay.update(update, true);
+            return;
+          }
+          if (state.turn && (!state.turn.accepted || !state.turn.turnId) && this.isAcceptance(update)) {
+            state.turn.accepted = true;
+            state.turn.turnId ||= update._meta?.orion?.turnId;
+            state.transcript.settle(state.turn.entry, 'running');
+          }
+          state.transcript.update(update);
+          if (state === this.state) this.scheduleRender();
+        },
+        onPermission: (params, signal) => this.permission(state, params, signal),
+        onClose: error => {
+          if (state.link !== link) return;
+          state.link = undefined;
+          state.paused = true;
+          if (state.turn?.dispatched) state.uncertain = true;
+          state.turn?.controller.abort();
+          this.report(new Error('Connection lost. Reopen this conversation to check delivery.'), state);
+          this.output.appendLine(String(error.message || error));
+        },
+      });
+      state.link = link;
+      const params = { cwd: root, mcpServers: [] };
+      const options = { cancellationSignal: AbortSignal.timeout(30000), stopWaitingOnCancel: true };
+      const result = state.id
+        ? await link.agent.request('session/load', { ...params, sessionId: state.id }, options)
+        : await link.agent.request('session/new', params, options);
+      if (state.link !== link || this.disposed || state.closed || !vscode.workspace.isTrusted ||
+          !vscode.workspace.getWorkspaceFolder(folder.uri)) {
+        throw new Error('The Orion workspace closed during connection.');
+      }
+      if (!state.id) {
+        const draft = this.draft(state);
+        this.saveDraft(blank(), state);
+        state.id = result.sessionId;
+        this.saveDraft(draft, state);
+      }
+      loading = false;
+      if (replay) {
+        state.transcript = replay;
+        if (state.turn) {
+          const { draft } = state.turn;
+          state.turn.entry = replay.begin(draft.text, draft.refs);
+          replay.settle(state.turn.entry, 'sending', 'Sending…');
+        }
+      }
+      state.uncertain = false;
+      state.notice = undefined;
+      this.updateOptions(state, result);
+      this.remember(state);
+      if (state === this.state) this.render(Boolean(replay), true);
+    } catch (error) {
+      link?.dispose();
+      if (state.link === link) state.link = undefined;
       throw error;
     }
   }
@@ -314,102 +425,230 @@ class OrionChat {
       ['agent_message_chunk', 'tool_call', 'tool_call_update'].includes(update.sessionUpdate);
   }
 
-  accept(turn) {
-    if (turn.accepted) return;
-    turn.accepted = true;
-    const current = this.draft(turn.state);
-    if (current.text === turn.draft.text && current.refs.length === turn.draft.refs.length &&
-        current.refs.every((ref, index) => ref.id === turn.draft.refs[index].id)) {
-      this.saveDraft(blank(), turn.state);
+  async submit(message) {
+    const state = this.state;
+    const valid = this.isCurrentDraft(message.key) && this.validText(message.text) &&
+      Boolean(message.text.trim()) && typeof message.requestId === 'string' &&
+      message.requestId.length <= 100 && !this.submitted.has(message.requestId);
+    const accepted = valid && !state.closed && !this.busy && !state.uncertain && state.queue.length < MAX_QUEUE;
+    void this.view?.webview.postMessage({ type: 'submission', requestId: message.requestId, accepted });
+    if (!accepted) {
+      if (valid) this.report(new Error(state.uncertain
+        ? 'Reopen this conversation before sending again.'
+        : state.queue.length >= MAX_QUEUE ? 'The pending message queue is full.' : 'Try again when conversation settings finish updating.'), state);
+      return;
     }
+    this.submitted.add(message.requestId);
+    if (this.submitted.size > 128) this.submitted.delete(this.submitted.values().next().value);
+    const job = { id: message.requestId, draft: { ...this.draft(state), text: message.text } };
+    this.notice = undefined;
+    state.notice = undefined;
+    this.saveDraft(blank(), state);
+    if (message.steer && state.turn?.turnId && state.link?.supportsSteer && !state.turn.stopping) {
+      return this.steer(state, job);
+    }
+    state.queue.push(job);
+    const running = this.drain(state);
     this.render(false, true);
+    await running;
   }
 
-  async send() {
-    const draft = this.draft();
-    if (!draft.text.trim()) return;
-    this.folders();
-    const folder = this.state.folder || await this.pickFolder();
-    if (!folder) return;
-    for (const ref of draft.refs) await this.workspaceFile(folder, ref.path);
+  async promptText(state, draft) {
+    for (const ref of draft.refs) await this.workspaceFile(state.folder, ref.path);
     const refs = draft.refs.map(ref => ref.text === undefined ? ref.label : ref.label + '\n' + ref.text);
     const text = refs.length ? draft.text + '\n\nEditor context:\n' + refs.join('\n\n') : draft.text;
     if (text.length > MAX_PROMPT) throw new Error('Shorten the message or remove an attachment.');
-    const reconciling = this.state.uncertain;
-    const adopted = !this.state.id;
-    const state = this.state.link ? this.state : await this.startSession(folder, this.state.id, adopted);
-    if (reconciling) {
-      this.notice = 'Conversation recovered. Check the last turn before sending again.';
-      return;
-    }
-    const link = state.link;
-    if (!link) throw new Error('Orion disconnected before sending.');
+    return text;
+  }
+
+  drain(state) {
+    if (state.turn || state.paused || state.configuring || state.closed || !state.queue.length) return;
+    return this.sendPrompt(state, state.queue.shift());
+  }
+
+  async sendPrompt(state, job) {
+    const { draft } = job;
     const entry = state.transcript.begin(draft.text, draft.refs);
-    const turn = { state, entry, draft, controller: new AbortController() };
-    this.turn = turn;
-    this.remember(state, draft.text);
-    this.phase = 'running';
-    this.render();
+    state.transcript.settle(entry, 'sending', 'Sending…');
+    const turn = { entry, controller: new AbortController() };
+    state.turn = turn;
+    const render = () => { if (state === this.state) this.render(false, true); };
+    render();
     try {
-      const result = await link.agent.request('session/prompt', {
+      this.folders();
+      await this.ensureConnection(state);
+      const text = await this.promptText(state, draft);
+      if (state.closed || turn.controller.signal.aborted || !state.link) {
+        throw new Error('Orion disconnected before sending.');
+      }
+      this.remember(state, draft.text);
+      turn.dispatched = true;
+      const result = await state.link.agent.request('session/prompt', {
         sessionId: state.id,
         prompt: [{ type: 'text', text }],
       });
-      this.accept(turn);
-      if (result.stopReason === 'end_turn') state.transcript.settle(entry, 'completed');
-      else if (result.stopReason === 'cancelled') state.transcript.settle(entry, 'cancelled', 'Stopped');
-      else state.transcript.settle(entry, 'paused', 'Orion stopped · ' + result.stopReason.replaceAll('_', ' '));
+      if (result.stopReason === 'end_turn') state.transcript.settle(turn.entry, 'completed');
+      else if (result.stopReason === 'cancelled') {
+        state.paused = true;
+        state.transcript.settle(turn.entry, 'cancelled', 'Stopped');
+      } else {
+        state.paused = true;
+        state.transcript.settle(turn.entry, 'paused', 'Orion stopped · ' + result.stopReason.replaceAll('_', ' '));
+      }
     } catch (error) {
-      const detail = turn.accepted ? 'The turn did not finish' : 'Delivery could not be confirmed';
-      state.transcript.settle(entry, state.link ? 'failed' : 'interrupted', detail);
-      throw error;
+      state.paused = true;
+      if (turn.dispatched && !state.link) {
+        state.uncertain = true;
+        if (!turn.accepted) state.recoveryDraft = draft;
+      }
+      const detail = state.uncertain ? 'Delivery could not be confirmed' :
+        turn.accepted ? 'The turn did not finish' : 'Message failed to send';
+      state.transcript.settle(turn.entry, state.uncertain ? 'interrupted' : 'failed', detail);
+      const current = this.draft(state);
+      if (!turn.dispatched && !state.closed && !current.text && !current.refs.length) this.saveDraft(draft, state);
+      this.report(error, state);
     } finally {
       turn.controller.abort();
-      if (this.turn === turn) this.turn = undefined;
+      if (state.turn === turn) state.turn = undefined;
+      if (!state.queue.length && !state.uncertain) state.paused = false;
+      render();
+      this.releaseBackground(state);
+      void this.drain(state);
     }
   }
 
+  async steer(state, job) {
+    const turn = state.turn;
+    let dispatched = false;
+    try {
+      const text = await this.promptText(state, job.draft);
+      if (state.turn !== turn || turn.stopping || !state.link) throw new Error('The active turn ended.');
+      dispatched = true;
+      await state.link.agent.request('_orion/steer', { sessionId: state.id, turnId: turn.turnId, text });
+      state.transcript.steering(turn.entry, job.draft.text, job.draft.refs);
+    } catch (error) {
+      if (state.closed) return;
+      if (dispatched && !state.link) {
+        state.uncertain = true;
+        state.recoveryDraft = job.draft;
+        state.transcript.steering(turn.entry, job.draft.text, job.draft.refs, 'Delivery could not be confirmed');
+        this.report(error, state);
+      } else {
+        state.queue.push(job);
+        state.notice = 'Could not steer the active turn. Your message was queued.';
+        void this.drain(state);
+      }
+    } finally {
+      if (state === this.state) this.render(false, true);
+    }
+  }
+
+  updateOptions(state, result) {
+    state.configOptions = (result.configOptions || []).filter(option => option.type === 'select');
+    state.model = state.configOptions.find(option => option.id === 'model')?.currentValue ||
+      result._meta?.orion?.model || state.model;
+  }
+
+  async configure(id) {
+    const state = this.state;
+    if (this.busy || state.turn || !['model', 'permission'].includes(id)) return;
+    state.configuring = true;
+    this.render();
+    try {
+      await this.ensureConnection(state);
+      const option = state.configOptions.find(option => option.id === id);
+      if (!option) {
+        if (id === 'model') await this.setup();
+        else this.report(new Error('Update Orion CLI to 0.5.2 to change conversation permissions.'), state);
+        return;
+      }
+      const selected = await vscode.window.showQuickPick(option.options.map(item => ({
+        id: item.value,
+        label: item.name,
+        description: item.value === option.currentValue ? 'Current' : item.description,
+      })), { title: 'Orion Code · ' + option.name });
+      if (!selected || selected.id === option.currentValue) return;
+      const result = await state.link.agent.request('session/set_config_option', {
+        sessionId: state.id, configId: id, value: selected.id,
+      });
+      this.updateOptions(state, result);
+      state.notice = undefined;
+    } catch (error) {
+      this.report(error, state);
+    } finally {
+      state.configuring = false;
+      if (state === this.state) this.render(false, true);
+      this.releaseBackground(state);
+    }
+  }
+
+  releaseBackground(state) {
+    if (state === this.state || state.turn || state.connecting || state.configuring ||
+        state.queue.length || state.uncertain || state.recoveryDraft) return;
+    state.link?.dispose();
+    state.link = undefined;
+    this.states.delete(state);
+  }
+
   async cancel() {
-    const turn = this.turn;
-    if (!turn || this.phase === 'stopping' || !turn.state.link) return;
-    this.phase = 'stopping';
+    const state = this.state;
+    const turn = state.turn;
+    if (!turn || turn.stopping) return;
+    turn.stopping = true;
+    state.paused = true;
     turn.controller.abort();
     this.render();
     try {
-      await turn.state.link.agent.notify('session/cancel', { sessionId: turn.state.id });
+      if (turn.dispatched && state.link) await state.link.agent.notify('session/cancel', { sessionId: state.id });
     } catch (error) {
       this.report(error);
     }
   }
 
   async permission(state, { sessionId, toolCall, options }, signal) {
-    const turn = this.turn;
-    if (!turn || turn.state !== state || sessionId !== state.id || turn.controller.signal.aborted || signal?.aborted) {
+    const turn = state.turn;
+    if (!turn || sessionId !== state.id || turn.controller.signal.aborted || signal?.aborted) {
       return cancelled;
     }
-    this.accept(turn);
+    turn.accepted = true;
+    state.transcript.settle(turn.entry, 'running');
     state.transcript.permission(toolCall, true);
-    this.render();
-    const cancellation = new vscode.CancellationTokenSource();
-    const abort = () => cancellation.cancel();
-    turn.controller.signal.addEventListener('abort', abort, { once: true });
-    signal?.addEventListener('abort', abort, { once: true });
-    let chosen;
+    if (state === this.state) this.render();
+    const confirm = async () => {
+      if (turn.controller.signal.aborted || signal?.aborted) return cancelled;
+      const cancellation = new vscode.CancellationTokenSource();
+      const abort = () => cancellation.cancel();
+      turn.controller.signal.addEventListener('abort', abort, { once: true });
+      signal?.addEventListener('abort', abort, { once: true });
+      try {
+        const chosen = await vscode.window.showQuickPick(
+          options.map(option => ({ label: option.name, id: option.optionId, kindOfDecision: option.kind })),
+          {
+            title: 'Orion Code · ' + (toolCall.title || 'Tool permission'),
+            placeHolder: this.record(state.folder).recent.find(row => row.id === state.id)?.title,
+            ignoreFocusOut: true,
+          },
+          cancellation.token
+        );
+        return chosen && !cancellation.token.isCancellationRequested
+          ? { outcome: { outcome: 'selected', optionId: chosen.id } }
+          : cancelled;
+      } finally {
+        turn.controller.signal.removeEventListener('abort', abort);
+        signal?.removeEventListener('abort', abort);
+        cancellation.dispose();
+      }
+    };
+    const decision = this.approvals.then(confirm);
+    this.approvals = decision.catch(() => cancelled);
     try {
-      chosen = await vscode.window.showQuickPick(
-        options.map(option => ({ label: option.name, id: option.optionId, kindOfDecision: option.kind })),
-        { title: 'Orion Code · ' + (toolCall.title || 'Tool permission'), ignoreFocusOut: true },
-        cancellation.token
-      );
-      return chosen && !cancellation.token.isCancellationRequested
-        ? { outcome: { outcome: 'selected', optionId: chosen.id } }
-        : cancelled;
+      const result = await decision;
+      const rejected = result.outcome.outcome === 'selected' &&
+        options.find(option => option.optionId === result.outcome.optionId)?.kind.startsWith('reject');
+      state.transcript.permission(toolCall, false, rejected ? 'rejected' : undefined);
+      return result;
     } finally {
-      state.transcript.permission(toolCall, false, chosen?.kindOfDecision?.startsWith('reject') ? 'rejected' : undefined);
-      turn.controller.signal.removeEventListener('abort', abort);
-      signal?.removeEventListener('abort', abort);
-      cancellation.dispose();
-      this.scheduleRender();
+      if (state === this.state) this.scheduleRender();
     }
   }
 
@@ -418,7 +657,8 @@ class OrionChat {
     if (!folder) return;
     const recent = this.record(folder).recent.map(row => ({
       label: row.title,
-      description: row.id === this.state.id ? 'Current' : undefined,
+      description: row.id === this.state.id ? 'Current' :
+        [...this.states].some(state => state.id === row.id && state.turn) ? 'Running' : undefined,
       detail: row.updated ? [new Date(row.updated).toLocaleString(), row.preview].filter(Boolean).join(' · ') : undefined,
       id: row.id,
     }));
@@ -429,14 +669,9 @@ class OrionChat {
     }
     const selected = await vscode.window.showQuickPick(recent, {
       title: 'Orion Code · Recent conversations',
-      placeHolder: this.turn ? 'Stop the current turn before switching' : 'Search recent conversations',
+      placeHolder: 'Search recent conversations',
     });
     if (!selected || selected.id === this.state.id && this.state.link) return;
-    if (this.busy) {
-      this.notice = 'Stop the current turn before switching conversations.';
-      this.render();
-      return;
-    }
     await this.run(() => this.startSession(folder, selected.id));
   }
 
@@ -507,8 +742,7 @@ class OrionChat {
     if (!this.state.folder) {
       this.state = { folder, transcript: new Transcript(folder.uri.fsPath) };
       this.saveDraft(this.looseDraft);
-      this.looseDraft = blank();
-    }
+      }
     const draft = this.draft();
     const label = file + (lines || '');
     if (draft.refs.some(ref => ref.label === label && ref.text === text)) return;
@@ -530,7 +764,8 @@ class OrionChat {
   }
 
   async openRef({ id, turn }) {
-    const refs = turn ? this.state.transcript.turns.find(row => row.id === turn)?.refs : this.draft().refs;
+    const row = turn ? this.state.transcript.turns.find(item => item.id === turn) : undefined;
+    const refs = turn ? [...(row?.refs || []), ...(row?.items.flatMap(item => item.refs || []) || [])] : this.draft().refs;
     const ref = refs?.find(row => row.id === id);
     if (ref) await this.reveal(ref.path, ref.line, ref.character);
   }
@@ -580,35 +815,42 @@ class OrionChat {
   }
 
   async run(action) {
-    if (this.busy) return;
-    this.busy = true;
+    if (this.switching) return;
+    this.switching = true;
     this.notice = undefined;
-    this.needsSetup = false;
+    this.state.needsSetup = false;
     this.render();
     try {
       await action();
     } catch (error) {
       this.report(error);
     } finally {
-      this.busy = false;
-      this.phase = 'idle';
+      this.switching = false;
       this.render();
     }
   }
 
-  report(error) {
+  report(error, state = this.state) {
     const detail = error instanceof Error ? error.message : String(error);
-    this.needsSetup = /model|configured|configuration/i.test(detail) && !/tool|protocol/i.test(detail);
-    this.notice = this.needsSetup ? 'Configure your Orion model to continue.' : detail;
+    state.notice = detail;
     this.output.appendLine(detail);
-    this.render();
+    if (state === this.state) {
+      state.needsSetup = /configure a model|orion init|cli was not found/i.test(detail);
+      this.render();
+    }
+  }
+
+  closeState(state) {
+    state.closed = true;
+    state.turn?.controller.abort();
+    state.link?.dispose();
+    state.link = undefined;
+    this.states.delete(state);
   }
 
   reset() {
-    this.turn?.controller.abort();
-    this.state.link?.dispose();
-    this.state = { transcript: new Transcript() };
-    this.phase = 'idle';
+    for (const state of this.states) this.closeState(state);
+    this.state = this.createState();
     this.render(true, true);
   }
 
@@ -646,7 +888,14 @@ function activate(context) {
     vscode.commands.registerCommand('orion.sendSelection', () => add(true)),
     vscode.commands.registerCommand('orion.attachFile', () => add(false)),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
-      if (chat.state.folder && !vscode.workspace.getWorkspaceFolder(chat.state.folder.uri)) chat.reset();
+      for (const state of chat.states) {
+        if (!state.folder || vscode.workspace.getWorkspaceFolder(state.folder.uri)) continue;
+        chat.closeState(state);
+        if (state === chat.state) {
+          chat.state = chat.createState();
+          chat.render(true, true);
+        }
+      }
     })
   );
 }

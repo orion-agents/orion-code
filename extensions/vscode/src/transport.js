@@ -83,7 +83,8 @@ async function connect({ launch, cwd, output, onUpdate, onPermission, onClose })
     });
     return {
       agent, dispose, version: initialized.agentInfo.version,
-      supportsDiff: initialized.agentCapabilities?._meta?.['orion-vscode-diff'] === true,
+      supportsSteer: initialized.agentCapabilities?._meta?.['orion-steer'] === true,
+    supportsDiff: initialized.agentCapabilities?._meta?.['orion-vscode-diff'] === true,
     };
   } catch (error) {
     dispose();

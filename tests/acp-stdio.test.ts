@@ -119,6 +119,10 @@ class AcpClient {
     return reply.result as T;
   }
 
+  respond(id: number, result: unknown): void {
+    this.send({ jsonrpc: '2.0', id, result });
+  }
+
   notify(method: string, params: unknown): void {
     this.send({ jsonrpc: '2.0', method, params });
   }
@@ -207,6 +211,8 @@ function writeFactPrefix(path: string, records: readonly FactRecord[]): void {
 }
 
 let disconnects = 0;
+let pauseFixture: (() => void) | undefined;
+let selectedModel: string | undefined;
 let mcpCallObserved = false;
 let mcpResultObserved: string | undefined;
 const mcpFailureDiagnostic = 'Echo rejected the requested value';
@@ -283,11 +289,18 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
   }
   let body = '';
   for await (const bytes of request) body += bytes;
-  const { messages, tools } = JSON.parse(body) as {
+  const { messages, tools, model } = JSON.parse(body) as {
     messages: ProviderMessage[];
+    model: string;
     tools?: Array<{ function: { name: string } }>;
   };
   const input = messages.filter(message => message.role === 'user').pop()?.content ?? '';
+  if (input === 'ACP_MODEL_FIXTURE') selectedModel = model;
+  if (input === 'ACP_STEER_FIXTURE') {
+    await new Promise<void>(resolve => {
+      pauseFixture = resolve;
+    });
+  }
   if (input === 'FIXTURE_FAIL') {
     response.writeHead(400, { 'content-type': 'application/json' });
     response.end(
@@ -326,9 +339,10 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
     }
   }
   if (input.includes('ACP_WRITE_FIXTURE')) {
-    if (!returned.has('write-call')) {
+    const writeId = input.endsWith('_ASK') ? 'approved-write' : 'write-call';
+    if (!returned.has(writeId)) {
       call = {
-        id: 'write-call',
+        id: writeId,
         name: 'write_file',
         args: { path: 'answer.txt', content: 'ACP verified\n' },
       };
@@ -435,6 +449,8 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     for (const dir of [project, other, configDir]) mkdirSync(dir);
     clients = [];
     disconnects = 0;
+    pauseFixture = undefined;
+    selectedModel = undefined;
     mcpCallObserved = false;
     mcpResultObserved = undefined;
     crashFixtureRequests = 0;
@@ -467,6 +483,13 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
             contextWindow: 24000,
             maxOutputTokens: 512,
           },
+          {
+            id: 'alternate',
+            provider: 'fixture',
+            model: 'mock-acp-alternate',
+            contextWindow: 24000,
+            maxOutputTokens: 512,
+          },
         ],
         defaultModel: 'fixture',
       })
@@ -474,6 +497,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
   });
 
   afterEach(async () => {
+    pauseFixture?.();
     await Promise.all(clients.map(client => client.dispose()));
     server.closeAllConnections();
     await new Promise<void>(closed => server.close(() => closed()));
@@ -686,13 +710,95 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     await initialize(resumed, 1, capabilities);
     await expect(
       resumed.request('session/load', { cwd: project, sessionId: id, mcpServers: [] })
-    ).resolves.toEqual({ _meta: { orion: { model: 'mock-acp' } } });
+    ).resolves.toMatchObject({ _meta: { orion: { model: 'mock-acp' } } });
     const history = resumed.updates(id);
     expect(JSON.stringify(history)).not.toContain(reviewUnstaged);
     expect(history.filter(update => update.status === 'completed')).toEqual([
       expect.objectContaining({ _meta: { orion: { diffUnavailable: 'expired' } } }),
       expect.objectContaining({ _meta: { orion: { diffUnavailable: 'expired' } } }),
     ]);
+  });
+
+  test('steers the active editor turn without cancelling or starting a new prompt', async () => {
+    const peer = client();
+    await expect(
+      initialize(peer, 1, { _meta: { 'orion-vscode-diff': true } })
+    ).resolves.toMatchObject({
+      agentCapabilities: { _meta: { 'orion-steer': true } },
+    });
+    const id = await newSession(peer);
+    const running = prompt(peer, id, 'ACP_STEER_FIXTURE');
+    void running.catch(() => undefined);
+    await waitFor(
+      () => Boolean(pauseFixture),
+      () => 'Fixture did not start the provider request.'
+    );
+    const active = peer.updates(id).find(update => update.sessionUpdate === 'user_message_chunk');
+    const turnId = (active?._meta?.orion as { turnId?: string })?.turnId;
+    expect(turnId).toEqual(expect.any(String));
+    await expect(
+      peer.request('_orion/steer', {
+        sessionId: id,
+        turnId: 'stale-turn',
+        text: 'Misrouted steering',
+      })
+    ).rejects.toMatchObject({ code: -32600 });
+    await expect(
+      peer.request('_orion/steer', {
+        sessionId: id,
+        turnId,
+        text: 'Follow the new instruction.',
+      })
+    ).resolves.toEqual({});
+    pauseFixture?.();
+    await expect(running).resolves.toEqual({ stopReason: 'end_turn' });
+    expect(
+      peer
+        .updates(id)
+        .filter(update => update.sessionUpdate === 'agent_message_chunk')
+        .map(update => update.content?.text)
+        .join('')
+    ).toContain('Follow the new instruction.');
+  });
+
+  test('applies the selected model and scopes permission changes to one editor session', async () => {
+    const peer = client();
+    await initialize(peer, 1, { _meta: { 'orion-vscode-diff': true } });
+    const id = await newSession(peer);
+    const otherId = await newSession(peer, other);
+    const configure = (configId: string, value: string, sessionId = id) =>
+      peer.request('session/set_config_option', { sessionId, configId, value });
+    const option = (id: string, currentValue: string) =>
+      expect.objectContaining({
+        configOptions: expect.arrayContaining([expect.objectContaining({ id, currentValue })]),
+      });
+    await expect(configure('model', 'alternate')).resolves.toEqual(option('model', 'alternate'));
+    await expect(prompt(peer, id, 'ACP_MODEL_FIXTURE')).resolves.toEqual({
+      stopReason: 'end_turn',
+    });
+    expect(selectedModel).toBe('mock-acp-alternate');
+    const updateCount = peer.updates(id).length;
+    await expect(configure('permission', 'deny')).resolves.toEqual(option('permission', 'deny'));
+    expect(peer.updates(id)).toHaveLength(updateCount);
+    await prompt(peer, id, 'ACP_WRITE_FIXTURE');
+    expect(existsSync(join(project, 'answer.txt'))).toBe(false);
+    await expect(configure('permission', 'ask')).resolves.toEqual(option('permission', 'ask'));
+    const awaiting = prompt(peer, id, 'ACP_WRITE_FIXTURE_ASK');
+    void awaiting.catch(() => undefined);
+    const approval = () =>
+      peer.frames.find(
+        frame => frame.method === 'session/request_permission' && frame.params?.sessionId === id
+      );
+    await waitFor(
+      () => Boolean(approval()),
+      () => 'Fixture did not receive a workspace write approval.'
+    );
+    expect(approval()?.id).toEqual(expect.any(Number));
+    peer.respond(approval()!.id!, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+    await awaiting;
+    expect(readFileSync(join(project, 'answer.txt'), 'utf8')).toBe('ACP verified\n');
+    await prompt(peer, otherId, 'ACP_WRITE_FIXTURE');
+    expect(readFileSync(join(other, 'answer.txt'), 'utf8')).toBe('ACP verified\n');
   });
 
   test('cancels exactly one active prompt, rejects concurrent work, and resumes after cancellation', async () => {

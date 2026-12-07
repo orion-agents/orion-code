@@ -9,10 +9,10 @@ const transcript = find('transcript');
 const turns = find('turns');
 const rendered = new Map();
 let scope;
-let lastSent;
+let submission;
 let composing = false;
 let busy = false;
-let awaitingView = false;
+
 let pinned = true;
 
 const markdown = new Renderer();
@@ -190,9 +190,10 @@ function turnRow(patch) {
     const changeList = element('ul');
     changes.append(changesTitle, changeList);
     const status = element('p', 'turn-status');
-    article.append(question, itemsHost, changes, status);
+    const restore = button('Restore to draft', () => send('restoreMessage', { id: patch.id, key: scope }));
+    article.append(question, itemsHost, changes, status, restore);
     turns.append(article);
-    rendered.set(patch.id, { question, text, refs, itemsHost, changes, changeList, status, items: new Map() });
+    rendered.set(patch.id, { question, text, refs, itemsHost, changes, changeList, status, restore, items: new Map() });
   }
   return rendered.get(patch.id);
 }
@@ -211,6 +212,19 @@ function renderTurn(patch) {
   for (const item of patch.items) {
     if (item.type === 'tool') {
       renderTool(row, item, groups);
+    } else if (item.type === 'steering') {
+      if (row.items.has(item.id)) continue;
+      const instruction = element('section', 'steering');
+      instruction.append(element('small', undefined, item.detail || 'Steered'));
+      instruction.append(element('p', undefined, item.text));
+      if (item.refs?.length) {
+        const refs = element('ul');
+        refs.append(...contextRefs(item.refs, patch.id));
+        instruction.append(refs);
+      }
+      row.itemsHost.append(instruction);
+      row.items.set(item.id, { element: instruction });
+      row.lastKind = 'steering';
     } else {
       if (!row.items.has(item.id)) {
         const answer = element('section', 'answer');
@@ -239,15 +253,18 @@ function renderTurn(patch) {
   row.changes.hidden = !patch.changes.length;
   row.status.textContent = patch.detail || '';
   row.status.hidden = !patch.detail;
+  row.restore.hidden = patch.status !== 'failed';
   row.status.classList.toggle('is-error', ['failed', 'interrupted'].includes(patch.status));
 }
 
 function updateSend() {
-  find('send').disabled = busy || awaitingView || !draft.value.trim();
+  const disabled = busy || Boolean(submission) || !draft.value.trim();
+  find('send').disabled = disabled;
+  find('steer').disabled = disabled;
 }
 
 function renderDraft(next) {
-  if (scope !== next.key || next.text === draft.value || (lastSent === draft.value && !next.text)) {
+  if (scope !== next.key || !draft.value && !submission) {
     draft.value = next.text;
   }
   scope = next.key;
@@ -271,13 +288,26 @@ find('context').addEventListener('click', () => send('context'));
 find('cancel').addEventListener('click', () => send('cancel'));
 find('setup').addEventListener('click', () => send('setup'));
 
+for (const id of ['model', 'permission']) {
+  find(id).addEventListener('click', () => send('configure', { id, key: scope }));
+}
+find('resume-queue').addEventListener('click', () => send('resumeQueue', { key: scope }));
+find('recover').addEventListener('click', () => send('recover', { key: scope }));
+find('restore-unconfirmed').addEventListener('click', () => send('restoreUnconfirmed', { key: scope }));
+find('steer').addEventListener('click', () => submit(true));
+
+function submit(steer) {
+  if (find('send').disabled || composing || !scope) return;
+  submission = { key: scope, text: draft.value, requestId: crypto.randomUUID() };
+  draft.value = '';
+  find('refs').hidden = true;
+  send('send', { ...submission, steer });
+  updateSend();
+}
+
 form.addEventListener('submit', event => {
   event.preventDefault();
-  if (find('send').disabled || composing || !scope) return;
-  awaitingView = true;
-  lastSent = draft.value;
-  send('send', { key: scope, text: lastSent, requestId: crypto.randomUUID() });
-  updateSend();
+  submit(false);
 });
 draft.addEventListener('compositionstart', () => { composing = true; });
 draft.addEventListener('compositionend', () => { composing = false; });
@@ -293,6 +323,15 @@ draft.addEventListener('keydown', event => {
 });
 
 window.addEventListener('message', ({ data }) => {
+  if (data?.type === 'submission' && data.requestId === submission?.requestId) {
+    if (!data.accepted && submission.key === scope && !draft.value) {
+      draft.value = submission.text;
+      find('refs').hidden = !find('refs').childElementCount;
+    }
+    submission = undefined;
+    updateSend();
+    return;
+  }
   if (data?.type !== 'view') return;
   if (data.full) {
     rendered.clear();
@@ -306,9 +345,31 @@ window.addEventListener('message', ({ data }) => {
   header.hidden = !data.title;
   find('title').textContent = data.title || '';
   find('folder').textContent = data.folder || '';
-  find('model').textContent = data.model || '';
-  find('model').title = data.model || '';
-  find('model').hidden = !data.model;
+  const config = data.configOptions || [];
+  for (const id of ['model', 'permission']) {
+    const group = config.find(option => option.id === id);
+    const current = group?.options.find(item => item.value === group.currentValue);
+    const control = find(id);
+    const label = current?.name || (id === 'model' ? data.model || 'Model' : 'Permissions');
+    control.textContent = label + ' ▾';
+    control.title = label;
+    control.disabled = data.busy || data.phase !== 'idle';
+  }
+  const queue = data.queue || [];
+  find('queue').hidden = !queue.length;
+  find('queue-label').textContent = queue.length + ' queued' + (data.queuePaused ? ' · paused' : '');
+  find('resume-queue').hidden = !data.queuePaused || data.needsRecovery;
+  find('queue-items').replaceChildren(...queue.map(job => {
+    const li = element('li');
+    const text = element('span', 'queue-text', job.text);
+    text.title = job.text;
+    const remove = button('×', () => send('removeQueued', { id: job.id, key: scope }));
+    remove.setAttribute('aria-label', 'Remove queued message');
+    li.append(text, remove);
+    return li;
+  }));
+  find('recover').hidden = !data.needsRecovery;
+  find('restore-unconfirmed').hidden = data.needsRecovery || !data.hasUnconfirmed;
   find('activity').hidden = !data.message;
   const status = find('status');
   if (status.textContent !== data.message) status.textContent = data.message;
@@ -317,9 +378,11 @@ window.addEventListener('message', ({ data }) => {
   const running = ['running', 'stopping'].includes(data.phase);
   find('cancel').hidden = !running;
   find('cancel').disabled = data.phase === 'stopping';
-  find('send').hidden = running;
-  busy = data.busy;
-  awaitingView = false;
+  find('send').textContent = running ? 'Queue' : '↑';
+  find('send').title = running ? 'Queue for the next turn' : 'Send message';
+  find('send').setAttribute('aria-label', find('send').title);
+  find('steer').hidden = !data.canSteer;
+  busy = data.busy || data.needsRecovery;
   updateSend();
   if (follow) scrollBottom();
 });
