@@ -22,6 +22,11 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.5.1] — UNRELEASED
+
+- Add editor selections, grouped tool activity, recent drafts, and streamable Markdown to Orion's VS Code extension.
+- Offer VS Code file diffs sourced from successful Orion text writes. The ACP client negotiates this capability.
+
 ## [0.5.0] — UNRELEASED
 
 - Add a desktop VS Code extension with ACP conversations, tool activity, model setup, and session resume.

@@ -49,6 +49,13 @@ export interface ToolResult {
   metadata?: Record<string, unknown>;
 }
 
+/** Bounded file snapshots for an opted-in editor's live review. */
+export type WorkspaceFileReview =
+  | { readonly path: string; readonly oldText: string | null; readonly newText: string }
+  | {
+      readonly unavailable: 'sensitive' | 'too_large' | 'not_text' | 'changed';
+    };
+
 /** Context passed to tool execute and permission checks
  *  Issue #32 #3.2: 支持 abortSignal */
 export interface ToolContext {
@@ -61,6 +68,8 @@ export interface ToolContext {
   sessionId?: string;
   /** Optional turn identifier for per-turn tool bookkeeping */
   turnId?: number | string;
+  /** Optional live observer. File review data never becomes a tool result. */
+  reviewWorkspaceWrite?: (review: WorkspaceFileReview) => void;
 }
 
 /** Minimal config needed by tools */

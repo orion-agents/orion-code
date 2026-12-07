@@ -1,7 +1,7 @@
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 
-import { buildTool, type ToolResult } from '../../framework/tool';
+import { buildTool, type ToolContext, type ToolResult } from '../../framework/tool';
 import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
 import { errorMessage } from '../../utils/errors';
 import {
@@ -11,6 +11,7 @@ import {
   safeReadFileSync,
   safeStatSync,
 } from './common';
+import { writeWorkspaceText } from './workspace-file-review';
 
 const descriptor = coreToolDescriptorV1('write_file');
 
@@ -29,7 +30,7 @@ export const coreTool = buildTool({
     if (typeof content !== 'string') {
       return { success: false, output: '', error: 'write_file requires a content parameter' };
     }
-    return writeFileSync_(path, content, context.cwd);
+    return writeFileSync_(path, content, context);
   },
   isDestructive: () => true,
   isFileEdit: () => true,
@@ -45,11 +46,15 @@ export const coreTool = buildTool({
   },
 });
 
-async function writeFileSync_(path: string, content: string, cwd?: string): Promise<ToolResult> {
+async function writeFileSync_(
+  path: string,
+  content: string,
+  context: ToolContext
+): Promise<ToolResult> {
   try {
     const normalizedPath = normalizeToolPath(path);
-    const resolved = safePath(path, cwd);
-    const workspaceRoot = cwd ?? process.cwd();
+    const resolved = safePath(path, context.cwd);
+    const workspaceRoot = context.cwd ?? process.cwd();
     if (!isWithinWorkspace(resolved, workspaceRoot)) {
       return {
         success: false,
@@ -64,7 +69,7 @@ async function writeFileSync_(path: string, content: string, cwd?: string): Prom
     const changed = previousText !== content;
     if (changed) {
       mkdirSync(dirname(resolved), { recursive: true });
-      writeFileSync(resolved, content, 'utf-8');
+      writeWorkspaceText(resolved, content, context);
     }
     return {
       success: true,

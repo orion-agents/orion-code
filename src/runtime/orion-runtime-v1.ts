@@ -76,6 +76,7 @@ import {
   ExecutionService,
   type AuthoritySnapshotV1,
   type ToolBindingV1,
+  type ToolExecutionObserverV1,
   type WorkspaceMutationCoordinatorV1,
 } from './step-snapshot';
 import {
@@ -245,6 +246,7 @@ export interface OrionRuntimeV1Options {
   readonly resolveCapabilityConfiguration: OrionCapabilityConfigurationResolverV1;
   readonly approvalHandler?: FirstPartyApprovalHandlerV1;
   readonly workspaceMutationCoordinator?: WorkspaceMutationCoordinatorV1;
+  readonly toolObserver?: ToolExecutionObserverV1;
   readonly contributors?: RuntimeContributorSlots;
   readonly subagents?: OrionSubagentCompositionV1;
   readonly thread?: Omit<
@@ -901,7 +903,8 @@ export class OrionRuntimeV1 {
       const sandbox = new FirstPartySandboxServiceV1();
       const execution = new ExecutionService(
         this.options.workspaceMutationCoordinator,
-        captureWorkspace
+        captureWorkspace,
+        this.options.toolObserver
       );
       const toolJournal = new ThreadToolInvocationJournalV1(eventStore);
       const gateway = new ToolGateway({

@@ -1,4 +1,9 @@
-import type { ToolContext, ToolInputJSONSchema, ToolResult } from '../framework/tool';
+import type {
+  ToolContext,
+  ToolInputJSONSchema,
+  ToolResult,
+  WorkspaceFileReview,
+} from '../framework/tool';
 import {
   classifyDirectVerificationCommand,
   classifyVerificationSelector,
@@ -296,11 +301,18 @@ export interface BoundToolExecutionResultV1 {
   readonly verificationWorkspace?: string | null;
 }
 
+/** Optional live presentation callbacks outside the tool receipt and model history. */
+export interface ToolExecutionObserverV1 {
+  running(turnId: string, callId: string, toolName: string, command: unknown): void;
+  reviewWorkspaceWrite(turnId: string, callId: string, review: WorkspaceFileReview): void;
+}
+
 /** The only runtime primitive allowed to call a frozen concrete tool executor. */
 export class ExecutionService {
   constructor(
     private readonly workspaceMutations?: WorkspaceMutationCoordinatorV1,
-    private readonly captureVerificationWorkspace?: () => string | null
+    private readonly captureVerificationWorkspace?: () => string | null,
+    private readonly toolObserver?: ToolExecutionObserverV1
   ) {}
 
   async run(request: BoundToolExecutionRequestV1): Promise<BoundToolExecutionResultV1> {
@@ -334,14 +346,36 @@ export class ExecutionService {
     );
     timeout.unref?.();
     try {
-      const execute = () =>
-        request.snapshot.toolRouter.executeBound(
+      const descriptor = request.snapshot.toolRouter.resolveDescriptor(request.toolName);
+      const captureReview =
+        this.toolObserver !== undefined &&
+        (descriptor?.executorId === 'builtin:edit_file:v1' ||
+          descriptor?.executorId === 'builtin:write_file:v1');
+      let fileReview: WorkspaceFileReview | undefined;
+      const execute = () => {
+        this.toolObserver?.running(
+          request.snapshot.turnId,
+          request.invocationId,
+          request.toolName,
+          request.toolName === 'exec_command' ? request.args.command : undefined
+        );
+        return request.snapshot.toolRouter.executeBound(
           EXECUTION_SERVICE_TOKEN,
           request.toolName,
           structuredClone(request.args),
-          { ...request.context, abortSignal: timeoutController.signal }
+          {
+            ...request.context,
+            abortSignal: timeoutController.signal,
+            ...(captureReview
+              ? {
+                  reviewWorkspaceWrite: (value: WorkspaceFileReview) => {
+                    fileReview = value;
+                  },
+                }
+              : {}),
+          }
         );
-      const descriptor = request.snapshot.toolRouter.resolveDescriptor(request.toolName);
+      };
       const workspaceWrite =
         descriptor?.risk.effect === 'workspace_write' &&
         (descriptor.name !== 'process_session' || request.args.action === 'write');
@@ -364,6 +398,13 @@ export class ExecutionService {
         : presented.success
           ? 'completed'
           : 'failed';
+      if (terminal === 'completed' && fileReview) {
+        this.toolObserver?.reviewWorkspaceWrite(
+          request.snapshot.turnId,
+          request.invocationId,
+          fileReview
+        );
+      }
       const command =
         descriptor?.executorId === 'builtin:exec_command:v1' &&
         request.args.interactive !== true &&

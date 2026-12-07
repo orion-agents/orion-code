@@ -599,6 +599,11 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
           args: presentation.args,
           ...(presentation.command ? { command: presentation.command } : {}),
           success,
+          ...(receipt?.success &&
+          (receipt.toolName === 'edit_file' || receipt.toolName === 'write_file') &&
+          typeof receipt.result.metadata?.workspaceWritePath === 'string'
+            ? { workspaceWrite: true }
+            : {}),
           duration: Math.max(0, event.timestamp - presentation.startedAt),
           sequence: presentation.sequence,
           ...(terminal.summary ? { summary: terminal.summary } : {}),

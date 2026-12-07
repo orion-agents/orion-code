@@ -84,6 +84,7 @@ import {
   createExecutionPolicySnapshotV1,
   type AuthoritySnapshotV1,
   type ToolBindingV1,
+  type ToolExecutionObserverV1,
   type ToolRiskMetadataV1,
   type WorkspaceMutationCoordinatorV1,
 } from './step-snapshot';
@@ -116,6 +117,7 @@ export interface ProductOrionRuntimeOptionsV1 {
   readonly mcpConnector?: McpConnectorV1;
   readonly approvalHandler?: FirstPartyApprovalHandlerV1;
   readonly workspaceMutationCoordinator?: WorkspaceMutationCoordinatorV1;
+  readonly toolObserver?: ToolExecutionObserverV1;
   /** Workspace-scoped provider concurrency/cooldown authority shared by root and child calls. */
   readonly providerRequestGate?: ProviderRequestGate;
   /** Must create a distinct mutable provider client for every child request. */
@@ -213,6 +215,7 @@ export function createProductOrionRuntimeV1(
     } satisfies Omit<LazyMcpRuntimeOptions, 'signal'>,
     approvalHandler: options.approvalHandler,
     workspaceMutationCoordinator: options.workspaceMutationCoordinator,
+    toolObserver: options.toolObserver,
     ...(subagents ? { subagents } : {}),
     resolveCapabilityConfiguration: async (input, context) => {
       if (!promptState || promptState.turnId !== input.turnId) {

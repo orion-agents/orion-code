@@ -11,6 +11,7 @@ import { isAbsolute, join } from 'node:path';
 import { CONFIG_FILE_NAME } from '../product/identity';
 import { getConfigDir } from '../product/paths';
 import type { StopDecision } from '../framework/stop-decision';
+import type { WorkspaceFileReview } from '../framework/tool';
 import type { AgentRuntimeRunnerV1 } from '../runtime/agent-runtime-runner';
 import { OrionRuntimeV1Error } from '../runtime/orion-runtime-v1';
 import { FirstPartyMcpAdapterError, type FirstPartyMcpServerConfigV1 } from '../runtime/mcp';
@@ -133,9 +134,10 @@ class AcpSession {
     private readonly runtime: OrionCodeUiRuntime,
     createRunner: NonNullable<OrionCodeUiRuntime['createAgentRunner']>,
     client: AgentContext,
-    private readonly releaseLease: () => void
+    private readonly releaseLease: () => void,
+    private readonly workspaceReviews: boolean
   ) {
-    this.updates = new AcpSessionUpdates(id, client, () => this.cancel());
+    this.updates = new AcpSessionUpdates(id, client, () => this.cancel(), workspaceReviews);
     this.runner = createRunner(this.updates, {
       approvalHandler: request => this.updates.confirm(request),
       replayHistoryOnRestore: true,
@@ -153,12 +155,27 @@ class AcpSession {
     }
   }
 
+  get model(): string | undefined {
+    return this.workspaceReviews ? this.runtime.llm?.getModel() : undefined;
+  }
+
+  reviewWorkspaceWrite(turnId: string, callId: string, review: WorkspaceFileReview): void {
+    // Publishing is deferred until the corresponding successful, committed tool event.
+    if (this.active?.id === turnId) this.updates.retainReview(callId, review);
+  }
+
+  toolRunning(turnId: string, callId: string, name: string, command: unknown): void {
+    if (this.active?.id === turnId) this.updates.toolRunning(callId, name, command);
+  }
+
   observe(events: readonly RuntimeEventEnvelopeV1[]): void {
     const turn = this.active;
     if (!turn) return;
     for (const { turnId, payload } of events) {
+      if (!turnId) continue;
       if (payload.type === 'turn.started' && payload.data.mode !== 'maintenance' && !turn.id) {
         turn.id = turnId;
+        this.updates.promptAccepted(turnId, payload.data.input);
       }
       if (turn.id !== turnId) continue;
       switch (payload.type) {
@@ -223,6 +240,7 @@ class AcpSession {
       const reasonCode = turn.stopDecision?.reason.code;
       throw RequestError.internalError(reasonCode ? { reasonCode } : undefined, diagnostic(error));
     } finally {
+      this.updates.clearReviews();
       this.active = undefined;
     }
   }
@@ -248,7 +266,8 @@ export class AcpSessions {
     params: NewSessionRequest,
     client: AgentContext,
     signal: AbortSignal,
-    sessionId?: string
+    sessionId?: string,
+    workspaceReviews = false
   ): Promise<AcpSession> {
     if (this.closing || signal.aborted) throw RequestError.requestCancelled();
     if (params.additionalDirectories?.length || params.systemPrompt != null) {
@@ -264,7 +283,7 @@ export class AcpSessions {
       if (!SESSION_UUID.test(sessionId)) throw RequestError.sessionNotFound(sessionId);
       this.loading.add(sessionId);
     }
-    const operation = this.create(params, client, signal, sessionId);
+    const operation = this.create(params, client, signal, sessionId, workspaceReviews);
     this.opening.add(operation);
     try {
       const session = await operation;
@@ -303,7 +322,8 @@ export class AcpSessions {
     params: NewSessionRequest,
     client: AgentContext,
     signal: AbortSignal,
-    sessionId?: string
+    sessionId: string | undefined,
+    workspaceReviews: boolean
   ): Promise<AcpSession> {
     let runtime: OrionCodeUiRuntime | undefined;
     let session: AcpSession | undefined;
@@ -328,6 +348,16 @@ export class AcpSessions {
         shutdownReason: 'ACP disconnected',
         onActiveSessionRuntime: active =>
           active.thread.observeCommittedEvents(events => session?.observe(events)),
+        ...(workspaceReviews
+          ? {
+              toolObserver: {
+                running: (turnId, callId, name, command) =>
+                  session?.toolRunning(turnId, callId, name, command),
+                reviewWorkspaceWrite: (turnId, callId, review) =>
+                  session?.reviewWorkspaceWrite(turnId, callId, review),
+              },
+            }
+          : {}),
       });
       if (!runtime.isConfigured || !runtime.createAgentRunner) {
         throw RequestError.authRequired(
@@ -339,7 +369,14 @@ export class AcpSessions {
       if (saved) runtime.setSession(saved);
       const id = runtime.ensureSession().id;
       releaseLease ??= this.acquireLease(id);
-      session = new AcpSession(id, runtime, runtime.createAgentRunner, client, releaseLease);
+      session = new AcpSession(
+        id,
+        runtime,
+        runtime.createAgentRunner,
+        client,
+        releaseLease,
+        workspaceReviews
+      );
       if (saved) {
         await session.restore();
         if (signal.aborted || this.closing) throw RequestError.requestCancelled();

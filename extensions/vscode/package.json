@@ -2,7 +2,7 @@
   "name": "orion-code",
   "displayName": "Orion Code",
   "description": "Use the Orion Code coding agent in your VS Code workspace via ACP.",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "publisher": "orion-agents",
   "license": "MIT",
   "icon": "media/marketplace-icon.png",
@@ -55,15 +55,19 @@
     "commands": [
       {
         "command": "orion.newSession",
-        "title": "Orion Code: New Session"
+        "title": "Orion Code: New Session",
+        "shortTitle": "New conversation",
+        "icon": "$(add)"
       },
       {
         "command": "orion.resumeSession",
-        "title": "Orion Code: Resume Last Session"
+        "title": "Orion Code: Recent Conversations",
+        "shortTitle": "Recent conversations",
+        "icon": "$(history)"
       },
       {
         "command": "orion.sendSelection",
-        "title": "Orion Code: Send Selection"
+        "title": "Orion Code: Add Selection to Chat"
       },
       {
         "command": "orion.cancel",
@@ -76,6 +80,10 @@
       {
         "command": "orion.showOutput",
         "title": "Orion Code: Show Diagnostics"
+      },
+      {
+        "command": "orion.attachFile",
+        "title": "Orion Code: Add Active File to Chat"
       }
     ],
     "configuration": {
@@ -88,15 +96,45 @@
           "description": "Absolute path to Orion Code. By default the extension finds orion on PATH."
         }
       }
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "orion.newSession",
+          "when": "view == orion.chat",
+          "group": "navigation@1"
+        },
+        {
+          "command": "orion.resumeSession",
+          "when": "view == orion.chat",
+          "group": "navigation@2"
+        },
+        {
+          "command": "orion.setup",
+          "when": "view == orion.chat"
+        },
+        {
+          "command": "orion.showOutput",
+          "when": "view == orion.chat"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "orion.sendSelection",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "navigation@20"
+        }
+      ]
     }
   },
   "scripts": {
     "test": "node --test test/*.test.cjs",
-    "build": "esbuild src/extension.js --bundle --platform=node --target=node20 --external:vscode --outfile=dist/extension.js",
+    "build": "esbuild src/extension.js --bundle --platform=node --target=node20 --external:vscode --outfile=dist/extension.js && esbuild media/chat.js --bundle --platform=browser --target=es2022 --outfile=dist/chat.js",
     "vscode:prepublish": "npm run build"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.12.0"
+    "@agentclientprotocol/sdk": "2.12.0",
+    "marked": "11.2.0"
   },
   "devDependencies": {
     "esbuild": "0.28.2"
