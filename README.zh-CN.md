@@ -2,7 +2,7 @@
 
 面向终端、本地优先的目标驱动 Coding Agent（CLI/TUI）。
 
-> v0.5.1 优化 VS Code 扩展，新增编辑器上下文、近期会话和原生改动审阅。详见 [VS Code 交互计划](docs/plan/v0.5.1-vscode-interaction-plan.md)。
+> v0.5.2 改进工具循环恢复，并从混合请求中提取可执行的验收条件。详见 [v0.5.2 开发计划](docs/plan/v0.5.2-plan.md)。
 > 全局配置使用 `orion.yaml`，可恢复 v0.4.7 创建的会话。
 > 源码版本号、本地可运行、候选包验收与 npm 发布分别记录，不互相替代。
 
@@ -28,15 +28,15 @@
 使用下载的发布包安装时，请替换为实际路径。
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.5.1.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.5.2.tgz
 orion --version
 orion doctor
 ```
 
-从 npm 安装已发布的固定版本。
+v0.5.2 发布后，从 npm 安装。
 
 ```bash
-npm install -g @orion-agents/orion-code@0.5.1
+npm install -g @orion-agents/orion-code@0.5.2
 ```
 
 从源码运行：

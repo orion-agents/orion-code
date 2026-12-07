@@ -2,7 +2,7 @@
 
 Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
-> v0.5.1 improves the VS Code extension with editor context, recent conversations, and native change review. See the [VS Code interaction plan](docs/plan/v0.5.1-vscode-interaction-plan.md).
+> v0.5.2 improves tool-loop recovery and extracts actionable verification criteria from mixed requests. See the [v0.5.2 plan](docs/plan/v0.5.2-plan.md).
 > Orion uses `orion.yaml` and can resume sessions created by v0.4.7.
 > A version number or local installation is not proof of release qualification or npm publication.
 
@@ -29,15 +29,15 @@ The exact package qualification floors are 22.12.0 / 24.0.0 / 26.0.0.
 Install from a downloaded release tarball using its local path.
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.5.1.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.5.2.tgz
 orion --version
 orion doctor
 ```
 
-Install the published version from npm.
+Once v0.5.2 is published, install it from npm.
 
 ```bash
-npm install -g @orion-agents/orion-code@0.5.1
+npm install -g @orion-agents/orion-code@0.5.2
 ```
 
 From a source checkout:
