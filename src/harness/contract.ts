@@ -2,7 +2,12 @@ import { createHash, randomUUID } from 'crypto';
 import { isReadOnlyQuestion } from './clarification';
 import { bindUnspecifiedVerification } from './goal-verification';
 import type { IntentUpdate, TaskContract, TaskCriterion, TaskCriterionStatus } from './types';
-import { requestedLocalChecks, requiredVerificationKinds } from './verification';
+import {
+  requestedFileArtifact,
+  requestedLocalChecks,
+  requestsBriefTest,
+  requiredVerificationKinds,
+} from './verification';
 
 function normalizeLine(text: string): string {
   return text
@@ -30,8 +35,27 @@ function unique(items: string[]): string[] {
   return [...new Set(items.map(item => normalizeLine(item)).filter(Boolean))];
 }
 
-function isObjectiveFallback(item: string): boolean {
-  return item.startsWith('Address the objective: ');
+const BRIEF_TEST_CRITERION = 'Run a test for the requested behavior.';
+
+function toCriterion(statement: string): string {
+  return requestsBriefTest(statement) && requestedLocalChecks(statement).length === 0
+    ? BRIEF_TEST_CRITERION
+    : statement;
+}
+
+function hasEvidenceBinding(statement: string): boolean {
+  if (requestedFileArtifact(statement)) return true;
+  const kinds = requiredVerificationKinds(statement);
+  // A general inspection is work for the model. A generic verification criterion
+  // needs an actual verification request or a user-specified checker.
+  if (
+    kinds.length === 1 &&
+    kinds[0] === 'generic' &&
+    /^(?:please\s+|请\s*)?(?:check\b|检查)/iu.test(statement)
+  ) {
+    return requestedLocalChecks(statement).length > 0;
+  }
+  return kinds.length > 0;
 }
 
 function stableCriterionId(statement: string): string {
@@ -154,28 +178,32 @@ export function extractExplicitObjective(input: string): string | undefined {
 }
 
 export function normalizeTaskContract(contract: TaskContract): TaskContract {
-  const isInferredQuestion = (item: string): boolean => {
-    if (!isReadOnlyQuestion(item)) return false;
-    const statement = normalizeLine(item);
-    return !(contract.criteria ?? []).some(
-      criterion =>
-        typeof criterion?.statement === 'string' &&
-        normalizeLine(criterion.statement) === statement &&
-        (criterion.id !== stableCriterionId(statement) ||
-          criterion.scope !== 'task' ||
-          criterion.source?.kind !== 'user' ||
-          criterion.source.ref ||
-          criterion.waiver)
-    );
-  };
+  const explicitlyTracked = new Set(
+    (contract.criteria ?? [])
+      .filter(
+        criterion =>
+          typeof criterion?.statement === 'string' &&
+          (criterion.id !== stableCriterionId(criterion.statement) ||
+            criterion.scope !== 'task' ||
+            criterion.source?.kind !== 'user' ||
+            criterion.source.ref ||
+            criterion.waiver ||
+            criterion.evidenceRefs?.length ||
+            criterion.status !== 'pending')
+      )
+      .map(criterion => normalizeLine(criterion.statement))
+  );
+  const keepRequirement = (item: string): boolean =>
+    !isSectionHeading(item) && (explicitlyTracked.has(item) || !isReadOnlyQuestion(item));
   const requirements = unique(
-    (contract.requirements ?? []).filter(
-      item => !isSectionHeading(item) && !isInferredQuestion(item)
-    )
+    unique(contract.requirements ?? [])
+      .filter(keepRequirement)
+      .map(item => (explicitlyTracked.has(item) ? item : toCriterion(item)))
   );
   const typedCriterionStatements = (contract.criteria ?? [])
     .map(criterion => criterion?.statement)
     .filter((statement): statement is string => typeof statement === 'string');
+
   // `successCriteria` remains the compatibility projection and therefore the
   // authoritative statement list when present. Merging stale typed entries
   // back in can resurrect criteria that an older persisted state explicitly
@@ -185,16 +213,13 @@ export function normalizeTaskContract(contract: TaskContract): TaskContract {
   const legacySuccessCriteria = contract.successCriteria ?? [];
   const inputSuccessCriteria =
     legacySuccessCriteria.length > 0 ? legacySuccessCriteria : typedCriterionStatements;
-  const explicitSuccessCriteria = unique(
-    inputSuccessCriteria.filter(
-      item => !isSectionHeading(item) && !isObjectiveFallback(item) && !isInferredQuestion(item)
-    )
+  const successCriteria = unique(
+    unique(inputSuccessCriteria)
+      .filter(
+        item => explicitlyTracked.has(item) || (keepRequirement(item) && hasEvidenceBinding(item))
+      )
+      .map(item => (explicitlyTracked.has(item) ? item : toCriterion(item)))
   );
-  const fallbackCriteria = unique(inputSuccessCriteria.filter(isObjectiveFallback));
-  const successCriteria =
-    explicitSuccessCriteria.length > 0 || requirements.length > 0
-      ? explicitSuccessCriteria
-      : fallbackCriteria.slice(0, 1);
 
   return {
     ...contract,
@@ -221,17 +246,9 @@ export function createTaskContract(input: string, cwd: string): TaskContract {
   const requirementHints =
     /(must|should|required|require|need|ensure|verify|test|build|run|希望|需要|必须|要求|确保|验证|测试|完成)/i;
   const prohibitionHints = /(do not|don't|never|avoid|without|禁止|不要|不能|不准|避免)/i;
-  const verificationHints = /(test|build|tsc|lint|verify|验证|测试|通过|运行|检查)/i;
   const requirements = unique(workLines.filter(line => requirementHints.test(line)));
   const prohibitions = unique(workLines.filter(line => prohibitionHints.test(line)));
-  const successCriteria = unique([
-    ...workLines.filter(
-      line =>
-        verificationHints.test(line) ||
-        (requestedLocalChecks(line).length > 0 && requiredVerificationKinds(line).length > 0)
-    ),
-    workLines.length > 0 && requirements.length === 0 ? `Address the objective: ${objective}` : '',
-  ]);
+  const successCriteria = unique(workLines.filter(hasEvidenceBinding).map(toCriterion));
 
   return normalizeTaskContract({
     version: 3,
@@ -269,14 +286,13 @@ export function updateTaskContract(
   }
 
   const normalizedPrevious = bindUnspecifiedVerification(original, input) ?? original;
-  const nextSuccessCriteria = next.successCriteria.filter(item => !isObjectiveFallback(item));
 
   return normalizeTaskContract({
     ...normalizedPrevious,
     objective: normalizedPrevious.objective,
     userIntent: input.trim(),
     requirements: unique([...normalizedPrevious.requirements, ...next.requirements]),
-    successCriteria: unique([...normalizedPrevious.successCriteria, ...nextSuccessCriteria]),
+    successCriteria: unique([...normalizedPrevious.successCriteria, ...next.successCriteria]),
     constraints: unique([
       ...normalizedPrevious.constraints,
       ...next.constraints,

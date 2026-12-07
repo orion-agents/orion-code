@@ -871,6 +871,104 @@ describe('query generator', () => {
     expect(complete.stats?.providerFallbackToModel).toBeUndefined();
   });
 
+  test.each([
+    { followsAdvice: true, ignoresRecovery: false, batches: 4 },
+    { followsAdvice: false, ignoresRecovery: false, batches: 7 },
+    { followsAdvice: false, ignoresRecovery: true, batches: 7 },
+  ])(
+    'settles a repeated cycle with $batches calls (ignores recovery: $ignoresRecovery)',
+    async ({ followsAdvice, ignoresRecovery, batches }) => {
+      const sample = (index: number, path: string): LLMResponse => ({
+        content: '',
+        model: 'test-model',
+        toolCalls: [
+          {
+            id: String(index),
+            type: 'function',
+            function: { name: 'read_file', arguments: JSON.stringify({ path }) },
+          },
+        ],
+      });
+      const responses = Array.from({ length: batches }, (_, index) =>
+        sample(index, followsAdvice ? (index === 3 ? 'other' : 'file') : `file-${index % 2}`)
+      );
+      const answer = { content: 'Here is what the reads showed.', model: 'test-model' };
+      const llm = makeMockLLM([
+        ...responses,
+        ignoresRecovery ? sample(batches, 'unadvertised') : answer,
+      ]);
+      const toolExecutor = jest.fn(async () =>
+        JSON.stringify({ success: true, output: 'same content' })
+      );
+      const messages: Message[] = [{ role: 'user', content: 'Inspect the files.' }];
+      const events: QueryEvent[] = [];
+      for await (const event of query({ messages, tools: [mockTool], toolExecutor, llm }))
+        events.push(event);
+
+      const requests = llm.chatStream.mock.calls;
+      const adviceIndex = followsAdvice ? 3 : 6;
+      expect(requests[adviceIndex][0][0].content).toContain('Choose a different action');
+      expect(requests[adviceIndex][2]).toHaveLength(1);
+      expect(requests.at(-1)?.[2]).toHaveLength(followsAdvice ? 1 : 0);
+      expect(
+        requests
+          .at(-1)?.[0]
+          .filter(message => message.role === 'tool')
+          .map(message => message.tool_call_id)
+      ).toEqual(responses.map((_, index) => String(index)));
+      expect(toolExecutor).toHaveBeenCalledTimes(batches);
+      expect(messages.some(message => message.content.includes('same tool actions'))).toBe(false);
+      expect(events.filter(event => event.type === 'warning')).toHaveLength(1);
+      expect(events.at(-1)).toMatchObject(
+        ignoresRecovery
+          ? {
+              type: 'complete',
+              stats: {
+                finishReason: 'failed',
+                stopDecision: {
+                  reason: { code: 'provider_tool_loop_recovery_failed' },
+                },
+              },
+            }
+          : { type: 'complete', content: answer.content, stats: { finishReason: 'completed' } }
+      );
+    }
+  );
+
+  test('keeps tools available when results change or the user steers after a repeat', async () => {
+    const reads: LLMResponse[] = Array.from({ length: 8 }, (_, index) => ({
+      content: '',
+      model: 'test-model',
+      toolCalls: [
+        {
+          id: String(index),
+          type: 'function',
+          function: { name: 'read_file', arguments: '{"path":"fixture.txt"}' },
+        },
+      ],
+    }));
+    const llm = makeMockLLM([...reads, { content: 'Done', model: 'test-model' }]);
+    let count = 0;
+    let steering: string[] = [];
+    const messages: Message[] = [{ role: 'user', content: 'Read fixture.txt.' }];
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages,
+      tools: [mockTool],
+      toolExecutor: async () =>
+        JSON.stringify({ success: true, output: String(Math.max(4, ++count)) }),
+      takePendingSteering: () => steering.splice(0),
+      llm,
+    })) {
+      events.push(event);
+      if (event.type === 'warning') steering = ['Read it again after I check the fixture.'];
+    }
+    expect(count).toBe(8);
+    expect(llm.chatStream.mock.calls.every(([, , tools]) => tools?.length === 1)).toBe(true);
+    expect(messages.filter(message => message.role === 'user')).toHaveLength(2);
+    expect(events.at(-1)).toMatchObject({ type: 'complete', content: 'Done' });
+  });
+
   test('continues past 256 requests and reports uncapped tool and request metrics', async () => {
     const responses: LLMResponse[] = Array.from({ length: 256 }, (_, index) => ({
       content: '',
@@ -879,7 +977,7 @@ describe('query generator', () => {
         {
           id: String(index),
           type: 'function',
-          function: { name: 'read_file', arguments: '{"path":"repeat.txt"}' },
+          function: { name: 'read_file', arguments: JSON.stringify({ path: `file-${index}.txt` }) },
         },
       ],
     }));
@@ -903,7 +1001,7 @@ describe('query generator', () => {
       content: 'Done after 256 reads',
       stats: {
         finishReason: 'completed',
-        toolProgressObservations: 1,
+        toolProgressObservations: 256,
         stopDecision: {
           resources: { llmRequests: { used: 257 }, toolCalls: { used: 256 } },
         },

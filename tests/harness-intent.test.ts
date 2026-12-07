@@ -49,6 +49,28 @@ describe('Context Harness v2 intent and assembly', () => {
     expect(createTaskContract(input, '/repo').successCriteria.length).toBeGreaterThan(0);
   });
 
+  test('extracts the test actionable in a mixed status follow-up', () => {
+    const input = '之前的问题解决了吗？ 我说的是无限循环 ，test一下';
+    const contract = createTaskContract(input, '/repo');
+    expect(contract.userIntent).toBe(input);
+    expect(contract.requirements).toEqual(['Run a test for the requested behavior.']);
+    expect(contract.criteria).toEqual([
+      expect.objectContaining({
+        statement: 'Run a test for the requested behavior.',
+        status: 'pending',
+      }),
+    ]);
+  });
+
+  test.each([
+    '大概区分一下先迁移一波，不要太纠结',
+    'test',
+    '继续检查呢',
+    '什么问题啊 ，为什么有卡了？',
+  ])('keeps ordinary work and status as context instead of a verification criterion (%s)', input =>
+    expect(createTaskContract(input, '/repo').criteria).toEqual([])
+  );
+
   test('removes an inferred legacy question while preserving authored criteria and task state', () => {
     const options = { cwd: '/repo', modelId: 'test' };
     const check = 'Run `npm test -- expected` and verify the tests pass.';

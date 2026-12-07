@@ -400,6 +400,7 @@ export interface VerificationProblem {
 
 export interface ProgressSnapshot {
   fingerprint: string;
+  taskContractId?: string;
   criterionStates: Array<{ id: string; status: TaskCriterionStatus }>;
   evidenceRefs: string[];
   changedFiles: string[];

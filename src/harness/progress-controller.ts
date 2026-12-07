@@ -114,6 +114,7 @@ function buildSnapshot(params: ProgressInput): ProgressSnapshot {
   const workspaceStateHash = canonicalHash([params.workspaceRevision, changedFiles]);
   const material = {
     criterionStates: states,
+    taskContractId: params.contract?.id,
     evidenceRefs: unique(checks.map(entry => entry.id)),
     changedFiles,
     workspaceRevision: params.workspaceRevision,
@@ -167,7 +168,9 @@ function measureProgress(
     verification_change: difference(snapshot.verificationObservations ?? [], previousChecks ?? [])
       .length,
     explicit_task_state: Number(
-      criterionChanges.length > 0 || snapshot.todoStateHash !== previous?.todoStateHash
+      criterionChanges.length > 0 ||
+        snapshot.taskContractId !== previous?.taskContractId ||
+        snapshot.todoStateHash !== previous?.todoStateHash
     ),
     readonly_exploration: difference(
       snapshot.explorationObservations ?? [],

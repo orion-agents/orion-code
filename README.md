@@ -107,7 +107,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.5.1
+npm run release:check -- --expected-version 0.5.2
 ```
 
 Qualification binds one exact tarball's SHA-256 and source identity to installed CLI, TUI, terminal,
