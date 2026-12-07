@@ -1,12 +1,12 @@
 {
   "name": "@orion-agents/orion-code",
-  "version": "0.6.0",
+  "version": "0.5.1",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@orion-agents/orion-code",
-      "version": "0.6.0",
+      "version": "0.5.1",
       "license": "MIT",
       "dependencies": {
         "@agentclientprotocol/sdk": "2.12.0",

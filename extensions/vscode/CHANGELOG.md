@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0
+## 0.5.1
 
 - Attach editor selections and files to an editable chat draft.
 - Read Markdown responses with expandable execution details, resume recent conversations, and review the active turn’s file changes in VS Code Diff.
