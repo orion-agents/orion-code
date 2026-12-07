@@ -44,7 +44,7 @@ import type { ThreadSessionRuntimeActivationV1 } from './thread-session-view';
 import { createProductOrionRuntimeV1 } from './product-orion-runtime';
 import { createProductionFilesystemSkillProviderV1 } from './skills';
 import type { OrionCodeUiRuntime } from './ui-events';
-import type { WorkspaceMutationCoordinatorV1 } from './step-snapshot';
+import type { ToolExecutionObserverV1, WorkspaceMutationCoordinatorV1 } from './step-snapshot';
 import {
   WorkspaceRuntimeKernelV1,
   type WorkspaceSettingsRuntimeParticipantV1,
@@ -114,6 +114,7 @@ export interface ProductUiRuntimeBootstrapOptions {
   readonly onSettingsInvalidated?: (event: SettingsInvalidationV1) => void;
   /** Optional Web-hosted FIFO for side effects shared by concurrent Session actors. */
   readonly workspaceMutationCoordinator?: WorkspaceMutationCoordinatorV1;
+  readonly toolObserver?: ToolExecutionObserverV1;
   /** Workspace-owned resources reused by Web Session actors. */
   readonly workspaceRuntimeKernel?: WorkspaceRuntimeKernelV1;
 }
@@ -498,6 +499,7 @@ export async function createProductUiRuntime(
                   mcpConnector: mcpAdapter.connector,
                   approvalHandler: runnerOptions.approvalHandler,
                   workspaceMutationCoordinator: options.workspaceMutationCoordinator,
+                  toolObserver: options.toolObserver,
                   providerRequestGate: workspaceRuntimeKernel.providerRequestGate,
                 },
                 sessionId,

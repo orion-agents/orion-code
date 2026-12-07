@@ -1,6 +1,6 @@
-import { existsSync, writeFileSync } from 'fs';
+import { existsSync } from 'fs';
 
-import { buildTool, type ToolResult } from '../../framework/tool';
+import { buildTool, type ToolContext, type ToolResult } from '../../framework/tool';
 import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
 import { errorMessage } from '../../utils/errors';
 import {
@@ -10,6 +10,7 @@ import {
   safeReadFileSync,
   safeStatSync,
 } from './common';
+import { writeWorkspaceText } from './workspace-file-review';
 
 const descriptor = coreToolDescriptorV1('edit_file');
 
@@ -39,7 +40,7 @@ export const coreTool = buildTool({
       args.replace_all as boolean | undefined,
       args.fuzzy_match as boolean | undefined,
       args.preview as boolean | undefined,
-      context.cwd
+      context
     );
   },
   isDestructive: () => true,
@@ -202,15 +203,15 @@ async function editFile_(
   path: string,
   old_string: string,
   new_string: string,
-  replace_all?: boolean,
-  fuzzy_match?: boolean,
-  preview?: boolean,
-  cwd?: string
+  replace_all: boolean | undefined,
+  fuzzy_match: boolean | undefined,
+  preview: boolean | undefined,
+  context: ToolContext
 ): Promise<ToolResult> {
   try {
     const normalizedPath = normalizeToolPath(path);
-    const resolved = safePath(path, cwd);
-    const workspaceRoot = cwd ?? process.cwd();
+    const resolved = safePath(path, context.cwd);
+    const workspaceRoot = context.cwd ?? process.cwd();
     if (!isWithinWorkspace(resolved, workspaceRoot)) {
       return {
         success: false,
@@ -305,7 +306,7 @@ async function editFile_(
       const replacement = usesCrLf ? new_string.replace(/\r?\n/gu, '\r\n') : new_string;
       const newContent = content.slice(0, index) + replacement + content.slice(end);
 
-      if (newContent !== content) writeFileSync(resolved, newContent, 'utf-8');
+      if (newContent !== content) writeWorkspaceText(resolved, newContent, context, content);
       return {
         success: true,
         output: `Fuzzy edited ${normalizedPath} (matched by ${fuzzyResult.strategy}, "${text.slice(0, 50)}...")`,
@@ -332,7 +333,7 @@ async function editFile_(
       newContent = content.slice(0, idx) + new_string + content.slice(idx + old_string.length);
     }
 
-    if (newContent !== content) writeFileSync(resolved, newContent, 'utf-8');
+    if (newContent !== content) writeWorkspaceText(resolved, newContent, context, content);
 
     return {
       success: true,

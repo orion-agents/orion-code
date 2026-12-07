@@ -1,4 +1,9 @@
-import type { ClientCapabilities, InitializeResponse } from '@agentclientprotocol/sdk';
+import type {
+  ClientCapabilities,
+  InitializeResponse,
+  NewSessionResponse,
+  ToolCallContent,
+} from '@agentclientprotocol/sdk';
 import { execFile, spawn } from 'node:child_process';
 import {
   existsSync,
@@ -6,6 +11,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -47,10 +53,11 @@ interface Message {
     sessionId?: string;
     update?: {
       sessionUpdate: string;
-      content?: { text?: string };
+      content?: { text?: string } | (ToolCallContent[] & { text?: never });
       toolCallId?: string;
       title?: string;
       status?: string;
+      _meta?: Record<string, unknown>;
     };
   };
   result?: unknown;
@@ -206,6 +213,9 @@ const mcpFailureDiagnostic = 'Echo rejected the requested value';
 let crashFixtureRequests = 0;
 let crashFixtureWaiting = false;
 let resumedVerificationSeen = false;
+const reviewUnstaged = 'pre-existing unstaged note';
+const reviewSourceBefore = 'old line\n' + reviewUnstaged + '\n';
+const reviewSourceAfter = 'new line\n' + reviewUnstaged + '\n';
 
 function crashFixtureTool(returned: ReadonlySet<string | undefined>, writeAfterCheck: boolean) {
   const implement = { content: 'Create crash-proof.txt', activeForm: 'Creating crash-proof.txt' };
@@ -324,6 +334,21 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
       };
     } else if (!returned.has('read-call')) {
       call = { id: 'read-call', name: 'read_file', args: { path: 'answer.txt' } };
+    }
+  }
+  if (input === 'ACP_REVIEW_FIXTURE') {
+    if (!returned.has('review-new')) {
+      call = {
+        id: 'review-new',
+        name: 'write_file',
+        args: { path: 'review-new.txt', content: 'New file\n' },
+      };
+    } else if (!returned.has('review-edit')) {
+      call = {
+        id: 'review-edit',
+        name: 'edit_file',
+        args: { path: 'review-source.txt', old_string: 'old line', new_string: 'new line' },
+      };
     }
   }
   if (input.includes('ACP_MCP_FIXTURE') && !returned.has('mcp-call')) {
@@ -489,7 +514,10 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
 
   test.each<{ name: string; capabilities: ClientCapabilities }>([
     { name: 'ACP v1', capabilities: { auth: { terminal: true } } },
-    { name: 'Registry validator', capabilities: { terminal: true, _meta: { 'terminal-auth': true } } },
+    {
+      name: 'Registry validator',
+      capabilities: { terminal: true, _meta: { 'terminal-auth': true } },
+    },
   ])('advertises Terminal Auth to the $name client', async ({ capabilities }) => {
     rmSync(join(configDir, 'orion.yaml'));
     const peer = client();
@@ -547,6 +575,11 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(readFileSync(join(project, 'answer.txt'), 'utf8')).toBe('ACP verified\n');
     expect(existsSync(join(directory, 'answer.txt'))).toBe(false);
     const updates = peer.updates(id);
+    expect(
+      updates.some(
+        update => Array.isArray(update.content) && update.content.some(item => item.type === 'diff')
+      )
+    ).toBe(false);
     const tools = updates.filter(update => update.sessionUpdate === 'tool_call');
     expect(tools).toHaveLength(2);
     for (const tool of tools) {
@@ -602,6 +635,64 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     ).toContain('history-present');
     assertProtocol(resumed);
     expect(await resumed.exit()).toBe(0);
+  });
+
+  test('negotiates editor review and reports only the live committed file snapshots', async () => {
+    const capabilities = { _meta: { 'orion-vscode-diff': true } };
+    const peer = client();
+    await expect(initialize(peer, 1, capabilities)).resolves.toMatchObject({
+      agentCapabilities: { _meta: { 'orion-vscode-diff': true } },
+    });
+    const { sessionId: id, _meta } = await peer.request<NewSessionResponse>('session/new', {
+      cwd: project,
+      mcpServers: [],
+    });
+    expect(_meta).toEqual({ orion: { model: 'mock-acp' } });
+    const originalPath = join(realpathSync(project), 'review-source.txt');
+    writeFileSync(originalPath, reviewSourceBefore);
+    await expect(prompt(peer, id, 'ACP_REVIEW_FIXTURE')).resolves.toEqual({
+      stopReason: 'end_turn',
+    });
+    const updates = peer.updates(id);
+    expect(updates[0]).toMatchObject({
+      sessionUpdate: 'user_message_chunk',
+      content: { text: 'ACP_REVIEW_FIXTURE' },
+      _meta: { orion: { promptAccepted: true, turnId: expect.any(String) } },
+    });
+    const completed = updates.filter(update => update.status === 'completed');
+    expect(completed).toHaveLength(2);
+    for (const call of completed) {
+      const activity = updates.filter(update => update.toolCallId === call.toolCallId);
+      expect(activity[0]?.sessionUpdate).toBe('tool_call');
+      expect(activity.slice(0, -1).map(update => update.status)).toContain('in_progress');
+    }
+    expect(
+      completed.flatMap(update =>
+        Array.isArray(update.content) ? update.content.filter(item => item.type === 'diff') : []
+      )
+    ).toEqual([
+      {
+        type: 'diff',
+        path: join(realpathSync(project), 'review-new.txt'),
+        oldText: null,
+        newText: 'New file\n',
+      },
+      { type: 'diff', path: originalPath, oldText: reviewSourceBefore, newText: reviewSourceAfter },
+    ]);
+    expect(readFileSync(originalPath, 'utf8')).toBe(reviewSourceAfter);
+    expect(await peer.exit()).toBe(0);
+
+    const resumed = client();
+    await initialize(resumed, 1, capabilities);
+    await expect(
+      resumed.request('session/load', { cwd: project, sessionId: id, mcpServers: [] })
+    ).resolves.toEqual({ _meta: { orion: { model: 'mock-acp' } } });
+    const history = resumed.updates(id);
+    expect(JSON.stringify(history)).not.toContain(reviewUnstaged);
+    expect(history.filter(update => update.status === 'completed')).toEqual([
+      expect.objectContaining({ _meta: { orion: { diffUnavailable: 'expired' } } }),
+      expect.objectContaining({ _meta: { orion: { diffUnavailable: 'expired' } } }),
+    ]);
   });
 
   test('cancels exactly one active prompt, rejects concurrent work, and resumes after cancellation', async () => {

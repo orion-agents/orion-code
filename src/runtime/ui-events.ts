@@ -306,6 +306,8 @@ export interface RuntimeToolFinishedEvent {
   /** Bounded, terminal-safe command label. */
   command?: string;
   success: boolean;
+  /** A successful built-in file tool reported a write, including on replay. */
+  workspaceWrite?: boolean;
   skipped?: boolean;
   duration: number;
   summary?: string;

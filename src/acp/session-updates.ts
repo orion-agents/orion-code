@@ -2,9 +2,13 @@ import type {
   AgentContext,
   PromptResponse,
   SessionUpdate,
+  ToolCallContent,
+  ToolCallStatus,
   ToolKind,
 } from '@agentclientprotocol/sdk';
+import type { WorkspaceFileReview } from '../framework/tool';
 import type { FirstPartyApprovalRequestV1 } from '../runtime/first-party-tool-services';
+import { toolCommandForDisplay } from '../runtime/tool-transcript-entry';
 import type {
   LoopBudgetStopView,
   RuntimeToolFinishedEvent,
@@ -15,6 +19,8 @@ import type {
 import { redactTraceText } from '../services/redaction';
 
 const ALLOW_ONCE = 'allow-once';
+const MAX_TURN_REVIEW_BYTES = 512 * 1024;
+type DiffUnavailable = 'expired' | 'limit';
 
 export function acpPausedOutcome(
   reasonCode?: string,
@@ -72,12 +78,18 @@ export class AcpSessionUpdates implements UiEventSink {
   private pending = Promise.resolve();
   private messageSequence = 0;
   private replaying = false;
+  private readonly reviews = new Map<
+    string,
+    WorkspaceFileReview | { unavailable: DiffUnavailable }
+  >();
+  private reviewBytes = 0;
   budgetStop?: PromptResponse;
 
   constructor(
     private readonly sessionId: string,
     private readonly client: AgentContext,
-    private readonly onWriteFailure: () => void
+    private readonly onWriteFailure: () => void,
+    private readonly workspaceReviews = false
   ) {}
 
   setReplaying(replaying: boolean): void {
@@ -86,6 +98,36 @@ export class AcpSessionUpdates implements UiEventSink {
 
   async flush(): Promise<void> {
     await this.pending;
+  }
+
+  promptAccepted(turnId: string, text: string): void {
+    if (!this.workspaceReviews) return;
+    this.send({
+      sessionUpdate: 'user_message_chunk',
+      messageId: turnId,
+      content: { type: 'text', text },
+      _meta: { orion: { promptAccepted: true, turnId } },
+    });
+  }
+
+  retainReview(callId: string, review: WorkspaceFileReview): void {
+    if (!this.workspaceReviews) return;
+    if ('unavailable' in review) {
+      this.reviews.set(callId, review);
+      return;
+    }
+    const bytes = Buffer.byteLength(review.oldText ?? '') + Buffer.byteLength(review.newText);
+    if (this.reviewBytes + bytes > MAX_TURN_REVIEW_BYTES) {
+      this.reviews.set(callId, { unavailable: 'limit' });
+      return;
+    }
+    this.reviewBytes += bytes;
+    this.reviews.set(callId, review);
+  }
+
+  clearReviews(): void {
+    this.reviews.clear();
+    this.reviewBytes = 0;
   }
 
   append(entry: TranscriptAppendEntry): string {
@@ -147,15 +189,38 @@ export class AcpSessionUpdates implements UiEventSink {
     this.beginTool(event.callId, event.name, event.command);
   }
 
+  toolRunning(callId: string, name: string, command: unknown): void {
+    if (!this.tools.has(callId)) {
+      this.beginTool(callId, name, toolCommandForDisplay(command), 'in_progress');
+      return;
+    }
+    this.send({ sessionUpdate: 'tool_call_update', toolCallId: callId, status: 'in_progress' });
+  }
+
   toolFinished(event: RuntimeToolFinishedEvent): void {
     this.tools.delete(event.callId);
+    const review = this.reviews.get(event.callId);
+    this.reviews.delete(event.callId);
     const text = redactTraceText(event.error || event.summary || '').slice(0, 2048);
+    const content: ToolCallContent[] = [];
+    if (text) content.push({ type: 'content', content: { type: 'text', text } });
+    const diff = event.success && review && 'path' in review ? review : undefined;
+    if (diff) content.push({ type: 'diff', ...diff });
+    const diffUnavailable =
+      event.success && review && 'unavailable' in review
+        ? review.unavailable
+        : this.workspaceReviews && this.replaying && event.workspaceWrite
+          ? 'expired'
+          : undefined;
     this.send({
       sessionUpdate: 'tool_call_update',
       toolCallId: event.callId,
       status: event.success ? 'completed' : 'failed',
-      ...(event.verification ? { _meta: { orion: { verification: event.verification } } } : {}),
-      ...(text ? { content: [{ type: 'content', content: { type: 'text', text } }] } : {}),
+      ...(event.verification || diffUnavailable
+        ? { _meta: { orion: { verification: event.verification, diffUnavailable } } }
+        : {}),
+      ...(content.length > 0 ? { content } : {}),
+      ...(diff ? { locations: [{ path: diff.path }] } : {}),
     });
   }
 
@@ -187,7 +252,7 @@ export class AcpSessionUpdates implements UiEventSink {
       );
       const approved =
         !abortSignal?.aborted && outcome.outcome === 'selected' && outcome.optionId === ALLOW_ONCE;
-      if (approved) {
+      if (approved && !this.workspaceReviews) {
         this.send({
           sessionUpdate: 'tool_call_update',
           toolCallId: invocationId,
@@ -200,7 +265,12 @@ export class AcpSessionUpdates implements UiEventSink {
     }
   }
 
-  private beginTool(callId: string, name: string, command: string | undefined): void {
+  private beginTool(
+    callId: string,
+    name: string,
+    command: string | undefined,
+    status: ToolCallStatus = 'pending'
+  ): void {
     if (this.tools.has(callId)) return;
     this.tools.add(callId);
     this.send({
@@ -208,7 +278,7 @@ export class AcpSessionUpdates implements UiEventSink {
       toolCallId: callId,
       title: toolTitle(name, command),
       kind: toolKind(name),
-      status: 'pending',
+      status,
     });
   }
 

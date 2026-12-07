@@ -67,9 +67,10 @@ test('ACP subprocess streams tool progress, prompts for permission and supports 
   const prompt = text => link.agent.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
   assert.equal((await prompt('read')).stopReason, 'end_turn');
   assert.deepEqual(permissions, ['once']);
-  assert.deepEqual(transcript.entries, [
-    { kind: 'tool', title: 'read_file', status: 'completed', text: 'read completed' },
-    { kind: 'agent', text: 'hello editor' },
+  const [turn] = transcript.read();
+  assert.deepEqual(turn.items.map(({ id, ...item }) => item), [
+    { type: 'tool', title: 'read_file', status: 'completed', text: 'read completed' },
+    { type: 'answer', text: 'hello editor' },
   ]);
   const pending = prompt('wait');
   await link.agent.notify('session/cancel', { sessionId });

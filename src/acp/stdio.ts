@@ -11,6 +11,8 @@ import { DISPLAY_NAME, PRODUCT_ID } from '../product/identity';
 import { PACKAGE_VERSION } from '../product/version';
 import { AcpSessions } from './sessions';
 
+const WORKSPACE_REVIEW_CAPABILITY = 'orion-vscode-diff';
+
 function authMethods(capabilities: ClientCapabilities | undefined): AuthMethod[] {
   // The ACP Registry validator still opts in through the original capability key.
   const terminal =
@@ -38,21 +40,37 @@ export async function runAcpStdio(): Promise<void> {
   stdout.write = process.stderr.write.bind(process.stderr);
 
   const sessions = new AcpSessions();
+  let workspaceReviews = false;
   try {
     const app = agent()
-      .onRequest('initialize', ({ params }) => ({
-        protocolVersion: PROTOCOL_VERSION,
-        agentInfo: { name: PRODUCT_ID, title: DISPLAY_NAME, version: PACKAGE_VERSION },
-        agentCapabilities: { loadSession: true },
-        authMethods: authMethods(params.clientCapabilities),
-      }))
+      .onRequest('initialize', ({ params }) => {
+        workspaceReviews = params.clientCapabilities?._meta?.[WORKSPACE_REVIEW_CAPABILITY] === true;
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          agentInfo: { name: PRODUCT_ID, title: DISPLAY_NAME, version: PACKAGE_VERSION },
+          agentCapabilities: {
+            loadSession: true,
+            ...(workspaceReviews ? { _meta: { [WORKSPACE_REVIEW_CAPABILITY]: true } } : {}),
+          },
+          authMethods: authMethods(params.clientCapabilities),
+        };
+      })
       .onRequest('session/new', async ({ params, client, signal }) => {
-        const session = await sessions.open(params, client, signal);
-        return { sessionId: session.id };
+        const session = await sessions.open(params, client, signal, undefined, workspaceReviews);
+        return {
+          sessionId: session.id,
+          ...(session.model ? { _meta: { orion: { model: session.model } } } : {}),
+        };
       })
       .onRequest('session/load', async ({ params, client, signal }) => {
-        await sessions.open(params, client, signal, params.sessionId);
-        return {};
+        const session = await sessions.open(
+          params,
+          client,
+          signal,
+          params.sessionId,
+          workspaceReviews
+        );
+        return session.model ? { _meta: { orion: { model: session.model } } } : {};
       })
       .onRequest('session/prompt', ({ params, signal }) =>
         sessions.get(params.sessionId).prompt(params.prompt, signal)

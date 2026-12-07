@@ -20,7 +20,7 @@ function launchCommand(executable, env = process.env, platform = process.platfor
   const dirs = (env.PATH || env.Path || '').split(path.delimiter).filter(path.isAbsolute);
   const orion = executable || dirs.map(dir => path.join(dir, windows ? 'orion.cmd' : 'orion')).find(canExecute);
   if (!orion) {
-    throw new Error('Orion CLI was not found. Run npm install -g @orion-agents/orion-code@0.5.0, or set orion.executable.');
+    throw new Error('Orion CLI was not found. Install @orion-agents/orion-code, or set orion.executable.');
   }
   if (windows && path.extname(orion).toLowerCase() === '.cmd') {
     // Resolve npm's known package entry directly, without interpreting the .cmd file.
@@ -70,8 +70,8 @@ async function connect({ launch, cwd, output, onUpdate, onPermission, onClose })
     const { agent } = connection;
     const initialized = await agent.request('initialize', {
       protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: {},
-      clientInfo: { name: 'orion-code-vscode', title: 'Orion Code for VS Code', version: '0.5.0' },
+      clientCapabilities: { _meta: { 'orion-vscode-diff': true } },
+      clientInfo: { name: 'orion-code-vscode', title: 'Orion Code for VS Code', version: require('../package.json').version },
     }, { cancellationSignal: AbortSignal.timeout(15000), stopWaitingOnCancel: true });
     if (initialized.protocolVersion !== PROTOCOL_VERSION || initialized.agentInfo?.name !== 'orion-code') {
       throw new Error('The configured executable did not identify itself as a compatible Orion Code agent.');
@@ -81,7 +81,10 @@ async function connect({ launch, cwd, output, onUpdate, onPermission, onClose })
       dispose();
       onClose(failure || new Error('The Orion connection closed.'));
     });
-    return { agent, dispose, version: initialized.agentInfo.version };
+    return {
+      agent, dispose, version: initialized.agentInfo.version,
+      supportsDiff: initialized.agentCapabilities?._meta?.['orion-vscode-diff'] === true,
+    };
   } catch (error) {
     dispose();
     throw failure || error;

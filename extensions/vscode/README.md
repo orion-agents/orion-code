@@ -4,13 +4,17 @@ Open Orion Code from the Activity Bar in a trusted local folder to use the Orion
 
 1. Install a supported Node.js version (22.12+, 24, or 26) and run `npm install -g @orion-agents/orion-code@0.5.0`.
 2. Run **Orion Code: Configure Model** to set up a provider, or run `orion init` in a terminal. Orion uses the environment variable referenced by your provider configuration. Make it available to the VS Code process or configure the [Orion CLI environment file](https://github.com/orion-agents/orion-code/blob/main/docs/cli-guide.md).
-3. Open the Orion Code view and send a message. The view streams the reply and displays tool activity. VS Code prompts when Orion requests tool permission.
+3. Open the Orion Code view and send a message. Use **Add context** to attach a file or run **Orion Code: Add Selection to Chat** from the editor. Review the attached context before sending.
 
 If the extension cannot find Orion on PATH, set `orion.executable` to the absolute path of the installed command in user settings. Restart VS Code after changing the environment. The **Show Diagnostics** command opens the extension's Output channel.
 
-The extension can start a new conversation, restore the last conversation for a workspace folder, send a selection, and cancel a running turn. It runs Orion locally in the selected folder and uses the same model configuration as the CLI. For multi-root workspaces, select the desired folder when prompted. Use the desktop extension with local folders.
+The conversation streams Markdown and groups completed tool actions. Running tools, errors, and permission requests remain visible. Use the side bar's **Recent conversations** action to resume a chat with its draft and context.
+
+With Orion CLI 0.6.0 or newer, successful text edits and newly written text files can open in the VS Code Diff editor from **Changes**. Diff shows the edits made by that turn, including when the file already contained uncommitted changes. The diff snapshots are available until the session connection closes.
+
+Orion runs locally in the selected folder and uses the same model configuration as the CLI. For multi-root workspaces, select the desired folder when starting a new conversation.
 
 ## Build a VSIX
 
 From this directory, run `npm ci`, `npm test`, and
-`npx --yes @vscode/vsce package --no-dependencies`. The packaging command bundles the ACP SDK into the extension.
+`npx --yes @vscode/vsce package --no-dependencies`. The packaging command bundles the ACP client and Markdown renderer.
