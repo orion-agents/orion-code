@@ -208,3 +208,16 @@ textarea:focus-visible { outline: none; }
 #setup { color: var(--vscode-textLink-foreground); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .vscode-high-contrast form, .vscode-high-contrast-light form { border-color: var(--vscode-contrastBorder); }
+
+#queue { max-width: 54rem; margin: 0 auto 6px; padding: 4px 7px; border: 1px solid var(--line); border-radius: 7px; }
+.queue-header, #queue li { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.queue-header { color: var(--muted); }
+#queue-items { list-style: none; padding: 0; margin: 0; max-height: 86px; overflow: auto; }
+.queue-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#recover, #restore-unconfirmed { display: block; margin: 0 auto 4px; }
+#send { margin-left: auto; }
+#cancel { margin-left: 0; }
+.picker { max-width: 42%; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.steering { margin: 6px 0; padding: 6px 8px; border-inline-start: 2px solid var(--vscode-focusBorder); }
+.steering p { margin: 3px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.steering small { color: var(--muted); }

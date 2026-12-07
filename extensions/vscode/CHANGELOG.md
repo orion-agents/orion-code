@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2
+
+- Show your message immediately and clear the draft while Orion connects.
+- Queue follow-ups, steer an active response, and switch conversations while work continues in the background.
+- Select a configured model or change tool permissions from the composer with Orion CLI 0.5.2.
+
 ## 0.5.1
 
 - Attach editor selections and files to an editable chat draft.

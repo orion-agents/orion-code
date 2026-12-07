@@ -29,7 +29,7 @@ function uri(scheme, fsPath, query = '') {
   };
 }
 
-test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches, and opens read-only diffs', async t => {
+test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches, and opens read-only diffs', { timeout: 5000 }, async t => {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'orion-editor-host-')));
   const file = path.join(root, 'proof.txt');
   writeFileSync(file, 'test marker');
@@ -48,6 +48,12 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
   let broken;
   let sequence = 0;
   let prompts = 0;
+  let finishBackground;
+  const submitted = [];
+  const configOptions = [
+    { id: 'model', currentValue: 'model-one', type: 'select', options: [{ value: 'model-two', name: 'Model two' }] },
+    { id: 'permission', currentValue: 'allow', type: 'select', options: [{ value: 'deny', name: 'Read only' }] },
+  ];
   const vscode = {
     Uri: {
       joinPath: (origin, ...parts) => uri('file', path.join(origin.fsPath, ...parts)), file: file => uri('file', file),
@@ -80,12 +86,23 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
       active.push(wire);
       return {
         dispose() { wire.close = true; },
+        supportsSteer: true,
         agent: {
           async request(method, params) {
+            if (method === 'session/set_config_option') {
+              return { configOptions: configOptions.map(option =>
+                option.id === params.configId ? { ...option, currentValue: params.value } : option
+              ) };
+            }
+            if (method === '_orion/steer') {
+              assert.equal(params.turnId, 'live-' + prompts);
+              submitted.push([params.sessionId, params.text]);
+              return {};
+            }
             if (method === 'session/new') {
               const sessionId = 'test-' + ++sequence;
               sessions.set(sessionId, []);
-              return { sessionId, _meta: { orion: { model: 'actual-model' } } };
+              return { sessionId, configOptions, _meta: { orion: { model: 'actual-model' } } };
             }
             if (method === 'session/load') {
               if (params.sessionId === broken) throw new Error('Cannot load this conversation');
@@ -94,9 +111,13 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
             }
             assert.equal(method, 'session/prompt');
             prompts++;
+            if (params.prompt[0].text === 'Unconfirmed request') {
+              options.onClose(new Error('Fixture disconnected'));
+              throw new Error('Fixture disconnected');
+            }
             const question = {
               sessionUpdate: 'user_message_chunk', messageId: 'user-' + prompts, content: params.prompt[0],
-              _meta: { orion: { promptAccepted: true } },
+              _meta: { orion: { promptAccepted: true, turnId: 'live-' + prompts } },
             };
             const answer = {
               sessionUpdate: 'agent_message_chunk', messageId: 'agent-' + prompts,
@@ -106,8 +127,13 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
               sessionUpdate: 'tool_call_update', toolCallId: 'edit-' + prompts, title: 'Edit proof.txt',
               status: 'completed', content: [{ type: 'diff', path: file, oldText: 'before', newText: 'after' }],
             };
+            submitted.push([params.sessionId, params.prompt[0].text]);
+            if (params.prompt[0].text === 'Slow response') {
+              await new Promise(resolve => { finishBackground = resolve; });
+            } else {
+              for (const update of [question, answer, edit]) options.onUpdate({ sessionId: params.sessionId, update });
+            }
             sessions.get(params.sessionId).push(question, answer);
-            for (const update of [question, answer, edit]) options.onUpdate({ sessionId: params.sessionId, update });
             return { stopReason: 'end_turn' };
           },
         },
@@ -163,4 +189,59 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
   assert.equal(provider.draft().refs[0].label, 'proof.txt:1');
   assert.equal(provider.state.transcript.turns[0].text, 'Read the file');
   assert.equal(active[1].close, true);
+
+  await provider.receive({ type: 'removeContext', key: provider.draftKey(), id: provider.draft().refs[0].id });
+
+  // The user sees the slow question before either startup or an ACP acknowledgement.
+  const sendText = (text, id, steer = false) =>
+    provider.receive({ type: 'send', text, key: provider.draftKey(), requestId: id, steer });
+  const slow = sendText('Slow response', 'slow');
+  assert.equal(provider.state.transcript.turns.at(-1).text, 'Slow response');
+  assert.equal(provider.state.transcript.turns.at(-1).status, 'sending');
+  assert.equal(provider.draft().text, '');
+  for (let i = 0; i < 100 && !finishBackground && provider.state.turn; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(typeof finishBackground, 'function', frames.at(-1)?.message);
+  const background = provider.state;
+  const wire = active.at(-1);
+  wire.options.onUpdate({
+    sessionId: first,
+    update: { sessionUpdate: 'user_message_chunk', _meta: { orion: { promptAccepted: true, turnId: 'live-' + prompts } } },
+  });
+  await sendText('Append now', 'steer', true);
+  assert.equal(background.transcript.turns.at(-1).items.at(-1).text, 'Append now');
+  await sendText('Later one', 'queue-one');
+  await sendText('Remove this', 'queue-removed');
+  await sendText('Later two', 'queue-two');
+  await provider.receive({ type: 'removeQueued', key: provider.draftKey(), id: 'queue-removed' });
+  nextPick = second;
+  await commands.get('orion.resumeSession')();
+  assert.equal(provider.state.id, second);
+  assert.equal(wire.close, false);
+  assert.equal(background.queue.length, 2);
+  finishBackground();
+  await slow;
+  for (let i = 0; i < 100 && background.turn; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(background.turn, undefined);
+  assert.deepEqual(submitted.slice(-4), [
+    [first, 'Slow response'], [first, 'Append now'], [first, 'Later one'], [first, 'Later two'],
+  ]);
+  assert.equal(provider.draft().text, 'Second draft');
+  assert.equal(wire.close, true);
+  await commands.get('orion.newSession')();
+  nextPick = 'model-two';
+  await provider.receive({ type: 'configure', id: 'model', key: provider.draftKey() });
+  assert.equal(provider.state.model, 'model-two');
+  nextPick = 'deny';
+  await provider.receive({ type: 'configure', id: 'permission', key: provider.draftKey() });
+  assert.equal(provider.state.configOptions.find(row => row.id === 'permission').currentValue, 'deny');
+
+  const beforeRecovery = provider.state.id;
+  await sendText('Unconfirmed request', 'unconfirmed');
+  assert.equal(provider.state.uncertain, true);
+  await provider.receive({ type: 'recover', key: provider.draftKey() });
+  assert.equal(provider.state.id, beforeRecovery);
+  assert.equal(provider.state.uncertain, false);
+  await provider.receive({ type: 'restoreUnconfirmed', key: provider.draftKey() });
+  assert.equal(provider.draft().text, 'Unconfirmed request');
+  assert.equal(provider.state.recoveryDraft, undefined);
 });

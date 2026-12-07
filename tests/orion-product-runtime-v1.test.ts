@@ -944,9 +944,8 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
           expect(reopened.graph.goal.state).toMatchObject({ status: 'paused', objective });
           expect(state.taskEpoch).toBe(previous.taskEpoch! + 1);
           expect(state.goalTaskId).not.toBe(previous.goalTaskId);
-          expect(state.contract?.criteria).toEqual([
-            expect.objectContaining({ status: 'pending', evidenceRefs: [] }),
-          ]);
+          expect(state.contract?.objective).toBe(objective);
+          expect(state.contract?.criteria).toEqual([]);
         }
       } finally {
         await reopened.close('artifact proof restored');

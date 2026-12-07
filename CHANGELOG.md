@@ -22,6 +22,13 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.5.2] — UNRELEASED
+
+- Detect repeated settled tool results and ask the model to change its approach or summarize. Continued repetition receives one text-only recovery request.
+- Extract actionable verification criteria from mixed status and test requests and clear stale inferred criteria on session restore.
+- Show VS Code messages as soon as they are submitted. Keep background conversations running and support queued follow-ups and in-turn steering.
+- Add per-conversation model selection and tool permission controls to the VS Code composer.
+
 ## [0.5.1] — 2026-12-07 (Published)
 
 The npm package was built from `6165760f0e3898ca0eafc5c5ccb16d7be5c1f6a0` and published by

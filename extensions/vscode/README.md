@@ -14,6 +14,12 @@ The chat works with Orion CLI 0.5.0 or newer. With CLI 0.5.1 or newer, successfu
 
 Orion runs locally in the selected folder and uses the same model configuration as the CLI. For multi-root workspaces, select the desired folder when starting a new conversation.
 
+## Conversation controls
+
+Press Enter to send. When Orion is running, Enter adds the message to the current conversation's queue. Use **Steer** to append instructions directly to the active turn. Switch conversations while a response runs, or remove a pending message from the queue. Pending messages are kept while the extension host remains open.
+
+Select a configured model and choose **Ask before sensitive actions**, **Read only**, or **Allow workspace actions** from the composer. These controls and steering require Orion CLI 0.5.2. The model is saved with the conversation. The permission choice applies to the current connection and can be changed between turns.
+
 ## Build a VSIX
 
 From this directory, run `npm ci`, `npm test`, and

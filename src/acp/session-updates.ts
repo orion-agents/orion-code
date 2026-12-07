@@ -78,6 +78,7 @@ export class AcpSessionUpdates implements UiEventSink {
   private pending = Promise.resolve();
   private messageSequence = 0;
   private replaying = false;
+  private muted = false;
   private readonly reviews = new Map<
     string,
     WorkspaceFileReview | { unavailable: DiffUnavailable }
@@ -94,6 +95,10 @@ export class AcpSessionUpdates implements UiEventSink {
 
   setReplaying(replaying: boolean): void {
     this.replaying = replaying;
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
   }
 
   async flush(): Promise<void> {
@@ -283,6 +288,7 @@ export class AcpSessionUpdates implements UiEventSink {
   }
 
   private send(update: SessionUpdate): void {
+    if (this.muted) return;
     this.pending = this.pending.then(() =>
       this.client.notify('session/update', { sessionId: this.sessionId, update })
     );

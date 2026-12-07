@@ -2,6 +2,7 @@ import {
   agent,
   ndJsonStream,
   PROTOCOL_VERSION,
+  RequestError,
   type AuthMethod,
   type ClientCapabilities,
 } from '@agentclientprotocol/sdk';
@@ -50,7 +51,9 @@ export async function runAcpStdio(): Promise<void> {
           agentInfo: { name: PRODUCT_ID, title: DISPLAY_NAME, version: PACKAGE_VERSION },
           agentCapabilities: {
             loadSession: true,
-            ...(workspaceReviews ? { _meta: { [WORKSPACE_REVIEW_CAPABILITY]: true } } : {}),
+            ...(workspaceReviews
+              ? { _meta: { [WORKSPACE_REVIEW_CAPABILITY]: true, 'orion-steer': true } }
+              : {}),
           },
           authMethods: authMethods(params.clientCapabilities),
         };
@@ -59,7 +62,9 @@ export async function runAcpStdio(): Promise<void> {
         const session = await sessions.open(params, client, signal, undefined, workspaceReviews);
         return {
           sessionId: session.id,
-          ...(session.model ? { _meta: { orion: { model: session.model } } } : {}),
+          ...(session.model
+            ? { configOptions: session.configOptions(), _meta: { orion: { model: session.model } } }
+            : {}),
         };
       })
       .onRequest('session/load', async ({ params, client, signal }) => {
@@ -70,10 +75,36 @@ export async function runAcpStdio(): Promise<void> {
           params.sessionId,
           workspaceReviews
         );
-        return session.model ? { _meta: { orion: { model: session.model } } } : {};
+        return session.model
+          ? { configOptions: session.configOptions(), _meta: { orion: { model: session.model } } }
+          : {};
       })
       .onRequest('session/prompt', ({ params, signal }) =>
         sessions.get(params.sessionId).prompt(params.prompt, signal)
+      )
+      .onRequest('session/set_config_option', async ({ params }) => ({
+        configOptions: await sessions
+          .get(params.sessionId)
+          .configure(params.configId, params.value),
+      }))
+      .onRequest(
+        '_orion/steer',
+        raw => {
+          const input = raw as Record<string, unknown> | null;
+          if (
+            typeof input?.sessionId !== 'string' ||
+            typeof input.turnId !== 'string' ||
+            typeof input.text !== 'string' ||
+            input.text.length > 64000
+          ) {
+            throw RequestError.invalidParams(undefined, 'Invalid steering message');
+          }
+          return { sessionId: input.sessionId, turnId: input.turnId, text: input.text };
+        },
+        ({ params }) => {
+          sessions.get(params.sessionId).steer(params.turnId, params.text);
+          return {};
+        }
       )
       .onNotification('session/cancel', ({ params }) => sessions.cancel(params.sessionId));
 

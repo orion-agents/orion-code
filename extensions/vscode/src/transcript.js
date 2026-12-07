@@ -106,6 +106,12 @@ class Transcript {
     this.touch(record.turn, item);
   }
 
+  steering(turn, text, refs, detail) {
+    const item = { type: 'steering', id: 'item-' + ++this.sequence, text, refs, detail };
+    turn.items.push(item);
+    this.touch(turn, item);
+  }
+
   permission(call, pending, outcome) {
     this.update({ sessionUpdate: 'tool_call_update', ...call });
     const record = this.tools.get(call.toolCallId);
@@ -151,7 +157,10 @@ class Transcript {
       status: turn.status,
       detail: turn.detail,
       changes: this.changes(turn).map(({ id, file }) => ({ id, file })),
-      items: [...items].map(({ changes, messageId, ...item }) => item),
+      items: [...items].map(({ changes, messageId, refs, ...item }) => ({
+        ...item,
+        ...(refs ? { refs: refs.map(({ id, label }) => ({ id, label })) } : {}),
+      })),
     }));
     this.dirty.clear();
     return patches;

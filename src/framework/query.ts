@@ -61,6 +61,7 @@ import {
 import type { ToolExternalAssertion } from './external-assertion';
 import { createStopDecision, type StopDecision, type StopDecisionStatus } from './stop-decision';
 import { LoopProgress } from './loop-progress';
+import { ToolLoopRecovery } from './tool-loop-recovery';
 import {
   DEFAULT_LOOP_BUDGET,
   type LoopBudget,
@@ -1347,6 +1348,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
   const loopBudget = resolveLoopBudget(params.loopBudget);
   applyLoopBudgetStats(stats, loopBudget);
   const progress = new LoopProgress(params.toolContext?.cwd ?? process.cwd());
+  const toolLoop = new ToolLoopRecovery();
   function interruptedCompleteEvent(): Extract<QueryEvent, { type: 'complete' }> {
     return attachCompactCommit(
       isAborted(userSignal)
@@ -1364,7 +1366,10 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
   }
   function appendSteering(steering: readonly string[]): void {
     for (const text of steering) appendMessage({ role: 'user', content: text });
-    if (steering.length > 0) input = steering[steering.length - 1];
+    if (steering.length > 0) {
+      input = steering[steering.length - 1];
+      toolLoop.reset();
+    }
   }
   const maxModelVisibleToolResultBytes = Math.max(
     512,
@@ -1417,7 +1422,8 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       : { tools: initialTools, toolExecutor: initialToolExecutor };
     const tools = [...resolvedStep.tools];
     let toolExecutor = resolvedStep.toolExecutor;
-    const openaiTools = toOpenAITools(tools) as unknown as Tool[];
+    const answerOnly = toolLoop.answerOnly;
+    const openaiTools = answerOnly ? [] : (toOpenAITools(tools) as unknown as Tool[]);
     harness?.updateCapabilityProfile?.({
       modelId: llm.getModel(),
       contextWindow: getModelContextWindow(llm.getModel()),
@@ -1458,11 +1464,14 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     const assembleRequest = (): Message[] => {
       const assembled =
         harness?.assembleMessages(messages, { input, tools: compactToolDescriptions }) ?? messages;
-      if (outputSchema === undefined) return assembled;
-      const instruction =
-        'Return the final answer as one JSON value matching the following JSON Schema. ' +
-        'Do not wrap the final JSON in Markdown or include prose with it. Use tools normally.\n' +
-        JSON.stringify(outputSchema);
+      const schemaInstruction =
+        outputSchema === undefined
+          ? undefined
+          : 'Return the final answer as one JSON value matching the following JSON Schema. ' +
+            'Do not wrap the final JSON in Markdown or include prose with it.\n' +
+            JSON.stringify(outputSchema);
+      const instruction = [toolLoop.instruction, schemaInstruction].filter(Boolean).join('\n\n');
+      if (!instruction) return assembled;
       const [system, ...rest] = assembled;
       return system?.role === 'system'
         ? [{ ...system, content: `${system.content}\n\n${instruction}` }, ...rest]
@@ -1675,7 +1684,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         requestMessages,
         {
           ...streamCallbacks,
-          ...(bufferGoalResponse ? { onChunk: undefined } : {}),
+          ...(bufferGoalResponse || answerOnly ? { onChunk: undefined } : {}),
           onThinkingText: text => {
             sawReasoning ||= text.trim().length > 0;
             streamCallbacks?.onThinkingText?.(text);
@@ -1798,6 +1807,37 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
 
+    if (answerOnly) {
+      const steering = params.takePendingSteering?.() ?? [];
+      if (steering.length > 0) {
+        appendSteering(steering);
+        continue;
+      }
+      if (
+        response.toolCalls?.length ||
+        response.finishReason === 'tool_calls' ||
+        response.endTurn === false
+      ) {
+        stats.providerStop = {
+          code: 'provider_tool_loop_recovery_failed',
+          message:
+            'The model repeated the same tool work and did not return a final response when asked to summarize. Try a different model or give a more specific next step.',
+        };
+        yield attachCompactCommit(
+          {
+            type: 'complete',
+            content: stats.providerStop.message,
+            model: response.model || llm.getModel(),
+            stats: cloneLoopStats(stats, 'failed'),
+          },
+          pendingCompact,
+          messages,
+          aggregateUsage
+        );
+        return;
+      }
+    }
+
     // Handle tool calls
     if (response.toolCalls && response.toolCalls.length > 0) {
       const toolCalls = response.toolCalls;
@@ -1853,6 +1893,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         };
       }
 
+      const settledTools: ExecutedToolCall[] = [];
       for await (const executed of executeToolCalls(preparedCalls, {
         toolExecutor,
         abortSignal,
@@ -1864,6 +1905,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
           return;
         }
 
+        settledTools.push(executed);
         const { prepared } = executed;
         const { tc, args, attemptId } = prepared;
         const remainingModelVisibleBytes = Math.max(
@@ -2049,7 +2091,12 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         }
       }
 
-      // Continue to next turn
+      if (toolLoop.observe(settledTools)) {
+        yield {
+          type: 'warning',
+          message: 'Repeated tool results. Asking the model to change strategy or summarize.',
+        };
+      }
       continue;
     }
 
@@ -2105,7 +2152,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
     appendMessage({ role: 'assistant', content: response.content });
     harness?.recordAssistantResponse(response);
-    if (bufferGoalResponse) streamCallbacks?.onChunk?.(response.content);
+    if (bufferGoalResponse || answerOnly) streamCallbacks?.onChunk?.(response.content);
     // Record verification independently of the model's end-of-turn signal.
     harness?.beforeComplete();
 

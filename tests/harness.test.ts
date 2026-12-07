@@ -488,7 +488,6 @@ describe('Context Harness', () => {
     expect(harness.beforeComplete()).toMatchObject({
       canComplete: false,
       criterionResults: [
-        expect.objectContaining({ applicable: false }),
         expect.objectContaining({ requiredKinds: ['test'], missingKinds: ['test'] }),
       ],
     });

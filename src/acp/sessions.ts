@@ -4,6 +4,7 @@ import {
   type ContentBlock,
   type NewSessionRequest,
   type PromptResponse,
+  type SessionConfigOption,
 } from '@agentclientprotocol/sdk';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
@@ -17,12 +18,19 @@ import { OrionRuntimeV1Error } from '../runtime/orion-runtime-v1';
 import { FirstPartyMcpAdapterError, type FirstPartyMcpServerConfigV1 } from '../runtime/mcp';
 import { createProductUiRuntime } from '../runtime/product-bootstrap';
 import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
+import type { ThreadRuntimeV1 } from '../runtime/thread-runtime';
 import { parseTurnCommitV1 } from '../runtime/turn-commit';
 import type { OrionCodeUiRuntime } from '../runtime/ui-events';
 import { acquireFileLockSync, FileLockBusyError } from '../services/file-lock';
 import { redactTraceText } from '../services/redaction';
 import { loadSessionMeta, resolveProjectPath, resumeSession } from '../services/session-storage';
 import { acpPausedOutcome, AcpSessionUpdates } from './session-updates';
+
+const PERMISSIONS = [
+  { value: 'ask', name: 'Ask before sensitive actions' },
+  { value: 'deny', name: 'Read only' },
+  { value: 'allow', name: 'Allow workspace actions' },
+] as const;
 
 const SESSION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
@@ -128,6 +136,8 @@ class AcpSession {
   private readonly updates: AcpSessionUpdates;
   private readonly runner: AgentRuntimeRunnerV1;
   private active?: ActiveTurn;
+  private configuring = false;
+  private thread?: ThreadRuntimeV1;
 
   constructor(
     readonly id: string,
@@ -157,6 +167,88 @@ class AcpSession {
 
   get model(): string | undefined {
     return this.workspaceReviews ? this.runtime.llm?.getModel() : undefined;
+  }
+
+  configOptions(): SessionConfigOption[] {
+    if (!this.workspaceReviews || !this.runtime.sessionComposerControls) return [];
+    const controls = this.runtime.sessionComposerControls;
+    const currentValue = controls.describe().model.modelId;
+    const { models, unavailableProviders } = controls.catalog();
+    const options = models
+      .filter(
+        model =>
+          model.id === currentValue || !unavailableProviders.some(p => p.id === model.providerId)
+      )
+      .map(model => ({ value: model.id, name: model.label, description: model.providerLabel }));
+    return [
+      { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue, options },
+      {
+        id: 'permission',
+        name: 'Permissions',
+        category: '_orion_permission',
+        type: 'select',
+        currentValue: this.runtime.config.toolConfirmation,
+        options: PERMISSIONS.map(option => ({ ...option })),
+      },
+    ];
+  }
+
+  async configure(configId: string, value: unknown): Promise<SessionConfigOption[]> {
+    const controls = this.runtime.sessionComposerControls;
+    if (!this.workspaceReviews || !controls)
+      throw RequestError.methodNotFound('session/set_config_option');
+    if (this.active || this.configuring) {
+      throw RequestError.invalidRequest(undefined, 'Change conversation settings between turns.');
+    }
+    const permission = PERMISSIONS.find(option => option.value === value);
+    if (
+      (configId !== 'model' || typeof value !== 'string') &&
+      (configId !== 'permission' || !permission)
+    ) {
+      throw RequestError.invalidParams(undefined, 'Unsupported conversation setting');
+    }
+    this.configuring = true;
+    this.updates.setMuted(true);
+    try {
+      if (configId === 'model' && typeof value === 'string') {
+        await controls.selectModel({ modelId: value, effort: 'auto' });
+      } else if (permission) {
+        const previous = this.runtime.config.toolConfirmation;
+        if (previous !== permission.value) {
+          this.runtime.config.toolConfirmation = permission.value;
+          try {
+            await this.runtime.rebindSessionRuntime?.();
+          } catch (error) {
+            this.runtime.config.toolConfirmation = previous;
+            throw error;
+          }
+        }
+      }
+      return this.configOptions();
+    } catch (error) {
+      throw RequestError.invalidParams(undefined, diagnostic(error));
+    } finally {
+      this.updates.setMuted(false);
+      this.configuring = false;
+    }
+  }
+
+  bindThread(thread: ThreadRuntimeV1): void {
+    this.thread = thread;
+  }
+
+  steer(turnId: string, text: string): void {
+    if (!this.workspaceReviews) throw RequestError.methodNotFound('_orion/steer');
+    if (!this.thread || this.active?.id !== turnId || this.active.abort.signal.aborted) {
+      throw RequestError.invalidRequest(undefined, 'The selected turn can no longer be steered.');
+    }
+    const result = this.thread.dispatch({
+      type: 'turn.steer',
+      data: { input: promptText([{ type: 'text', text }]) },
+    });
+    if (result.status !== 'steered') {
+      throw RequestError.invalidRequest(undefined, 'The selected turn can no longer be steered.');
+    }
   }
 
   reviewWorkspaceWrite(turnId: string, callId: string, review: WorkspaceFileReview): void {
@@ -204,7 +296,7 @@ class AcpSession {
     blocks: readonly ContentBlock[],
     requestSignal: AbortSignal
   ): Promise<PromptResponse> {
-    if (this.active) {
+    if (this.active || this.configuring) {
       throw RequestError.invalidRequest(
         { sessionId: this.id },
         'This session has an active prompt'
@@ -346,8 +438,10 @@ export class AcpSessions {
         sessionSource: 'acp',
         sessionMcpServers: sessionMcpServers(params.mcpServers, cwd),
         shutdownReason: 'ACP disconnected',
-        onActiveSessionRuntime: active =>
-          active.thread.observeCommittedEvents(events => session?.observe(events)),
+        onActiveSessionRuntime: active => {
+          session?.bindThread(active.thread);
+          return active.thread.observeCommittedEvents(events => session?.observe(events));
+        },
         ...(workspaceReviews
           ? {
               toolObserver: {
