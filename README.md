@@ -2,7 +2,7 @@
 
 Local-first, goal-driven coding agent for the terminal (CLI/TUI).
 
-> v0.5.0 adds editor integrations for Zed and VS Code through ACP. See the [editor release plan](https://github.com/orion-agents/orion-code/blob/main/docs/plan/v0.5.0-plan.md) for listing and verification status.
+> v0.5.1 improves the VS Code extension with editor context, recent conversations, and native change review. See the [VS Code interaction plan](docs/plan/v0.5.1-vscode-interaction-plan.md).
 > Orion uses `orion.yaml` and can resume sessions created by v0.4.7.
 > A version number or local installation is not proof of release qualification or npm publication.
 

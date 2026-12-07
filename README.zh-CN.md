@@ -2,7 +2,7 @@
 
 面向终端、本地优先的目标驱动 Coding Agent（CLI/TUI）。
 
-> v0.5.0 通过 ACP 接入 Zed 和 VS Code。上架及验收进度见[编辑器发布计划](https://github.com/orion-agents/orion-code/blob/main/docs/plan/v0.5.0-plan.md)。
+> v0.5.1 优化 VS Code 扩展，新增编辑器上下文、近期会话和原生改动审阅。详见 [VS Code 交互计划](docs/plan/v0.5.1-vscode-interaction-plan.md)。
 > 全局配置使用 `orion.yaml`，可恢复 v0.4.7 创建的会话。
 > 源码版本号、本地可运行、候选包验收与 npm 发布分别记录，不互相替代。
 
