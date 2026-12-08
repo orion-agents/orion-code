@@ -284,12 +284,158 @@ transcript.addEventListener('scroll', () => {
   find('latest').hidden = pinned;
 });
 find('latest').addEventListener('click', scrollBottom);
-find('context').addEventListener('click', () => send('context'));
-find('cancel').addEventListener('click', () => send('cancel'));
+find('cancel').addEventListener('click', () => send('cancel', { key: scope }));
 find('setup').addEventListener('click', () => send('setup'));
+find('new-session').addEventListener('click', () => {
+  closePopover();
+  send('newSession', { key: scope });
+});
 
-for (const id of ['model', 'permission']) {
-  find(id).addEventListener('click', () => send('configure', { id, key: scope }));
+let popover;
+function closePopover(restoreFocus = false) {
+  if (!popover) return;
+  const { panel, trigger } = popover;
+  panel.hidden = true;
+  trigger.setAttribute('aria-expanded', 'false');
+  popover = undefined;
+  if (restoreFocus) trigger.focus();
+}
+
+for (const id of ['recent', 'context', 'configuration']) {
+  const trigger = find(id);
+  const panel = find(id + '-panel');
+  trigger.addEventListener('click', () => {
+    const open = popover?.trigger !== trigger;
+    closePopover();
+    if (!open) return;
+    popover = { trigger, panel };
+    panel.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    panel.querySelector('input, button:not(:disabled)')?.focus();
+  });
+}
+document.addEventListener('pointerdown', event => {
+  if (popover && !popover.trigger.contains(event.target) && !popover.panel.contains(event.target)) closePopover();
+});
+document.addEventListener('focusin', event => {
+  if (popover && !popover.trigger.contains(event.target) && !popover.panel.contains(event.target)) closePopover();
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && popover) {
+    closePopover(true);
+    event.preventDefault();
+  }
+});
+for (const action of ['editor', 'file']) {
+  find('attach-' + action).addEventListener('click', () => {
+    closePopover(true);
+    send('context', { action, key: scope });
+  });
+}
+
+let recent = [];
+const recentFilter = find('filter-recent');
+function renderRecent() {
+  const query = recentFilter.value.trim().toLocaleLowerCase();
+  const matches = recent.filter(row => [row.title, row.preview].some(value => value?.toLocaleLowerCase().includes(query)));
+  const items = matches.map(row => {
+    const control = button(row.title, () => {
+      closePopover(true);
+      send('resumeSession', { id: row.id, key: scope });
+    });
+    if (row.current) control.setAttribute('aria-current', 'true');
+    const date = row.updated ? new Date(row.updated).toLocaleString() : '';
+    const info = [row.current ? 'Current' : '', row.status, date].filter(Boolean).join(' · ');
+    if (info) control.append(element('small', '', info));
+    return control;
+  });
+  find('recent-items').replaceChildren(...(items.length ? items : [
+    element('p', 'muted', query ? 'No matching conversations.' : 'No recent conversations in this folder.'),
+  ]));
+}
+recentFilter.addEventListener('input', renderRecent);
+renderRecent();
+
+function renderConfiguration(data) {
+  const config = data.configOptions || [];
+  const panel = find('configuration-panel');
+  const key = JSON.stringify([config, data.model, data.phase, data.busy, data.setupState]);
+  if (panel.dataset.key === key) return;
+  panel.dataset.key = key;
+  const containsFocus = panel.contains(document.activeElement);
+  const sections = config.filter(group => ['model', 'permission'].includes(group.id)).map(group => {
+    const section = element('div', 'option-group');
+    section.append(element('h2', '', group.name || (group.id === 'model' ? 'Model' : 'Permissions')));
+    for (const item of group.options) {
+      const selected = item.value === group.currentValue;
+      const control = button(item.name, () => {
+        closePopover(true);
+        send('configure', { id: group.id, value: item.value, key: scope });
+      });
+      control.disabled = data.busy || data.phase !== 'idle';
+      control.setAttribute('aria-pressed', String(selected));
+      if (item.description) control.title = item.description;
+      section.append(control);
+    }
+    return section;
+  });
+  const current = id => {
+    const group = config.find(item => item.id === id);
+    return group?.options.find(item => item.value === group.currentValue)?.name;
+  };
+  const model = current('model') || data.model;
+  const settings = find('configuration');
+  settings.textContent = model ? model.split('/').at(-1) + ' ▾' : 'Options ▾';
+  const detail = [model, current('permission')].filter(Boolean).join(' · ');
+  settings.title = detail || 'Model and permissions';
+  settings.setAttribute('aria-label', 'Model and permissions' + (detail ? ', ' + detail : ''));
+  if (!sections.length && ['ready', 'unchecked'].includes(data.setupState)) {
+    const load = button(data.busy ? 'Connecting…' : 'Load conversation options', () => {
+      send('configure', { id: 'model', key: scope });
+    });
+    load.disabled = data.busy || data.phase !== 'idle' || data.setupState === 'ready';
+    if (data.setupState === 'ready') load.textContent = 'No options available from this CLI';
+    sections.push(load);
+  }
+  if (data.setupState === 'missingCli') {
+    sections.push(element('p', 'muted', 'Install the Orion CLI or set its full path in VS Code settings.'));
+  } else {
+    sections.push(button('Configure provider…', () => {
+      closePopover(true);
+      send('setup');
+    }));
+  }
+  panel.replaceChildren(...sections);
+  if (!panel.hidden && containsFocus) panel.querySelector('button:not(:disabled)')?.focus();
+}
+
+function renderApprovals(approvals) {
+  const host = find('approvals');
+  const key = JSON.stringify(approvals);
+  if (key === host.dataset.key) return;
+  host.dataset.key = key;
+  const hadFocus = host.contains(document.activeElement);
+  host.replaceChildren(...approvals.map(approval => {
+    const section = element('section', 'approval');
+    section.append(element('h2', '', 'Approval required'), element('p', '', approval.title));
+    const actions = element('div', 'approval-actions');
+    const respond = optionId => send('approval', { id: approval.id, optionId, key: scope });
+    for (const option of approval.options) actions.append(button(option.name, () => respond(option.id)));
+    actions.append(button('Cancel request', () => respond(null)));
+    section.append(actions);
+    return section;
+  }));
+  host.hidden = !approvals.length;
+  if (hadFocus) (host.querySelector('button') || draft).focus();
+}
+
+for (const example of document.querySelectorAll('[data-prompt]')) {
+  example.addEventListener('click', () => {
+    draft.focus();
+    if (draft.value.trim()) return;
+    draft.value = example.dataset.prompt;
+    draft.dispatchEvent(new Event('input'));
+  });
 }
 find('resume-queue').addEventListener('click', () => send('resumeQueue', { key: scope }));
 find('recover').addEventListener('click', () => send('recover', { key: scope }));
@@ -339,42 +485,71 @@ window.addEventListener('message', ({ data }) => {
   }
   const follow = pinned || data.full;
   for (const turn of data.turns) renderTurn(turn);
+  if (data.draft && scope !== data.draft.key) closePopover();
   if (data.draft) renderDraft(data.draft);
-  find('empty').hidden = rendered.size > 0;
-  const header = find('conversation-header');
-  header.hidden = !data.title;
-  find('title').textContent = data.title || '';
-  find('folder').textContent = data.folder || '';
-  const config = data.configOptions || [];
-  for (const id of ['model', 'permission']) {
-    const group = config.find(option => option.id === id);
-    const current = group?.options.find(item => item.value === group.currentValue);
-    const control = find(id);
-    const label = current?.name || (id === 'model' ? data.model || 'Model' : 'Permissions');
-    control.textContent = label + ' ▾';
-    control.title = label;
-    control.disabled = data.busy || data.phase !== 'idle';
+  const newRecent = data.recent || [];
+  if (JSON.stringify(recent) !== JSON.stringify(newRecent)) {
+    recent = newRecent;
+    const items = find('recent-items');
+    const hadFocus = items.contains(document.activeElement);
+    renderRecent();
+    if (hadFocus) recentFilter.focus();
   }
+  const background = recent.filter(row => !row.current && row.status).length;
+  const history = find('recent');
+  history.classList.toggle('has-background', background > 0);
+  history.title = background ? 'Recent conversations · ' + background + ' in background' : 'Recent conversations';
+  history.setAttribute('aria-label', history.title);
+  find('new-session').disabled = data.busy;
+  find('empty').hidden = rendered.size > 0;
+  const title = find('title');
+  title.textContent = data.title || 'New conversation';
+  title.title = title.textContent;
+  const folder = find('folder');
+  const phase = data.approvals?.length ? 'Needs approval' :
+    ({ connecting: 'Connecting', running: 'Running', stopping: 'Stopping' }[data.phase]);
+  folder.textContent = [data.folder || 'No folder selected', phase].filter(Boolean).join(' · ');
+  folder.title = folder.textContent;
+  find('attach-editor').disabled = !data.canAttachEditor;
+  const refCount = find('refs').childElementCount;
+  const context = find('context');
+  context.textContent = refCount ? '＋' + refCount : '＋';
+  context.setAttribute('aria-label', refCount ? 'Add context, ' + refCount + ' attached' : 'Add context');
+  renderConfiguration(data);
+  renderApprovals(data.approvals || []);
   const queue = data.queue || [];
   find('queue').hidden = !queue.length;
   find('queue-label').textContent = queue.length + ' queued' + (data.queuePaused ? ' · paused' : '');
   find('resume-queue').hidden = !data.queuePaused || data.needsRecovery;
-  find('queue-items').replaceChildren(...queue.map(job => {
-    const li = element('li');
-    const text = element('span', 'queue-text', job.text);
-    text.title = job.text;
-    const remove = button('×', () => send('removeQueued', { id: job.id, key: scope }));
-    remove.setAttribute('aria-label', 'Remove queued message');
-    li.append(text, remove);
-    return li;
-  }));
+  const queueItems = find('queue-items');
+  const queueKey = JSON.stringify(queue.map(job => job.id));
+  if (queueItems.dataset.key !== queueKey) {
+    queueItems.dataset.key = queueKey;
+    queueItems.replaceChildren(...queue.map(job => {
+      const li = element('li');
+      const text = element('span', 'queue-text', job.text);
+      text.title = job.text;
+      const remove = button('×', () => send('removeQueued', { id: job.id, key: scope }));
+      remove.setAttribute('aria-label', 'Remove queued message');
+      li.append(text, remove);
+      return li;
+    }));
+  }
   find('recover').hidden = !data.needsRecovery;
   find('restore-unconfirmed').hidden = data.needsRecovery || !data.hasUnconfirmed;
   find('activity').hidden = !data.message;
   const status = find('status');
   if (status.textContent !== data.message) status.textContent = data.message;
   find('spinner').hidden = data.phase === 'idle';
-  find('setup').hidden = !data.needsSetup;
+  find('setup').hidden = data.setupState !== 'needsSetup';
+  find('onboarding').hidden = rendered.size > 0 && !['needsSetup', 'missingCli'].includes(data.setupState);
+  find('setup-status').textContent = ({
+    needsSetup: 'Configure a model in Orion, then return here to send your message.',
+    missingCli: 'Install the Orion CLI or set its full path in VS Code settings.',
+    noFolder: 'Open a local folder in VS Code to get started.',
+    unchecked: 'Orion connects when you send a message or load conversation options.',
+    ready: 'Connected to Orion.',
+  })[data.setupState] || '';
   const running = ['running', 'stopping'].includes(data.phase);
   find('cancel').hidden = !running;
   find('cancel').disabled = data.phase === 'stopping';

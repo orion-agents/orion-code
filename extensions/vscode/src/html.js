@@ -14,16 +14,35 @@ function chatHtml(webview, extension) {
   <title>Orion Code</title>
 </head>
 <body>
-  <header id="conversation-header" hidden>
-    <h1 id="title"></h1><p id="folder"></p>
+  <header id="conversation-header">
+    <div class="session-row">
+      <div class="session-info"><h1 id="title">New conversation</h1><p id="folder"></p></div>
+      <button type="button" id="new-session" title="New conversation" aria-label="New conversation">＋</button>
+      <button type="button" id="recent" title="Recent conversations" aria-label="Recent conversations" aria-expanded="false" aria-controls="recent-panel">◷</button>
+    </div>
+    <section class="popover" id="recent-panel" aria-label="Recent conversations" hidden>
+      <label class="sr-only" for="filter-recent">Search recent conversations</label>
+      <input type="search" id="filter-recent" placeholder="Search conversations…">
+      <div id="recent-items"></div>
+    </section>
   </header>
   <main id="transcript" aria-label="Conversation" tabindex="0">
+    <div id="onboarding" hidden>
+      <p id="setup-status"></p>
+      <button type="button" id="setup" hidden>Configure model</button>
+    </div>
     <section id="empty">
       <img aria-hidden="true" alt="" src="${asset('media', 'orion.svg')}">
       <h1>Work with Orion</h1>
       <p>Ask about your code or describe a change.</p>
+      <div class="examples" aria-label="Example prompts">
+        <button type="button" data-prompt="Explain this file in plain English.">Explain a file</button>
+        <button type="button" data-prompt="Review this code and point out concrete problems.">Review code</button>
+        <button type="button" data-prompt="Write a small test for this code.">Write a test</button>
+      </div>
     </section>
     <section id="turns" aria-label="Conversation turns"></section>
+    <section id="approvals" aria-label="Tool permissions" hidden></section>
   </main>
   <footer>
     <button type="button" id="latest" hidden>↓ Latest</button>
@@ -37,17 +56,23 @@ function chatHtml(webview, extension) {
     <form>
       <ul id="refs" aria-label="Attached context" hidden></ul>
       <label class="sr-only" for="draft">Message to Orion</label>
-      <textarea id="draft" rows="1" placeholder="Ask Orion…" maxlength="64000"></textarea>
+      <textarea id="draft" rows="1" placeholder="Ask Orion…" maxlength="64000" aria-describedby="composer-hint"></textarea>
       <div class="composer-actions">
-        <button type="button" id="context" title="Add context" aria-label="Add context">＋</button>
-        <button type="button" id="permission" class="picker" aria-label="Change permissions">Permissions</button>
-        <button type="button" id="model" class="picker" aria-label="Change model">Model</button>
-        <button type="button" id="setup" hidden>Configure model</button>
-        <button id="send" type="submit" aria-label="Send message" title="Send message">↑</button>
-        <button type="button" id="steer" title="Append to the running turn" hidden>Steer</button>
-        <button id="cancel" type="button" aria-label="Stop response" title="Stop response" hidden>■</button>
+        <button type="button" id="context" title="Add context" aria-label="Add context" aria-expanded="false" aria-controls="context-panel">＋</button>
+        <button type="button" id="configuration" aria-expanded="false" aria-controls="configuration-panel">Options</button>
+        <div class="send-actions">
+          <button type="button" id="steer" title="Append to the running turn" hidden>Steer</button>
+          <button id="cancel" type="button" aria-label="Stop response" title="Stop response" hidden>■</button>
+          <button id="send" type="submit" aria-label="Send message" title="Send message">↑</button>
+        </div>
       </div>
+      <section class="popover composer-popover" id="context-panel" aria-label="Add context" hidden>
+        <button type="button" id="attach-editor">Use active file or selection</button>
+        <button type="button" id="attach-file">Choose a file…</button>
+      </section>
+      <section class="popover composer-popover" id="configuration-panel" aria-label="Conversation options" hidden></section>
     </form>
+    <p id="composer-hint">Enter to send · Shift+Enter for a new line</p>
   </footer>
   <script nonce="${nonce}" src="${asset('dist', 'chat.js')}"></script>
 </body>

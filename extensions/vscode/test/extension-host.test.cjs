@@ -49,6 +49,7 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
   let sequence = 0;
   let prompts = 0;
   let finishBackground;
+  let permissionResult;
   const submitted = [];
   const configOptions = [
     { id: 'model', currentValue: 'model-one', type: 'select', options: [{ value: 'model-two', name: 'Model two' }] },
@@ -67,6 +68,7 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
     window: {
       createOutputChannel: () => ({ append() {}, appendLine() {}, dispose() {} }),
       registerWebviewViewProvider(_id, value) { provider = value; return noop(); },
+      onDidChangeActiveTextEditor: noop,
       async showQuickPick(items) { return items.find(item => item.id === nextPick); },
     },
     workspace: {
@@ -88,6 +90,7 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
         dispose() { wire.close = true; },
         supportsSteer: true,
         agent: {
+          async notify(method) { assert.equal(method, 'session/cancel'); },
           async request(method, params) {
             if (method === 'session/set_config_option') {
               return { configOptions: configOptions.map(option =>
@@ -128,6 +131,15 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
               status: 'completed', content: [{ type: 'diff', path: file, oldText: 'before', newText: 'after' }],
             };
             submitted.push([params.sessionId, params.prompt[0].text]);
+            if (params.prompt[0].text === 'Ask for permission') {
+              options.onUpdate({ sessionId: params.sessionId, update: question });
+              permissionResult = await options.onPermission({
+                sessionId: params.sessionId,
+                toolCall: { toolCallId: 'approval-' + prompts, title: 'Edit proof.txt' },
+                options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' }],
+              });
+              return { stopReason: permissionResult.outcome.outcome === 'cancelled' ? 'cancelled' : 'end_turn' };
+            }
             if (params.prompt[0].text === 'Slow response') {
               await new Promise(resolve => { finishBackground = resolve; });
             } else {
@@ -229,11 +241,42 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
   assert.equal(wire.close, true);
   await commands.get('orion.newSession')();
   nextPick = 'model-two';
-  await provider.receive({ type: 'configure', id: 'model', key: provider.draftKey() });
+  await provider.receive({ type: 'configure', id: 'model', value: 'model-two', key: provider.draftKey() });
   assert.equal(provider.state.model, 'model-two');
   nextPick = 'deny';
-  await provider.receive({ type: 'configure', id: 'permission', key: provider.draftKey() });
+  await provider.receive({ type: 'configure', id: 'permission', value: 'deny', key: provider.draftKey() });
   assert.equal(provider.state.configOptions.find(row => row.id === 'permission').currentValue, 'deny');
+  await provider.receive({ type: 'configure', id: 'permission', value: 'unknown', key: provider.draftKey() });
+  assert.equal(provider.state.configOptions.find(row => row.id === 'permission').currentValue, 'deny');
+
+  async function waitApproval() {
+    for (let i = 0; i < 100; i++) {
+      const approval = frames.at(-1)?.approvals?.[0];
+      if (approval) return approval;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail('Permission request did not reach the chat view');
+  }
+  const approvalKey = provider.draftKey();
+  const approvalSession = provider.state.id;
+  const needsApproval = sendText('Ask for permission', 'ask-1');
+  const approval = await waitApproval();
+  await provider.receive({ type: 'approval', key: approvalKey, id: approval.id, optionId: 'unknown' });
+  assert.equal(provider.state.approvals.size, 1);
+  await provider.receive({ type: 'resumeSession', key: approvalKey, id: second });
+  assert.equal(provider.state.id, second);
+  assert.equal(frames.at(-1).recent.find(row => row.id === approvalSession).status, 'Needs approval');
+  await provider.receive({ type: 'approval', key: approvalKey, id: approval.id, optionId: 'allow' });
+  assert.equal(permissionResult, undefined);
+  await provider.receive({ type: 'resumeSession', key: provider.draftKey(), id: approvalSession });
+  await provider.receive({ type: 'approval', key: approvalKey, id: approval.id, optionId: 'allow' });
+  await needsApproval;
+  assert.deepEqual(permissionResult, { outcome: { outcome: 'selected', optionId: 'allow' } });
+  const needsCancel = sendText('Ask for permission', 'ask-2');
+  await waitApproval();
+  await provider.receive({ type: 'cancel', key: provider.draftKey() });
+  await needsCancel;
+  assert.deepEqual(permissionResult, { outcome: { outcome: 'cancelled' } });
 
   const beforeRecovery = provider.state.id;
   await sendText('Unconfirmed request', 'unconfirmed');

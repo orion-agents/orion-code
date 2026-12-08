@@ -22,6 +22,11 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.5.3] — UNRELEASED
+
+- Improve VS Code first-run guidance and add searchable conversation controls with background turn status.
+- Keep model, permissions, context and tool approvals inside the conversation. Keep the composer actions on one row in narrow sidebars.
+
 ## [0.5.2] — UNRELEASED
 
 - Detect repeated settled tool results and ask the model to change its approach or summarize. Continued repetition receives one text-only recovery request.
