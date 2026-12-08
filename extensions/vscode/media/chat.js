@@ -292,6 +292,7 @@ find('new-session').addEventListener('click', () => {
 });
 
 let popover;
+let configurationState;
 function closePopover(restoreFocus = false) {
   if (!popover) return;
   const { panel, trigger } = popover;
@@ -312,6 +313,7 @@ for (const id of ['recent', 'context', 'configuration']) {
     panel.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
     panel.querySelector('input, button:not(:disabled)')?.focus();
+    if (id === 'configuration' && scope && configurationState?.canLoad) loadConfiguration();
   });
 }
 document.addEventListener('pointerdown', event => {
@@ -356,10 +358,16 @@ function renderRecent() {
 recentFilter.addEventListener('input', renderRecent);
 renderRecent();
 
+function loadConfiguration() {
+  send('configure', { id: 'model', key: scope });
+}
+
 function renderConfiguration(data) {
   const config = data.configOptions || [];
   const panel = find('configuration-panel');
-  const key = JSON.stringify([config, data.model, data.phase, data.busy, data.setupState]);
+  const canLoad = data.setupState === 'unchecked' && data.phase === 'idle' && !data.busy;
+  configurationState = { canLoad };
+  const key = JSON.stringify([config, data.model, data.runtimeVersion, data.phase, data.busy, data.setupState]);
   if (panel.dataset.key === key) return;
   panel.dataset.key = key;
   const containsFocus = panel.contains(document.activeElement);
@@ -385,17 +393,22 @@ function renderConfiguration(data) {
   };
   const model = current('model') || data.model;
   const settings = find('configuration');
-  settings.textContent = model ? model.split('/').at(-1) + ' ▾' : 'Options ▾';
   const detail = [model, current('permission')].filter(Boolean).join(' · ');
   settings.title = detail || 'Model and permissions';
   settings.setAttribute('aria-label', 'Model and permissions' + (detail ? ', ' + detail : ''));
-  if (!sections.length && ['ready', 'unchecked'].includes(data.setupState)) {
-    const load = button(data.busy ? 'Connecting…' : 'Load conversation options', () => {
-      send('configure', { id: 'model', key: scope });
-    });
-    load.disabled = data.busy || data.phase !== 'idle' || data.setupState === 'ready';
-    if (data.setupState === 'ready') load.textContent = 'No options available from this CLI';
+  if (!sections.length && data.setupState === 'unchecked') {
+    const load = button(data.busy || data.phase === 'connecting' ? 'Loading model and permissions…' : 'Load model and permissions', loadConfiguration);
+    load.disabled = !canLoad;
     sections.push(load);
+  } else if (data.setupState === 'ready' && sections.length < 2) {
+    const unavailable = ['model', 'permission'].filter(id => !config.some(group => group.id === id));
+    const missing = unavailable.map(id => id === 'model' ? 'model selection' : 'permissions').join(' or ');
+    const runtime = data.runtimeVersion ? 'Orion CLI ' + data.runtimeVersion : 'This Orion CLI';
+    sections.push(element('p', 'muted', runtime + ' does not provide ' + missing +
+      ' to the editor. Use Orion CLI 0.5.2 or later.'));
+  }
+  if (config.length && ['running', 'stopping'].includes(data.phase)) {
+    sections.push(element('p', 'muted', 'Change settings after the current turn ends.'));
   }
   if (data.setupState === 'missingCli') {
     sections.push(element('p', 'muted', 'Install the Orion CLI or set its full path in VS Code settings.'));

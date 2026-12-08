@@ -59,7 +59,7 @@ function chatHtml(webview, extension) {
       <textarea id="draft" rows="1" placeholder="Ask Orion…" maxlength="64000" aria-describedby="composer-hint"></textarea>
       <div class="composer-actions">
         <button type="button" id="context" title="Add context" aria-label="Add context" aria-expanded="false" aria-controls="context-panel">＋</button>
-        <button type="button" id="configuration" aria-expanded="false" aria-controls="configuration-panel">Options</button>
+        <button type="button" id="configuration" aria-label="Model and permissions" aria-expanded="false" aria-controls="configuration-panel">Model · Access ▾</button>
         <div class="send-actions">
           <button type="button" id="steer" title="Append to the running turn" hidden>Steer</button>
           <button id="cancel" type="button" aria-label="Stop response" title="Stop response" hidden>■</button>

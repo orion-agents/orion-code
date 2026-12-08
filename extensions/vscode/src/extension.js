@@ -258,6 +258,7 @@ class OrionChat {
       title: state.id ? this.record(state.folder).recent.find(row => row.id === state.id)?.title : undefined,
       folder: state.folder?.name,
       model: state.model,
+      runtimeVersion: state.link?.version,
       configOptions: state.configOptions || [],
       recent: state.folder ? this.recent(state.folder) : [],
       canAttachEditor: this.canAttachEditor(state.folder),
@@ -569,6 +570,7 @@ class OrionChat {
     try {
       await this.ensureConnection(state);
       if (this.state !== state || state.closed) return;
+      if (inline && value === undefined) return;
       const option = state.configOptions.find(option => option.id === id);
       if (!option) {
         if (!inline && id === 'model') await this.setup();
