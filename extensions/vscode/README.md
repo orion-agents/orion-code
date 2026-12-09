@@ -18,7 +18,9 @@ Orion runs locally in the selected folder and uses the same model configuration 
 
 Press Enter to send. When Orion is running, Enter adds the message to the current conversation's queue. Use **Steer** to append instructions directly to the active turn. Switch conversations while a response runs, or remove a pending message from the queue. Pending messages are kept while the extension host remains open.
 
-Select a configured model and choose **Ask before sensitive actions**, **Read only**, or **Allow workspace actions** from the composer. These controls and steering require Orion CLI 0.5.2. The model is saved with the conversation. The permission choice applies to the current connection and can be changed between turns.
+Open **Recent conversations** in the chat header to search by title or recent prompt and see background work that is running or waiting for approval. Use **New conversation** to start in the current folder.
+
+Open **Model and permissions** in the composer to select a configured model or choose **Ask before sensitive actions**, **Read only**, or **Allow workspace actions**. These controls and steering require Orion CLI 0.5.2 or later. The model is saved with the conversation. The permission choice applies to the current connection and can be changed between turns. When Orion requests an approval, respond in that conversation.
 
 ## Build a VSIX
 

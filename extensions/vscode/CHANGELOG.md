@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.3
+
+- Start from example prompts and see model setup status in the chat view.
+- Open, search, and switch conversations from the sidebar, with running and approval states visible for background work.
+- Use a compact composer with chat-local model, permissions, and context controls. Tool approvals appear in the conversation.
+
 ## 0.5.2
 
 - Show your message immediately and clear the draft while Orion connects.

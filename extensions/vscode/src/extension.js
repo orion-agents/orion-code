@@ -24,7 +24,6 @@ class OrionChat {
     this.records = new Map();
     this.snapshots = new Map();
     this.submitted = new Set();
-    this.approvals = Promise.resolve();
     this.states = new Set();
     this.state = this.createState();
   }
@@ -32,6 +31,7 @@ class OrionChat {
   createState(folder, id) {
     const state = {
       folder, id, untitledDraft: blank(), key: randomUUID(), transcript: new Transcript(folder?.uri.fsPath), queue: [],
+      approvals: new Map(),
     };
     this.states.add(state);
     return state;
@@ -115,13 +115,22 @@ class OrionChat {
           break;
         }
         case 'configure':
-          if (this.isCurrentDraft(message.key)) await this.configure(message.id);
+          if (this.isCurrentDraft(message.key)) await this.configure(message.id, message.value, true);
+          break;
+        case 'approval':
+          if (this.isCurrentDraft(message.key)) this.state.approvals.get(message.id)?.respond(message.optionId);
+          break;
+        case 'newSession':
+          if (this.isCurrentDraft(message.key)) await this.newConversation(true);
+          break;
+        case 'resumeSession':
+          if (this.isCurrentDraft(message.key)) await this.resumeSession(this.state.folder, message.id);
           break;
         case 'cancel':
-          await this.cancel();
+          if (this.isCurrentDraft(message.key)) await this.cancel();
           break;
         case 'context':
-          await this.pickContext();
+          if (this.isCurrentDraft(message.key) && !this.busy) await this.pickContext(message.action);
           break;
         case 'removeContext':
           if (this.isCurrentDraft(message.key)) {
@@ -140,9 +149,6 @@ class OrionChat {
           break;
         case 'setup':
           await this.setup();
-          break;
-        case 'history':
-          await this.history();
           break;
       }
     } catch (error) {
@@ -252,7 +258,13 @@ class OrionChat {
       title: state.id ? this.record(state.folder).recent.find(row => row.id === state.id)?.title : undefined,
       folder: state.folder?.name,
       model: state.model,
+      runtimeVersion: state.link?.version,
       configOptions: state.configOptions || [],
+      recent: state.folder ? this.recent(state.folder) : [],
+      canAttachEditor: this.canAttachEditor(state.folder),
+      approvals: [...state.approvals.values()].map(approval => approval.view),
+      setupState: state.needsSetup || (state.link ? 'ready' :
+        state.folder ? 'unchecked' : 'noFolder'),
       canSteer: Boolean(state.turn?.turnId && state.link?.supportsSteer && !state.turn.stopping),
       queue: state.queue.map(job => ({ id: job.id, text: job.draft.text })),
       queuePaused: Boolean(state.paused),
@@ -261,7 +273,6 @@ class OrionChat {
       phase: this.phase,
       message,
       busy: Boolean(this.busy),
-      needsSetup: state.needsSetup,
       turns: state.transcript.read(full),
       draft: includeDraft || full ? this.draftView() : undefined,
     });
@@ -410,6 +421,7 @@ class OrionChat {
       }
       state.uncertain = false;
       state.notice = undefined;
+      state.needsSetup = false;
       this.updateOptions(state, result);
       this.remember(state);
       if (state === this.state) this.render(Boolean(replay), true);
@@ -511,7 +523,8 @@ class OrionChat {
       turn.controller.abort();
       if (state.turn === turn) state.turn = undefined;
       if (!state.queue.length && !state.uncertain) state.paused = false;
-      render();
+      if (state === this.state) render();
+      else this.render();
       this.releaseBackground(state);
       void this.drain(state);
     }
@@ -549,27 +562,30 @@ class OrionChat {
       result._meta?.orion?.model || state.model;
   }
 
-  async configure(id) {
+  async configure(id, value, inline = false) {
     const state = this.state;
     if (this.busy || state.turn || !['model', 'permission'].includes(id)) return;
     state.configuring = true;
     this.render();
     try {
       await this.ensureConnection(state);
+      if (this.state !== state || state.closed) return;
+      if (inline && value === undefined) return;
       const option = state.configOptions.find(option => option.id === id);
       if (!option) {
-        if (id === 'model') await this.setup();
-        else this.report(new Error('Update Orion CLI to 0.5.2 to change conversation permissions.'), state);
+        if (!inline && id === 'model') await this.setup();
+        else this.report(new Error('Update Orion CLI to 0.5.2 or later for conversation configuration.'), state);
         return;
       }
-      const selected = await vscode.window.showQuickPick(option.options.map(item => ({
+      const selected = inline ? value : (await vscode.window.showQuickPick(option.options.map(item => ({
         id: item.value,
         label: item.name,
         description: item.value === option.currentValue ? 'Current' : item.description,
-      })), { title: 'Orion Code · ' + option.name });
-      if (!selected || selected.id === option.currentValue) return;
+      })), { title: 'Orion Code · ' + option.name }))?.id;
+      if (state.closed || !state.link || selected === option.currentValue ||
+          !option.options.some(item => item.value === selected)) return;
       const result = await state.link.agent.request('session/set_config_option', {
-        sessionId: state.id, configId: id, value: selected.id,
+        sessionId: state.id, configId: id, value: selected,
       });
       this.updateOptions(state, result);
       state.notice = undefined;
@@ -613,43 +629,54 @@ class OrionChat {
     turn.accepted = true;
     state.transcript.settle(turn.entry, 'running');
     state.transcript.permission(toolCall, true);
-    if (state === this.state) this.render();
-    const confirm = async () => {
-      if (turn.controller.signal.aborted || signal?.aborted) return cancelled;
-      const cancellation = new vscode.CancellationTokenSource();
-      const abort = () => cancellation.cancel();
-      turn.controller.signal.addEventListener('abort', abort, { once: true });
-      signal?.addEventListener('abort', abort, { once: true });
-      try {
-        const chosen = await vscode.window.showQuickPick(
-          options.map(option => ({ label: option.name, id: option.optionId, kindOfDecision: option.kind })),
-          {
-            title: 'Orion Code · ' + (toolCall.title || 'Tool permission'),
-            placeHolder: this.record(state.folder).recent.find(row => row.id === state.id)?.title,
-            ignoreFocusOut: true,
-          },
-          cancellation.token
-        );
-        return chosen && !cancellation.token.isCancellationRequested
-          ? { outcome: { outcome: 'selected', optionId: chosen.id } }
-          : cancelled;
-      } finally {
+    const id = randomUUID();
+    const result = await new Promise(resolve => {
+      const finish = decision => {
+        if (!state.approvals.delete(id)) return;
         turn.controller.signal.removeEventListener('abort', abort);
         signal?.removeEventListener('abort', abort);
-        cancellation.dispose();
-      }
-    };
-    const decision = this.approvals.then(confirm);
-    this.approvals = decision.catch(() => cancelled);
-    try {
-      const result = await decision;
-      const rejected = result.outcome.outcome === 'selected' &&
-        options.find(option => option.optionId === result.outcome.optionId)?.kind.startsWith('reject');
-      state.transcript.permission(toolCall, false, rejected ? 'rejected' : undefined);
-      return result;
-    } finally {
-      if (state === this.state) this.scheduleRender();
-    }
+        resolve(decision);
+      };
+      const abort = () => finish(cancelled);
+      state.approvals.set(id, {
+        view: {
+          id, title: toolCall.title || 'Tool permission',
+          options: options.map(option => ({ id: option.optionId, name: option.name, kind: option.kind })),
+        },
+        respond: optionId => {
+          if (optionId === null) return abort();
+          if (options.some(option => option.optionId === optionId)) {
+            finish({ outcome: { outcome: 'selected', optionId } });
+          }
+        },
+      });
+      turn.controller.signal.addEventListener('abort', abort, { once: true });
+      signal?.addEventListener('abort', abort, { once: true });
+      this.render();
+    });
+    const rejected = result.outcome.outcome === 'selected' &&
+      options.find(option => option.optionId === result.outcome.optionId)?.kind.startsWith('reject');
+    state.transcript.permission(toolCall, false, rejected ? 'rejected' : undefined);
+    this.render();
+    return result;
+  }
+
+  recent(folder) {
+    const active = new Map([...this.states]
+      .filter(state => state.id && keyFor(state.folder) === keyFor(folder))
+      .map(state => [state.id, state]));
+    return this.record(folder).recent.map(row => {
+      const state = active.get(row.id);
+      const status = state?.approvals.size ? 'Needs approval' : state?.turn?.stopping ? 'Stopping' :
+        state?.turn ? 'Running' : state?.queue.length ? 'Queued' : '';
+      return { ...row, current: state === this.state, status };
+    });
+  }
+
+  async resumeSession(folder, id) {
+    if (this.busy || !folder || !this.record(folder).recent.some(row => row.id === id) ||
+        id === this.state.id && this.state.link) return;
+    await this.run(() => this.startSession(folder, id));
   }
 
   async history() {
@@ -671,14 +698,13 @@ class OrionChat {
       title: 'Orion Code · Recent conversations',
       placeHolder: 'Search recent conversations',
     });
-    if (!selected || selected.id === this.state.id && this.state.link) return;
-    await this.run(() => this.startSession(folder, selected.id));
+    if (selected) await this.resumeSession(folder, selected.id);
   }
 
-  async newConversation() {
+  async newConversation(preferCurrent = false) {
     if (this.busy) return;
     await this.run(async () => {
-      const folder = await this.pickFolder(false);
+      const folder = await this.pickFolder(preferCurrent);
       if (folder) await this.startSession(folder);
     });
   }
@@ -707,41 +733,40 @@ class OrionChat {
     return this.attach(folder, editor.document.uri, text, start, lines);
   }
 
-  async pickContext() {
-    const folder = this.state.folder || await this.pickFolder();
-    if (!folder) return;
+  canAttachEditor(folder) {
     const editor = vscode.window.activeTextEditor;
-    const inFolder = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri)?.uri.toString() === keyFor(folder);
-    const action = await vscode.window.showQuickPick([
-      ...(inFolder ? [{ label: editor.selection.isEmpty ? 'Current file' : 'Current selection', active: true }] : []),
-      { label: 'Search workspace files…', active: false },
-    ], { title: 'Orion Code · Add context' });
-    if (!action) return;
-    if (action.active) {
+    const editorFolder = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
+    return Boolean(editorFolder && editor.document.uri.scheme === 'file' &&
+      (!folder || keyFor(editorFolder) === keyFor(folder)));
+  }
+
+  async pickContext(action) {
+    if (action === 'editor') {
       await this.attachEditor();
       return;
     }
-    const files = await vscode.workspace.findFiles(
-      new vscode.RelativePattern(folder, '**/*'), '**/{.git,node_modules}/**', 5000
-    );
-    const choices = files.map(uri => ({ label: relativeFile(folder.uri.fsPath, uri.fsPath), uri }));
-    const selected = await vscode.window.showQuickPick(choices, {
-      title: 'Orion Code · Attach file',
-      placeHolder: files.length === 5000 ? 'Search the first 5,000 files or attach from the editor' : 'Search workspace files',
-    });
-    if (selected) await this.attach(folder, selected.uri);
+    if (action !== 'file') return;
+    const state = this.state;
+    const folder = state.folder || await this.pickFolder();
+    if (!folder || state !== this.state) return;
+    const [selected] = await vscode.window.showOpenDialog({
+      defaultUri: folder.uri, canSelectFiles: true, canSelectFolders: false, openLabel: 'Attach to Orion',
+    }) || [];
+    if (selected?.scheme === 'file' && state === this.state) await this.attach(folder, selected);
   }
 
   async attach(folder, uri, text, start, lines) {
+    const state = this.state;
     if (!this.folders().some(candidate => keyFor(candidate) === keyFor(folder))) return;
     if (this.state.folder && keyFor(this.state.folder) !== keyFor(folder)) {
       throw new Error('Switch to the file’s folder before attaching it to a conversation.');
     }
     await this.workspaceFile(folder, uri.fsPath);
+    if (this.state !== state || state.closed) return;
     const file = relativeFile(folder.uri.fsPath, uri.fsPath);
     if (!this.state.folder) {
-      this.state = { folder, transcript: new Transcript(folder.uri.fsPath) };
-      this.saveDraft(this.looseDraft);
+      state.folder = folder;
+      state.transcript.root = folder.uri.fsPath;
       }
     const draft = this.draft();
     const label = file + (lines || '');
@@ -835,7 +860,8 @@ class OrionChat {
     state.notice = detail;
     this.output.appendLine(detail);
     if (state === this.state) {
-      state.needsSetup = /configure a model|orion init|cli was not found/i.test(detail);
+      state.needsSetup = /cli was not found/i.test(detail) ? 'missingCli' :
+        error?.code === -32000 || /configure a model|orion init/i.test(detail) ? 'needsSetup' : false;
       this.render();
     }
   }
@@ -884,6 +910,9 @@ function activate(context) {
     vscode.commands.registerCommand('orion.resumeSession', async () => { await focus(); await chat.history(); }),
     vscode.commands.registerCommand('orion.cancel', () => chat.cancel()),
     vscode.commands.registerCommand('orion.setup', () => chat.setup().catch(error => chat.report(error))),
+    vscode.commands.registerCommand('orion.selectModel', () => chat.configure('model')),
+    vscode.commands.registerCommand('orion.selectPermissions', () => chat.configure('permission')),
+    vscode.window.onDidChangeActiveTextEditor(() => chat.render()),
     vscode.commands.registerCommand('orion.showOutput', () => output.show()),
     vscode.commands.registerCommand('orion.sendSelection', () => add(true)),
     vscode.commands.registerCommand('orion.attachFile', () => add(false)),

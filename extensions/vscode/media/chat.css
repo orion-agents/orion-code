@@ -14,12 +14,15 @@ body {
   height: 100vh;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
   background: var(--panel);
   color: var(--text);
   font: var(--vscode-font-size)/1.5 var(--vscode-font-family);
 }
 
 header {
+  position: relative;
+  z-index: 2;
   min-width: 0;
   padding: 10px 14px 9px;
   border-bottom: 1px solid var(--line);
@@ -29,7 +32,7 @@ header h1, header p { margin: 0; overflow: hidden; text-overflow: ellipsis; whit
 header h1 { font-size: 1.08em; font-weight: 600; }
 header p { color: var(--muted); font-size: .92em; }
 
-button, textarea, summary { font: inherit; }
+button, textarea, input, summary { font: inherit; }
 button {
   border: 1px solid transparent;
   border-radius: 5px;
@@ -39,7 +42,7 @@ button {
 }
 button:hover:enabled, summary:hover { background: var(--hover); }
 button:disabled { opacity: .5; cursor: default; }
-button:focus-visible, textarea:focus-visible, main:focus-visible, a:focus-visible, summary:focus-visible {
+button:focus-visible, textarea:focus-visible, input:focus-visible, main:focus-visible, a:focus-visible, summary:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
   outline-offset: 1px;
 }
@@ -51,10 +54,12 @@ main {
   padding: 0 14px;
   scrollbar-gutter: stable;
 }
+#onboarding { max-width: 54rem; margin: 8px auto 0; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; }
+#onboarding p { margin: 0; color: var(--muted); }
 #empty {
   margin: 0 auto;
   max-width: 22rem;
-  min-height: 100%;
+  min-height: 75%;
   display: grid;
   align-content: center;
   justify-items: center;
@@ -65,6 +70,22 @@ main {
 #empty img { height: 31px; width: 31px; margin-bottom: 2px; }
 #empty h1 { margin: 0; font-size: 1.18em; font-weight: 600; }
 #empty p { margin: 0; color: var(--muted); }
+.session-row, .send-actions { display: flex; align-items: center; gap: 3px; }
+.session-info { flex: 1; min-width: 0; }
+.session-row button { flex: none; min-width: 28px; min-height: 27px; }
+#recent.has-background { position: relative; }
+#recent.has-background::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--vscode-focusBorder);
+}
+.examples { display: flex; justify-content: center; flex-wrap: wrap; gap: 4px; }
+.examples button { border-color: var(--line); }
 #turns { max-width: 54rem; margin: 0 auto; }
 
 .turn { padding: 14px 0; min-width: 0; }
@@ -156,6 +177,7 @@ footer {
 @keyframes spin { to { transform: rotate(1turn); } }
 @media (prefers-reduced-motion: reduce) { #spinner { animation: none; } }
 form {
+  position: relative;
   max-width: 54rem;
   margin: 0 auto;
   border: 1px solid var(--vscode-input-border, var(--vscode-widget-border, var(--line)));
@@ -198,13 +220,14 @@ textarea:focus-visible { outline: none; }
   line-height: 1.4;
 }
 #refs .remove { flex: none; }
-.composer-actions { min-width: 0; display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-#context, #send, #cancel { min-height: 27px; min-width: 28px; }
-#send, #cancel { margin-left: auto; border-radius: 6px; }
+.composer-actions { min-width: 0; display: flex; align-items: center; gap: 3px; }
+#context, #send, #cancel { flex: none; min-height: 27px; min-width: 26px; }
+#send, #cancel { border-radius: 6px; }
 #send { background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-weight: 700; }
 #send:hover:enabled { background: var(--vscode-button-hoverBackground); }
 #cancel { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); font-size: .8em; }
-#model { color: var(--muted); max-width: 50%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#configuration { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.send-actions { flex: none; margin-inline-start: auto; white-space: nowrap; }
 #setup { color: var(--vscode-textLink-foreground); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .vscode-high-contrast form, .vscode-high-contrast-light form { border-color: var(--vscode-contrastBorder); }
@@ -215,9 +238,47 @@ textarea:focus-visible { outline: none; }
 #queue-items { list-style: none; padding: 0; margin: 0; max-height: 86px; overflow: auto; }
 .queue-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #recover, #restore-unconfirmed { display: block; margin: 0 auto 4px; }
-#send { margin-left: auto; }
-#cancel { margin-left: 0; }
-.picker { max-width: 42%; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#composer-hint { margin: 3px auto 0; max-width: 54rem; padding-inline: 4px; color: var(--muted); font-size: .85em; }
+.popover {
+  position: absolute;
+  z-index: 1;
+  inset-inline: 8px;
+  max-height: min(55vh, 390px);
+  overflow: auto;
+  padding: 5px;
+  border: 1px solid var(--vscode-widget-border, var(--vscode-focusBorder));
+  border-radius: 7px;
+  background: var(--vscode-editorWidget-background, var(--panel));
+  box-shadow: 0 4px 12px var(--vscode-widget-shadow);
+}
+#recent-panel { top: calc(100% + 3px); }
+.composer-popover { bottom: calc(100% + 5px); }
+.popover button {
+  display: block;
+  width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+  padding: 4px 6px;
+}
+.popover button[aria-pressed="true"], .popover button[aria-current="true"] {
+  background: var(--vscode-list-inactiveSelectionBackground);
+  border-inline-start-color: var(--vscode-focusBorder);
+}
+.popover small { display: block; color: var(--muted); }
+.popover input {
+  width: 100%;
+  padding: 4px 6px;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, var(--line));
+}
+.option-group h2, .approval h2 { font-size: 1em; margin: 4px 6px; }
+.muted { color: var(--muted); margin: 6px; }
+#approvals { max-width: 54rem; margin: 0 auto; }
+.approval { margin: 7px 0; padding: 5px 7px; border: 1px solid var(--vscode-focusBorder); border-radius: 7px; }
+.approval p { margin: 4px 6px; overflow-wrap: anywhere; }
+.approval-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.approval-actions button { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
 .steering { margin: 6px 0; padding: 6px 8px; border-inline-start: 2px solid var(--vscode-focusBorder); }
 .steering p { margin: 3px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .steering small { color: var(--muted); }
