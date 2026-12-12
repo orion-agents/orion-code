@@ -2,7 +2,7 @@
   "name": "orion-code",
   "displayName": "Orion Code",
   "description": "Use the Orion Code coding agent in your VS Code workspace via ACP.",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "publisher": "orion-agents",
   "license": "MIT",
   "icon": "media/marketplace-icon.png",

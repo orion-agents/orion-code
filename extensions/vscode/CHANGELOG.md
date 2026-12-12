@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.4
+
+- Drag the handle above the message input to resize it. Double-click the handle to return to automatic sizing.
+- Queue with Enter while Orion runs. Use the shortcut or a queued message's Steer action to update the current turn.
+- Edit pending messages in place. Reopen VS Code to recover a paused queue and review any unconfirmed deliveries before resuming.
+
 ## 0.5.3
 
 - Start from example prompts and see model setup status in the chat view.

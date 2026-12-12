@@ -49,6 +49,7 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
   let sequence = 0;
   let prompts = 0;
   let finishBackground;
+  let finishQueuedSteer;
   let permissionResult;
   const submitted = [];
   const configOptions = [
@@ -99,7 +100,11 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
             }
             if (method === '_orion/steer') {
               assert.equal(params.turnId, 'live-' + prompts);
+              if (params.text === 'Later one') throw new Error('Fixture rejected steer');
               submitted.push([params.sessionId, params.text]);
+              if (params.text === 'Promote this') {
+                await new Promise(resolve => { finishQueuedSteer = resolve; });
+              }
               return {};
             }
             if (method === 'session/new') {
@@ -158,14 +163,15 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
   };
   source(vscode, transport).activate(context);
   t.after(() => provider.dispose());
-  provider.resolveWebviewView({
+  const view = {
     webview: {
       cspSource: 'https://local.test', asWebviewUri: value => value.fsPath,
       async postMessage(value) { frames.push(value); },
       onDidReceiveMessage: noop,
     },
     onDidDispose: noop,
-  });
+  };
+  provider.resolveWebviewView(view);
   await provider.receive({ type: 'ready' });
   const request = key => ({ type: 'send', text: 'Read the file', key, requestId: 'send-1' });
   await provider.receive(request(provider.draftKey()));
@@ -211,6 +217,8 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
   assert.equal(provider.state.transcript.turns.at(-1).text, 'Slow response');
   assert.equal(provider.state.transcript.turns.at(-1).status, 'sending');
   assert.equal(provider.draft().text, '');
+  assert.equal(frames.at(-1).hasActiveTurn, true);
+  assert.equal(frames.at(-1).steerTurnId, undefined);
   for (let i = 0; i < 100 && !finishBackground && provider.state.turn; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(typeof finishBackground, 'function', frames.at(-1)?.message);
   const background = provider.state;
@@ -220,22 +228,47 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
     update: { sessionUpdate: 'user_message_chunk', _meta: { orion: { promptAccepted: true, turnId: 'live-' + prompts } } },
   });
   await sendText('Append now', 'steer', true);
+  assert.equal(frames.at(-1).steerTurnId, 'live-' + prompts);
   assert.equal(background.transcript.turns.at(-1).items.at(-1).text, 'Append now');
   await sendText('Later one', 'queue-one');
   await sendText('Remove this', 'queue-removed');
+  await sendText('Promote this', 'queue-promote');
   await sendText('Later two', 'queue-two');
   await provider.receive({ type: 'removeQueued', key: provider.draftKey(), id: 'queue-removed' });
+  const promote = { type: 'steerQueued', key: provider.draftKey(), id: 'queue-promote', turnId: 'live-' + prompts };
+  await provider.receive({ ...promote, turnId: 'old-turn' });
+  assert.equal(finishQueuedSteer, undefined);
+  await provider.receive({ ...promote, id: 'queue-one' });
+  assert.match(frames.at(-1).message, /Your message is queued/);
+  assert.deepEqual(background.queue.map(job => job.id), ['queue-one', 'queue-promote', 'queue-two']);
+
+  const promotion = provider.receive(promote);
+  await provider.receive(promote);
+  await provider.receive({ type: 'removeQueued', key: promote.key, id: promote.id });
+  assert.equal(frames.at(-1).queue.find(job => job.id === promote.id).delivery, 'steering');
+  await provider.receive({ type: 'startQueueEdit', key: promote.key, id: 'queue-two' });
+  assert.equal(frames.at(-1).queueEdit.text, 'Later two');
+  await provider.receive({ type: 'saveQueueEdit', key: promote.key, id: 'queue-two', text: 'Later two revised' });
   nextPick = second;
   await commands.get('orion.resumeSession')();
   assert.equal(provider.state.id, second);
+  assert.equal(frames.at(-1).hasActiveTurn, false);
+  assert.equal(frames.at(-1).steerTurnId, undefined);
   assert.equal(wire.close, false);
-  assert.equal(background.queue.length, 2);
+  assert.equal(background.queue.length, 3);
   finishBackground();
   await slow;
-  for (let i = 0; i < 100 && background.turn; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(background.turn, undefined);
-  assert.deepEqual(submitted.slice(-4), [
-    [first, 'Slow response'], [first, 'Append now'], [first, 'Later one'], [first, 'Later two'],
+  assert.equal(background.queue.length, 3);
+  finishQueuedSteer();
+  await promotion;
+  for (let i = 0; i < 100 && (background.turn || background.queue.length); i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(background.turn, undefined);
+  assert.deepEqual(submitted.slice(-5), [
+    [first, 'Slow response'], [first, 'Append now'], [first, 'Promote this'],
+    [first, 'Later one'], [first, 'Later two revised'],
   ]);
   assert.equal(provider.draft().text, 'Second draft');
   assert.equal(wire.close, true);
@@ -287,4 +320,51 @@ test('hosts workspace drafts, suppresses duplicate sends, keeps failed switches,
   await provider.receive({ type: 'restoreUnconfirmed', key: provider.draftKey() });
   assert.equal(provider.draft().text, 'Unconfirmed request');
   assert.equal(provider.state.recoveryDraft, undefined);
+
+  await commands.get('orion.newSession')();
+  const restartId = provider.state.id;
+  finishBackground = undefined;
+  const initialTurn = sendText('Slow response', 'restart-initial');
+  async function waitUntil(condition) {
+    for (let i = 0; i < 100 && !condition(); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(condition());
+  }
+  await waitUntil(() => finishBackground);
+  const releaseInitial = finishBackground;
+  await sendText('Slow response', 'restart-dispatched');
+  await sendText('Pending initial text', 'restart-pending');
+  const pending = { key: provider.draftKey(), id: 'restart-pending' };
+  await provider.receive({ ...pending, type: 'startQueueEdit' });
+  releaseInitial();
+  await initialTurn;
+  assert.equal(finishBackground, releaseInitial);
+  await provider.receive({ ...pending, type: 'saveQueueEdit', text: 'Pending revised text' });
+  await waitUntil(() => finishBackground !== releaseInitial);
+  const releaseDispatched = finishBackground;
+  assert.equal(provider.state.queue[0].delivery, 'sending');
+  const countBeforeRestart = submitted.length;
+  provider.dispose();
+
+  broken = restartId;
+  source(vscode, transport).activate(context);
+  provider.resolveWebviewView(view);
+  await provider.receive({ type: 'ready' });
+  releaseDispatched();
+  assert.equal(provider.state.id, restartId);
+  assert.match(frames.at(-1).message, /Cannot load/);
+  assert.equal(frames.at(-1).queuePaused, true);
+  assert.deepEqual(frames.at(-1).queue, [
+    { id: 'restart-dispatched', text: 'Slow response', delivery: 'unconfirmed' },
+    { id: 'restart-pending', text: 'Pending revised text', delivery: undefined },
+  ]);
+  const key = provider.draftKey();
+  broken = undefined;
+  await provider.receive({ type: 'resumeSession', key, id: restartId });
+  await provider.receive({ type: 'resumeQueue', key });
+  assert.equal(submitted.length, countBeforeRestart);
+  await provider.receive({ type: 'removeQueued', id: 'restart-dispatched', key });
+  assert.equal(frames.at(-1).queuePaused, true);
+  await provider.receive({ type: 'resumeQueue', key });
+  await waitUntil(() => !provider.state.queue.length && !provider.state.turn);
+  assert.deepEqual(submitted.slice(countBeforeRestart), [[restartId, 'Pending revised text']]);
 });

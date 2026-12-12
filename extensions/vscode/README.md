@@ -16,7 +16,11 @@ Orion runs locally in the selected folder and uses the same model configuration 
 
 ## Conversation controls
 
-Press Enter to send. When Orion is running, Enter adds the message to the current conversation's queue. Use **Steer** to append instructions directly to the active turn. Switch conversations while a response runs, or remove a pending message from the queue. Pending messages are kept while the extension host remains open.
+Drag the handle at the top of the message input to adjust its height. Double-click the handle to restore automatic sizing.
+
+Press Enter to send and Shift+Enter for a new line. During an active response, Enter queues the message for the next turn. Press Command+Enter on macOS or Ctrl+Enter on Windows and Linux to append the draft to the active turn when the shortcut appears below the input. Click **Steer current turn** (↪) on a queued message to append it to the active turn.
+
+Use **Edit queued message** (✎) to change a pending message in place. The queue waits for you to save or cancel. After restarting VS Code, Orion restores the conversation's pending messages in a paused queue. Click **Resume** to send them in order. If delivery of a message could not be confirmed, check the conversation before returning that message to the queue or removing it.
 
 Open **Recent conversations** in the chat header to search by title or recent prompt and see background work that is running or waiting for approval. Use **New conversation** to start in the current folder.
 

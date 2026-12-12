@@ -22,6 +22,12 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.5.4] — UNRELEASED
+
+- Drag the VS Code composer to change its height, with room for the transcript and scrollable menus.
+- Queue follow-ups with Enter and steer the active turn by shortcut or from an individual queued message.
+- Edit queued follow-ups in place and recover them in a paused queue after restarting VS Code.
+
 ## [0.5.3] — UNRELEASED
 
 - Improve VS Code first-run guidance and add searchable conversation controls with background turn status.

@@ -187,17 +187,46 @@ form {
   padding: 6px 7px;
 }
 form:focus-within { border-color: var(--vscode-focusBorder); }
-textarea {
+#draft-resize {
+  display: grid;
+  place-items: center;
+  height: 12px;
+  margin: -5px -5px 1px;
+  border-radius: 7px 7px 0 0;
+  cursor: ns-resize;
+  touch-action: none;
+}
+#draft-resize::before {
+  content: '';
+  width: 32px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--muted);
+}
+#draft-resize:hover::before, #draft-resize:focus-visible::before {
+  background: var(--vscode-focusBorder);
+}
+#draft-resize:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+#draft {
   display: block;
   width: 100%;
-  min-height: 35px;
-  max-height: min(30vh, 180px);
+  min-height: var(--draft-min-height, 35px);
+  max-height: min(30vh, 180px, var(--draft-height-limit, 180px));
   field-sizing: content;
   resize: none;
+  overflow-y: auto;
   background: transparent;
   color: inherit;
   border: 0;
   padding: 3px 4px;
+}
+#draft[data-manual-height] {
+  field-sizing: fixed;
+  height: var(--draft-height);
+  max-height: var(--draft-height-limit);
 }
 textarea::placeholder { color: var(--vscode-input-placeholderForeground); }
 textarea:focus-visible { outline: none; }
@@ -208,7 +237,7 @@ textarea:focus-visible { outline: none; }
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  max-height: min(17vh, 76px);
+  max-height: min(14vh, 76px);
   overflow: auto;
 }
 #refs li {
@@ -235,8 +264,23 @@ textarea:focus-visible { outline: none; }
 #queue { max-width: 54rem; margin: 0 auto 6px; padding: 4px 7px; border: 1px solid var(--line); border-radius: 7px; }
 .queue-header, #queue li { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .queue-header { color: var(--muted); }
-#queue-items { list-style: none; padding: 0; margin: 0; max-height: 86px; overflow: auto; }
+#queue-items { list-style: none; padding: 0; margin: 0; max-height: min(16vh, 86px); overflow: auto; }
+#queue-items:has(.queue-editor) { max-height: min(32vh, 200px); }
 .queue-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-actions { display: flex; flex: none; gap: 2px; }
+.queue-actions button { min-width: 24px; min-height: 24px; }
+.queue-editor { flex: 1; min-width: 0; padding-block: 4px; }
+.queue-editor textarea {
+  display: block;
+  width: 100%;
+  max-height: 14vh;
+  resize: none;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, var(--line));
+  border-radius: 4px;
+}
+.queue-editor .queue-actions { justify-content: flex-end; }
 #recover, #restore-unconfirmed { display: block; margin: 0 auto 4px; }
 #composer-hint { margin: 3px auto 0; max-width: 54rem; padding-inline: 4px; color: var(--muted); font-size: .85em; }
 .popover {
@@ -252,7 +296,7 @@ textarea:focus-visible { outline: none; }
   box-shadow: 0 4px 12px var(--vscode-widget-shadow);
 }
 #recent-panel { top: calc(100% + 3px); }
-.composer-popover { bottom: calc(100% + 5px); }
+.composer-popover { bottom: calc(100% + 5px); max-height: min(55vh, 390px, var(--composer-popover-space, 55vh)); }
 .popover button {
   display: block;
   width: 100%;
