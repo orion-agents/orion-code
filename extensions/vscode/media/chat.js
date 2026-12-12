@@ -4,7 +4,9 @@ const vscode = acquireVsCodeApi();
 const find = id => document.getElementById(id);
 const send = (type, values) => vscode.postMessage({ type, ...values });
 const form = document.querySelector('form');
+const footer = document.querySelector('footer');
 const draft = find('draft');
+const resizeHandle = find('draft-resize');
 const transcript = find('transcript');
 const turns = find('turns');
 const rendered = new Map();
@@ -12,6 +14,9 @@ let scope;
 let submission;
 let composing = false;
 let busy = false;
+let canSteer = false;
+let queueEditor;
+const steerShortcut = navigator.platform.startsWith('Mac') ? '⌘+Enter' : 'Ctrl+Enter';
 
 let pinned = true;
 
@@ -258,9 +263,7 @@ function renderTurn(patch) {
 }
 
 function updateSend() {
-  const disabled = busy || Boolean(submission) || !draft.value.trim();
-  find('send').disabled = disabled;
-  find('steer').disabled = disabled;
+  find('send').disabled = busy || Boolean(submission) || !draft.value.trim();
 }
 
 function renderDraft(next) {
@@ -278,6 +281,82 @@ function scrollBottom() {
   pinned = true;
   find('latest').hidden = true;
 }
+
+const minimumDraftHeight = Number(resizeHandle.getAttribute('aria-valuemin'));
+const savedHeight = vscode.getState()?.composerHeight;
+let preferredDraftHeight = Number.isFinite(savedHeight) ? savedHeight : undefined;
+let draftHeightLimit = minimumDraftHeight;
+let drag;
+
+function updateComposerLayout() {
+  const historyTop = transcript.offsetTop;
+  const remainingHeight = window.innerHeight - historyTop - footer.offsetHeight + draft.offsetHeight;
+  draftHeightLimit = Math.max(minimumDraftHeight, Math.min(420, Math.floor(window.innerHeight / 2),
+    remainingHeight - 72));
+  draft.style.setProperty('--draft-height-limit', draftHeightLimit + 'px');
+  const popoverSpace = Math.max(0, form.getBoundingClientRect().top - historyTop - 5);
+  form.style.setProperty('--composer-popover-space', popoverSpace + 'px');
+  resizeHandle.setAttribute('aria-valuemax', String(draftHeightLimit));
+  resizeHandle.setAttribute('aria-valuenow', String(draft.offsetHeight));
+  if (pinned) scrollBottom();
+}
+
+function applyDraftHeight() {
+  draft.toggleAttribute('data-manual-height', preferredDraftHeight !== undefined);
+  if (preferredDraftHeight === undefined) draft.style.removeProperty('--draft-height');
+  else draft.style.setProperty('--draft-height', preferredDraftHeight + 'px');
+  updateComposerLayout();
+}
+
+function setDraftHeight(height) {
+  preferredDraftHeight = height === undefined ? undefined
+    : Math.max(minimumDraftHeight, Math.min(draftHeightLimit, Math.round(height)));
+  applyDraftHeight();
+}
+
+function saveDraftHeight() {
+  vscode.setState({ ...vscode.getState(), composerHeight: preferredDraftHeight });
+}
+
+resizeHandle.addEventListener('pointerdown', event => {
+  if (!event.isPrimary || event.button !== 0) return;
+  drag = { pointerId: event.pointerId, y: event.clientY, height: draft.offsetHeight };
+  resizeHandle.setPointerCapture(event.pointerId);
+});
+resizeHandle.addEventListener('pointermove', event => {
+  if (event.pointerId !== drag?.pointerId || (!drag.moved && event.clientY === drag.y)) return;
+  drag.moved = true;
+  setDraftHeight(drag.height + drag.y - event.clientY);
+});
+resizeHandle.addEventListener('lostpointercapture', event => {
+  if (event.pointerId !== drag?.pointerId) return;
+  if (drag.moved) saveDraftHeight();
+  drag = undefined;
+});
+resizeHandle.addEventListener('dblclick', () => {
+  setDraftHeight(undefined);
+  saveDraftHeight();
+});
+resizeHandle.addEventListener('keydown', event => {
+  const height = draft.offsetHeight;
+  switch (event.key) {
+    case 'ArrowUp': setDraftHeight(height + 16); break;
+    case 'ArrowDown': setDraftHeight(height - 16); break;
+    case 'Home': setDraftHeight(minimumDraftHeight); break;
+    case 'End': setDraftHeight(draftHeightLimit); break;
+    case 'Enter': setDraftHeight(undefined); break;
+    default: return;
+  }
+  event.preventDefault();
+  saveDraftHeight();
+});
+
+draft.style.setProperty('--draft-min-height', minimumDraftHeight + 'px');
+applyDraftHeight();
+const composerLayout = new ResizeObserver(updateComposerLayout);
+composerLayout.observe(footer);
+composerLayout.observe(find('conversation-header'));
+window.addEventListener('resize', updateComposerLayout);
 
 transcript.addEventListener('scroll', () => {
   pinned = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 36;
@@ -453,7 +532,6 @@ for (const example of document.querySelectorAll('[data-prompt]')) {
 find('resume-queue').addEventListener('click', () => send('resumeQueue', { key: scope }));
 find('recover').addEventListener('click', () => send('recover', { key: scope }));
 find('restore-unconfirmed').addEventListener('click', () => send('restoreUnconfirmed', { key: scope }));
-find('steer').addEventListener('click', () => submit(true));
 
 function submit(steer) {
   if (find('send').disabled || composing || !scope) return;
@@ -475,11 +553,104 @@ draft.addEventListener('input', () => {
   updateSend();
 });
 draft.addEventListener('keydown', event => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && !composing) {
-    event.preventDefault();
-    form.requestSubmit();
+  if (event.key !== 'Enter' || event.shiftKey || event.altKey ||
+      event.isComposing || event.keyCode === 229 || composing) return;
+  event.preventDefault();
+  if (event.repeat) return;
+  if ((event.ctrlKey || event.metaKey) && find('send').hidden) {
+    if (canSteer) submit(true);
+    return;
   }
+  submit(false);
 });
+
+function queuedEditor(edit) {
+  const values = { id: edit.id, key: scope };
+  const row = element('div', 'queue-editor');
+  const input = element('textarea');
+  input.rows = 3;
+  input.maxLength = draft.maxLength;
+  input.value = edit.text;
+  input.setAttribute('aria-label', 'Edit queued message');
+  const save = button('Save', () => send('saveQueueEdit', { ...values, text: input.value }));
+  const cancel = button('Cancel', () => send('cancelQueueEdit', values));
+  const actions = element('div', 'queue-actions');
+  actions.append(cancel, save);
+  row.append(input, actions);
+  save.disabled = !input.value.trim();
+  input.addEventListener('input', () => {
+    save.disabled = !input.value.trim();
+    send('queueEditDraft', { ...values, text: input.value });
+  });
+  return { id: edit.id, scope, input, row, save, cancel };
+}
+
+function renderQueue(data, steerTurnId) {
+  const queue = data.queue || [];
+  const edit = data.queueEdit;
+  const queueItems = find('queue-items');
+  const key = JSON.stringify([scope, steerTurnId, edit?.id, queue]);
+  find('queue').hidden = !queue.length;
+  find('queue-label').textContent = queue.length + ' queued' + (data.queuePaused ? ' · paused' : '');
+  const resume = find('resume-queue');
+  resume.hidden = !data.queuePaused || data.needsRecovery;
+  resume.disabled = data.busy || data.hasActiveTurn || Boolean(edit) || queue.some(job => job.delivery);
+  if (queueEditor && queueEditor.id === edit?.id && queueEditor.scope === scope) {
+    queueEditor.input.readOnly = Boolean(edit.saving);
+    queueEditor.save.disabled = Boolean(edit.saving) || !queueEditor.input.value.trim();
+    queueEditor.cancel.disabled = Boolean(edit.saving);
+  }
+  if (queueItems.dataset.key === key) return;
+  queueItems.dataset.key = key;
+
+  const previousEditor = queueEditor;
+  const editingFocus = previousEditor?.row.contains(document.activeElement);
+  queueEditor = !edit ? undefined : previousEditor?.id === edit.id && previousEditor.scope === scope
+    ? previousEditor : queuedEditor(edit);
+  queueItems.replaceChildren(...queue.map(job => {
+    const li = element('li');
+    if (queueEditor?.id === job.id) {
+      li.append(queueEditor.row);
+      return li;
+    }
+    const text = element('span', 'queue-text', job.text);
+    text.title = job.text;
+    const actions = element('span', 'queue-actions');
+    const values = { id: job.id, key: scope };
+    const steering = job.delivery === 'steering';
+    if (!job.delivery) {
+      const editButton = button('✎', () => send('startQueueEdit', values));
+      editButton.title = 'Edit queued message';
+      editButton.setAttribute('aria-label', editButton.title);
+      editButton.disabled = Boolean(edit);
+      actions.append(editButton);
+    }
+    if (job.delivery === 'unconfirmed') {
+      const retry = button('Retry', () => send('retryQueued', values));
+      retry.title = 'Return to the queue after checking whether the previous attempt was delivered';
+      retry.setAttribute('aria-label', 'Return unconfirmed message to queue');
+      text.textContent = 'Delivery unconfirmed · ' + job.text;
+      actions.append(retry);
+    } else if (steerTurnId || steering) {
+      const steer = button(steering ? '…' : '↪', () => {
+        draft.focus();
+        send('steerQueued', { ...values, turnId: steerTurnId });
+      });
+      steer.disabled = steering;
+      steer.title = steering ? 'Steering…' : 'Steer current turn';
+      steer.setAttribute('aria-label', steer.title);
+      actions.append(steer);
+    }
+    const remove = button('×', () => send('removeQueued', values));
+    remove.setAttribute('aria-label', 'Remove queued message');
+    remove.disabled = steering;
+    actions.append(remove);
+    li.append(text, actions);
+    return li;
+  }));
+  if (queueEditor && (queueEditor !== previousEditor || editingFocus)) queueEditor.input.focus();
+  else if (editingFocus) draft.focus();
+}
 
 window.addEventListener('message', ({ data }) => {
   if (data?.type === 'submission' && data.requestId === submission?.requestId) {
@@ -530,24 +701,9 @@ window.addEventListener('message', ({ data }) => {
   context.setAttribute('aria-label', refCount ? 'Add context, ' + refCount + ' attached' : 'Add context');
   renderConfiguration(data);
   renderApprovals(data.approvals || []);
-  const queue = data.queue || [];
-  find('queue').hidden = !queue.length;
-  find('queue-label').textContent = queue.length + ' queued' + (data.queuePaused ? ' · paused' : '');
-  find('resume-queue').hidden = !data.queuePaused || data.needsRecovery;
-  const queueItems = find('queue-items');
-  const queueKey = JSON.stringify(queue.map(job => job.id));
-  if (queueItems.dataset.key !== queueKey) {
-    queueItems.dataset.key = queueKey;
-    queueItems.replaceChildren(...queue.map(job => {
-      const li = element('li');
-      const text = element('span', 'queue-text', job.text);
-      text.title = job.text;
-      const remove = button('×', () => send('removeQueued', { id: job.id, key: scope }));
-      remove.setAttribute('aria-label', 'Remove queued message');
-      li.append(text, remove);
-      return li;
-    }));
-  }
+  const steerTurnId = data.busy ? undefined : data.steerTurnId;
+  canSteer = Boolean(steerTurnId);
+  renderQueue(data, steerTurnId);
   find('recover').hidden = !data.needsRecovery;
   find('restore-unconfirmed').hidden = data.needsRecovery || !data.hasUnconfirmed;
   find('activity').hidden = !data.message;
@@ -563,13 +719,16 @@ window.addEventListener('message', ({ data }) => {
     unchecked: 'Orion connects when you send a message or load conversation options.',
     ready: 'Connected to Orion.',
   })[data.setupState] || '';
-  const running = ['running', 'stopping'].includes(data.phase);
-  find('cancel').hidden = !running;
+  find('cancel').hidden = !data.hasActiveTurn;
   find('cancel').disabled = data.phase === 'stopping';
-  find('send').textContent = running ? 'Queue' : '↑';
-  find('send').title = running ? 'Queue for the next turn' : 'Send message';
-  find('send').setAttribute('aria-label', find('send').title);
-  find('steer').hidden = !data.canSteer;
+  const sendControl = find('send');
+  const queueing = data.hasActiveTurn || Boolean(data.queue?.length);
+  sendControl.hidden = data.hasActiveTurn;
+  sendControl.title = queueing ? 'Queue message' : 'Send message';
+  sendControl.setAttribute('aria-label', sendControl.title);
+  const enterAction = queueing ? 'Enter to queue' : 'Enter to send';
+  const steerHint = canSteer ? ' · ' + steerShortcut + ' to steer' : '';
+  find('composer-hint').textContent = enterAction + steerHint + ' · Shift+Enter for a new line';
   busy = data.busy || data.needsRecovery;
   updateSend();
   if (follow) scrollBottom();

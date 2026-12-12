@@ -29,8 +29,12 @@ class OrionChat {
   }
 
   createState(folder, id) {
+    const queue = id ? this.savedQueue(folder, id).map(job => ({
+      ...job, delivery: job.delivery ? 'unconfirmed' : undefined,
+    })) : [];
     const state = {
-      folder, id, untitledDraft: blank(), key: randomUUID(), transcript: new Transcript(folder?.uri.fsPath), queue: [],
+      folder, id, untitledDraft: blank(), key: randomUUID(), transcript: new Transcript(folder?.uri.fsPath),
+      queue, paused: queue.length > 0,
       approvals: new Map(),
     };
     this.states.add(state);
@@ -82,14 +86,23 @@ class OrionChat {
         case 'send':
           await this.submit(message);
           break;
-        case 'removeQueued': {
-          if (!this.isCurrentDraft(message.key)) break;
-          this.state.queue = this.state.queue.filter(job => job.id !== message.id);
-          this.render();
+        case 'steerQueued': {
+          if (!this.isCurrentDraft(message.key) || this.busy || !message.turnId ||
+              message.turnId !== this.steerTurnId(this.state)) break;
+          await this.steerQueued(this.state, message.id);
           break;
         }
+        case 'startQueueEdit':
+        case 'queueEditDraft':
+        case 'saveQueueEdit':
+        case 'cancelQueueEdit':
+        case 'removeQueued':
+        case 'retryQueued':
+          if (this.isCurrentDraft(message.key)) await this.editQueue(this.state, message);
+          break;
         case 'resumeQueue':
-          if (this.isCurrentDraft(message.key) && !this.state.turn && !this.state.uncertain) {
+          if (this.isCurrentDraft(message.key) && !this.busy && !this.state.turn && !this.state.uncertain &&
+              !this.state.queueEdit && !this.state.queue.some(job => job.delivery)) {
             this.state.paused = false;
             this.drain(this.state);
             this.render();
@@ -175,6 +188,75 @@ class OrionChat {
     this.store('orion.chat:' + keyFor(folder), this.record(folder));
   }
 
+  queueKey(folder, id) {
+    return 'orion.queue:' + JSON.stringify([keyFor(folder), id]);
+  }
+
+  savedQueue(folder, id) {
+    return this.context.workspaceState.get(this.queueKey(folder, id)) || [];
+  }
+
+  changeQueue(state, change) {
+    // Serialize changes so editing and claiming a message cannot replace each other's writes.
+    state.queueWrite = (state.queueWrite || Promise.resolve()).catch(() => {}).then(async () => {
+      if (state.closed) return false;
+      const next = change(state.queue);
+      if (next === state.queue) return false;
+      await this.context.workspaceState.update(this.queueKey(state.folder, state.id), next.length ? next : undefined);
+      state.queue = next;
+      return true;
+    });
+    return state.queueWrite;
+  }
+
+  setQueuedDelivery(state, id, delivery) {
+    return this.changeQueue(state, queue => queue.flatMap(job =>
+      job.id !== id ? [job] : delivery === 'remove' ? [] : [{ ...job, delivery }]));
+  }
+
+  async editQueue(state, message) {
+    const { id, type, text } = message;
+    if (!state.id) return;
+    if (type === 'startQueueEdit') {
+      const job = state.queue.find(item => item.id === id && !item.delivery);
+      if (job && !state.queueEdit && !state.draining) {
+        state.queueEdit = { id, text: job.draft.text };
+        this.render();
+      }
+      return;
+    }
+    if (type === 'queueEditDraft') {
+      if (state.queueEdit?.id === id && !state.queueEdit.saving && this.validText(text)) state.queueEdit.text = text;
+      return;
+    }
+    if (type === 'saveQueueEdit' || type === 'cancelQueueEdit') {
+      const edit = state.queueEdit;
+      if (edit?.id !== id || edit.saving) return;
+      if (type === 'saveQueueEdit') {
+        if (!this.validText(text) || !text.trim()) return;
+        edit.saving = true;
+        this.render();
+        try {
+          await this.changeQueue(state, queue => queue.map(job =>
+            job.id === id && !job.delivery ? { ...job, draft: { ...job.draft, text } } : job));
+        } finally {
+          edit.saving = false;
+        }
+      }
+      if (state.queueEdit === edit) state.queueEdit = undefined;
+    } else {
+      await this.changeQueue(state, queue => queue.flatMap(job => {
+        if (job.id !== id || state.queueEdit?.id === id ||
+            job.delivery === 'steering' || job.delivery === 'sending') return [job];
+        if (type === 'retryQueued') return [job.delivery === 'unconfirmed' ? { ...job, delivery: undefined } : job];
+        return [];
+      }));
+    }
+    if (!state.turn && !state.queue.length && !state.uncertain) state.paused = false;
+    this.render();
+    void this.drain(state);
+  }
+
   store(key, value) {
     void this.context.workspaceState.update(key, value).then(undefined, error => {
       this.output.appendLine(String(error?.message || error));
@@ -230,17 +312,19 @@ class OrionChat {
       updated: Date.now(),
     };
     if (prompt && row.title === 'New conversation') row.title = titleFor(prompt);
-    const recent = [row, ...record.recent.filter(item => item.id !== state.id)].slice(0, 30);
-    for (const stale of record.recent.slice(29)) {
-      if (!recent.some(item => item.id === stale.id)) delete record.drafts[stale.id];
-    }
+    const recent = [row, ...record.recent.filter(item => item.id !== state.id)].filter((item, index) => {
+      if (index < 30 || this.savedQueue(state.folder, item.id).length) return true;
+      delete record.drafts[item.id];
+      return false;
+    });
     record.recent = recent;
+    if (state === this.state) record.activeSession = state.id;
     this.persist(state.folder);
     if (state === this.state) this.store('orion.active-folder', keyFor(state.folder));
   }
 
   render(full = false, includeDraft = false) {
-    if (!this.view) return;
+    if (!this.view || this.disposed) return;
     const { state } = this;
     const last = state.turn?.entry;
     const activeTool = last?.items.find(item => item.status === 'pending' || item.status === 'in_progress');
@@ -265,8 +349,12 @@ class OrionChat {
       approvals: [...state.approvals.values()].map(approval => approval.view),
       setupState: state.needsSetup || (state.link ? 'ready' :
         state.folder ? 'unchecked' : 'noFolder'),
-      canSteer: Boolean(state.turn?.turnId && state.link?.supportsSteer && !state.turn.stopping),
-      queue: state.queue.map(job => ({ id: job.id, text: job.draft.text })),
+      hasActiveTurn: Boolean(state.turn),
+      steerTurnId: this.steerTurnId(state),
+      queue: state.queue.filter(job => job.delivery !== 'sending').map(job => ({
+        id: job.id, text: job.draft.text, delivery: job.delivery,
+      })),
+      queueEdit: state.queueEdit ? { ...state.queueEdit } : undefined,
       queuePaused: Boolean(state.paused),
       needsRecovery: Boolean(state.uncertain),
       hasUnconfirmed: Boolean(state.recoveryDraft),
@@ -319,8 +407,16 @@ class OrionChat {
     this.state.persistUntitled = true;
     this.state.untitledDraft = this.record(folder).drafts[UNTITLED] || blank();
     this.render(true, true);
-    const recent = this.record(folder).recent[0];
-    if (savedFolder && recent) await this.run(() => this.startSession(folder, recent.id));
+    const record = this.record(folder);
+    const recent = record.recent.find(row => row.id === record.activeSession) ?? record.recent[0];
+    if (!savedFolder || !recent) return;
+    if (this.savedQueue(folder, recent.id).length) {
+      const placeholder = this.state;
+      this.state = this.createState(folder, recent.id);
+      this.releaseBackground(placeholder);
+      this.render(true, true);
+    }
+    await this.run(() => this.startSession(folder, recent.id));
   }
 
   launcher() {
@@ -420,6 +516,7 @@ class OrionChat {
         }
       }
       state.uncertain = false;
+      if (!state.queue.length) state.paused = false;
       state.notice = undefined;
       state.needsSetup = false;
       this.updateOptions(state, result);
@@ -437,14 +534,22 @@ class OrionChat {
       ['agent_message_chunk', 'tool_call', 'tool_call_update'].includes(update.sessionUpdate);
   }
 
+  steerTurnId(state) {
+    if (state.link?.supportsSteer && !state.turn?.stopping && !state.closed && !state.uncertain) {
+      return state.turn?.turnId;
+    }
+  }
+
   async submit(message) {
     const state = this.state;
     const valid = this.isCurrentDraft(message.key) && this.validText(message.text) &&
       Boolean(message.text.trim()) && typeof message.requestId === 'string' &&
       message.requestId.length <= 100 && !this.submitted.has(message.requestId);
     const accepted = valid && !state.closed && !this.busy && !state.uncertain && state.queue.length < MAX_QUEUE;
-    void this.view?.webview.postMessage({ type: 'submission', requestId: message.requestId, accepted });
+    const acknowledge = accepted =>
+      void this.view?.webview.postMessage({ type: 'submission', requestId: message.requestId, accepted });
     if (!accepted) {
+      acknowledge(false);
       if (valid) this.report(new Error(state.uncertain
         ? 'Reopen this conversation before sending again.'
         : state.queue.length >= MAX_QUEUE ? 'The pending message queue is full.' : 'Try again when conversation settings finish updating.'), state);
@@ -453,16 +558,29 @@ class OrionChat {
     this.submitted.add(message.requestId);
     if (this.submitted.size > 128) this.submitted.delete(this.submitted.values().next().value);
     const job = { id: message.requestId, draft: { ...this.draft(state), text: message.text } };
+    const steer = message.steer && this.steerTurnId(state);
+    const queued = !steer && (state.turn || state.queue.length || state.draining || state.paused);
+    if (queued) {
+      try {
+        if (!state.id) await this.ensureConnection(state);
+        if (!await this.changeQueue(state, queue => queue.length < MAX_QUEUE ? [...queue, job] : queue)) {
+          acknowledge(false);
+          return;
+        }
+      } catch (error) {
+        acknowledge(false);
+        this.report(error, state);
+        return;
+      }
+    }
     this.notice = undefined;
     state.notice = undefined;
     this.saveDraft(blank(), state);
-    if (message.steer && state.turn?.turnId && state.link?.supportsSteer && !state.turn.stopping) {
-      return this.steer(state, job);
-    }
-    state.queue.push(job);
-    const running = this.drain(state);
-    this.render(false, true);
-    await running;
+    acknowledge(true);
+    if (steer) return this.steer(state, job, state.turn);
+    if (!queued) return this.sendPrompt(state, job);
+    this.render(false, state === this.state);
+    void this.drain(state);
   }
 
   async promptText(state, draft) {
@@ -473,18 +591,35 @@ class OrionChat {
     return text;
   }
 
-  drain(state) {
-    if (state.turn || state.paused || state.configuring || state.closed || !state.queue.length) return;
-    return this.sendPrompt(state, state.queue.shift());
+  async drain(state) {
+    const blocked = () => state.turn || state.paused || state.configuring || state.closed ||
+      state.queueEdit || !state.queue.length || state.queue.some(job => job.delivery);
+    if (state.draining || blocked()) return;
+    state.draining = true;
+    try {
+      let job;
+      const claimed = await this.changeQueue(state, queue => {
+        if (blocked()) return queue;
+        [job] = queue;
+        return [{ ...job, delivery: 'sending' }, ...queue.slice(1)];
+      });
+      if (claimed && !state.closed) void this.sendPrompt(state, job, true);
+    } catch (error) {
+      state.paused = true;
+      this.report(error, state);
+    } finally {
+      state.draining = false;
+    }
   }
 
-  async sendPrompt(state, job) {
+  async sendPrompt(state, job, fromQueue = false) {
     const { draft } = job;
     const entry = state.transcript.begin(draft.text, draft.refs);
     state.transcript.settle(entry, 'sending', 'Sending…');
     const turn = { entry, controller: new AbortController() };
     state.turn = turn;
     const render = () => { if (state === this.state) this.render(false, true); };
+    let delivery = 'remove';
     render();
     try {
       this.folders();
@@ -511,15 +646,21 @@ class OrionChat {
       state.paused = true;
       if (turn.dispatched && !state.link) {
         state.uncertain = true;
-        if (!turn.accepted) state.recoveryDraft = draft;
+        if (!fromQueue && !turn.accepted) state.recoveryDraft = draft;
       }
       const detail = state.uncertain ? 'Delivery could not be confirmed' :
         turn.accepted ? 'The turn did not finish' : 'Message failed to send';
       state.transcript.settle(turn.entry, state.uncertain ? 'interrupted' : 'failed', detail);
       const current = this.draft(state);
-      if (!turn.dispatched && !state.closed && !current.text && !current.refs.length) this.saveDraft(draft, state);
+      if (fromQueue) {
+        if (!turn.dispatched) delivery = undefined;
+        else if (!turn.accepted) delivery = 'unconfirmed';
+      } else if (!turn.dispatched && !state.closed && !current.text && !current.refs.length) {
+        this.saveDraft(draft, state);
+      }
       this.report(error, state);
     } finally {
+      if (fromQueue) await this.finishQueued(state, job, delivery);
       turn.controller.abort();
       if (state.turn === turn) state.turn = undefined;
       if (!state.queue.length && !state.uncertain) state.paused = false;
@@ -530,29 +671,72 @@ class OrionChat {
     }
   }
 
-  async steer(state, job) {
+  async finishQueued(state, job, delivery) {
+    try {
+      await this.setQueuedDelivery(state, job.id, delivery);
+    } catch (error) {
+      // A failed receipt write leaves the on-disk claim intact for restart recovery.
+      state.queue = state.queue.map(item => item.id === job.id ? { ...item, delivery: 'unconfirmed' } : item);
+      state.paused = true;
+      this.report(error, state);
+    }
+  }
+
+  async steerQueued(state, id) {
     const turn = state.turn;
+    let job;
+    const claimed = await this.changeQueue(state, queue => {
+      if (state.turn !== turn || state.queueEdit?.id === id || !this.steerTurnId(state)) return queue;
+      job = queue.find(item => item.id === id && !item.delivery);
+      return job ? queue.map(item => item === job ? { ...job, delivery: 'steering' } : item) : queue;
+    });
+    if (!claimed || state.closed) return;
+    this.notice = undefined;
+    state.notice = undefined;
+    this.render();
+    await this.steer(state, job, turn, true);
+  }
+
+  async steer(state, job, turn, fromQueue = false) {
+    const link = state.link;
+    let delivery = 'remove';
     let dispatched = false;
     try {
       const text = await this.promptText(state, job.draft);
-      if (state.turn !== turn || turn.stopping || !state.link) throw new Error('The active turn ended.');
+      if (state.turn !== turn || state.link !== link || !this.steerTurnId(state)) {
+        throw new Error('The active turn ended.');
+      }
       dispatched = true;
-      await state.link.agent.request('_orion/steer', { sessionId: state.id, turnId: turn.turnId, text });
+      await link.agent.request('_orion/steer', { sessionId: state.id, turnId: turn.turnId, text });
       state.transcript.steering(turn.entry, job.draft.text, job.draft.refs);
     } catch (error) {
       if (state.closed) return;
-      if (dispatched && !state.link) {
+      if (dispatched && state.link !== link) {
         state.uncertain = true;
-        state.recoveryDraft = job.draft;
+        state.paused = true;
+        if (fromQueue) delivery = 'unconfirmed';
+        else state.recoveryDraft = job.draft;
         state.transcript.steering(turn.entry, job.draft.text, job.draft.refs, 'Delivery could not be confirmed');
         this.report(error, state);
       } else {
-        state.queue.push(job);
-        state.notice = 'Could not steer the active turn. Your message was queued.';
-        void this.drain(state);
+        if (fromQueue) delivery = undefined;
+        else {
+          try {
+            await this.changeQueue(state, queue => [...queue, job]);
+          } catch (saveError) {
+            state.recoveryDraft = job.draft;
+            this.report(saveError, state);
+            return;
+          }
+        }
+        state.notice = 'Could not steer the active turn. Your message is queued.';
       }
     } finally {
+      if (fromQueue) await this.finishQueued(state, job, delivery);
+      if (!state.turn && !state.queue.length && !state.uncertain) state.paused = false;
       if (state === this.state) this.render(false, true);
+      this.releaseBackground(state);
+      void this.drain(state);
     }
   }
 
@@ -668,7 +852,7 @@ class OrionChat {
     return this.record(folder).recent.map(row => {
       const state = active.get(row.id);
       const status = state?.approvals.size ? 'Needs approval' : state?.turn?.stopping ? 'Stopping' :
-        state?.turn ? 'Running' : state?.queue.length ? 'Queued' : '';
+        state?.turn ? 'Running' : (state?.queue.length ?? this.savedQueue(folder, row.id).length) ? 'Queued' : '';
       return { ...row, current: state === this.state, status };
     });
   }

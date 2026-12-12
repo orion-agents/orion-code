@@ -54,6 +54,8 @@ function chatHtml(webview, extension) {
     <button type="button" id="recover" hidden>Reopen conversation</button>
     <button type="button" id="restore-unconfirmed" hidden>Restore unconfirmed message</button>
     <form>
+      <div id="draft-resize" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Resize message input"
+        aria-controls="draft" aria-valuemin="35" aria-valuenow="35" title="Drag to resize · Double-click to reset"></div>
       <ul id="refs" aria-label="Attached context" hidden></ul>
       <label class="sr-only" for="draft">Message to Orion</label>
       <textarea id="draft" rows="1" placeholder="Ask Orion…" maxlength="64000" aria-describedby="composer-hint"></textarea>
@@ -61,7 +63,6 @@ function chatHtml(webview, extension) {
         <button type="button" id="context" title="Add context" aria-label="Add context" aria-expanded="false" aria-controls="context-panel">＋</button>
         <button type="button" id="configuration" aria-label="Model and permissions" aria-expanded="false" aria-controls="configuration-panel">Model · Access ▾</button>
         <div class="send-actions">
-          <button type="button" id="steer" title="Append to the running turn" hidden>Steer</button>
           <button id="cancel" type="button" aria-label="Stop response" title="Stop response" hidden>■</button>
           <button id="send" type="submit" aria-label="Send message" title="Send message">↑</button>
         </div>
