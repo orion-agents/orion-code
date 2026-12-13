@@ -11,6 +11,7 @@
         "遇到长任务、失败或中断，Orion 能保留目标、上下文、已完成的工作和验证证据，并从正确位置继续。"
       ],
       "paths": [
+        "src/commands/registry.ts",
         "src/commands/session-commands.ts",
         "src/commands/session-command-handlers.ts",
         "src/runtime/thread-session-view.ts",
