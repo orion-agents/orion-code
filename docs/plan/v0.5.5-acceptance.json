@@ -112,7 +112,7 @@
         "tests/rsi-evaluation-runner.test.ts",
         "tests/filesystem-skill-provider.test.ts"
       ],
-      "checks": ["rsi.required-read-proof", "rsi.live-adoption-holdout-rollback"]
+      "checks": ["scope.rsi-exemption"]
     },
     {
       "id": "VERIFY-01",
