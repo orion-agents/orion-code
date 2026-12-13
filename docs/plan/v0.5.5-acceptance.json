@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "base": "3386f2ef6128ae1a124593d881245d997417b8f3",
+  "plan": "docs/plan/v0.5.5-plan.md",
+  "projectGoal": "docs/goals/orion-code-项目级目标.md",
+  "requirements": [
+    {
+      "id": "TURN-01",
+      "goal": "长任务更稳定，减少人工接管与无效请求",
+      "paths": [
+        "src/runtime/agent-runtime-controller.ts",
+        "src/runtime/agent-runtime-runner.ts",
+        "src/runtime/agent-runtime-protocol.ts",
+        "src/runtime/thread-runtime.ts",
+        "src/runtime/thread-ui-adapter.ts",
+        "src/runtime/thread-command-admission.ts",
+        "src/runtime/agent-loop.ts",
+        "src/tui-ui/",
+        "tests/tui-ui-runner.test.ts",
+        "tests/tui-ui-launch.test.ts",
+        "tests/agent-runtime-controller-v2.test.ts",
+        "tests/agent-runtime-protocol-v1.test.ts",
+        "tests/thread-runtime-v1.test.ts",
+        "tests/thread-ui-adapter-v1.test.ts",
+        "scripts/smoke/tui-ui-pty-smoke.py",
+        "docs/cli-guide.md"
+      ],
+      "checks": ["turn.pty", "turn.acp-parity"]
+    },
+    {
+      "id": "TURN-02",
+      "goal": "故障恢复、工具记录和终态可核查",
+      "paths": [
+        "src/framework/query.ts",
+        "src/runtime/thread-runtime.ts",
+        "tests/query.test.ts",
+        "tests/agent-loop-v1.test.ts",
+        "docs/plan/runtime-cancel-before-sampling-plan.md"
+      ],
+      "checks": ["turn.cancel", "turn.resume"]
+    },
+    {
+      "id": "IDE-01",
+      "goal": "降低首次使用摩擦并正确交付工具结果",
+      "paths": [
+        "extensions/vscode/",
+        "src/acp/",
+        "src/services/model-profile-settings.ts",
+        "src/commands/init-command.ts",
+        "tests/acp-stdio.test.ts"
+      ],
+      "checks": ["ide.setup-host"]
+    },
+    {
+      "id": "IDE-02",
+      "goal": "编辑器利用同一共享运行时继续任务",
+      "paths": [
+        "extensions/vscode/",
+        "src/acp/",
+        "src/runtime/thread-ui-adapter.ts",
+        "tests/acp-stdio.test.ts",
+        "tests/acp-session-updates.test.ts",
+        "tests/acp-workspace-file-review.test.ts"
+      ],
+      "checks": ["ide.goal-host", "ide.workspace-isolation", "zed.standard-acp"]
+    },
+    {
+      "id": "QUAL-01",
+      "goal": "真实交付与 Codex 同场景对测",
+      "paths": [".agents/skills/orion-e2e-eval/", "docs/plan/evidence/v0.5.5/"],
+      "checks": ["quality.paired-live-workflows", "quality.candidate-artifacts"]
+    },
+    {
+      "id": "RSI-01",
+      "goal": "自我改进生效、独立复验、可回滚",
+      "paths": [".agents/skills/orion-rsi-loop/", "docs/plan/evidence/v0.5.5/"],
+      "checks": ["rsi.live-adoption-holdout-rollback"]
+    },
+    {
+      "id": "VERIFY-01",
+      "goal": "开发与项目目标及 Plan 之间保持可核查的追踪链",
+      "paths": [
+        ".agents/skills/orion-release-verification/",
+        "docs/plan/v0.5.5-plan.md",
+        "docs/plan/v0.5.5-acceptance.json",
+        "docs/plan/integrated-runtime-release-plan.md"
+      ],
+      "checks": ["verification.contract-audit"]
+    }
+  ]
+}
