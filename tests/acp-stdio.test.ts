@@ -226,7 +226,11 @@ const reviewUnstaged = 'pre-existing unstaged note';
 const reviewSourceBefore = 'old line\n' + reviewUnstaged + '\n';
 const reviewSourceAfter = 'new line\n' + reviewUnstaged + '\n';
 
-function crashFixtureTool(returned: ReadonlySet<string | undefined>, writeAfterCheck: boolean) {
+function crashFixtureTool(
+  returned: ReadonlySet<string | undefined>,
+  writeAfterCheck: boolean,
+  laterObservations: boolean
+) {
   const implement = { content: 'Create crash-proof.txt', activeForm: 'Creating crash-proof.txt' };
   const check = { content: 'Run npm test', activeForm: 'Running npm test', verification: ['test'] };
   if (!returned.has('crash-plan')) {
@@ -262,6 +266,18 @@ function crashFixtureTool(returned: ReadonlySet<string | undefined>, writeAfterC
   }
   if (!returned.has('crash-test')) {
     return { id: 'crash-test', name: 'exec_command', args: { command: 'npm test' } };
+  }
+  if (laterObservations) {
+    for (let index = 0; index < 7; index++) {
+      const id = `crash-observation-${index}`;
+      if (!returned.has(id)) {
+        return {
+          id,
+          name: 'exec_command',
+          args: { command: `printf 'Observation ${index}\n'` },
+        };
+      }
+    }
   }
   if (writeAfterCheck && !returned.has('crash-new-write')) {
     return {
@@ -360,7 +376,11 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
     call =
       input.includes('WAIT_BEFORE_TEST') && returned.has('crash-write')
         ? undefined
-        : crashFixtureTool(returned, input.includes('STALE_CHECK'));
+        : crashFixtureTool(
+            returned,
+            input.includes('STALE_CHECK'),
+            input.includes('LATER_OBSERVATIONS')
+          );
     if (!call) {
       crashFixtureWaiting = true;
       return;
@@ -991,9 +1011,13 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(await competing.exit()).toBe(0);
   });
 
-  test.each(['continue', 'different task'])(
+  test.each([
+    ['a continuation', '继续', true],
+    ['an unrelated file restore', '恢复之前的 README.md。', false],
+    ['an unrelated server request', 'Resume previous server configuration.', false],
+  ] as const)(
     'recovers the pre-tool interruption when the next input is %s',
-    async nextInput => {
+    async (_label, nextInput, continuation) => {
       const active = client();
       await initialize(active);
       const id = await newSession(active);
@@ -1026,10 +1050,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
         1
       );
 
-      const continuation = nextInput === 'continue';
-      await expect(
-        prompt(resumed, id, continuation ? '继续' : 'Write a new changelog.md.')
-      ).resolves.toEqual({ stopReason: 'end_turn' });
+      await expect(prompt(resumed, id, nextInput)).resolves.toEqual({ stopReason: 'end_turn' });
       expect(recoveryProviderCalls).toBe(before + 1);
       if (continuation) {
         expect(recoverySection).toContain('EARLY_RECOVERY_MARKER');
@@ -1081,6 +1102,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     'stale check',
     'unfinished later write',
     'workspace changed after recovery',
+    'many later observations',
     'imported history',
   ])('recovers an interrupted task from %s without rerunning tools', async scenario => {
     writeFileSync(
@@ -1121,7 +1143,8 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       active,
       id,
       'ACP_CRASH_FIXTURE Create crash-proof.txt and run npm test to verify.' +
-        (laterWrite ? ' STALE_CHECK' : '')
+        (laterWrite ? ' STALE_CHECK' : '') +
+        (scenario === 'many later observations' ? ' LATER_OBSERVATIONS' : '')
     );
     void running.catch(() => undefined);
     await waitFor(
@@ -1274,7 +1297,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
         });
         expect(recoverySection).toContain('ACP_CRASH_FIXTURE');
         expect(recoverySection).toContain('Workspace write: completed');
-        if (scenario === 'complete receipts') {
+        if (scenario === 'complete receipts' || scenario === 'many later observations') {
           expect(resumedVerificationSeen).toBe(true);
           expect(recoverySection).toContain('Verification: passed');
         } else if (scenario === 'unfinished receipt') {

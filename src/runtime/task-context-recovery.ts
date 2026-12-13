@@ -51,12 +51,16 @@ const interrupted = 'runtime_restarted_before_terminal_commit';
 const maxRecoveryEffects = 6;
 
 function isRecoveryContinuation(input: string): boolean {
+  const text = input.trim();
   return (
-    classifyIntent(input).kind === 'continue_current_task' ||
-    /^(?:please\s+)?(?:continue|resume|keep working on)\s+(?:the\s+)?(?:same|previous|interrupted|current|last)\b/iu.test(
-      input.trim()
+    classifyIntent(text).kind === 'continue_current_task' ||
+    /^(?:please\s+)?(?:continue|resume|keep working on)\s+(?:the\s+)?(?:same|previous|interrupted|current|last)\s+(?:(?:repository|coding|development)\s+)?(?:task|work|session|turn)\b/iu.test(
+      text
     ) ||
-    /^(?:请\s*)?(?:继续|接着做|恢复)\s*(?:当前|刚才|刚刚|之前|上次|未完成|中断)/u.test(input.trim())
+    /^(?:please\s+)?(?:continue|resume)\s+where (?:we|you) left off[.!]?$/iu.test(text) ||
+    /^(?:请\s*)?(?:继续|接着做|恢复)\s*(?:(?:处理|完成|修复|推进)\s*)?(?:当前|刚才|刚刚|之前|上次|未完成|中断)(?:的)?(?:任务|工作|会话|回合)(?:$|[\s，。！、,.!?])/u.test(
+      text
+    )
   );
 }
 
@@ -70,6 +74,22 @@ function boundedRecoveryText(text: string, maxBytes: number): string {
       .toString('utf8')
       .replace(/\uFFFD$/u, '') + '…'
   );
+}
+
+function selectRecoveryEffects(
+  effects: InterruptedTurnRecoveryV1['effects']
+): InterruptedTurnRecoveryV1['effects'] {
+  const priority = (effect: InterruptedTurnRecoveryV1['effects'][number]) =>
+    effect.kind === 'verification'
+      ? 2
+      : effect.kind === 'write' || effect.outcome === 'unknown'
+        ? 1
+        : 0;
+  return [...effects]
+    .reverse()
+    .sort((left, right) => priority(right) - priority(left))
+    .slice(0, maxRecoveryEffects)
+    .reverse();
 }
 
 /** A single historical hand-off, for the first explicitly continued ordinary turn. */
@@ -518,7 +538,7 @@ export function recoverInterruptedTaskContext(input: {
       : {
           instruction: inherited?.instruction ?? boundedRecoveryText(turn.input, 720),
           ...(correction ? { correction } : {}),
-          effects: [...(inherited?.effects ?? []), ...recoveredEffects].slice(-maxRecoveryEffects),
+          effects: selectRecoveryEffects([...(inherited?.effects ?? []), ...recoveredEffects]),
         };
   const commit = createTurnCommitV1({
     commitId: randomUUID(),
