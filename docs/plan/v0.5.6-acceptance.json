@@ -16,7 +16,9 @@
         "src/commands/session-command-handlers.ts",
         "src/runtime/thread-session-view.ts",
         "src/services/compact/compact.ts",
-        "tests/session-commands.test.ts"
+        "tests/session-commands.test.ts",
+        "tests/command-migration.test.ts",
+        "tests/command-module-boundaries.test.ts"
       ],
       "checks": ["fork.durable-boundary"]
     },
