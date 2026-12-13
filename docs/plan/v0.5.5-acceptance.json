@@ -11,6 +11,7 @@
         "src/runtime/agent-runtime-controller.ts",
         "src/runtime/agent-runtime-runner.ts",
         "src/runtime/agent-runtime-protocol.ts",
+        "src/runtime/orion-session-runner.ts",
         "src/runtime/thread-runtime.ts",
         "src/runtime/thread-ui-adapter.ts",
         "src/runtime/thread-command-admission.ts",
