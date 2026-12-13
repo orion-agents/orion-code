@@ -28,6 +28,8 @@
       ],
       "paths": [
         "src/runtime/agent-runtime-controller.ts",
+        "src/runtime/orion-runtime-v1.ts",
+        "src/runtime/thread-event-store.ts",
         "src/services/session-storage.ts",
         "tests/session-commands.test.ts",
         "tests/session-storage.test.ts"
