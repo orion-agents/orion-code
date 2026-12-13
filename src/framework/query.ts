@@ -1890,6 +1890,18 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
     // Handle tool calls
     if (response.toolCalls && response.toolCalls.length > 0) {
+      // This batch is still a proposal. A steer accepted during sampling
+      // takes precedence before any of these calls is admitted.
+      const steering = params.takePendingSteering?.() ?? [];
+      if (steering.length > 0) {
+        if (visibleContent) {
+          appendMessage({ role: 'assistant', content: visibleContent });
+          if (bufferGoalResponse) streamCallbacks?.onChunk?.(visibleContent);
+        }
+        appendSteering(steering);
+        if (visibleContent) yield { type: 'message', role: 'assistant', content: visibleContent };
+        continue;
+      }
       const toolCalls = response.toolCalls;
       // Pair every authorized call with its result before sampling again.
       const assistantMsg: Message = {

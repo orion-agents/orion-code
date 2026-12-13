@@ -969,6 +969,49 @@ describe('query generator', () => {
     expect(events.at(-1)).toMatchObject({ type: 'complete', content: 'Done' });
   });
 
+  test('applies a steer before admitting tools proposed by an earlier sample', async () => {
+    const llm = makeMockLLM([]);
+    const steer = 'Leave the file alone and report what you found.';
+    const pending: string[] = [];
+    const messages: Message[] = [{ role: 'user', content: 'Read the fixture.' }];
+    const toolExecutor = jest.fn(async () => 'old action result');
+    llm.chatStream
+      .mockImplementationOnce(async () => {
+        pending.push(steer);
+        return {
+          content: 'Checking the fixture.',
+          model: 'test-model',
+          toolCalls: [
+            {
+              id: 'stale-call',
+              type: 'function',
+              function: { name: 'read_file', arguments: '{"path":"fixture.txt"}' },
+            },
+          ],
+        };
+      })
+      .mockImplementationOnce(async request => {
+        expect(request.at(-1)).toEqual({ role: 'user', content: steer });
+        expect(request.some(message => message.tool_calls?.length)).toBe(false);
+        return { content: 'Left it unchanged.', model: 'test-model' };
+      });
+
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages,
+      tools: [mockTool],
+      toolExecutor,
+      llm,
+      takePendingSteering: () => pending.splice(0),
+    }))
+      events.push(event);
+
+    expect(toolExecutor).not.toHaveBeenCalled();
+    expect(events.some(event => event.type === 'tool_call')).toBe(false);
+    expect(messages.filter(message => message.content === steer)).toHaveLength(1);
+    expect(events.at(-1)).toMatchObject({ type: 'complete', content: 'Left it unchanged.' });
+  });
+
   test('continues past 256 requests and reports uncapped tool and request metrics', async () => {
     const responses: LLMResponse[] = Array.from({ length: 256 }, (_, index) => ({
       content: '',
