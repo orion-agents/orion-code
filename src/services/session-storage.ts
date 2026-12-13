@@ -3319,6 +3319,18 @@ export function listSessions(limit?: number): SessionMeta[] {
   return limit ? sessions.slice(0, limit) : sessions;
 }
 
+/** Read saved sessions without rebuilding the catalog or waiting for a writer. */
+export function peekSavedSessions(projectPath?: string): SessionMeta[] | null {
+  const catalog = readCachedSessionCatalog(getSessionCatalogPath());
+  if (!catalog) return null;
+  return sortSessionsNewestFirst(
+    Object.values(catalog.sessions).filter(
+      session =>
+        !session.archivedAt && (projectPath === undefined || session.projectPath === projectPath)
+    )
+  );
+}
+
 /**
  * Count catalogued Sessions by their canonical project identity without
  * sorting or touching every project directory. This is the lightweight read

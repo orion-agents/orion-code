@@ -15,7 +15,7 @@ export interface SessionPickerOverlay {
 }
 
 export function openSessionPicker(request: SessionPickerRequest): SessionPickerOverlay {
-  return {
+  const overlay: SessionPickerOverlay = {
     type: 'sessions',
     request,
     query: { value: '', cursor: 0 },
@@ -28,6 +28,8 @@ export function openSessionPicker(request: SessionPickerRequest): SessionPickerO
     matches: request.sessions,
     selectedIndex: 0,
   };
+  const value = request.initialQuery;
+  return value ? searchSessionPicker(overlay, { value, cursor: value.length }) : overlay;
 }
 
 export function searchSessionPicker(

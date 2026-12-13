@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { findCommand, getVisibleCommands } from '../commands';
 import { parseInput } from '../commands/parser';
+import { buildLiveSessionPreview } from '../commands/session-command-handlers';
 import { retiredCommandNotice } from '../commands/retired-commands';
 import type {
   AgentMode,
@@ -389,7 +390,7 @@ export class AgentRuntimeController {
           ? this.rejectDuringSessionChange()
           : this.manageFollowupQueue(input.action, input.itemId);
       case 'select_session':
-        return this.submit(resumeSessionInput(input.sessionId, input.allProjects));
+        return this.submitInput(resumeSessionInput(input.sessionId, input.allProjects), true);
       case 'permission_decision':
         return this.recordPermissionDecision(input.requestId, input.approved, input.scope);
       case 'interrupt':
@@ -571,6 +572,10 @@ export class AgentRuntimeController {
   }
 
   submit(input: string): AgentRuntimeSubmitResult {
+    return this.submitInput(input);
+  }
+
+  private submitInput(input: string, selectingSession = false): AgentRuntimeSubmitResult {
     const submitted = input.trim();
     if (!submitted) return { type: 'empty' };
 
@@ -611,6 +616,22 @@ export class AgentRuntimeController {
         (isReview || changesSession) &&
         (this.activeRun || this.goalControlRuns.size > 0 || this.goalRuntimeActive || this.stopping)
       ) {
+        if (
+          command.name === 'resume' &&
+          this.options.uiRenderer === 'tui' &&
+          !selectingSession &&
+          !this.stopping
+        ) {
+          const request = buildLiveSessionPreview(this.options.runtime.cwd, parsedInput.args);
+          if (request) {
+            this.eventSink.emit({ type: 'session_picker_requested', request });
+            return { type: 'command_handled' };
+          }
+          this.emitStatus(
+            'Saved session catalog unavailable. Try /resume once the current work ends.'
+          );
+          return { type: 'command_rejected_busy', commandId: command.id };
+        }
         this.emitStatus(`/${command.name} rejected: an agent operation is active.`);
         return { type: 'command_rejected_busy', commandId: command.id };
       }

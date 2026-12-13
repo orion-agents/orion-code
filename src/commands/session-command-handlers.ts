@@ -5,13 +5,14 @@ import { type CommandContext, type CommandResult } from './types';
 import { createStatusSnapshot } from '../runtime/ui-view-model';
 import { materializeLegacyThreadV1 } from '../runtime/legacy-thread-materializer';
 import { openThreadSessionRuntimeActivationV1 } from '../runtime/thread-session-view';
-import type { TranscriptEntry } from '../runtime/ui-events';
+import type { SessionPickerRequest, TranscriptEntry } from '../runtime/ui-events';
 import { RESUME_TRANSCRIPT_WINDOW_MESSAGES } from '../runtime/thread-session-index';
 import { formatBytes } from '../services/format';
 import type { Message } from '../services/llm';
 import {
   listSessions,
   listProjectSessions,
+  peekSavedSessions,
   getLastSession,
   filterSessionsWithRestorableHistory,
   lookupSessionRef,
@@ -434,6 +435,47 @@ async function handleNewSession(ctx: CommandContext, args: string): Promise<Comm
     : { success: true, output: 'New session ' + session.id };
 }
 
+function createSessionPicker(
+  scope: ReturnType<typeof parseSessionScopeArgs>,
+  sessions: SessionMeta[],
+  title: string
+): SessionPickerRequest {
+  return {
+    title: scope.allProjects ? `${title} (all projects)` : title,
+    showProject: scope.allProjects,
+    moreCount: 0,
+    sessions,
+    allProjects: scope.allProjects,
+    maxVisibleItems: 10,
+  };
+}
+
+/** Build the live picker without taking session ownership or opening a runtime. */
+export function buildLiveSessionPreview(cwd: string, args: string): SessionPickerRequest | null {
+  const scope = parseSessionScopeArgs(args, cwd);
+  const saved = peekSavedSessions(scope.allProjects ? undefined : scope.projectPath);
+  if (!saved) return null;
+  const sessions = filterSessionsWithRestorableHistory(saved);
+  let initialQuery = scope.query;
+  if (scope.query) {
+    const index = parsePickerIndex(scope.query, sessions.length);
+    if (index !== null) {
+      initialQuery = sessions[index].id;
+    } else {
+      const lookup = lookupSessionRefInSessions(scope.query, sessions);
+      if (lookup.status === 'found') initialQuery = lookup.session.id;
+    }
+  } else if (scope.last) {
+    const latest = scope.allProjects ? sessions[0] : getLastSession(scope.projectPath, sessions);
+    initialQuery = latest?.id ?? '';
+  }
+  return {
+    ...createSessionPicker(scope, sessions, 'Preview saved sessions'),
+    readOnly: true,
+    initialQuery,
+  };
+}
+
 async function handleResume(ctx: CommandContext, args: string): Promise<CommandResult> {
   const lines: string[] = [];
   const write: SessionLineWriter = (text = '') => lines.push(text);
@@ -463,14 +505,7 @@ async function handleResume(ctx: CommandContext, args: string): Promise<CommandR
       return restoreSession(ctx, lastSession, true);
     }
 
-    const picker = {
-      title: scope.allProjects ? 'Pick a Session (all projects)' : 'Pick a Session',
-      showProject: scope.allProjects,
-      moreCount: 0,
-      sessions: scopedSessions,
-      allProjects: scope.allProjects,
-      maxVisibleItems: 10,
-    };
+    const picker = createSessionPicker(scope, scopedSessions, 'Pick a Session');
 
     if (ui.structuredPickers) {
       return { success: true, sessionPicker: picker };

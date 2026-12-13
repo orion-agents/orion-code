@@ -343,6 +343,9 @@ export async function launchTuiUI(
       height,
       cwd: runtime.cwd,
       onSubmit: submit,
+      onOpenSessionPicker: () => {
+        controller.submit('/resume');
+      },
       onSelectSession: (sessionId, allProjects) =>
         controller.handle({ type: 'select_session', sessionId, allProjects, source: 'picker' })
           .type === 'command_handled',

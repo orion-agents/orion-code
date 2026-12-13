@@ -17,6 +17,7 @@ export type TuiKey =
   | 'ctrl+w'
   | 'ctrl+l'
   | 'ctrl+o'
+  | 'ctrl+p'
   | 'ctrl+r'
   | 'ctrl+t'
   | 'ctrl+e'
@@ -292,6 +293,8 @@ function controlKeyFromChar(char: string): TuiKey | null {
       return 'ctrl+l';
     case '\x0f':
       return 'ctrl+o';
+    case '\x10':
+      return 'ctrl+p';
     case '\x12':
       return 'ctrl+r';
     case '\x14':
