@@ -22,6 +22,19 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.5.5] — UNRELEASED
+
+- In the TUI, use Enter to steer the active turn and Tab to queue a follow-up. Keep the
+  draft when the turn ends before it can accept the instruction.
+- Apply steering before admitting stale tool proposals and persist cancellation before the
+  first model request. Continue to record results from tools that already ran.
+- Configure models in the VS Code extension and create, inspect, pause, or resume a Goal
+  through the shared ACP runtime.
+- Add an Orion release verification skill that checks implementation scope and binds the
+  reviewed plan to the candidate and its test evidence.
+- Avoid reloading skills when a session writes outside watched skill directories. Verify
+  configured RSI file reads against committed tool receipts.
+
 ## [0.5.4] — UNRELEASED
 
 - Drag the VS Code composer to change its height, with room for the transcript and scrollable menus.
