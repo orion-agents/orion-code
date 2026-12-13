@@ -21,6 +21,7 @@
         "tests/tui-ui-launch.test.ts",
         "tests/agent-runtime-controller-v2.test.ts",
         "tests/agent-runtime-protocol-v1.test.ts",
+        "tests/orion-runtime-v1.test.ts",
         "tests/thread-runtime-v1.test.ts",
         "tests/thread-ui-adapter-v1.test.ts",
         "scripts/smoke/tui-ui-pty-smoke.py",
