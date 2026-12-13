@@ -1412,25 +1412,25 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     const shouldTryBudgetCompact =
       toolOutputPressure && !pendingCompact && stats.budgetCompaction === undefined;
 
-    const resolvedStep = params.resolveStep
-      ? await params.resolveStep({
-          requestIndex: turn - 1,
-          messages: messages.map(message => ({ ...message })),
-          input,
-          abortSignal,
-        })
-      : { tools: initialTools, toolExecutor: initialToolExecutor };
-    const tools = [...resolvedStep.tools];
-    let toolExecutor = resolvedStep.toolExecutor;
-    const answerOnly = toolLoop.answerOnly;
-    const openaiTools = answerOnly ? [] : (toOpenAITools(tools) as unknown as Tool[]);
-    harness?.updateCapabilityProfile?.({
-      modelId: llm.getModel(),
-      contextWindow: getModelContextWindow(llm.getModel()),
-      permissionMode: 'default',
-      toolConfirmation: 'allow',
-      tools: tools.map(tool => tool.name),
-    });
+    const resolveStep = () =>
+      params.resolveStep?.({
+        requestIndex: turn - 1,
+        messages: messages.map(message => ({ ...message })),
+        input,
+        abortSignal,
+      }) ?? { tools: initialTools, toolExecutor: initialToolExecutor };
+    let resolvedStep = await resolveStep();
+    const describeTools = ({ tools }: QueryStepRuntime) => {
+      harness?.updateCapabilityProfile?.({
+        modelId: llm.getModel(),
+        contextWindow: getModelContextWindow(llm.getModel()),
+        permissionMode: 'default',
+        toolConfirmation: 'allow',
+        tools: tools.map(tool => tool.name),
+      });
+      return tools.map(tool => ({ name: tool.name, description: tool.description }));
+    };
+    let compactToolDescriptions = describeTools(resolvedStep);
 
     // Request start
     yield { type: 'request_start', model: llm.getModel(), turn };
@@ -1456,10 +1456,6 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
     // Stream the LLM response. Harness context is injected into a cloned
     // request payload so the durable conversation history stays clean.
-    const compactToolDescriptions = tools.map(tool => ({
-      name: tool.name,
-      description: tool.description,
-    }));
     const outputSchema = params.outputSchema;
     const assembleRequest = (): Message[] => {
       const assembled =
@@ -1566,12 +1562,27 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
     const preCompacted = preCompactAttempt.messages;
+    const postCompactObjective = harness?.getCapsule()?.contract?.objective;
     if (preCompactAttempt.status === 'compacted') {
       stats.compactTrigger = 'pre_turn';
       messages.length = 0;
       messages.push(...preCompacted);
+    }
+
+    // Compaction can yield after the first inbox read. Fold any steer admitted
+    // in that window into the request before binding its prompt and tools.
+    const preRequestSteering = params.takePendingSteering?.() ?? [];
+    if (preRequestSteering.length > 0) {
+      appendSteering(preRequestSteering);
+      resolvedStep = await resolveStep();
+      compactToolDescriptions = describeTools(resolvedStep);
+    }
+
+    if (preCompactAttempt.status === 'compacted' || preRequestSteering.length > 0) {
       requestMessages = assembleRequest();
-      const postCompactObjective = harness?.getCapsule()?.contract?.objective;
+      requestEstimatedTokens = estimateMessagesTokens(requestMessages);
+    }
+    if (preCompactAttempt.status === 'compacted') {
       if (
         preCompactObjective &&
         postCompactObjective &&
@@ -1583,7 +1594,6 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
             'Harness objective may have shifted during compact. Verify current task alignment.',
         };
       }
-      requestEstimatedTokens = estimateMessagesTokens(requestMessages);
       const compactedTokens = autoCompact.adjustTokenEstimate(
         requestEstimatedTokens,
         llm.getModel()
@@ -1610,6 +1620,14 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         before: contextBeforePredictiveCompact,
         after: contextAfterPredictiveCompact,
       });
+    } else if (preRequestSteering.length > 0) {
+      publishContextUsage(
+        params,
+        autoCompact,
+        llm.getModel(),
+        autoCompact.adjustTokenEstimate(requestEstimatedTokens, llm.getModel()),
+        autoCompact.hasProviderCalibration(llm.getModel()) ? 'provider_adjusted' : 'estimated'
+      );
     }
 
     const assemblyStats = harness?.toJSON().promptAssemblyStats;
@@ -1663,6 +1681,10 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
 
+    const tools = [...resolvedStep.tools];
+    const answerOnly = toolLoop.answerOnly;
+    const openaiTools = answerOnly ? [] : (toOpenAITools(tools) as unknown as Tool[]);
+    let toolExecutor = resolvedStep.toolExecutor;
     if (resolvedStep.bindModelRequest) {
       const bound = await resolvedStep.bindModelRequest({
         requestIndex: turn - 1,
