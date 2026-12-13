@@ -431,6 +431,29 @@ describe('CLI automation events and model-only setup', () => {
     );
   }
 
+  function writeWaitingProcessFixture(): void {
+    writeFileSync(
+      join(cwd, 'process-fixture.cjs'),
+      `
+      require('node:fs').writeFileSync('fixture.pid', String(process.pid));
+      process.stdout.write('READY\\n');
+      process.stdin.resume();
+      setTimeout(() => process.exit(0), 20_000);
+    `
+    );
+  }
+
+  function savedPrintEvents() {
+    const logs = readdirSync(configDir, { encoding: 'utf8', recursive: true }).filter(path =>
+      path.endsWith('.events.v1.jsonl')
+    );
+    expect(logs).toHaveLength(1);
+    return readFileSync(join(configDir, logs[0]), 'utf-8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line).event);
+  }
+
   beforeAll(async () => {
     await new Promise<void>(ready => server.listen(0, '127.0.0.1', ready));
     baseUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1';
@@ -587,14 +610,7 @@ describe('CLI automation events and model-only setup', () => {
     'reaps children after %s and rejects handles on resume',
     async prompt => {
       configure();
-      writeFileSync(
-        join(cwd, 'process-fixture.cjs'),
-        `
-      require('node:fs').writeFileSync('fixture.pid', String(process.pid));
-      process.stdout.write('READY\\n');
-      process.stdin.resume();
-    `
-      );
+      writeWaitingProcessFixture();
       const run = orion(['-p', '--output-format=jsonl', prompt]);
       if (prompt === 'PROCESS_INTERRUPT') {
         await waitFor(() => cancelling);
@@ -698,14 +714,7 @@ describe('CLI automation events and model-only setup', () => {
       const cancelled = await run.done;
       expect(cancelProviderRequests).toBe(1);
 
-      const logs = readdirSync(configDir, { encoding: 'utf8', recursive: true }).filter(path =>
-        path.endsWith('.events.v1.jsonl')
-      );
-      expect(logs).toHaveLength(1);
-      const events = readFileSync(join(configDir, logs[0]), 'utf-8')
-        .trim()
-        .split('\n')
-        .map(line => JSON.parse(line).event);
+      const events = savedPrintEvents();
       const interrupted = events.filter(event => event.payload.type === 'turn.interrupted');
       const committed = events.filter(event => event.payload.type === 'turn.committed');
       expect({
@@ -727,6 +736,52 @@ describe('CLI automation events and model-only setup', () => {
       expect(resumed.code).toBe(0);
       expect(resumed.terminal).toMatchObject({ sessionId, status: 'completed' });
       expect(resumed.terminal.turnId).not.toBe(interrupted[0].turnId);
+    });
+
+    test.each([
+      ['text', 'SIGINT', 130],
+      ['json', 'SIGTERM', 143],
+    ] as const)('reaps the running tool in plain %s Print on %s', async (format, signal, code) => {
+      configure();
+      writeWaitingProcessFixture();
+      const args = format === 'text' ? ['-p'] : ['-p', '--output-format=json'];
+      const run = orion([...args, 'PROCESS_INTERRUPT']);
+      await waitFor(() => cancelling);
+      const pid = Number(readFileSync(join(cwd, 'fixture.pid'), 'utf8'));
+      expect(run.child.kill(signal)).toBe(true);
+      const result = await run.done;
+
+      let toolStillRunning = true;
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        toolStillRunning = false;
+      }
+      expect({
+        code: result.code,
+        signal: result.signal,
+        toolStillRunning,
+      }).toEqual({ code, signal: null, toolStillRunning: false });
+
+      const events = savedPrintEvents();
+      const interrupted = events.find(event => event.payload.type === 'turn.interrupted');
+      expect(interrupted).toBeDefined();
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          turnId: interrupted.turnId,
+          payload: expect.objectContaining({ type: 'turn.committed' }),
+        })
+      );
+      const resumed = await jsonLines(['--resume', interrupted.threadId, 'PROCESS_RESUME']);
+      expect(resumed.code).toBe(0);
+      expect(resumed.frames).toContainEqual(
+        expect.objectContaining({
+          type: 'tool.finished',
+          name: 'process_session',
+          status: 'failed',
+        })
+      );
     });
   });
 
