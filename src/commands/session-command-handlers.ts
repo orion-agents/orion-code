@@ -16,7 +16,7 @@ import {
   listSessions,
   listProjectSessions,
   createForkedSession,
-  deleteSession,
+  discardUnopenedFork,
   peekSavedSessions,
   getLastSession,
   filterSessionsWithRestorableHistory,
@@ -477,9 +477,7 @@ async function handleForkSession(ctx: CommandContext, args: string): Promise<Com
     materializeLegacyThreadV1({ projectPath, sessionId: child.id });
     await restoreSession(ctx, child, false);
   } catch (error) {
-    const openedElsewhere =
-      error instanceof Error && 'code' in error && error.code === 'ORION_RUNTIME_OWNER_CONFLICT';
-    if (ctx.getSession()?.id !== child.id && !openedElsewhere) deleteSession(child.id);
+    if (ctx.getSession()?.id !== child.id) discardUnopenedFork(child);
     throw error;
   }
   return {

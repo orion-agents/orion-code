@@ -1297,7 +1297,7 @@ export class OrionRuntimeV1 {
   private acquireOwnership(store: ThreadEventStore): void {
     mkdirSync(store.rootDir, { recursive: true, mode: 0o700 });
     try {
-      this.releaseWriter = acquireFileLockSync(`${store.logPath}.runtime-owner`, { waitMs: 0 });
+      this.releaseWriter = acquireFileLockSync(store.runtimeOwnerPath, { waitMs: 0 });
     } catch (error) {
       if (!(error instanceof FileLockBusyError)) throw error;
       throw new OrionRuntimeV1Error(

@@ -18,6 +18,7 @@ import { findCommand } from '../src/commands';
 import { Store } from '../src/framework/store';
 import { TOOLS } from './support/legacy-tools';
 import { loadConfig } from '../src/services/config';
+import { acquireFileLockSync } from '../src/services/file-lock';
 import type { Message } from '../src/services/llm';
 import {
   appendSessionMessage,
@@ -915,16 +916,22 @@ describe('session commands', () => {
     const source = createV2OnlySession('fork ownership source', 'fork ownership answer');
     const { ctx } = makeContext('tui');
     ctx.setSession?.(source);
-    const activate = jest.fn(async (_child: SessionMeta) => {
-      throw Object.assign(new Error('another runtime owns this thread'), {
-        code: 'ORION_RUNTIME_OWNER_CONFLICT',
-      });
+    let release: (() => void) | undefined;
+    const activate = jest.fn(async (child: SessionMeta) => {
+      const opened = openSessionStorageV1(projectDir, child.id);
+      if (!('store' in opened)) throw new Error('Fork did not materialize.');
+      release = acquireFileLockSync(opened.store.runtimeOwnerPath, { waitMs: 0 });
+      throw new Error('child activation returned a wrapped error');
     });
     ctx.activateSessionRuntime = activate;
 
-    await expect(findCommand('fork')!.execute(ctx, source.id)).rejects.toThrow(
-      'another runtime owns this thread'
-    );
+    try {
+      await expect(findCommand('fork')!.execute(ctx, source.id)).rejects.toThrow(
+        'child activation returned a wrapped error'
+      );
+    } finally {
+      release?.();
+    }
     const child = activate.mock.calls[0][0];
     expect(ctx.getSession?.()?.id).toBe(source.id);
     expect(loadSessionMeta(child.id)?.forkedFrom?.sessionId).toBe(source.id);

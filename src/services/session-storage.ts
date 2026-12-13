@@ -10,6 +10,7 @@ import {
   readFileSync,
   appendFileSync,
   readdirSync,
+  mkdirSync,
   renameSync,
   unlinkSync,
   rmSync,
@@ -37,7 +38,7 @@ import {
 } from './config-dir';
 import { getProjectSessionFollowupQueuePath } from '../product/paths';
 import { atomicWriteFileSync } from './atomic-write';
-import { withFileLockSync } from './file-lock';
+import { FileLockBusyError, withFileLockSync } from './file-lock';
 import { deleteSessionIndex, updateSessionIndex, updateSessionIndexBatch } from './session-index';
 import { assertToolCallGroups, sealToolCallGroups } from './compact/tool-call-groups';
 import { redactTraceText } from './redaction';
@@ -77,6 +78,7 @@ import type {
   SessionHistoryResolvedSourceV1,
 } from '../runtime/session-history-recovery';
 import { parseTurnCommitV1 } from '../runtime/turn-commit';
+import { ThreadEventStore } from '../runtime/thread-event-store';
 import {
   summarizeHarnessStateForMeta,
   upgradeHarnessState,
@@ -1688,7 +1690,7 @@ export function createForkedSession(
   child.historySizeBytes = Buffer.byteLength(seed);
   ensureProjectDir(child.projectPath);
   const seedPath = getProjectSessionMessagesPath(child.projectPath, child.id);
-  atomicWriteFileSync(seedPath, seed, { mode: 0o600 });
+  atomicWriteFileSync(seedPath, seed, { mode: 0o600, fsync: true, createOnly: true });
   try {
     saveSessionMeta(child);
   } catch (error) {
@@ -1697,6 +1699,30 @@ export function createForkedSession(
     throw error;
   }
   return child;
+}
+
+/** Discard a failed fork only while no Runtime can use its new Thread. */
+export function discardUnopenedFork(child: SessionMeta): void {
+  if (!child.forkedFrom) return;
+  try {
+    const threadsDir = getProjectThreadsV2Dir(child.projectPath);
+    mkdirSync(threadsDir, { recursive: true, mode: 0o700 });
+    // Fresh Session UUIDs are retained as Thread IDs by the materializer.
+    const store = new ThreadEventStore(threadsDir, child.id);
+    withFileLockSync(
+      store.runtimeOwnerPath,
+      () => {
+        const opened = readLastActiveSessionId(getLastActiveSessionPath(child.projectPath));
+        const used = Object.values(store.loadProjection().turns).some(turn => turn.commit);
+        if (opened !== child.id && !used) deleteSession(child.id);
+      },
+      { waitMs: 0 }
+    );
+  } catch (error) {
+    if (!(error instanceof FileLockBusyError)) {
+      debugError('session-storage.discardUnopenedFork', error, child.id);
+    }
+  }
 }
 
 /**
