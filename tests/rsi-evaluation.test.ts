@@ -164,4 +164,19 @@ describe('RSI evaluation suite and admission', () => {
       ])
     ).toBe('regressed');
   });
+
+  it('rejects a required read larger than the full-file default operation', () => {
+    const withRequiredRead = (file: string) => ({
+      ...fixture,
+      tasks: fixture.tasks.map(task =>
+        task.id === 'clean'
+          ? { ...task, files: { 'clean.ts': file }, requiredReads: ['clean.ts'] }
+          : task
+      ),
+    });
+    expect(() => parseRsiSuite(withRequiredRead('line\n'.repeat(499)))).not.toThrow();
+    expect(() => parseRsiSuite(withRequiredRead('line\n'.repeat(500)))).toThrow(
+      'read_file default'
+    );
+  });
 });

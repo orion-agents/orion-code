@@ -1,3 +1,4 @@
+import { DEFAULT_READ_FILE_MAX_LINES } from '../core-tools/descriptors';
 import { RSI_CATEGORIES, type RsiCategory } from './contracts';
 
 export interface RsiEvaluationTask {
@@ -114,6 +115,14 @@ function parseTask(value: unknown): RsiEvaluationTask {
       ))
   ) {
     throw new Error('RSI requiredReads must list distinct fixture files in a verification task.');
+  }
+  if (
+    Array.isArray(requiredReads) &&
+    requiredReads.some(path => initial[path].split('\n').length > DEFAULT_READ_FILE_MAX_LINES)
+  ) {
+    throw new Error(
+      `RSI requiredReads must fit within the read_file default of ${DEFAULT_READ_FILE_MAX_LINES} lines.`
+    );
   }
   if (Object.entries(checks).some(([path, content]) => initial[path] === content)) {
     throw new Error('RSI expected changes must differ from the initial fixture.');

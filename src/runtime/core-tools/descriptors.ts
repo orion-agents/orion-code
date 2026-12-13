@@ -23,6 +23,8 @@ export interface CoreToolDescriptorSpecV1 {
   readonly fileEdit: boolean;
 }
 
+export const DEFAULT_READ_FILE_MAX_LINES = 500;
+
 export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV1[]>([
   {
     name: 'read_file',
@@ -32,7 +34,10 @@ export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV
       type: 'object',
       properties: {
         path: { type: 'string', description: '文件路径（绝对路径或相对路径）' },
-        maxLines: { type: 'number', description: '最大读取行数（可选，默认 500 行）' },
+        maxLines: {
+          type: 'number',
+          description: `最大读取行数（可选，默认 ${DEFAULT_READ_FILE_MAX_LINES} 行）`,
+        },
         offset: {
           type: 'number',
           description: '开始读取的行号（可选，1-based，默认第 1 行）',
