@@ -327,6 +327,38 @@ describe('RSI evaluation runner', () => {
     expect(calls.map(call => call.task)).toEqual(['develop', 'develop']);
   });
 
+  test('scores a no-edit verification task by its declared read evidence', async () => {
+    writeFileSync(
+      suiteFile,
+      JSON.stringify({
+        ...suite,
+        tasks: suite.tasks.map(task =>
+          task.id === 'clean' ? { ...task, requiredReads: ['clean.ts'] } : task
+        ),
+      })
+    );
+    start(({ task, candidate, report }) =>
+      task.id === 'clean'
+        ? {
+            ...report,
+            evidence: {
+              ...report.evidence,
+              verifiedReads: candidate ? ['clean.ts'] : [],
+              toolReceipts: candidate
+                ? [{ digest: 'f'.repeat(64), name: 'read_file', success: true }]
+                : [],
+            },
+          }
+        : report
+    );
+    const result = await evaluateRsi(output, suiteFile, signal());
+    expect(result.verdict).toBe('improved');
+    expect(result.pairs.find(pair => pair.taskId === 'clean')?.arms).toMatchObject({
+      baseline: { score: 'fail', reason: 'verification_missing', verifiedReads: [] },
+      candidate: { score: 'pass', verifiedReads: ['clean.ts'] },
+    });
+  });
+
   const invalidWorkerResults: [string, WorkerBehavior, string, string][] = [
     ['missing report', () => 'missing', 'runtime', 'inconclusive'],
     ['worker error', () => 'error', 'runtime', 'inconclusive'],

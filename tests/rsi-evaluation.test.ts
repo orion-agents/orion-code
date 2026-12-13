@@ -127,4 +127,41 @@ describe('RSI evaluation suite and admission', () => {
     expect(judgeRsiPairs([improved, pair(arm('pass'), arm('unknown'))])).toBe('inconclusive');
     expect(judgeRsiPairs([improved, { ...improved, state: 'indeterminate' }])).toBe('inconclusive');
   });
+
+  it('accepts required reads only for existing fixture files in verification tasks', () => {
+    const tasks = fixture.tasks.map(task =>
+      task.id === 'clean' ? { ...task, requiredReads: ['clean.ts'] } : task
+    );
+    const parsed = parseRsiSuite({ ...fixture, tasks });
+    expect(parsed.tasks.find(task => task.id === 'clean')).toMatchObject({
+      requiredReads: ['clean.ts'],
+    });
+    for (const requiredReads of [[], ['unknown.ts'], ['clean.ts', 'clean.ts'], 'clean.ts']) {
+      expect(() =>
+        parseRsiSuite({
+          ...fixture,
+          tasks: tasks.map(task => (task.id === 'clean' ? { ...task, requiredReads } : task)),
+        })
+      ).toThrow('requiredReads');
+    }
+    expect(() =>
+      parseRsiSuite({
+        ...fixture,
+        tasks: tasks.map(task =>
+          task.id === 'local' ? { ...task, requiredReads: ['local.ts'] } : task
+        ),
+      })
+    ).toThrow('requiredReads');
+  });
+
+  it('allows proven required reads while retaining the cost limit for unrelated calls', () => {
+    const before = arm('fail', 0);
+    const after = { ...arm('pass'), verifiedReads: ['clean.ts'] };
+    expect(judgeRsiPairs([pair(before, after, 'missing_verification')])).toBe('improved');
+    expect(
+      judgeRsiPairs([
+        pair(before, { ...arm('pass', 2), verifiedReads: ['clean.ts'] }, 'missing_verification'),
+      ])
+    ).toBe('regressed');
+  });
 });

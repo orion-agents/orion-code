@@ -8,6 +8,8 @@ export interface RsiEvaluationTask {
   readonly files: Readonly<Record<string, string>>;
   /** Exact expected bytes for permitted changes. All other fixture files stay unchanged. */
   readonly expected: Readonly<Record<string, string>>;
+  /** Require committed, complete read_file results for these fixture paths. */
+  readonly requiredReads?: readonly string[];
 }
 
 export interface RsiEvaluationSuite {
@@ -77,13 +79,14 @@ function fileMap(value: unknown): Record<string, string> {
 }
 
 function parseTask(value: unknown): RsiEvaluationTask {
-  const { id, split, category, prompt, files, expected } = object(value, [
+  const { id, split, category, prompt, files, expected, requiredReads } = object(value, [
     'id',
     'split',
     'category',
     'prompt',
     'files',
     'expected',
+    'requiredReads',
   ]);
   if (
     typeof id !== 'string' ||
@@ -99,6 +102,19 @@ function parseTask(value: unknown): RsiEvaluationTask {
   }
   const initial = fileMap(files);
   const checks = fileMap(expected);
+  if (
+    requiredReads !== undefined &&
+    (category !== 'missing_verification' ||
+      !Array.isArray(requiredReads) ||
+      requiredReads.length === 0 ||
+      requiredReads.length > Object.keys(initial).length ||
+      new Set(requiredReads).size !== requiredReads.length ||
+      !requiredReads.every(
+        path => typeof path === 'string' && Object.prototype.hasOwnProperty.call(initial, path)
+      ))
+  ) {
+    throw new Error('RSI requiredReads must list distinct fixture files in a verification task.');
+  }
   if (Object.entries(checks).some(([path, content]) => initial[path] === content)) {
     throw new Error('RSI expected changes must differ from the initial fixture.');
   }
@@ -123,6 +139,7 @@ function parseTask(value: unknown): RsiEvaluationTask {
     prompt: prompt.trim(),
     files: initial,
     expected: checks,
+    ...(requiredReads !== undefined ? { requiredReads: requiredReads as string[] } : {}),
   };
 }
 

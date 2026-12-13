@@ -46,6 +46,8 @@ export interface RsiTurnEvidenceV1 extends RsiSelectedTurnV1 {
     readonly success: boolean;
   }[];
   readonly loadedSkillDigests: readonly string[];
+  /** Fixture-relative aliases of whole-file reads verified against durable tool receipts. */
+  readonly verifiedReads?: readonly string[];
   readonly diagnosis?: {
     readonly code: RsiDiagnosticCode;
     readonly at: number;
