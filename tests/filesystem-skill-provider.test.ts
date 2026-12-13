@@ -263,6 +263,58 @@ describe('FilesystemSkillProviderV1', () => {
     expect(provider.stats().frontmatterPrefixBytes).toBeLessThan(100 * 1_024);
   });
 
+  test('ignores session writes beside a missing Skill root and observes that root when created', async () => {
+    const root = temporaryRoot();
+    const config = join(root, 'config');
+    const missingSkills = join(config, 'skills');
+    const project = join(root, 'project');
+    mkdirSync(config);
+    writeSkill(project, 'selected', { name: 'selected', description: 'selected descriptor' });
+    const watches = new Map<string, (event: string, filename?: string) => void>();
+    const provider = createFilesystemSkillProviderV1({
+      roots: [
+        { path: missingSkills, sourceScope: 'user' },
+        { path: project, sourceScope: 'project' },
+      ],
+      watchDebounceMs: 0,
+      watchFactory: (path, invalidate) => {
+        watches.set(path, invalidate);
+        return { close: () => void watches.delete(path) };
+      },
+    });
+    const runtime = new LazySkillRuntime({ providers: [provider] });
+    try {
+      const catalog = await runtime.observe({ id: 'missing-user-skills' });
+      const generation = runtime.stats().providerGenerations[provider.id];
+      watches.get(config)!('rename', join('sessions', 'events.jsonl'));
+      expect(runtime.stats().providerGenerations[provider.id]).toBe(generation);
+      await expect(
+        runtime.getDefinition({
+          catalog,
+          skillId: catalog.descriptors[0].id,
+          actor: 'model',
+          reason: 'same Skill after a session write',
+          authority: {
+            authorityId: 'test-authority',
+            digest: 'test-authority-v1',
+            allowedCapabilities: [],
+          },
+        })
+      ).resolves.toMatchObject({ definition: { name: 'selected' } });
+      writeSkill(missingSkills, 'user', { name: 'user', description: 'user descriptor' });
+      watches.get(config)!('rename', 'skills');
+      expect(runtime.stats().providerGenerations[provider.id]).toBe(generation + 1);
+      const refreshed = await runtime.observe({ id: 'missing-user-skills' });
+      expect(refreshed.descriptors.map(item => item.name)).toContain('user');
+      expect(watches.has(config)).toBe(false);
+      const refreshedGeneration = runtime.stats().providerGenerations[provider.id];
+      watches.get(missingSkills)!('change', join('user', 'SKILL.md'));
+      expect(runtime.stats().providerGenerations[provider.id]).toBe(refreshedGeneration + 1);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
   test('leaves source precedence to LazySkillRuntime and invalidates cached selections on watch', async () => {
     const root = temporaryRoot();
     const builtin = join(root, 'builtin');

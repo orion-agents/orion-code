@@ -16,6 +16,7 @@ export interface RsiWorkerInput {
   readonly prompt: string;
   readonly baseCommit: string;
   readonly timeoutMs: number;
+  readonly requiredReads?: Readonly<Record<string, string>>;
 }
 
 export interface RsiWorkerResult {
@@ -64,7 +65,8 @@ async function main(): Promise<void> {
         { sessionId, turnId: turn.turnId, category: 'missing_verification', result: 'accepted' },
       ],
     },
-    expected
+    expected,
+    request.requiredReads
   );
   const usage = loadUsageLedger();
   writeRsiState(output, {

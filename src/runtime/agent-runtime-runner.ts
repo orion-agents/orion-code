@@ -3,6 +3,7 @@ import type { GoalRuntimeControlResultV2, GoalRuntimeControlV2 } from './goal-ru
 import type { ThreadSessionRuntimeActivationV1 } from './thread-session-view';
 import type { PlanReviewActionV1, PlanReviewResolutionReceiptV1 } from './plan-review';
 import type { PlanReviewProjectionV1 } from './thread-projection';
+import type { ThreadAdmissionRejectionReasonV1 } from './thread-admission';
 
 /** The queue changed before this selection crossed the durable admission boundary. */
 export class PendingFollowupChangedError extends Error {
@@ -37,10 +38,20 @@ export type AgentRuntimeCompactResultV1 =
   | { readonly status: 'failed' | 'interrupted'; readonly turnId: string }
   | { readonly status: 'rejected'; readonly reason: string };
 
+/** Address a foreground request or a background Goal in the selected session. */
+export type AgentRuntimeSteerTargetV1 =
+  | { readonly controllerTurnId: number; readonly kind: 'foreground' }
+  | { readonly kind: 'goal' };
+
+export type AgentRuntimeSteerResultV1 =
+  | { readonly status: 'steered'; readonly turnId: string }
+  | { readonly status: 'rejected'; readonly reason: ThreadAdmissionRejectionReasonV1 };
+
 /** Narrow execution port consumed by AgentRuntimeController and every renderer. */
 export interface AgentRuntimeRunnerV1 {
   runInput(input: string, options?: AgentRuntimeRunInputOptionsV1): Promise<void>;
   runRequest?(request: AgentTurnRequest, options?: AgentRuntimeRunInputOptionsV1): Promise<void>;
+  steer?(input: string, target: AgentRuntimeSteerTargetV1): AgentRuntimeSteerResultV1;
   /** Rebind the selected Session and replay its durable Thread facts without starting a turn. */
   restoreSession?(activation?: ThreadSessionRuntimeActivationV1): Promise<void>;
   /** Find the pending inputs that already crossed the durable turn.start boundary. */

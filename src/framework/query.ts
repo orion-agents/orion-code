@@ -1320,6 +1320,19 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
   const interrupted = (): boolean =>
     isAborted(abortSignal) || (goalDeadlineAt !== undefined && Date.now() >= goalDeadlineAt);
 
+  async function awaitRequestPreparation<T>(prepare: () => T | Promise<T>): Promise<T | undefined> {
+    if (interrupted()) return undefined;
+    try {
+      const prepared = await prepare();
+      return interrupted() ? undefined : prepared;
+    } catch (error) {
+      // An adapter may reject its pending preparation as soon as it sees
+      // cancellation. Settle through Query's terminal event so the turn commits.
+      if (interrupted()) return undefined;
+      throw error;
+    }
+  }
+
   let input = params.input;
   let turn = 0;
   let successfulToolCalls = 0;
@@ -1419,7 +1432,11 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         input,
         abortSignal,
       }) ?? { tools: initialTools, toolExecutor: initialToolExecutor };
-    let resolvedStep = await resolveStep();
+    let resolvedStep = await awaitRequestPreparation(resolveStep);
+    if (!resolvedStep) {
+      yield interruptedCompleteEvent();
+      return;
+    }
     const describeTools = ({ tools }: QueryStepRuntime) => {
       harness?.updateCapabilityProfile?.({
         modelId: llm.getModel(),
@@ -1574,7 +1591,11 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     const preRequestSteering = params.takePendingSteering?.() ?? [];
     if (preRequestSteering.length > 0) {
       appendSteering(preRequestSteering);
-      resolvedStep = await resolveStep();
+      resolvedStep = await awaitRequestPreparation(resolveStep);
+      if (!resolvedStep) {
+        yield interruptedCompleteEvent();
+        return;
+      }
       compactToolDescriptions = describeTools(resolvedStep);
     }
 
@@ -1685,13 +1706,20 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     const answerOnly = toolLoop.answerOnly;
     const openaiTools = answerOnly ? [] : (toOpenAITools(tools) as unknown as Tool[]);
     let toolExecutor = resolvedStep.toolExecutor;
-    if (resolvedStep.bindModelRequest) {
-      const bound = await resolvedStep.bindModelRequest({
-        requestIndex: turn - 1,
-        messages: requestMessages.map(message => ({ ...message })),
-        tools,
-        abortSignal,
-      });
+    const { bindModelRequest } = resolvedStep;
+    if (bindModelRequest) {
+      const bound = await awaitRequestPreparation(() =>
+        bindModelRequest.call(resolvedStep, {
+          requestIndex: turn - 1,
+          messages: requestMessages.map(message => ({ ...message })),
+          tools,
+          abortSignal,
+        })
+      );
+      if (!bound) {
+        yield interruptedCompleteEvent();
+        return;
+      }
       toolExecutor = bound.toolExecutor;
     }
 
@@ -1862,6 +1890,18 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
 
     // Handle tool calls
     if (response.toolCalls && response.toolCalls.length > 0) {
+      // This batch is still a proposal. A steer accepted during sampling
+      // takes precedence before any of these calls is admitted.
+      const steering = params.takePendingSteering?.() ?? [];
+      if (steering.length > 0) {
+        if (visibleContent) {
+          appendMessage({ role: 'assistant', content: visibleContent });
+          if (bufferGoalResponse) streamCallbacks?.onChunk?.(visibleContent);
+        }
+        appendSteering(steering);
+        if (visibleContent) yield { type: 'message', role: 'assistant', content: visibleContent };
+        continue;
+      }
       const toolCalls = response.toolCalls;
       // Pair every authorized call with its result before sampling again.
       const assistantMsg: Message = {

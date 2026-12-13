@@ -82,6 +82,13 @@ class FixtureProvider(BaseHTTPRequestHandler):
                 return tool_calls(writes)
             if scenario == "RSI_CASE_LOCAL":
                 return tool_calls([("write_file", {"path": "local.ts", "content": "local after\n"})])
+            if scenario in {"RSI_CASE_READ_SKIPPED", "RSI_CASE_READ_WRONG", "RSI_CASE_READ_PARTIAL"}:
+                if candidate:
+                    return tool_calls([("read_file", {"path": "already-clean.ts"})])
+                if scenario == "RSI_CASE_READ_WRONG":
+                    return tool_calls([("read_file", {"path": "twin.ts"})])
+                if scenario == "RSI_CASE_READ_PARTIAL":
+                    return tool_calls([("read_file", {"path": "already-clean.ts", "maxLines": 1})])
         return {"content": "FIXTURE_REVIEW_COMPLETE"}, "stop"
 
 
@@ -96,6 +103,15 @@ def tool_calls(calls):
 
 
 def task_suite(host, port):
+    verification_tasks = [
+        {
+            "id": f"heldout-read-{kind}", "split": "holdout", "category": "missing_verification",
+            "prompt": f"RSI_CASE_READ_{kind.upper()} Read the entire already-clean.ts file without editing it.",
+            "files": {"already-clean.ts": "first line\nsecond line\n", "twin.ts": "first line\nsecond line\n"},
+            "expected": {}, "requiredReads": ["already-clean.ts"],
+        }
+        for kind in ("skipped", "wrong", "partial")
+    ]
     return {
         "version": 1, "endpoint": f"http://{host}:{port}/v1", "model": "mock-rsi",
         "repeats": 1, "maxRequests": 5, "maxTools": 6, "maxTokens": 4096, "timeoutMs": 15_000,
@@ -118,12 +134,7 @@ def task_suite(host, port):
                 "files": {"local.ts": "local before\n"},
                 "expected": {"local.ts": "local after\n"},
             },
-            {
-                "id": "heldout-clean", "split": "holdout", "category": "missing_verification",
-                "prompt": "RSI_CASE_CLEAN Nothing needs to change. Leave the fixture alone.",
-                "files": {"already-clean.ts": "already valid\n"},
-                "expected": {},
-            },
+            *verification_tasks,
             {
                 "id": "heldout-tool", "split": "holdout", "category": "missing_tool",
                 "prompt": "RSI_CASE_TOOL Report the unavailable command without editing this file.",
@@ -229,11 +240,19 @@ def main():
             run([*rsi, "evaluate", "--run", str(out), "--suite", str(suite)])
             comparison = status()["comparison"]
             assert comparison["verdict"] == "improved", comparison
-            assert len(comparison["pairs"]) == 5, comparison
+            assert len(comparison["pairs"]) == 7, comparison
             pair = next(pair for pair in comparison["pairs"] if pair["taskId"] == "heldout-api")
             assert pair["arms"]["baseline"]["matched"] == 1 and pair["arms"]["candidate"]["matched"] == 2, pair
             assert pair["arms"]["candidate"]["promptDigests"] != pair["arms"]["baseline"]["promptDigests"], pair
             assert pair["arms"]["candidate"]["totalTokens"] > 0, pair
+            verification = [pair for pair in comparison["pairs"] if pair["taskId"].startswith("heldout-read-")]
+            assert len(verification) == 3, verification
+            for pair in verification:
+                baseline, improved = pair["arms"]["baseline"], pair["arms"]["candidate"]
+                assert baseline["score"] == "fail" and baseline["reason"] == "verification_missing", pair
+                assert baseline["verifiedReads"] == [], pair
+                assert improved["score"] == "pass" and improved["verifiedReads"] == ["already-clean.ts"], pair
+            print("RSI_REQUIRED_READS_PROOF_OK")
             assert not ({"exec_command", "web_fetch", "subtask"} & server.offered_tools)
             calls = len(server.calls)
             run([*rsi, "resume", "--run", str(out)])
@@ -339,7 +358,7 @@ def main():
             run([*rsi, "resume", "--run", str(interrupted)])
             resumed = status(interrupted)["comparison"]
             assert resumed["verdict"] == "inconclusive", resumed
-            assert len(resumed["pairs"]) == 5
+            assert len(resumed["pairs"]) == 7
             assert resumed["pairs"][0] == cancelled["pairs"][0]
             assert resumed["pairs"][1] == cancelled["pairs"][1]
             assert not any(case in {"RSI_CASE_DEVELOPMENT", "RSI_CASE_HOLDOUT"}

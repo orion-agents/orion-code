@@ -295,8 +295,18 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
     tools?: Array<{ function: { name: string } }>;
   };
   const input = messages.filter(message => message.role === 'user').pop()?.content ?? '';
+  if (input === 'Reply with OK.') {
+    if (request.headers.authorization !== 'Bearer EXPANDED_BY_MISTAKE') {
+      response.writeHead(401, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: request.headers.authorization } }));
+      return;
+    }
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
+    return;
+  }
   if (input === 'ACP_MODEL_FIXTURE') selectedModel = model;
-  if (input === 'ACP_STEER_FIXTURE') {
+  if (input === 'ACP_STEER_FIXTURE' || input.includes('ACP_GOAL_HOLD')) {
     await new Promise<void>(resolve => {
       pauseFixture = resolve;
     });
@@ -535,6 +545,118 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(peer.frames).toHaveLength(peer.stdout.length);
     expect(peer.frames.every(frame => frame.jsonrpc === '2.0')).toBe(true);
   }
+
+  test('edits model profiles before opening a session and returns only credential metadata', async () => {
+    const peer = client();
+    await initialize(peer, 1, { _meta: { 'orion-model-setup': true } });
+    const current = await peer.request<{ providers: { baseUrl: string }[]; models: unknown[] }>(
+      '_orion/model_config/list',
+      {}
+    );
+    expect(JSON.stringify(current)).not.toContain('fake-key');
+    const update = {
+      id: 'native-profile',
+      providerId: 'native-provider',
+      baseUrl: current.providers[0].baseUrl,
+      model: 'new-native-model',
+      keyVariable: 'ACP_MUST_STAY_LITERAL',
+      makeDefault: true,
+    };
+    await expect(
+      peer.request('_orion/model_config/save', { ...update, baseUrl: 'file:///tmp/invalid' })
+    ).rejects.toMatchObject({ code: -32600 });
+    const configPath = join(configDir, 'orion.yaml');
+    const before = readFileSync(configPath, 'utf8');
+    await expect(
+      peer.request('_orion/model_config/save', {
+        ...update,
+        providerId: 'fixture',
+        keyVariable: undefined,
+      })
+    ).rejects.toMatchObject({
+      code: -32600,
+      message: expect.stringMatching(/rejected the credential/),
+    });
+    expect(readFileSync(configPath, 'utf8')).toEqual(before);
+    expect(peer.stdout.join('\n')).not.toContain('fake-key');
+    await peer.request('_orion/model_config/save', update);
+    const saved = await peer.request<{ models: unknown[] }>('_orion/model_config/list', {});
+    expect(saved.models).toHaveLength(3);
+    expect(saved).toMatchObject({
+      defaultModel: 'native-profile',
+      providers: expect.arrayContaining([
+        expect.objectContaining({ id: 'native-provider', keyVariable: 'ACP_MUST_STAY_LITERAL' }),
+      ]),
+    });
+    const stored = readFileSync(configPath, 'utf8');
+    expect(stored).toContain('$ACP_MUST_STAY_LITERAL');
+    expect(stored).not.toContain('EXPANDED_BY_MISTAKE');
+    const observer = client();
+    await initialize(observer, 1, { _meta: { 'orion-vscode-diff': true } });
+    const opened = await observer.request<NewSessionResponse>('session/new', {
+      cwd: project,
+      mcpServers: [],
+    });
+    expect(opened).toMatchObject({ _meta: { orion: { model: 'new-native-model' } } });
+    await expect(prompt(observer, opened.sessionId, 'ACP_MODEL_FIXTURE')).resolves.toEqual({
+      stopReason: 'end_turn',
+    });
+    expect(selectedModel).toBe('new-native-model');
+  });
+
+  test('controls a durable Goal and keeps the same Goal after reconnecting', async () => {
+    const peer = client();
+    const releaseProvider = () => pauseFixture?.();
+    const capabilities = { _meta: { 'orion-goal': true } };
+    await initialize(peer, 1, capabilities);
+    const sessionId = await newSession(peer);
+    const started = await peer.request<{ snapshot: { goalId: string } }>('_orion/goal', {
+      sessionId,
+      objective: 'ACP_GOAL_HOLD: verify the goal flow',
+    });
+    const goalId = started.snapshot.goalId;
+    await waitFor(
+      () => Boolean(pauseFixture),
+      () => 'Goal did not reach the provider'
+    );
+    await expect(prompt(peer, sessionId, 'Do not start a competing prompt')).rejects.toMatchObject({
+      code: -32600,
+    });
+    await expect(
+      peer.request('_orion/goal', { sessionId, command: '/goal pause' })
+    ).resolves.toMatchObject({ accepted: true, snapshot: { goalId, status: 'paused' } });
+    releaseProvider();
+    expect(await peer.exit()).toBe(0);
+    pauseFixture = undefined;
+
+    const resumed = client();
+    await initialize(resumed, 1, capabilities);
+    await resumed.request('session/load', { sessionId, cwd: project, mcpServers: [] });
+    await expect(
+      resumed.request('_orion/goal', { sessionId, command: '/goal status' })
+    ).resolves.toMatchObject({ running: false, snapshot: { goalId, status: 'paused' } });
+    await expect(
+      resumed.request('_orion/goal', { sessionId, command: '/goal resume' })
+    ).resolves.toMatchObject({ accepted: true, snapshot: { goalId, status: 'active' } });
+    await waitFor(
+      () => Boolean(pauseFixture),
+      () => 'Resumed Goal did not reach the provider'
+    );
+    await expect(
+      resumed.request('_orion/goal', { sessionId, command: '/goal clear' })
+    ).resolves.toMatchObject({ accepted: true, snapshot: null });
+    releaseProvider();
+    await expect(
+      resumed.request('_orion/goal', { sessionId, command: '/goal status' })
+    ).resolves.toMatchObject({ snapshot: null });
+    expect(resumed.updates(sessionId)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          _meta: { orion: { goal: expect.objectContaining({ running: true }) } },
+        }),
+      ])
+    );
+  });
 
   test.each<{ name: string; capabilities: ClientCapabilities }>([
     { name: 'ACP v1', capabilities: { auth: { terminal: true } } },

@@ -36,13 +36,15 @@ function launchCommand(executable, env = process.env, platform = process.platfor
   return { command: orion, args: [] };
 }
 
-async function connect({ launch, cwd, output, onUpdate, onPermission, onClose }) {
+async function connect({ launch, cwd, env, output, onUpdate, onPermission, onClose }) {
   const { client, ndJsonStream, PROTOCOL_VERSION } = await import('@agentclientprotocol/sdk');
   const child = spawn(launch.command, [...launch.args, 'acp'], {
     cwd,
+    env,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
+  const closed = new Promise(resolve => child.once('close', resolve));
   let connection;
   let failure;
   let disposed = false;
@@ -70,7 +72,7 @@ async function connect({ launch, cwd, output, onUpdate, onPermission, onClose })
     const { agent } = connection;
     const initialized = await agent.request('initialize', {
       protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: { _meta: { 'orion-vscode-diff': true } },
+      clientCapabilities: { _meta: { 'orion-vscode-diff': true, 'orion-model-setup': true, 'orion-goal': true } },
       clientInfo: { name: 'orion-code-vscode', title: 'Orion Code for VS Code', version: require('../package.json').version },
     }, { cancellationSignal: AbortSignal.timeout(15000), stopWaitingOnCancel: true });
     if (initialized.protocolVersion !== PROTOCOL_VERSION || initialized.agentInfo?.name !== 'orion-code') {
@@ -82,9 +84,11 @@ async function connect({ launch, cwd, output, onUpdate, onPermission, onClose })
       onClose(failure || new Error('The Orion connection closed.'));
     });
     return {
-      agent, dispose, version: initialized.agentInfo.version,
+      agent, dispose, closed, version: initialized.agentInfo.version,
       supportsSteer: initialized.agentCapabilities?._meta?.['orion-steer'] === true,
-    supportsDiff: initialized.agentCapabilities?._meta?.['orion-vscode-diff'] === true,
+      supportsDiff: initialized.agentCapabilities?._meta?.['orion-vscode-diff'] === true,
+      supportsModelSetup: initialized.agentCapabilities?._meta?.['orion-model-setup'] === true,
+      supportsGoal: initialized.agentCapabilities?._meta?.['orion-goal'] === true,
     };
   } catch (error) {
     dispose();

@@ -256,6 +256,8 @@ textarea:focus-visible { outline: none; }
 #send:hover:enabled { background: var(--vscode-button-hoverBackground); }
 #cancel { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); font-size: .8em; }
 #configuration { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#goal { flex: none; color: var(--vscode-textLink-foreground); }
+#goal-summary { max-width: 54rem; margin: 0 auto 5px; padding-inline: 4px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .send-actions { flex: none; margin-inline-start: auto; white-space: nowrap; }
 #setup { color: var(--vscode-textLink-foreground); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

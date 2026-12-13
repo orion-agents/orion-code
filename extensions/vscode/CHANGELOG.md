@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.5
+
+- Configure an Orion model, retry a failed connection, and return to your conversation from the extension.
+- Create, inspect, pause, and resume a durable Orion Goal from the chat view.
+
 ## 0.5.4
 
 - Drag the handle above the message input to resize it. Double-click the handle to return to automatic sizing.

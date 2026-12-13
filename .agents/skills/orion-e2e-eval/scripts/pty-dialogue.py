@@ -52,24 +52,24 @@ def main() -> int:
         )
         os.close(slave)
         slave = None
-        booted = []
-        ready = "│ › " if surface == "tui" else "Ready. Terminal editor supports"
-        try:
-            pty_helpers["wait_for"](master, booted, ready, timeout=15)
-        except AssertionError:
-            return 1
-        for chunk in booted:
-            screen.feed(chunk)
+        if surface == "terminal":
+            booted = []
+            try:
+                pty_helpers["wait_for"](master, booted, "Ready. Terminal editor supports", timeout=15)
+            except AssertionError:
+                return 1
+            for chunk in booted:
+                screen.feed(chunk)
 
-        # The banner may precede raw-mode ownership. A draft acknowledged by
-        # the renderer gives Enter a stable edit buffer to submit.
-        deadline = time.monotonic() + 5
+        # Check the rendered composer and raw-mode ownership before typing.
+        deadline = time.monotonic() + (15 if surface == "tui" else 5)
         while time.monotonic() < deadline and process.poll() is None:
+            screen.feed(pty_helpers["read_available"](master, timeout=0.1))
             flags = termios.tcgetattr(master)[3]
-            if not flags & (termios.ICANON | termios.ECHO):
+            composer_ready = surface != "tui" or screen.composer_start() is not None
+            if composer_ready and not flags & (termios.ICANON | termios.ECHO):
                 proof["ready"] = True
                 break
-            screen.feed(pty_helpers["read_available"](master, timeout=0.1))
         if not proof["ready"]:
             return 1
         os.write(master, spec["prompt"].encode("utf-8"))

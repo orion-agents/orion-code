@@ -69,7 +69,9 @@ Ctrl+T 打开或关闭完整会话历史。对话、Thinking 摘要及工具详�
 同一轮里连续成功的读取、搜索和目录浏览合并为一条探索记录。失败、写入和命令各自显示。
 用 Ctrl+T 查看逐条调用和输出，或用 `/tool-output full` 在主对话显示明细。
 
-运行中按 Enter 补充当前任务，按 Tab 将消息排到下一轮。输入框上方的 `Next turn` 预览显示待发数量和前两条消息。
+运行中按 Enter 给当前回合补充指令。已执行的工具结果会留在回合中，新指令在下一次模型采样时生效。
+如果提交时回合刚结束，输入框会保留草稿。按 Tab 将消息排到下一轮，按 Esc 中断正在运行的回合。
+输入框上方的 `Next turn` 预览显示待发数量和前两条消息。
 用 `/queue` 打开管理视图。↑／↓ 选中条目，Enter 编辑，`[`／`]` 移动，Delete 撤回。
 编辑时 Enter 保存，Ctrl+J 换行，Esc 返回。支持 Alt+↑ 的终端可直接编辑最后一条待发消息，主输入草稿会保留。
 用 `/queue resume` 继续已暂停的队列，`/queue clear` 清空。
@@ -224,6 +226,8 @@ orion rsi resume --run ./rsi-run
 `selection.json` 包含 `version: 1`、仓库根目录的绝对路径 `repository`、完整的 Git `baseCommit`、以及 1–16 条已完成或失败的持久化回合 `turns`。每条回合包含 `sessionId`、`turnId`、`category`、`result`，也可指定 `skill`。类别为 `cross_module_callers`、`local_edit_cost`、`missing_verification`、`missing_tool`，反馈结果为 `corrected`、`failed`、`accepted`。
 
 `suite.json` 使用 `version: 1`、本地 OpenAI 兼容 `endpoint`（`http://127.0.0.1:端口/v1`）、`model`、`repeats`、`maxRequests`、`maxTools`、`maxTokens`、`timeoutMs`。每个 `tasks` 条目包含 `id`、`split`、`category`、`prompt`、初始 `files` 和 `expected`。`expected` 指定允许修改的路径及其验收全文，其余文件保持原样。留出组覆盖四类任务，开发组使用独立样本。为本地兼容服务选择固定模型，两组共用同一模型档案。`timeoutMs` 限制每组评估进程的运行时间。请求数、工具数或 token 超出评估额度时，结果为 `inconclusive`。样本提示和 fixture 文件可能进入操作者选中的本地模型服务，输入应使用获准的测试数据。
+
+`missing_verification` 用例可设置 `requiredReads`，例如 `["src/config.ts"]`。每个文件必须来自该用例的 `files`，最多 500 行，需在该回合通过 `read_file` 只传路径参数成功读取全文。对照回执列出已经证实的 fixture 路径。只要求工作区无改动的用例可以省略此项。
 
 `propose --input selection.json --out ./rsi-run` 可单独生成提案；之后运行 `evaluate --run ./rsi-run --suite suite.json`。取消或中断后，`resume` 继续还未领取的配对，已发起但未完整记录的配对保留为 `indeterminate`。重复执行复用已有收据。源代码中 `scripts/smoke/rsi-proposal-smoke.py` 的 `task_suite` 函数提供完整样本。
 

@@ -10,9 +10,29 @@ import { Readable, Writable } from 'node:stream';
 
 import { DISPLAY_NAME, PRODUCT_ID } from '../product/identity';
 import { PACKAGE_VERSION } from '../product/version';
+import {
+  listModelProfileSettings,
+  saveModelProfileSettings,
+} from '../services/model-profile-settings';
+import { redactTraceText } from '../services/redaction';
 import { AcpSessions } from './sessions';
 
 const WORKSPACE_REVIEW_CAPABILITY = 'orion-vscode-diff';
+const MODEL_SETUP_CAPABILITY = 'orion-model-setup';
+const GOAL_CAPABILITY = 'orion-goal';
+
+async function profileSettings<T>(action: () => T | Promise<T>): Promise<T> {
+  try {
+    return await action();
+  } catch (error) {
+    throw RequestError.invalidRequest(
+      undefined,
+      redactTraceText(
+        error instanceof Error ? error.message : 'Could not update model settings'
+      ).slice(0, 512)
+    );
+  }
+}
 
 function authMethods(capabilities: ClientCapabilities | undefined): AuthMethod[] {
   // The ACP Registry validator still opts in through the original capability key.
@@ -42,24 +62,43 @@ export async function runAcpStdio(): Promise<void> {
 
   const sessions = new AcpSessions();
   let workspaceReviews = false;
+  let modelSetup = false;
+  let goalControls = false;
   try {
     const app = agent()
       .onRequest('initialize', ({ params }) => {
         workspaceReviews = params.clientCapabilities?._meta?.[WORKSPACE_REVIEW_CAPABILITY] === true;
+        modelSetup = params.clientCapabilities?._meta?.[MODEL_SETUP_CAPABILITY] === true;
+        goalControls = params.clientCapabilities?._meta?.[GOAL_CAPABILITY] === true;
         return {
           protocolVersion: PROTOCOL_VERSION,
           agentInfo: { name: PRODUCT_ID, title: DISPLAY_NAME, version: PACKAGE_VERSION },
           agentCapabilities: {
             loadSession: true,
-            ...(workspaceReviews
-              ? { _meta: { [WORKSPACE_REVIEW_CAPABILITY]: true, 'orion-steer': true } }
+            ...(workspaceReviews || modelSetup || goalControls
+              ? {
+                  _meta: {
+                    ...(workspaceReviews
+                      ? { [WORKSPACE_REVIEW_CAPABILITY]: true, 'orion-steer': true }
+                      : {}),
+                    ...(modelSetup ? { [MODEL_SETUP_CAPABILITY]: true } : {}),
+                    ...(goalControls ? { [GOAL_CAPABILITY]: true } : {}),
+                  },
+                }
               : {}),
           },
           authMethods: authMethods(params.clientCapabilities),
         };
       })
       .onRequest('session/new', async ({ params, client, signal }) => {
-        const session = await sessions.open(params, client, signal, undefined, workspaceReviews);
+        const session = await sessions.open(
+          params,
+          client,
+          signal,
+          undefined,
+          workspaceReviews,
+          goalControls
+        );
         return {
           sessionId: session.id,
           ...(session.model
@@ -73,7 +112,8 @@ export async function runAcpStdio(): Promise<void> {
           client,
           signal,
           params.sessionId,
-          workspaceReviews
+          workspaceReviews,
+          goalControls
         );
         return session.model
           ? { configOptions: session.configOptions(), _meta: { orion: { model: session.model } } }
@@ -87,6 +127,64 @@ export async function runAcpStdio(): Promise<void> {
           .get(params.sessionId)
           .configure(params.configId, params.value),
       }))
+      .onRequest(
+        '_orion/model_config/list',
+        () => ({}),
+        () => {
+          if (!modelSetup) throw RequestError.methodNotFound('_orion/model_config/list');
+          return profileSettings(listModelProfileSettings);
+        }
+      )
+      .onRequest(
+        '_orion/model_config/save',
+        raw => {
+          const value = raw as Record<string, unknown> | null;
+          const { id, model, providerId, baseUrl, keyVariable, makeDefault } = value ?? {};
+          if (
+            typeof id !== 'string' ||
+            typeof model !== 'string' ||
+            typeof providerId !== 'string' ||
+            typeof baseUrl !== 'string' ||
+            [id, model, providerId, baseUrl].some(
+              text => text.length > 2048 || /[\u0000-\u001f]/u.test(text)
+            ) ||
+            (keyVariable !== undefined &&
+              (typeof keyVariable !== 'string' || keyVariable.length > 256)) ||
+            typeof makeDefault !== 'boolean'
+          )
+            throw RequestError.invalidParams(undefined, 'Invalid model profile');
+          return { id, model, providerId, baseUrl, keyVariable, makeDefault };
+        },
+        async ({ params, signal }) => {
+          if (!modelSetup) throw RequestError.methodNotFound('_orion/model_config/save');
+          await profileSettings(() => saveModelProfileSettings(params, signal));
+          return {};
+        }
+      )
+      .onRequest(
+        '_orion/goal',
+        raw => {
+          const value = raw as Record<string, unknown> | null;
+          if (typeof value?.sessionId !== 'string') {
+            throw RequestError.invalidParams(undefined, 'Invalid Goal command');
+          }
+          if (
+            typeof value.objective === 'string' &&
+            value.objective.trim() &&
+            value.objective.length <= 4000
+          ) {
+            return { sessionId: value.sessionId, objective: value.objective.trim() };
+          }
+          if (typeof value.command === 'string' && value.command.length <= 4200) {
+            return { sessionId: value.sessionId, command: value.command };
+          }
+          throw RequestError.invalidParams(undefined, 'Invalid Goal command');
+        },
+        ({ params }) => {
+          if (!goalControls) throw RequestError.methodNotFound('_orion/goal');
+          return sessions.get(params.sessionId).goal(params);
+        }
+      )
       .onRequest(
         '_orion/steer',
         raw => {

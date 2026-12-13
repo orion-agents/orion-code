@@ -2,7 +2,9 @@ const vscode = require('vscode');
 const path = require('node:path');
 const { realpath } = require('node:fs/promises');
 const { randomUUID } = require('node:crypto');
+const { homedir } = require('node:os');
 const { connect, launchCommand } = require('./transport');
+const { modelEnvironment, setupModelProfile } = require('./model-setup');
 const { Transcript, relativeFile } = require('./transcript');
 const { chatHtml } = require('./html');
 
@@ -25,6 +27,7 @@ class OrionChat {
     this.snapshots = new Map();
     this.submitted = new Set();
     this.states = new Set();
+    this.modelConfigRevision = 0;
     this.state = this.createState();
   }
 
@@ -42,14 +45,14 @@ class OrionChat {
   }
 
   get busy() {
-    return this.switching || Boolean(this.state.configuring);
+    return this.switching || Boolean(this.state.configuring || this.state.goalChanging);
   }
 
   get phase() {
     const { state } = this;
     if (state.turn?.stopping) return 'stopping';
     if (state.connecting || this.switching) return 'connecting';
-    if (state.turn) return 'running';
+    if (state.turn || state.goalRun) return 'running';
     return 'idle';
   }
 
@@ -86,6 +89,9 @@ class OrionChat {
         case 'send':
           await this.submit(message);
           break;
+        case 'goalMenu':
+          if (this.isCurrentDraft(message.key)) await this.goalMenu();
+          break;
         case 'steerQueued': {
           if (!this.isCurrentDraft(message.key) || this.busy || !message.turnId ||
               message.turnId !== this.steerTurnId(this.state)) break;
@@ -101,7 +107,7 @@ class OrionChat {
           if (this.isCurrentDraft(message.key)) await this.editQueue(this.state, message);
           break;
         case 'resumeQueue':
-          if (this.isCurrentDraft(message.key) && !this.busy && !this.state.turn && !this.state.uncertain &&
+          if (this.isCurrentDraft(message.key) && !this.busy && !this.state.turn && !this.state.goalRun && !this.state.uncertain &&
               !this.state.queueEdit && !this.state.queue.some(job => job.delivery)) {
             this.state.paused = false;
             this.drain(this.state);
@@ -333,7 +339,7 @@ class OrionChat {
       this.phase === 'stopping' ? 'Stopping…' :
       this.phase === 'running' ? (
         last?.items.some(item => item.awaitingApproval) ? 'Waiting for approval…' :
-        activeTool ? 'Running tools…' : 'Orion is working…'
+        activeTool ? 'Running tools…' : state.goalRun ? 'Goal is running…' : 'Orion is working…'
       ) : ''
     );
     void this.view.webview.postMessage({
@@ -349,7 +355,9 @@ class OrionChat {
       approvals: [...state.approvals.values()].map(approval => approval.view),
       setupState: state.needsSetup || (state.link ? 'ready' :
         state.folder ? 'unchecked' : 'noFolder'),
-      hasActiveTurn: Boolean(state.turn),
+      hasActiveTurn: Boolean(state.turn || state.goalRun),
+      goal: state.goal,
+      goalSupported: state.link ? state.link.supportsGoal : undefined,
       steerTurnId: this.steerTurnId(state),
       queue: state.queue.filter(job => job.delivery !== 'sending').map(job => ({
         id: job.id, text: job.draft.text, delivery: job.delivery,
@@ -441,13 +449,23 @@ class OrionChat {
   }
 
   async ensureConnection(state) {
-    if (!state.link && !state.connecting) {
-      state.connecting = this.connectSession(state).finally(() => { state.connecting = undefined; });
+    const stale = state.link && state.modelConfigRevision !== this.modelConfigRevision && !state.goalRun;
+    if ((!state.link || stale) && !state.connecting) {
+      state.connecting = Promise.resolve().then(async () => {
+        if (stale) {
+          const previous = state.link;
+          state.link = undefined;
+          previous.dispose();
+          await previous.closed;
+        }
+        await this.connectSession(state);
+      }).finally(() => { state.connecting = undefined; });
     }
     await state.connecting;
   }
 
   async connectSession(state) {
+    const configRevision = this.modelConfigRevision;
     const localDraft = this.draft(state);
     if (!state.folder) {
       state.folder = await this.pickFolder();
@@ -464,9 +482,15 @@ class OrionChat {
       link = await connect({
         launch: this.launcher(),
         cwd: root,
+        env: await modelEnvironment(this.context.secrets),
         output: chunk => this.output.append(chunk),
         onUpdate: ({ sessionId, update }) => {
           if (sessionId !== state.id) return;
+          const goal = update._meta?.orion?.goal;
+          if (goal) {
+            this.updateGoal(state, goal, loading);
+            return;
+          }
           if (loading) {
             replay.update(update, true);
             return;
@@ -486,6 +510,7 @@ class OrionChat {
           state.paused = true;
           if (state.turn?.dispatched) state.uncertain = true;
           state.turn?.controller.abort();
+          this.updateGoal(state, { running: false });
           this.report(new Error('Connection lost. Reopen this conversation to check delivery.'), state);
           this.output.appendLine(String(error.message || error));
         },
@@ -515,7 +540,12 @@ class OrionChat {
           replay.settle(state.turn.entry, 'sending', 'Sending…');
         }
       }
+      if (state.pendingGoalRun !== undefined) {
+        this.updateGoal(state, { running: state.pendingGoalRun });
+        state.pendingGoalRun = undefined;
+      }
       state.uncertain = false;
+      state.modelConfigRevision = configRevision;
       if (!state.queue.length) state.paused = false;
       state.notice = undefined;
       state.needsSetup = false;
@@ -545,7 +575,9 @@ class OrionChat {
     const valid = this.isCurrentDraft(message.key) && this.validText(message.text) &&
       Boolean(message.text.trim()) && typeof message.requestId === 'string' &&
       message.requestId.length <= 100 && !this.submitted.has(message.requestId);
-    const accepted = valid && !state.closed && !this.busy && !state.uncertain && state.queue.length < MAX_QUEUE;
+    const goalCommand = valid && /^\/goal(?:\s|$)/u.test(message.text.trimStart());
+    const accepted = valid && !state.closed && !this.busy && !state.uncertain &&
+      (goalCommand || state.queue.length < MAX_QUEUE);
     const acknowledge = accepted =>
       void this.view?.webview.postMessage({ type: 'submission', requestId: message.requestId, accepted });
     if (!accepted) {
@@ -558,8 +590,20 @@ class OrionChat {
     this.submitted.add(message.requestId);
     if (this.submitted.size > 128) this.submitted.delete(this.submitted.values().next().value);
     const job = { id: message.requestId, draft: { ...this.draft(state), text: message.text } };
+    if (goalCommand) {
+      if (job.draft.refs.length) {
+        this.report(new Error('Remove attachments before running a Goal command.'), state);
+        acknowledge(false);
+        return;
+      }
+      const handled = await this.goalCommand(state, { command: message.text });
+      if (handled) this.saveDraft(blank(), state);
+      acknowledge(handled);
+      if (state === this.state) this.render(false, true);
+      return;
+    }
     const steer = message.steer && this.steerTurnId(state);
-    const queued = !steer && (state.turn || state.queue.length || state.draining || state.paused);
+    const queued = !steer && (state.turn || state.goalRun || state.queue.length || state.draining || state.paused);
     if (queued) {
       try {
         if (!state.id) await this.ensureConnection(state);
@@ -592,7 +636,7 @@ class OrionChat {
   }
 
   async drain(state) {
-    const blocked = () => state.turn || state.paused || state.configuring || state.closed ||
+    const blocked = () => state.turn || state.goalRun || state.goalChanging || state.paused || state.configuring || state.closed ||
       state.queueEdit || !state.queue.length || state.queue.some(job => job.delivery);
     if (state.draining || blocked()) return;
     state.draining = true;
@@ -748,7 +792,7 @@ class OrionChat {
 
   async configure(id, value, inline = false) {
     const state = this.state;
-    if (this.busy || state.turn || !['model', 'permission'].includes(id)) return;
+    if (this.busy || state.turn || state.goalRun || !['model', 'permission'].includes(id)) return;
     state.configuring = true;
     this.render();
     try {
@@ -757,8 +801,7 @@ class OrionChat {
       if (inline && value === undefined) return;
       const option = state.configOptions.find(option => option.id === id);
       if (!option) {
-        if (!inline && id === 'model') await this.setup();
-        else this.report(new Error('Update Orion CLI to 0.5.2 or later for conversation configuration.'), state);
+        this.report(new Error('Update Orion CLI to 0.5.2 or later for conversation configuration.'), state);
         return;
       }
       const selected = inline ? value : (await vscode.window.showQuickPick(option.options.map(item => ({
@@ -783,7 +826,7 @@ class OrionChat {
   }
 
   releaseBackground(state) {
-    if (state === this.state || state.turn || state.connecting || state.configuring ||
+    if (state === this.state || state.turn || state.goalRun || state.goalChanging || state.connecting || state.configuring ||
         state.queue.length || state.uncertain || state.recoveryDraft) return;
     state.link?.dispose();
     state.link = undefined;
@@ -792,6 +835,10 @@ class OrionChat {
 
   async cancel() {
     const state = this.state;
+    if (state.goalRun) {
+      await this.goalCommand(state, { command: '/goal pause' });
+      return;
+    }
     const turn = state.turn;
     if (!turn || turn.stopping) return;
     turn.stopping = true;
@@ -806,7 +853,7 @@ class OrionChat {
   }
 
   async permission(state, { sessionId, toolCall, options }, signal) {
-    const turn = state.turn;
+    const turn = state.turn || state.goalRun;
     if (!turn || sessionId !== state.id || turn.controller.signal.aborted || signal?.aborted) {
       return cancelled;
     }
@@ -852,7 +899,7 @@ class OrionChat {
     return this.record(folder).recent.map(row => {
       const state = active.get(row.id);
       const status = state?.approvals.size ? 'Needs approval' : state?.turn?.stopping ? 'Stopping' :
-        state?.turn ? 'Running' : (state?.queue.length ?? this.savedQueue(folder, row.id).length) ? 'Queued' : '';
+        (state?.turn || state?.goalRun) ? 'Running' : (state?.queue.length ?? this.savedQueue(folder, row.id).length) ? 'Queued' : '';
       return { ...row, current: state === this.state, status };
     });
   }
@@ -1015,12 +1062,134 @@ class OrionChat {
   }
 
   async setup() {
-    const folder = this.state.folder || await this.pickFolder();
-    if (!folder) return;
-    const launch = this.launcher();
-    vscode.window.createTerminal({
-      name: 'Orion Code Setup', shellPath: launch.command, shellArgs: [...launch.args, 'init'], cwd: folder.uri.fsPath,
-    }).show();
+    if (this.setupInProgress) return;
+    this.folders();
+    this.setupInProgress = true;
+    try {
+      const saved = await setupModelProfile(vscode.window, this.context.secrets, async () => connect({
+        launch: this.launcher(),
+        cwd: this.state.folder?.uri.fsPath || homedir(),
+        env: await modelEnvironment(this.context.secrets),
+        output: chunk => this.output.append(chunk),
+        onUpdate() {},
+        onPermission: () => cancelled,
+        onClose() {},
+      }));
+      if (!saved) return;
+      this.modelConfigRevision += 1;
+      const state = this.state;
+      state.needsSetup = false;
+      state.notice = 'Model connection verified and profile saved.';
+      if (state.folder && !state.turn && !state.goalRun && !this.busy) {
+        await this.run(async () => {
+          await this.ensureConnection(state);
+          state.notice = 'Model connection verified and profile loaded.';
+        });
+      }
+      this.render();
+    } finally {
+      this.setupInProgress = false;
+    }
+  }
+
+  updateGoal(state, update, loading = false) {
+    state.goalUpdates = (state.goalUpdates || 0) + 1;
+    if (update.snapshot !== undefined) state.goal = update.snapshot || undefined;
+    if (loading && update.running !== undefined) {
+      state.pendingGoalRun = update.running;
+      return;
+    }
+    if (update.running === true && !state.goalRun) {
+      const entry = state.transcript.begin('Goal run');
+      state.transcript.settle(entry, 'running');
+      state.goalRun = { entry, controller: new AbortController() };
+    } else if (update.running === false && state.goalRun) {
+      const run = state.goalRun;
+      state.goalRun = undefined;
+      run.controller.abort();
+      const completed = state.goal?.status === 'complete';
+      state.transcript.settle(run.entry, completed ? 'completed' : 'paused',
+        completed ? undefined : state.goal?.stopReason || 'Goal stopped');
+      if (!completed && state.queue.length) state.paused = true;
+      if (!state.goalChanging) {
+        this.releaseBackground(state);
+        void this.drain(state);
+      }
+    }
+    this.render();
+  }
+
+  async goalCommand(state, input, announce = false) {
+    if (state.goalChanging || state.closed || this.switching) return false;
+    state.goalChanging = true;
+    this.render();
+    try {
+      await this.ensureConnection(state);
+      if (!state.link?.supportsGoal) throw new Error('Update Orion CLI to use Goal controls in VS Code.');
+      const revision = state.goalUpdates;
+      const result = await state.link.agent.request('_orion/goal', { sessionId: state.id, ...input }, {
+        cancellationSignal: AbortSignal.timeout(30000), stopWaitingOnCancel: true,
+      });
+      if (state.goalUpdates === revision) this.updateGoal(state, result);
+      state.notice = result.message;
+      if (announce) {
+        const goal = state.goal;
+        const context = goal ? `Goal · ${goal.status} · ${goal.objective} · ${goal.tokensUsed} tokens` : result.message;
+        void vscode.window.showInformationMessage(context);
+      }
+      return result.accepted;
+    } catch (error) {
+      this.report(error, state);
+      return false;
+    } finally {
+      state.goalChanging = false;
+      this.render();
+      this.releaseBackground(state);
+      void this.drain(state);
+    }
+  }
+
+  async goalMenu() {
+    const state = this.state;
+    if (!await this.goalCommand(state, { command: '/goal status' }) || this.state !== state) return;
+    const goal = state.goal;
+    const choices = goal ? [
+      { label: 'View Goal status', command: '/goal status' },
+      ...(state.goalRun ? [{ label: 'Pause Goal', command: '/goal pause' }] : []),
+      ...(!state.goalRun && goal.status !== 'complete' ? [{ label: 'Resume Goal', command: '/goal resume' }] : []),
+      ...(!state.goalRun ? [{ label: 'Set Goal budget', budget: true }] : []),
+      { label: 'Clear Goal', command: '/goal clear' },
+    ] : [{ label: 'Start Goal', create: true }];
+    const choice = await vscode.window.showQuickPick(choices, {
+      title: 'Orion Code · Goal', placeHolder: goal?.objective,
+    });
+    if (!choice || this.state !== state) return;
+    if (choice.create) {
+      const objective = await vscode.window.showInputBox({
+        title: 'Orion Code · Start Goal',
+        prompt: 'What should Orion accomplish and verify?',
+        validateInput: value => value.trim() && value.length <= 4000 ? undefined : 'Enter a goal of up to 4,000 characters.',
+      });
+      if (objective?.trim() && this.state === state) await this.goalCommand(state, { objective: objective.trim() });
+    } else if (choice.budget) {
+      const ask = (prompt, value) => vscode.window.showInputBox({
+        title: 'Orion Code · Goal Budget', prompt, value,
+        validateInput: text => !text || (/^[0-9]+$/.test(text) && Number.isSafeInteger(Number(text)) && Number(text) > 0)
+          ? undefined : 'Enter a positive integer or leave blank.',
+      });
+      const tokens = await ask('Total token budget (blank keeps current)', goal.tokenBudget?.toString());
+      if (tokens === undefined || this.state !== state) return;
+      const ms = await ask('Total elapsed time budget in milliseconds (blank keeps current)', goal.timeBudgetMs?.toString());
+      if (ms === undefined || this.state !== state || (!tokens && !ms)) return;
+      const flags = [tokens && '--max-tokens ' + tokens, ms && '--max-elapsed-ms ' + ms].filter(Boolean).join(' ');
+      await this.goalCommand(state, { command: '/goal budget ' + flags });
+    } else {
+      if (choice.command === '/goal clear') {
+        const confirmed = await vscode.window.showWarningMessage('Clear the Goal for this conversation?', { modal: true }, 'Clear Goal');
+        if (!confirmed || this.state !== state) return;
+      }
+      await this.goalCommand(state, { command: choice.command }, choice.command === '/goal status');
+    }
   }
 
   async run(action) {
@@ -1053,6 +1222,7 @@ class OrionChat {
   closeState(state) {
     state.closed = true;
     state.turn?.controller.abort();
+    state.goalRun?.controller.abort();
     state.link?.dispose();
     state.link = undefined;
     this.states.delete(state);
@@ -1094,6 +1264,7 @@ function activate(context) {
     vscode.commands.registerCommand('orion.resumeSession', async () => { await focus(); await chat.history(); }),
     vscode.commands.registerCommand('orion.cancel', () => chat.cancel()),
     vscode.commands.registerCommand('orion.setup', () => chat.setup().catch(error => chat.report(error))),
+    vscode.commands.registerCommand('orion.goal', () => chat.goalMenu().catch(error => chat.report(error))),
     vscode.commands.registerCommand('orion.selectModel', () => chat.configure('model')),
     vscode.commands.registerCommand('orion.selectPermissions', () => chat.configure('permission')),
     vscode.window.onDidChangeActiveTextEditor(() => chat.render()),

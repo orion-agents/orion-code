@@ -1,7 +1,10 @@
 import { existsSync } from 'fs';
 
 import { buildTool, type ToolResult } from '../../framework/tool';
-import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
+import {
+  coreToolDescriptorV1,
+  DEFAULT_READ_FILE_MAX_LINES,
+} from '../../runtime/core-tools/descriptors';
 import { errorMessage } from '../../utils/errors';
 import { truncateToBytes } from '../../utils/utf8';
 import {
@@ -25,7 +28,7 @@ export const coreTool = buildTool({
     if (!path || typeof path !== 'string') {
       return { success: false, output: '', error: 'read_file requires a path parameter' };
     }
-    const maxLines = readPositiveInteger(args.maxLines, 'maxLines', 500);
+    const maxLines = readPositiveInteger(args.maxLines, 'maxLines', DEFAULT_READ_FILE_MAX_LINES);
     if (typeof maxLines === 'string') {
       return { success: false, output: '', error: maxLines };
     }
