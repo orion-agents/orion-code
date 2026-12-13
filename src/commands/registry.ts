@@ -123,6 +123,15 @@ const BUILTIN_METADATA: Record<string, BuiltinCommandMetadata> = {
     lifecycle: stable(),
     argumentSchema: raw(),
   },
+  fork: {
+    id: 'builtin.session.fork',
+    audience: 'primary',
+    sideEffects: ['session-state'],
+    busyPolicy: 'reject-busy',
+    defaultAction: 'execute',
+    lifecycle: stable('v0.5.6'),
+    argumentSchema: raw(),
+  },
   session: {
     id: 'builtin.session.session',
     audience: 'advanced',

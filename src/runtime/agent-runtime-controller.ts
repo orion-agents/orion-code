@@ -614,7 +614,7 @@ export class AgentRuntimeController {
     if (command) {
       const isReview = command.name === 'review';
       const changesSession =
-        ['new', 'rename', 'resume'].includes(command.name) ||
+        ['new', 'fork', 'rename', 'resume'].includes(command.name) ||
         (command.name === 'session' && /^rename(?:\s|$)/u.test(parsedInput.args));
       if (
         (isReview || changesSession) &&

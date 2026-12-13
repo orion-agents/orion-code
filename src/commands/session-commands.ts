@@ -3,6 +3,7 @@
 import type { SlashCommand } from './types';
 import {
   handleNewSession,
+  handleForkSession,
   handleCurrentSessionRename,
   handleResume,
   handleSessions,
@@ -32,6 +33,18 @@ export const SESSION_COMMANDS: SlashCommand[] = [
     execution: 'builtin',
     risk: 'state-write',
     execute: (ctx, args) => handleResume(ctx, args),
+  },
+  {
+    name: 'fork',
+    description: 'Start a session from the last completed turn of a saved conversation',
+    argumentHint: '[session-id|name]',
+    category: 'session',
+    priority: 11,
+    type: 'builtin',
+    execution: 'builtin',
+    risk: 'state-write',
+    rendererScope: ['tui'],
+    execute: handleForkSession,
   },
   {
     name: 'rename',

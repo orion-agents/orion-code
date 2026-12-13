@@ -4,7 +4,10 @@ import chalk from 'chalk';
 import { type CommandContext, type CommandResult } from './types';
 import { createStatusSnapshot } from '../runtime/ui-view-model';
 import { materializeLegacyThreadV1 } from '../runtime/legacy-thread-materializer';
-import { openThreadSessionRuntimeActivationV1 } from '../runtime/thread-session-view';
+import {
+  captureSessionForkHistory,
+  openThreadSessionRuntimeActivationV1,
+} from '../runtime/thread-session-view';
 import type { SessionPickerRequest, TranscriptEntry } from '../runtime/ui-events';
 import { RESUME_TRANSCRIPT_WINDOW_MESSAGES } from '../runtime/thread-session-index';
 import { formatBytes } from '../services/format';
@@ -12,6 +15,8 @@ import type { Message } from '../services/llm';
 import {
   listSessions,
   listProjectSessions,
+  createForkedSession,
+  deleteSession,
   peekSavedSessions,
   getLastSession,
   filterSessionsWithRestorableHistory,
@@ -433,6 +438,54 @@ async function handleNewSession(ctx: CommandContext, args: string): Promise<Comm
   return ctx.uiRenderer === 'tui' || ctx.uiRenderer === 'terminal'
     ? { success: true }
     : { success: true, output: 'New session ' + session.id };
+}
+
+async function handleForkSession(ctx: CommandContext, args: string): Promise<CommandResult> {
+  if (!ctx.activateSessionRuntime || !ctx.getSession) {
+    return { success: false, error: 'The current runtime cannot fork a session.' };
+  }
+
+  const projectPath = resolveProjectPath(ctx.cwd);
+  const query = args.trim();
+  let source = ctx.getSession();
+  if (query) {
+    const match = lookupSessionRefInSessions(query, listProjectSessions(projectPath));
+    if (match.status === 'ambiguous') {
+      return { success: false, error: 'Session reference is ambiguous. Use the full session ID.' };
+    }
+    source = match.status === 'found' ? match.session : null;
+  }
+  if (!source || source.projectPath !== projectPath) {
+    return { success: false, error: 'Source session not found in this workspace.' };
+  }
+
+  const snapshot = captureSessionForkHistory(projectPath, source.id);
+  if (!snapshot) {
+    return {
+      success: false,
+      error: 'No verified completed turn to fork. Complete a turn in the source session first.',
+    };
+  }
+
+  const child = createForkedSession(
+    projectPath,
+    source.model,
+    { sessionId: source.id, turnId: snapshot.turnId },
+    snapshot.messages
+  );
+  try {
+    materializeLegacyThreadV1({ projectPath, sessionId: child.id });
+    await restoreSession(ctx, child, false);
+  } catch (error) {
+    const openedElsewhere =
+      error instanceof Error && 'code' in error && error.code === 'ORION_RUNTIME_OWNER_CONFLICT';
+    if (ctx.getSession()?.id !== child.id && !openedElsewhere) deleteSession(child.id);
+    throw error;
+  }
+  return {
+    success: true,
+    output: `Forked session ${child.id} from ${source.id}. Workspace files are shared.`,
+  };
 }
 
 function createSessionPicker(
@@ -879,5 +932,6 @@ export {
   handleSessionRename,
   handleCompact,
   handleNewSession,
+  handleForkSession,
   handleCurrentSessionRename,
 };
