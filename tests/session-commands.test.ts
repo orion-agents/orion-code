@@ -939,4 +939,29 @@ describe('session commands', () => {
       'fork ownership answer'
     );
   });
+
+  test('/fork retains a child with a durable start and no terminal commit', async () => {
+    const source = createV2OnlySession('fork crash source', 'fork crash answer');
+    const { ctx } = makeContext('tui');
+    ctx.setSession?.(source);
+    const activeTurn = randomUUID();
+    const activate = jest.fn(async (child: SessionMeta) => {
+      const opened = openSessionStorageV1(projectDir, child.id);
+      if (!('store' in opened)) throw new Error('Fork did not materialize.');
+      opened.store.appendDurable({
+        turnId: activeTurn,
+        payload: { type: 'turn.started', data: { mode: 'build', input: 'unfinished child task' } },
+      });
+      throw new Error('other runtime exited before commit');
+    });
+    ctx.activateSessionRuntime = activate;
+    await expect(findCommand('fork')!.execute(ctx, source.id)).rejects.toThrow(
+      'other runtime exited before commit'
+    );
+    const child = activate.mock.calls[0][0];
+    expect(ctx.getSession?.()?.id).toBe(source.id);
+    const stored = openSessionStorageV1(projectDir, child.id);
+    if (!('store' in stored)) throw new Error('Fork lost its durable Thread.');
+    expect(stored.store.loadProjection().turns[activeTurn]).toMatchObject({ status: 'active' });
+  });
 });

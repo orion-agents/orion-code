@@ -1713,8 +1713,12 @@ export function discardUnopenedFork(child: SessionMeta): void {
       store.runtimeOwnerPath,
       () => {
         const opened = readLastActiveSessionId(getLastActiveSessionPath(child.projectPath));
-        const used = Object.values(store.loadProjection().turns).some(turn => turn.commit);
-        if (opened !== child.id && !used) deleteSession(child.id);
+        const seedCursor =
+          loadThreadCutoverIndexV1(child.projectPath)?.sessions[child.id]?.cursor ?? 0;
+        const hasNewTurn = Object.values(store.loadProjection().turns).some(
+          turn => turn.startedSeq > seedCursor
+        );
+        if (opened !== child.id && !hasNewTurn) deleteSession(child.id);
       },
       { waitMs: 0 }
     );
