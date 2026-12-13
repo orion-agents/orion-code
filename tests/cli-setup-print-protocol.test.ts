@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -140,6 +141,7 @@ describe('CLI automation events and model-only setup', () => {
   let env: NodeJS.ProcessEnv;
   let releaseStream: (() => void) | undefined;
   let cancelling: boolean;
+  let cancelProviderRequests: number;
   let resumeSawTool: boolean;
   let priorProcessId: string | undefined;
   let setupRequests: Array<{ model: string; authorization?: string }>;
@@ -191,6 +193,7 @@ describe('CLI automation events and model-only setup', () => {
     }
     if (prompt === 'CANCEL_PROVIDER') {
       cancelling = true;
+      cancelProviderRequests++;
       return;
     }
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -451,6 +454,7 @@ describe('CLI automation events and model-only setup', () => {
     };
     releaseStream = undefined;
     cancelling = false;
+    cancelProviderRequests = 0;
     resumeSawTool = false;
     priorProcessId = undefined;
     setupRequests = [];
@@ -676,6 +680,53 @@ describe('CLI automation events and model-only setup', () => {
       exitCode: 130,
       reasonCode: 'cancelled',
       metrics: { llmRequests: 1, toolCalls: 0 },
+    });
+  });
+
+  const posixSignals = process.platform === 'win32' ? describe.skip : describe;
+  posixSignals('plain print signal handling', () => {
+    test.each([
+      ['text', 'SIGINT', 130],
+      ['text', 'SIGTERM', 143],
+      ['json', 'SIGINT', 130],
+      ['json', 'SIGTERM', 143],
+    ] as const)('commits a resumable %s cancellation on %s', async (format, signal, code) => {
+      configure();
+      const run = orion(['-p', `--output-format=${format}`, 'CANCEL_PROVIDER']);
+      await waitFor(() => cancelling);
+      expect(run.child.kill(signal)).toBe(true);
+      const cancelled = await run.done;
+      expect(cancelProviderRequests).toBe(1);
+
+      const logs = readdirSync(configDir, { encoding: 'utf8', recursive: true }).filter(path =>
+        path.endsWith('.events.v1.jsonl')
+      );
+      expect(logs).toHaveLength(1);
+      const events = readFileSync(join(configDir, logs[0]), 'utf-8')
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line).event);
+      const interrupted = events.filter(event => event.payload.type === 'turn.interrupted');
+      const committed = events.filter(event => event.payload.type === 'turn.committed');
+      expect({
+        code: cancelled.code,
+        signal: cancelled.signal,
+        interrupted: interrupted.length,
+        committed: committed.length,
+      }).toEqual({ code, signal: null, interrupted: 1, committed: 1 });
+      expect(committed[0].turnId).toBe(interrupted[0].turnId);
+      expect(JSON.parse(committed[0].payload.data.receipt)).toMatchObject({
+        terminal: 'interrupted',
+      });
+
+      const sessionId = interrupted[0].threadId;
+      if (format === 'json') {
+        expect(JSON.parse(cancelled.stdout)).toMatchObject({ sessionId });
+      }
+      const resumed = await jsonLines(['--resume', sessionId, 'Check after interruption']);
+      expect(resumed.code).toBe(0);
+      expect(resumed.terminal).toMatchObject({ sessionId, status: 'completed' });
+      expect(resumed.terminal.turnId).not.toBe(interrupted[0].turnId);
     });
   });
 
