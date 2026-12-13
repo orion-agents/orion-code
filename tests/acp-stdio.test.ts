@@ -1300,11 +1300,13 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
         if (scenario === 'complete receipts' || scenario === 'many later observations') {
           expect(resumedVerificationSeen).toBe(true);
           expect(recoverySection).toContain('Verification: passed');
+          expect(recoverySection).toContain('may be reported as already run');
         } else if (scenario === 'unfinished receipt') {
           expect(recoverySection).toContain('Tool outcome: unknown');
           expect(recoverySection).not.toContain('Verification: passed');
         } else {
           expect(recoverySection).toContain('Verification: stale');
+          expect(recoverySection).not.toContain('may be reported as already run');
           if (scenario === 'unfinished later write') {
             expect(recoverySection).toContain('Workspace write: unknown');
           }

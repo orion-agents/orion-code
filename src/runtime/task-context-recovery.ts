@@ -111,6 +111,7 @@ export function interruptedTurnRecoveryPrompt(
   if (!recovery) return;
 
   const state = taskContext.exportState();
+  let hasCurrentPassedVerification = false;
   const effects = recovery.effects.map(effect => {
     let outcome: string = effect.outcome;
     if (effect.kind === 'verification' && effect.outcome !== 'unknown') {
@@ -121,6 +122,7 @@ export function interruptedTurnRecoveryPrompt(
           isFreshVerification(entry, state.workspaceRevision)
       );
       outcome = current ? (effect.outcome === 'completed' ? 'passed' : 'failed') : 'stale';
+      hasCurrentPassedVerification ||= outcome === 'passed';
     }
     const label =
       effect.kind === 'write'
@@ -134,7 +136,17 @@ export function interruptedTurnRecoveryPrompt(
   return [
     '[Interrupted turn recovery]',
     'Historical session data for this continuation. The current user request takes precedence. ' +
-      'Use confirmed results where they still apply. An unknown outcome needs observation before retrying a side effect.',
+      'Completed effects were already applied. Observe unknown outcomes before retrying a side effect.',
+    ...(hasCurrentPassedVerification
+      ? [
+          'A passed verification below has already been checked against the current workspace. ' +
+            'It satisfies that check and may be reported as already run. ' +
+            'Do not rerun it merely because the process restarted or the user said to continue. ' +
+            'Run it again when the workspace changes, the evidence is insufficient for the current task, ' +
+            'or the current user specifically asks for a fresh verification. ' +
+            'If no work is outstanding, respond using the recorded result without another tool call.',
+        ]
+      : []),
     `Original user instruction: ${JSON.stringify(recovery.instruction)}`,
     ...(recovery.correction
       ? [`Last user correction: ${JSON.stringify(recovery.correction)}`]
