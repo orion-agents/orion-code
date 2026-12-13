@@ -2,7 +2,7 @@
 
 ## 目标
 
-多步骤编码任务在 BUILD 或 AUTO 中维护一份可恢复的执行清单。模型尝试收尾时，运行时用清单状态和已有验证条件判断是否可以结束。用户能看见当前步骤、剩余步骤和停下的原因。简单请求可以直接回答，显式 PLAN 继续生成待评审的方案，显式 GOAL 保留自己的生命周期。参照 Codex 将执行清单作为专用控制工具的做法。Orion 另行执行完成检查和证据校验。[Issue #348](https://github.com/orion-agents/orion-code/issues/348) · [项目目标 G8](../goals/orion-code-项目级目标.md#G8--最小配置与内置-coding-agent)
+多步骤编码任务在 BUILD 或 AUTO 中维护一份可恢复的执行清单。模型尝试收尾时，运行时用清单状态和已有验证条件判断是否可以结束。用户能看见当前步骤、剩余步骤和停下的原因。简单请求可以直接回答，显式 PLAN 继续生成待评审的方案，显式 GOAL 保留自己的生命周期。参照 Codex 将执行清单作为专用控制工具的做法。Orion 另行执行完成检查和证据校验。[Issue #348](https://github.com/orion-agents/orion-code/issues/348) · [当时的项目目标 G8](https://github.com/orion-agents/orion-code/blob/70e820451ab215149788fc60e5666cbee953ce79/docs/goals/orion-code-%E9%A1%B9%E7%9B%AE%E7%BA%A7%E7%9B%AE%E6%A0%87.md#L190)
 
 基线为 `0654920`。首轮实现为 `18187a7`，位于 `feat/harness-runtime-plan`。本文用来对照该实现、记录补齐的行为和判断是否准出。
 
