@@ -948,16 +948,62 @@ def main() -> int:
             expect_no_clipboard(clipboard_start, "Ctrl+O in the slash picker")
             wait_for_slash_draft("/resum", "/resume", working=True)
             print("SHORTCUT_POPUP_PRECEDENCE_OK", flush=True)
+
+            active_before = last_active(repo)
+            os.write(master, b"\x15/resume " + target_resume_session_id.encode("ascii") + b"\r")
+            wait_for_visible("Read-only", "Busy /resume did not open a read-only preview")
+            wait_for_visible("long-resume-159", "Busy /resume did not preview the indexed target")
+            os.write(master, b"\r\x1b")
+            wait_for_composer("after cancelling a busy preview", "", working=True)
+
+            draft = "held session preview draft"
+            os.write(master, draft.encode("ascii") + b"\x1b[D")
+            wait_for_composer("before session preview", draft, working=True)
+            draft_column = model.col
+            os.write(master, b"\x10")
+            wait_for_visible("Read-only", "Ctrl+P did not open the busy picker")
+
+            # Leave the saved metadata visible, but temporarily remove the legacy transcript.
+            log = (
+                Path(config_dir) / "projects" / encode_project_path(repo.resolve()) / "sessions"
+                / f"{resume_session_ids[1]}.jsonl"
+            )
+            displaced = log.with_suffix(".unavailable")
+            log.rename(displaced)
+            try:
+                os.write(master, resume_session_ids[1].encode("ascii"))
+                wait_for_visible("history unavailable", "Unavailable preview did not settle")
+            finally:
+                displaced.rename(log)
+            os.write(master, b"\x15" + target_resume_session_id.encode("ascii"))
+            wait_for_visible("long-resume-159", "Picker could not recover from unavailable history")
+            if last_active(repo) != active_before:
+                raise AssertionError("Preview activated a different conversation")
+            record_screen("busy-session-preview")
         finally:
             MockOpenAIHandler.slash_stream_continue.set()
-        wait_for_slash_draft("/resum", "/resume")
+
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            visible = sync_screen()
+            if "Read-only" in visible and "active turn running" not in visible:
+                break
+        else:
+            raise AssertionError(f"The turn did not settle while the preview was open:\n{visible}")
+        os.write(master, b"\r")
+        wait_for_visible("long-resume-159", "Enter activated a settled read-only preview")
+        if last_active(repo) != active_before:
+            raise AssertionError("Enter changed the active session from read-only preview")
         os.write(master, b"\x1b")
-        wait_for_slash_draft("/resum")
+        wait_for_composer("after returning from the settled preview", draft, working=False)
+        if model.col != draft_column:
+            raise AssertionError("The preview lost the original draft caret")
         record_screen("stream-escape")
         wait_for_visible("slash-menu-stream-first", "TUI lost the initial streamed output")
         wait_for_visible("slash-menu-stream-final", "TUI lost the final streamed output")
         os.write(master, b"\x15")
         wait_for_slash_draft("")
+        print("LIVE_SESSION_PREVIEW_OK", flush=True)
         print("SLASH_MENU_STREAM_OK", flush=True)
 
     try:
@@ -1625,10 +1671,9 @@ def main() -> int:
         wait_for(master, output, "config-repaired-answer", timeout=15, start_offset=repaired_start)
 
         # A resumed session must show its own transcript and copy target.
-        # A visible answer can precede turn settlement. Retry only an explicit
-        # busy rejection and let any other failure surface immediately.
+        # A visible answer can precede turn settlement. Retry if /resume opens
+        # the read-only picker before settlement.
         deadline = time.monotonic() + 10
-        busy = "/resume rejected: an agent operation is active."
         resume_input = b"\x15/resume " + resume_session_ids[0].encode("ascii") + b"\r"
         while time.monotonic() < deadline:
             switch_start = len(b"".join(output))
@@ -1636,14 +1681,14 @@ def main() -> int:
             response = wait_for(
                 master,
                 output,
-                ("Resumed session", busy),
+                ("Resumed session", "Read-only"),
                 timeout=deadline - time.monotonic(),
                 start_offset=switch_start,
             )
             if response == "Resumed session":
                 break
-            while time.monotonic() < deadline and busy in sync_screen():
-                time.sleep(0.05)
+            os.write(master, b"\x1b")
+            wait_for_composer("after closing preview before restore", "", working=False)
         else:
             raise AssertionError("Session did not become ready for /resume")
         wait_for_visible(
@@ -1714,6 +1759,12 @@ def main() -> int:
         wait_for_composer("after closing queue", draft, working=True)
         if model.col != draft_column:
             raise AssertionError("The original draft lost its caret during queue editing")
+        os.write(master, b"\x10" + target_resume_session_id.encode("ascii"))
+        wait_for_visible("config-repaired-answer", "Could not preview another session during a tool call")
+        os.write(master, b"\x1b")
+        wait_for_composer("after preview with queued inputs", draft, working=True)
+        if json.loads(queue_path.read_text(encoding="utf-8")) != stored:
+            raise AssertionError("Read-only preview changed the active session's queued inputs")
         mock_server.v4_tool_gate.touch()
         wait_for_visible("v4-ack v4-queued-one-edited", "Edited message did not run exactly in its turn")
         wait_for_composer("after queue admission", draft, working=False)

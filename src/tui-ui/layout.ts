@@ -628,7 +628,7 @@ function renderOverlay(frame: TuiFrame, overlay: TuiUiState['overlay'], maxRows:
       'Enter send/steer   Tab complete/queue   Shift+Tab cycle mode',
       'Ctrl+T transcript   PgUp/PgDn scroll',
       'Esc stop   Ctrl+R history   Ctrl+E editor   Ctrl+L redraw',
-      '/resume find sessions   /queue manage   Alt+↑ edit last queued',
+      'Ctrl+P find sessions   /queue manage   Alt+↑ edit last queued',
       'Ctrl+C interrupt / twice exits   Ctrl+D exit',
     ].map(row => truncateCells(row, frame.width));
 
@@ -651,10 +651,11 @@ function renderSessionPicker(
   const active = matches[selectedIndex];
   if (headingRows) {
     const position = active ? selectedIndex + 1 : 0;
+    const activity = request.readOnly && state.processing ? ' · active turn running' : '';
     writeModalLine(
       frame,
       0,
-      `Sessions: ${request.title} (${position}/${matches.length})`,
+      `Sessions: ${request.title} (${position}/${matches.length})${activity}`,
       theme.brand
     );
   }
@@ -662,7 +663,9 @@ function renderSessionPicker(
     writeModalLine(
       frame,
       frame.height - 1,
-      '↑↓ select · Enter resume · Esc close',
+      request.readOnly
+        ? 'Read-only · ↑↓ browse · Esc back'
+        : '↑↓ select · Enter resume · Esc close',
       theme.statusText
     );
   }
@@ -705,7 +708,7 @@ function renderSessionPicker(
     ? 'Preview'
     : preview === undefined
       ? 'Preview · loading…'
-      : 'Preview · no recent messages';
+      : 'Preview · no recent messages or history unavailable';
   writeModalLine(frame, previewStart, heading, theme.brand);
   if (preview?.length) {
     preview.slice(Math.max(0, preview.length - previewRows + 1)).forEach((message, index) => {

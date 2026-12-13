@@ -87,6 +87,7 @@ export interface TuiRunnerOptions {
   onQueueClear?: () => void | Promise<void>;
   onQueueResume?: () => void;
   onQueueMutation?: (mutation: FollowupMutation) => string | undefined;
+  onOpenSessionPicker?: () => void;
   onSelectSession?: (sessionId: string, allProjects: boolean) => boolean;
   loadSessionPreview?: (session: SessionMeta) => Promise<readonly SessionPickerPreviewMessage[]>;
   onPermissionDecision?: (
@@ -532,6 +533,7 @@ export class TuiRunner {
       return;
     }
     if (event.key === 'enter') {
+      if (overlay.request.readOnly) return;
       const selected = overlay.matches[overlay.selectedIndex];
       if (
         selected &&
@@ -768,6 +770,11 @@ export class TuiRunner {
           this.answerPermission(false);
           return;
       }
+      return;
+    }
+
+    if (key === 'ctrl+p') {
+      this.options.onOpenSessionPicker?.();
       return;
     }
 

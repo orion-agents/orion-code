@@ -789,6 +789,56 @@ describe('tui-ui runner', () => {
     runner.stop();
   });
 
+  it('preserves a busy preview and its independent query across a permission prompt', () => {
+    const { output } = createOutput();
+    const onSelectSession = jest.fn(() => true);
+    const onPermissionDecision = jest.fn();
+    const runner = new TuiRunner({
+      output,
+      width: 75,
+      height: 16,
+      onSelectSession,
+      onPermissionDecision,
+    });
+    const request = {
+      title: 'Preview saved sessions',
+      readOnly: true,
+      initialQuery: 'saved-id',
+      sessions: [
+        {
+          id: 'saved-id',
+          projectPath: '/tmp/project',
+          model: 'test',
+          startTime: 1,
+          tokenCount: 0,
+          cost: 0,
+        },
+      ],
+    };
+    try {
+      runner.feedInput('existing draft\x1b[D');
+      runner.events.setProcessing(true);
+      runner.events.showSessionPicker(request);
+      runner.events.showPermissionRequest?.({ id: 'busy-tool', name: 'tool', args: {} });
+      runner.events.showSessionPicker(request);
+      expect(runner.getState().overlay?.type).toBe('permission');
+      runner.feedInput('y');
+      expect(onPermissionDecision).toHaveBeenCalledWith('busy-tool', true, 'once');
+      expect(runner.getState().overlay).toMatchObject({
+        type: 'sessions',
+        query: { value: 'saved-id' },
+      });
+
+      runner.events.setProcessing(false);
+      runner.feedInput('\r');
+      expect(onSelectSession).not.toHaveBeenCalled();
+      expect(runner.getState().overlay?.type).toBe('sessions');
+      expect(runner.getState().prompt).toEqual({ value: 'existing draft', cursor: 13 });
+    } finally {
+      runner.stop();
+    }
+  });
+
   it('ignores stale previews when focus moves away and back to the same Session', async () => {
     jest.useFakeTimers();
     const { output } = createOutput();

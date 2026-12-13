@@ -166,7 +166,7 @@ export type TuiOverlayState =
       type: 'permission';
       request: ToolPermissionRequest;
       selectedIndex: number;
-      resumeQueue?: FollowupQueueOverlay;
+      resumeOverlay?: FollowupQueueOverlay | SessionPickerOverlay;
     }
   | { type: 'commands'; query: string; items: TuiPickerItem[]; selectedIndex: number }
   | { type: 'files'; base: string; query: string; items: TuiPickerItem[]; selectedIndex: number }
@@ -452,7 +452,9 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
       };
 
     case 'showSessionPicker':
-      return { ...state, overlay: openSessionPicker(action.request) };
+      return state.overlay?.type === 'permission'
+        ? state
+        : { ...state, overlay: openSessionPicker(action.request) };
 
     case 'setSessionPreview': {
       const overlay = state.overlay;
@@ -533,11 +535,12 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
           type: 'permission',
           request: action.request,
           selectedIndex: 0,
-          resumeQueue:
-            state.overlay?.type === 'queue'
-              ? state.overlay
-              : state.overlay?.type === 'permission'
-                ? state.overlay.resumeQueue
+          resumeOverlay:
+            state.overlay?.type === 'permission'
+              ? state.overlay.resumeOverlay
+              : state.overlay?.type === 'queue' ||
+                  (state.overlay?.type === 'sessions' && state.overlay.request.readOnly)
+                ? state.overlay
                 : undefined,
         },
       };
@@ -596,18 +599,13 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
 
     case 'followupQueueChanged': {
       const overlay = state.overlay;
-      const queue =
-        overlay?.type === 'queue'
-          ? overlay
-          : overlay?.type === 'permission'
-            ? overlay.resumeQueue
-            : undefined;
-      if (!queue) return { ...state, followupQueue: action.snapshot };
+      const queue = overlay?.type === 'permission' ? overlay.resumeOverlay : overlay;
+      if (queue?.type !== 'queue') return { ...state, followupQueue: action.snapshot };
       const next = retainQueueSelection(queue, state.followupQueue.items, action.snapshot.items);
       return {
         ...state,
         followupQueue: action.snapshot,
-        overlay: overlay?.type === 'permission' ? { ...overlay, resumeQueue: next } : next,
+        overlay: overlay?.type === 'permission' ? { ...overlay, resumeOverlay: next } : next,
       };
     }
 
@@ -673,7 +671,8 @@ export function tuiUiReducer(state: TuiUiState, action: TuiUiAction): TuiUiState
     case 'closeOverlay':
       return {
         ...state,
-        overlay: (state.overlay?.type === 'permission' && state.overlay.resumeQueue) || null,
+        overlay:
+          state.overlay?.type === 'permission' ? (state.overlay.resumeOverlay ?? null) : null,
       };
 
     case 'setToolOutputViewMode':

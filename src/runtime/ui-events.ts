@@ -180,6 +180,8 @@ export interface TranscriptAppendEntry extends Omit<TranscriptEntry, 'id'> {
 export interface SessionPickerRequest {
   sessions: SessionMeta[];
   title: string;
+  readOnly?: boolean;
+  initialQuery?: string;
   showProject?: boolean;
   allProjects?: boolean;
   maxVisibleItems?: number;
