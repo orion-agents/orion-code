@@ -4,9 +4,14 @@ import { Stream, _iterSSEMessages } from 'openai/core/streaming';
 /** Keep the SDK's SSE framing while exposing the Chat Completions end marker. */
 export class ChatCompletionSseStream<Chunk> extends Stream<Chunk> {
   private doneEvent = false;
+  private bodyInterrupted = false;
 
   get sawDoneEvent(): boolean {
     return this.doneEvent;
+  }
+
+  get wasBodyInterrupted(): boolean {
+    return this.bodyInterrupted;
   }
 
   static override fromSSEResponse<Item>(
@@ -33,6 +38,11 @@ export class ChatCompletionSseStream<Chunk> extends Stream<Chunk> {
           if (data && typeof data === 'object') yield data as Item;
         }
         exhaustedBody = true;
+      } catch (error) {
+        // Node fetch reports a broken HTTP response body as a TypeError. Keep
+        // API error frames and JSON parse errors distinguishable from a reset.
+        stream.bodyInterrupted = error instanceof TypeError;
+        throw error;
       } finally {
         if (!exhaustedBody && !stream.doneEvent) controller.abort();
       }

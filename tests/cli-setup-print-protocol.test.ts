@@ -25,6 +25,7 @@ const register = join(root, 'node_modules', 'ts-node', 'register', 'transpile-on
 const runtimeFlags = entry.endsWith('.ts') ? ['--require', register] : [];
 const secret = 'setup-invalid-credential-sentinel';
 const validCredential = 'only-a-local-fixture-key';
+const partialResetText = 'Partial reply before TCP reset.';
 const blockerCause = 'The fixture tests failed because assertions did not match the file contents.';
 const blockerFixtureSecret = 'sk-blocker-fixture-placeholder';
 const python = ['python3', 'python'].find(
@@ -54,6 +55,7 @@ type Frame = {
   reasonMessage?: string;
   metrics?: { llmRequests: number; toolCalls: number };
   content?: string;
+  delta?: string;
 };
 
 function sendChunk(
@@ -143,6 +145,7 @@ describe('CLI automation events and model-only setup', () => {
   let releaseStream: (() => void) | undefined;
   let cancelling: boolean;
   let cancelProviderRequests: number;
+  let streamResetRequests: number;
   let resumeSawTool: boolean;
   let priorProcessId: string | undefined;
   let setupRequests: Array<{ model: string; authorization?: string }>;
@@ -197,7 +200,41 @@ describe('CLI automation events and model-only setup', () => {
       cancelProviderRequests++;
       return;
     }
+    if (prompt === 'STREAM_RESET' || prompt === 'STREAM_RESET_RECOVERY') {
+      if (++streamResetRequests === 1) {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        sendChunk(response, {
+          tool_calls: [
+            {
+              id: 'uncommitted-write',
+              index: 0,
+              type: 'function',
+              function: {
+                name: 'write_file',
+                arguments: JSON.stringify({ path: 'interrupted.txt', content: 'uncommitted' }),
+              },
+            },
+          ],
+        });
+        sendChunk(response, { content: partialResetText });
+        releaseStream = () => response.socket!.resetAndDestroy();
+      } else if (prompt === 'STREAM_RESET_RECOVERY') {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        finishText(response, partialResetText + ' Recovered.');
+      } else {
+        response.writeHead(401, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'Retry refused', type: 'auth_error' } }));
+      }
+      return;
+    }
     response.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (prompt === 'CHECK_RESET_CONTEXT') {
+      const retained = body.messages.filter(
+        message => message.role === 'assistant' && message.content === partialResetText
+      );
+      finishText(response, 'Recovered partial replies: ' + retained.length);
+      return;
+    }
     if (prompt === 'STREAM_PROOF') {
       sendChunk(response, { reasoning_content: 'hidden fixture reasoning' });
       sendChunk(response, { content: 'Streaming proof' });
@@ -482,6 +519,7 @@ describe('CLI automation events and model-only setup', () => {
     releaseStream = undefined;
     cancelling = false;
     cancelProviderRequests = 0;
+    streamResetRequests = 0;
     resumeSawTool = false;
     priorProcessId = undefined;
     setupRequests = [];
@@ -677,6 +715,53 @@ describe('CLI automation events and model-only setup', () => {
     expect(blocked.stdout).toContain('API_KEY=[REDACTED_SECRET]');
     expect(blocked.stdout).not.toContain(blockerFixtureSecret);
   });
+
+  test.each([
+    ['STREAM_RESET', 'failed', 'provider_stream_incomplete', 1, partialResetText],
+    ['STREAM_RESET_RECOVERY', 'completed', 'completed', 0, partialResetText + ' Recovered.'],
+  ] as const)(
+    'handles a TCP reset after a visible model delta (%s)',
+    async (prompt, status, reasonCode, code, visibleReply) => {
+      configure();
+      const run = orion(['-p', '--output-format=jsonl', prompt]);
+      await waitFor(() => Boolean(releaseStream) && run.stdout.includes(partialResetText));
+      releaseStream!();
+      const result = await run.done;
+      const { frames, terminal } = parseProtocol(result.stdout);
+
+      const resumed =
+        status === 'failed'
+          ? await jsonLines(['--resume', terminal.sessionId!, 'CHECK_RESET_CONTEXT'])
+          : undefined;
+      expect({
+        code: result.code,
+        status: terminal.status,
+        reasonCode: terminal.reasonCode,
+        streamedReply: frames
+          .filter(frame => frame.type === 'item.delta')
+          .map(frame => frame.delta)
+          .join(''),
+        reply: frames.filter(frame => frame.type === 'item.completed').map(frame => frame.content),
+        resumedReply: resumed?.frames.find(frame => frame.type === 'item.completed')?.content,
+      }).toEqual({
+        code,
+        status,
+        reasonCode,
+        streamedReply: visibleReply,
+        reply: [visibleReply],
+        resumedReply: status === 'failed' ? 'Recovered partial replies: 1' : undefined,
+      });
+      expect(streamResetRequests).toBe(2);
+      expect(frames.filter(frame => frame.type === 'tool.started')).toHaveLength(0);
+      expect(existsSync(join(cwd, 'interrupted.txt'))).toBe(false);
+      const commits = savedPrintEvents().filter(
+        event => event.turnId === terminal.turnId && event.payload.type === 'turn.committed'
+      );
+      expect(commits).toHaveLength(1);
+      expect(JSON.parse(commits[0].payload.data.receipt)).toMatchObject({ terminal: status });
+      if (resumed) expect(resumed.code).toBe(0);
+    }
+  );
 
   test('reports provider failure and signal cancellation once each', async () => {
     configure();
