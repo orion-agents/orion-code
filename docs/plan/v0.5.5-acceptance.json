@@ -98,10 +98,19 @@
       "paths": [
         ".agents/skills/orion-rsi-loop/",
         "docs/plan/evidence/v0.5.5/",
+        "docs/cli-guide.md",
+        "scripts/smoke/rsi-proposal-smoke.py",
+        "src/runtime/rsi/contracts.ts",
+        "src/runtime/rsi/evaluation-suite.ts",
+        "src/runtime/rsi/evaluation-worker.ts",
+        "src/runtime/rsi/evaluation.ts",
+        "src/runtime/rsi/trajectory.ts",
         "src/runtime/skills/filesystem-skill-provider.ts",
+        "tests/rsi-evaluation.test.ts",
+        "tests/rsi-evaluation-runner.test.ts",
         "tests/filesystem-skill-provider.test.ts"
       ],
-      "checks": ["rsi.live-adoption-holdout-rollback"]
+      "checks": ["rsi.required-read-proof", "rsi.live-adoption-holdout-rollback"]
     },
     {
       "id": "VERIFY-01",
