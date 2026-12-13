@@ -307,20 +307,50 @@ describe('CLI automation events and model-only setup', () => {
               ? 'npm test --silent'
               : `exec '${process.execPath}' process-fixture.cjs`,
           interactive: true,
-          yieldMs: 2_000,
+          yieldMs: prompt === 'PROCESS_DIALOGUE' ? 0 : 2_000,
         },
       };
     }
     expect(launched).toMatchObject({
       success: true,
-      output: expect.stringContaining('READY'),
       metadata: { processId: expect.any(String), processStatus: 'running' },
     });
     expect(launched.metadata?.exitCode).toBeUndefined();
     expect(launched.metadata?.verification).toBeUndefined();
     priorProcessId = launched.metadata?.processId as string;
-    if (prompt !== 'PROCESS_DIALOGUE') return undefined;
-    expect(launched.metadata?.modelVisibleCompressed).toBe(true);
+    if (prompt !== 'PROCESS_DIALOGUE') {
+      expect(launched.output).toContain('READY');
+      return undefined;
+    }
+
+    expect(launched.output).toBe('');
+    let readyOutput = '';
+    let compressed = false;
+    for (
+      let attempt = 0;
+      attempt < 4 && (!readyOutput.includes('READY') || !compressed);
+      attempt++
+    ) {
+      const id = `fixture-ready-${attempt}`;
+      const polled = fixtureReceipt(body, id);
+      if (!polled) {
+        writeFileSync(join(cwd, 'release-process-output'), '');
+        return {
+          id,
+          name: 'process_session',
+          args: { processId: priorProcessId, action: 'poll', yieldMs: 2_000 },
+        };
+      }
+      expect(polled).toMatchObject({
+        success: true,
+        metadata: { processId: priorProcessId, processStatus: 'running' },
+      });
+      readyOutput += polled.output;
+      compressed ||= polled.metadata?.modelVisibleCompressed === true;
+    }
+    expect(readyOutput).toContain('READY');
+    expect(compressed).toBe(true);
+
     const written = fixtureReceipt(body, 'fixture-input');
     if (!written) {
       return {
@@ -329,24 +359,35 @@ describe('CLI automation events and model-only setup', () => {
         args: { processId: priorProcessId, action: 'write', input: 'ping\n', yieldMs: 2_000 },
       };
     }
-    expect(written).toMatchObject({ success: true, output: expect.stringContaining('GOT:ping') });
-    if (written.metadata?.processStatus === 'exited') {
-      expect(written.metadata?.exitCode).toBe(0);
-      return undefined;
-    }
-    const terminal = fixtureReceipt(body, 'fixture-exit');
-    if (!terminal) {
-      return {
-        id: 'fixture-exit',
-        name: 'process_session',
-        args: { processId: priorProcessId, action: 'poll', yieldMs: 2_000 },
-      };
+    expect(written).toMatchObject({
+      success: true,
+      metadata: { processId: priorProcessId, inputQueued: true },
+    });
+    let terminal = written;
+    let output = written.output;
+    for (
+      let attempt = 0;
+      attempt < 4 && terminal.metadata?.processStatus === 'running';
+      attempt++
+    ) {
+      const id = `fixture-exit-${attempt}`;
+      const polled = fixtureReceipt(body, id);
+      if (!polled) {
+        return {
+          id,
+          name: 'process_session',
+          args: { processId: priorProcessId, action: 'poll', yieldMs: 2_000 },
+        };
+      }
+      terminal = polled;
+      output += polled.output;
     }
     expect(terminal).toMatchObject({
       success: true,
-      metadata: { processStatus: 'exited', exitCode: 0 },
+      metadata: { processId: priorProcessId, processStatus: 'exited', exitCode: 0 },
     });
     expect(terminal.metadata?.verification).toBeUndefined();
+    expect(output.match(/GOT:ping/gu)).toHaveLength(1);
     return undefined;
   }
 
@@ -567,8 +608,13 @@ describe('CLI automation events and model-only setup', () => {
     writeFileSync(
       join(cwd, 'process-fixture.cjs'),
       `
+      const { existsSync } = require('node:fs');
       const input = require('node:readline').createInterface({ input: process.stdin });
-      process.stdout.write('READY\\n' + 'x'.repeat(12_288));
+      const release = setInterval(() => {
+        if (!existsSync('release-process-output')) return;
+        clearInterval(release);
+        process.stdout.write('READY\\n' + 'x'.repeat(12_288));
+      }, 10);
       input.once('line', line => {
         input.close();
         process.stdin.destroy();
@@ -578,14 +624,18 @@ describe('CLI automation events and model-only setup', () => {
     );
     const run = await jsonLines(['PROCESS_DIALOGUE']);
     expect(run.code).toBe(0);
-    expect(run.frames).toContainEqual(
+    expect(run.frames.filter(frame => frame.type === 'tool.finished').slice(0, 2)).toEqual([
       expect.objectContaining({
-        type: 'tool.finished',
         name: 'exec_command',
         processId: priorProcessId,
         processStatus: 'running',
-      })
-    );
+      }),
+      expect.objectContaining({
+        name: 'process_session',
+        processId: priorProcessId,
+        processStatus: 'running',
+      }),
+    ]);
     expect(run.frames).toContainEqual(
       expect.objectContaining({
         type: 'tool.finished',

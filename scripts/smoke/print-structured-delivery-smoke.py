@@ -76,31 +76,36 @@ class FixtureProvider(BaseHTTPRequestHandler):
     def shell_response(self, receipts):
         if not receipts:
             self.tool("exec_command", {
-                "command": "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\"",
+                "command": (
+                    "while [ ! -f release-process-output ]; do sleep 0.05; done; "
+                    "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\""
+                ),
                 "interactive": True,
-                "yieldMs": 1000,
+                "yieldMs": 0,
                 "timeout": 12000,
             }, 0)
             return
         first = receipts[0]
-        if first["metadata"]["processStatus"] != "running" or "READY" not in first["output"]:
-            self.answer("initial process receipt did not show readiness")
-            return
         process = first["metadata"]["processId"]
         if len(receipts) == 1:
-            self.tool("process_session", {
-                "processId": process, "action": "write", "input": "ping\n", "yieldMs": 1000,
-            }, 1)
-            return
-        state = receipts[-1]["metadata"]
-        if state["processStatus"] == "running" and len(receipts) < 5:
-            self.tool("process_session", {
-                "processId": process, "action": "poll", "yieldMs": 1000,
-            }, len(receipts))
-            return
+            if first["metadata"]["processStatus"] != "running" or first["output"]:
+                self.answer("expected an empty running process receipt")
+                return
+            (self.server.workspace / "release-process-output").touch()
+
         observed = "".join(receipt["output"] for receipt in receipts)
+        state = receipts[-1]["metadata"]
+        valid = all(receipt["success"] and receipt["metadata"]["processId"] == process
+                    for receipt in receipts)
+        if valid and state["processStatus"] == "running" and len(receipts) < 8:
+            written = any(receipt["metadata"].get("inputQueued") for receipt in receipts)
+            args = {"processId": process, "action": "poll", "yieldMs": 1000}
+            if "READY\n" in observed and not written:
+                args.update(action="write", input="ping\n")
+            self.tool("process_session", args, len(receipts))
+            return
         self.answer(
-            REPORT if state.get("exitCode") == 0 and observed.count("GOT:ping") == 1
+            REPORT if valid and state.get("exitCode") == 0 and observed.count("GOT:ping") == 1
             else "process interaction did not finish as expected"
         )
 
@@ -153,6 +158,7 @@ def result_records(stdout, exit_code, expected_code, reason=None):
 
 
 def verify_delivery(server, workspace, command, env):
+    server.workspace = workspace
     schema = workspace / "report.schema.json"
     schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
     report = workspace / "report.json"
@@ -174,6 +180,7 @@ def verify_delivery(server, workspace, command, env):
     processes = [row for row in rows if row["type"] == "tool.finished"]
     assert [row["name"] for row in processes[:2]] == ["exec_command", "process_session"], processes
     assert processes[0]["processStatus"] == "running" and "exitCode" not in processes[0], processes
+    assert processes[1]["processStatus"] == "running" and "exitCode" not in processes[1], processes
     assert processes[-1]["processStatus"] == "exited" and processes[-1]["exitCode"] == 0, processes
     assert len({row["processId"] for row in processes}) == 1, processes
     assert all(row.get("receiptDigest") for row in processes), processes
