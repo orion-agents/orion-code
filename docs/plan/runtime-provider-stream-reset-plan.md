@@ -15,3 +15,13 @@ Orion 基线为官方 `main@6f0dd734031fabd3bd0ee86c76a6b2c83c0ee9b1`，包版�
 本轮用脚本 Provider 复现底层传输错误，Codex 证据来自所固定的官方源码。
 
 使用 Node 22.22.3、24.14.1 和 26.12.1 对编译后的 SSE 入口实际建立 HTTP 连接，三者均区分了 TCP reset 和显式 API 错误。
+
+## 已收到结束信号后的断连
+
+仍以 Orion 官方 `main@6f0dd734031fabd3bd0ee86c76a6b2c83c0ee9b1` 为回归基线。本轮参考 Codex 官方 `main@a7bb0088b71ee078364f8c5a94bfb3596878019d` 和稳定版 `0.177.4@50c90d2e9294930c2a5ee77eb106498f1e2a096e`。Codex 收到 `response.completed` 后即可交付结果。Orion 已接受带 `finish_reason: stop` 的正常 EOF，本轮验证相同纯文本在响应尾部 TCP reset 时是否继续可交付。 [Codex 官方 main SSE 源码](https://github.com/openai/codex/blob/a7bb0088b71ee078364f8c5a94bfb3596878019d/codex-rs/codex-api/src/sse/responses.rs#L704-L712)
+
+以真实 Print、HTTP Provider 和提前关闭连接复现。只有 Provider 已发送明确的 `stop`、存在回复正文、没有工具提议且没有取消时，才按已完成的 Provider 请求处理。若该帧仍携带工具、缺少结束信号、收到显式 Provider 错误或用户取消，沿用既有处理路径。尾部用量未收到时保留用量缺失状态。
+
+验收对照请求次数、回合持久化、最终回复的唯一性和工具副作用。已结束纯文本应以一次请求提交完成，同一断连中附带工具提议的控制组应继续失败且不执行工具。已有断流前部分回复和重试成功场景继续通过。
+
+真实 CLI 对照确认，主分支和上一候选都在收到 `stop` 后又发起第二次请求，最终返回失败。更新后一次请求即可交付完整回复并提交为 `completed`。携带工具提议和收到显式 Provider 错误的控制组都保留失败状态，工具未执行。断连均由宿主在观察到该帧的正文增量后触发，Provider 和输入保持一致。

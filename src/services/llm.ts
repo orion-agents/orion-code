@@ -27,6 +27,7 @@ import {
 } from './provider-resilience';
 import { assertToolCallGroups } from './compact/tool-call-groups';
 import { estimateMessagesTokens } from '../utils/token-estimate';
+import { hasVisibleAssistantText } from '../utils/terminal-text';
 import {
   buildProviderEffortParams,
   resolveEffort,
@@ -1032,16 +1033,26 @@ export class LLMService {
         }
       } catch (error) {
         if (
-          content &&
-          !providerFinishReason &&
-          endTurn !== true &&
-          !signal?.aborted &&
-          stream instanceof ChatCompletionSseStream &&
-          stream.wasBodyInterrupted
+          signal?.aborted ||
+          !(stream instanceof ChatCompletionSseStream) ||
+          !stream.wasBodyInterrupted
         ) {
-          incompleteAttempt = { model: usedModel, usage };
+          throw error;
         }
-        throw error;
+
+        const receivedFinalReply =
+          normalizeFinishReason(providerFinishReason) === 'stop' &&
+          endTurn !== false &&
+          toolCallsMap.size === 0 &&
+          hasVisibleAssistantText(content);
+        if (!receivedFinalReply) {
+          if (content && !providerFinishReason && endTurn !== true) {
+            incompleteAttempt = { model: usedModel, usage };
+          }
+          throw error;
+        }
+        // A reset while reading optional trailing usage cannot invalidate the
+        // provider's explicit stop for an already received text-only reply.
       }
 
       throwIfAborted(signal);

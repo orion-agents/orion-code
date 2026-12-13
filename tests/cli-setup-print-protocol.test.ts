@@ -26,6 +26,7 @@ const runtimeFlags = entry.endsWith('.ts') ? ['--require', register] : [];
 const secret = 'setup-invalid-credential-sentinel';
 const validCredential = 'only-a-local-fixture-key';
 const partialResetText = 'Partial reply before TCP reset.';
+const finishedResetText = 'Final reply before the response socket reset.';
 const blockerCause = 'The fixture tests failed because assertions did not match the file contents.';
 const blockerFixtureSecret = 'sk-blocker-fixture-placeholder';
 const python = ['python3', 'python'].find(
@@ -198,6 +199,46 @@ describe('CLI automation events and model-only setup', () => {
     if (prompt === 'CANCEL_PROVIDER') {
       cancelling = true;
       cancelProviderRequests++;
+      return;
+    }
+    if (
+      ['STREAM_RESET_FINAL', 'STREAM_RESET_FINAL_WITH_TOOL', 'STREAM_ERROR_FINAL'].includes(prompt)
+    ) {
+      if (++streamResetRequests === 1) {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        sendChunk(
+          response,
+          {
+            content: finishedResetText,
+            ...(prompt === 'STREAM_RESET_FINAL_WITH_TOOL' && {
+              tool_calls: [
+                {
+                  id: 'uncommitted-write',
+                  index: 0,
+                  type: 'function',
+                  function: {
+                    name: 'write_file',
+                    arguments: JSON.stringify({ path: 'interrupted.txt', content: 'uncommitted' }),
+                  },
+                },
+              ],
+            }),
+          },
+          'stop'
+        );
+        releaseStream =
+          prompt === 'STREAM_ERROR_FINAL'
+            ? () =>
+                response.end(
+                  'data: ' +
+                    JSON.stringify({ error: { message: 'Provider rejected stream' } }) +
+                    '\n\n'
+                )
+            : () => response.socket!.resetAndDestroy();
+      } else {
+        response.writeHead(401, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'Retry refused', type: 'auth_error' } }));
+      }
       return;
     }
     if (prompt === 'STREAM_RESET' || prompt === 'STREAM_RESET_RECOVERY') {
@@ -760,6 +801,42 @@ describe('CLI automation events and model-only setup', () => {
       expect(commits).toHaveLength(1);
       expect(JSON.parse(commits[0].payload.data.receipt)).toMatchObject({ terminal: status });
       if (resumed) expect(resumed.code).toBe(0);
+    }
+  );
+
+  test.each([
+    ['STREAM_RESET_FINAL', 0, 'completed', 1],
+    ['STREAM_RESET_FINAL_WITH_TOOL', 1, 'failed', 2],
+    ['STREAM_ERROR_FINAL', 1, 'failed', 2],
+  ] as const)(
+    'handles a stream failure after a finish frame (%s)',
+    async (prompt, code, status, requests) => {
+      configure();
+      const run = orion(['-p', '--output-format=jsonl', prompt]);
+      await waitFor(() => Boolean(releaseStream) && run.stdout.includes(finishedResetText));
+      releaseStream!();
+      const result = await run.done;
+      const { frames, terminal } = parseProtocol(result.stdout);
+      const commit = savedPrintEvents().find(
+        event => event.turnId === terminal.turnId && event.payload.type === 'turn.committed'
+      );
+      expect({
+        code: result.code,
+        status: terminal.status,
+        requests: streamResetRequests,
+        committed: JSON.parse(commit.payload.data.receipt).terminal,
+        replies: frames
+          .filter(frame => frame.type === 'item.completed')
+          .map(frame => frame.content),
+      }).toEqual({
+        code,
+        status,
+        requests,
+        committed: status,
+        replies: status === 'completed' ? [finishedResetText] : [],
+      });
+      expect(frames.filter(frame => frame.type === 'tool.started')).toHaveLength(0);
+      expect(existsSync(join(cwd, 'interrupted.txt'))).toBe(false);
     }
   );
 
