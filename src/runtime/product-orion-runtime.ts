@@ -51,6 +51,7 @@ import {
   type OrionSubagentTurnCapabilityV1,
   type OrionSubagentTurnFactoryInputV1,
 } from './orion-runtime-v1';
+import { interruptedTurnRecoveryPrompt } from './task-context-recovery';
 import type { AgentLoopStepPrepareInputV1 } from './capability-step-factory';
 import type { AgentLoopTurnCommitV1 } from './agent-loop';
 import {
@@ -847,6 +848,10 @@ async function buildProductMessages(
     referencedFiles,
     goal: goalContent,
     plan: planReceipt,
+    recovery:
+      mode !== 'goal' && mode !== 'maintenance'
+        ? interruptedTurnRecoveryPrompt(projection, input, composition.taskContext)
+        : undefined,
     skills: skillSelection.loaded,
   });
   const assembly = prompts.assemble({
@@ -889,6 +894,7 @@ function productPromptSections(input: {
   readonly referencedFiles: string;
   readonly goal?: string;
   readonly plan?: PlanReceiptV1;
+  readonly recovery?: string;
   readonly skills: readonly LoadedSkillDefinitionV1[];
 }): Parameters<PromptRegistryV1['assemble']>[0]['contributors'] {
   const section = (
@@ -912,6 +918,23 @@ function productPromptSections(input: {
         redaction: 'none',
         content: input.basePrompt.static,
       }),
+      ...(input.recovery
+        ? [
+            section({
+              id: 'runtime.interrupted-turn-recovery',
+              sourceId: 'thread.interrupted-turn-recovery',
+              authority: 'session',
+              priority: 940,
+              tokenBudget: 1_200,
+              mandatory: false,
+              atomic: true,
+              dynamic: true,
+              cacheability: 'non_cacheable',
+              redaction: 'secrets',
+              content: input.recovery,
+            }),
+          ]
+        : []),
     ],
     project: [
       section({

@@ -61,6 +61,17 @@ export interface ThreadTurnCommitInputV1 {
   readonly createdAt?: number;
 }
 
+export interface InterruptedTurnRecoveryV1 {
+  readonly instruction: string;
+  readonly correction?: string;
+  readonly effects: readonly {
+    readonly kind: 'write' | 'verification' | 'tool';
+    readonly label: string;
+    readonly outcome: 'completed' | 'failed' | 'unknown';
+    readonly receiptDigest?: string;
+  }[];
+}
+
 export interface TurnCommitV1 {
   readonly version: 1;
   readonly commitId: string;
@@ -71,6 +82,7 @@ export interface TurnCommitV1 {
   readonly outcome?: string;
   readonly error?: string;
   readonly reason?: string;
+  readonly recovery?: InterruptedTurnRecoveryV1;
   readonly history: string;
   readonly historyDigest: string;
   readonly taskContext: string;
@@ -274,6 +286,7 @@ export function createTurnCommitV1(
     ...(input.terminal.status === 'interrupted' && input.terminal.reason !== undefined
       ? { reason: input.terminal.reason }
       : {}),
+    ...(input.recovery ? { recovery: input.recovery } : {}),
     history,
     historyDigest,
     taskContext,
@@ -314,6 +327,30 @@ export function parseTurnCommitV1(receipt: string): TurnCommitV1 {
     digestRuntimeValue(content) !== digest
   ) {
     throw new TurnCommitError('ORION_TURN_COMMIT_INVALID', 'Turn commit integrity failed');
+  }
+  if (parsed.recovery !== undefined) {
+    const recovery = parsed.recovery;
+    if (
+      parsed.terminal !== 'interrupted' ||
+      !recovery ||
+      typeof recovery.instruction !== 'string' ||
+      (recovery.correction !== undefined && typeof recovery.correction !== 'string') ||
+      !Array.isArray(recovery.effects) ||
+      recovery.effects.some(
+        effect =>
+          !effect ||
+          !['write', 'verification', 'tool'].includes(effect.kind) ||
+          typeof effect.label !== 'string' ||
+          !['completed', 'failed', 'unknown'].includes(effect.outcome) ||
+          (effect.receiptDigest !== undefined && typeof effect.receiptDigest !== 'string') ||
+          (effect.kind === 'verification' && effect.outcome !== 'unknown' && !effect.receiptDigest)
+      )
+    ) {
+      throw new TurnCommitError(
+        'ORION_TURN_COMMIT_INVALID',
+        'Interrupted turn recovery failed shape validation'
+      );
+    }
   }
   if (parsed.planReceipt !== undefined) {
     const planReceipt = parsePlanReceiptV1(parsed.planReceipt);
