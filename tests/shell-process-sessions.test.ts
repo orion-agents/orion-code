@@ -147,10 +147,14 @@ describe('turn-owned shell processes', () => {
         maxOutput: 1025,
       }
     );
-    expect(result.output).toBe('🎉'.repeat(256));
+    const excerpts = result.output.split('\n...[process output truncated]...\n');
+    expect(excerpts).toHaveLength(2);
+    expect(excerpts.every(excerpt => /^(?:🎉)+$/u.test(excerpt))).toBe(true);
+    expect(Buffer.byteLength(result.output)).toBeLessThanOrEqual(1025);
     expect(result.metadata?.outputTruncated).toBe(true);
     expect(await operate(result.metadata?.processId, 'poll')).toMatchObject({
       success: false,
+      output: '',
       error: expect.stringContaining('timed out'),
       metadata: { processStatus: 'timed_out' },
     });

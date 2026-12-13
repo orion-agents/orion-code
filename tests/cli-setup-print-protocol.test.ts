@@ -211,7 +211,58 @@ describe('CLI automation events and model-only setup', () => {
     }
     const priorTool = body.messages.some(message => message.tool_call_id === 'fixture-call');
     let tool: FixtureTool | undefined;
-    if (prompt === 'VERIFY_PYTEST') {
+    if (prompt === 'LAGGED_PROCESS_OUTPUT') {
+      const initial = fixtureReceipt(body, 'lag-start');
+      const polled = fixtureReceipt(body, 'lag-read');
+      if (!initial) {
+        tool = {
+          id: 'lag-start',
+          name: 'exec_command',
+          args: {
+            command: `exec '${process.execPath}' lag-fixture.cjs`,
+            interactive: true,
+            yieldMs: 0,
+            maxOutput: 1024,
+          },
+        };
+      } else if (!polled) {
+        expect(initial).toMatchObject({
+          output: '',
+          metadata: { processId: expect.any(String), processStatus: 'running' },
+        });
+        priorProcessId = initial.metadata?.processId as string;
+        writeFileSync(join(cwd, 'release-lagged-output'), '');
+        await waitFor(() => existsSync(join(cwd, 'lag-fixture.pid')));
+        const pid = Number(readFileSync(join(cwd, 'lag-fixture.pid'), 'utf8'));
+        await waitFor(() => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+            return true;
+          }
+        });
+        tool = {
+          id: 'lag-read',
+          name: 'process_session',
+          args: { processId: priorProcessId, action: 'poll' },
+        };
+      } else {
+        const { output, metadata } = polled;
+        const tailPreserved =
+          output.startsWith('LAG_START') &&
+          output.includes('[stderr]\nLAG_TAIL_FAILURE') &&
+          output.includes('process output truncated') &&
+          !output.includes('\uFFFD') &&
+          Buffer.byteLength(output) <= 1024 &&
+          metadata?.processId === priorProcessId &&
+          metadata?.outputTruncated === true &&
+          metadata?.exitCode === 7;
+        finishText(response, tailPreserved ? 'Saw the failing tail' : 'Failing tail missing');
+        return;
+      }
+    } else if (prompt === 'VERIFY_PYTEST') {
       tool = pytestFixtureTool(body);
     } else if (prompt.startsWith('PROCESS_')) {
       tool = processFixtureTool(body, prompt);
@@ -1013,6 +1064,41 @@ describe('CLI automation events and model-only setup', () => {
     expect(setup.stdout + setup.stderr).toContain('Configuration already exists');
     expect(setup.code).toBe(1);
     expect(readFileSync(configPath, 'utf8')).toBe(content);
+  });
+
+  test('reads the failing tail of a lagged interactive process via Print JSONL', async () => {
+    configure();
+    writeFileSync(
+      join(cwd, 'lag-fixture.cjs'),
+      `
+      const { existsSync, writeFileSync } = require('node:fs');
+      const release = setInterval(() => {
+        if (!existsSync('release-lagged-output')) return;
+        clearInterval(release);
+        process.stdout.write('LAG_START\\n' + '🎉'.repeat(4_000), () => {
+          process.stderr.write('LAG_TAIL_FAILURE\\n', () => {
+            writeFileSync('lag-fixture.pid', String(process.pid));
+            process.exitCode = 7;
+          });
+        });
+      }, 10);
+      `
+    );
+    const run = await jsonLines(['LAGGED_PROCESS_OUTPUT']);
+    expect(run.code).toBe(0);
+    expect(run.frames).toContainEqual(
+      expect.objectContaining({ type: 'item.completed', content: 'Saw the failing tail' })
+    );
+    expect(run.frames).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.finished',
+        name: 'process_session',
+        processId: priorProcessId,
+        processStatus: 'exited',
+        outputTruncated: true,
+        exitCode: 7,
+      })
+    );
   });
 });
 
