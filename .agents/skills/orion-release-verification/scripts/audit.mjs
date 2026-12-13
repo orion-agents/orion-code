@@ -4,7 +4,8 @@ import { createReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
-const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
+const git = (...args) =>
+  execFileSync('git', ['--no-replace-objects', ...args], { encoding: 'utf8' });
 const sha256 = /^[0-9a-f]{64}$/u;
 const gitSha = /^[0-9a-f]{40}$/u;
 const repoPath = value =>
@@ -24,15 +25,16 @@ async function digest(file) {
   return hash.digest('hex');
 }
 
-async function audit(contractPath, revision, evidencePath) {
+async function audit(contractPath, revision, evidencePath, reviewedPlan) {
   requireThat(
-    repoPath(contractPath) && revision && evidencePath,
-    'usage: node audit.mjs <contract-path> <candidate-commit> <evidence.json>'
+    repoPath(contractPath) && revision && evidencePath && gitSha.test(reviewedPlan),
+    'usage: node audit.mjs <contract-path> <candidate-commit> <evidence.json> <reviewed-plan-sha>'
   );
   const candidate = git('rev-parse', '--verify', '--end-of-options', revision + '^{commit}').trim();
-  const contract = JSON.parse(git('show', candidate + ':' + contractPath));
+  git('merge-base', '--is-ancestor', reviewedPlan, candidate);
+  const contract = JSON.parse(git('show', reviewedPlan + ':' + contractPath));
   requireThat(
-    contract.schemaVersion === 1 &&
+    contract.schemaVersion === 2 &&
       gitSha.test(contract.base) &&
       repoPath(contract.plan) &&
       repoPath(contract.projectGoal) &&
@@ -40,24 +42,39 @@ async function audit(contractPath, revision, evidencePath) {
       contract.requirements.length > 0,
     'Invalid contract'
   );
-  git('merge-base', '--is-ancestor', contract.base, candidate);
-  for (const path of [contract.plan, contract.projectGoal])
-    git('cat-file', '-e', candidate + ':' + path);
+  git('merge-base', '--is-ancestor', contract.base, reviewedPlan);
+  const reviewedBlobs = {};
+  for (const path of [contractPath, contract.plan, contract.projectGoal]) {
+    const reviewed = git('rev-parse', '--verify', reviewedPlan + ':' + path).trim();
+    const proposed = git('rev-parse', '--verify', candidate + ':' + path).trim();
+    requireThat(reviewed === proposed, path + ' differs from reviewed Plan');
+    reviewedBlobs[path] = reviewed;
+  }
+  const planText = git('show', reviewedPlan + ':' + contract.plan);
+  const goalText = git('show', reviewedPlan + ':' + contract.projectGoal);
 
   const requirements = new Set();
   const ownerOf = new Map();
   for (const requirement of contract.requirements) {
-    const { id, goal, paths, checks } = requirement;
+    const { id, goal, goalRefs, paths, checks } = requirement;
     requireThat(
       text(id) &&
         !requirements.has(id) &&
         text(goal) &&
+        Array.isArray(goalRefs) &&
+        goalRefs.length > 0 &&
+        goalRefs.every(text) &&
         Array.isArray(paths) &&
         paths.length > 0 &&
         paths.every(repoPath) &&
         Array.isArray(checks) &&
         checks.length > 0,
       'Invalid or duplicate requirement: ' + id
+    );
+    requireThat(planText.includes(id), id + ' is absent from reviewed Plan');
+    requireThat(
+      goalRefs.every(ref => goalText.includes(ref)),
+      id + ' refers to text absent from project Goal'
     );
     requirements.add(id);
     for (const check of checks) {
@@ -83,6 +100,10 @@ async function audit(contractPath, revision, evidencePath) {
     evidence.candidate === candidate && Array.isArray(evidence.checks),
     'Evidence must identify the exact candidate and contain checks'
   );
+  requireThat(
+    evidence.reviewedPlan === reviewedPlan,
+    'Evidence must identify the exact reviewed Plan'
+  );
   const results = new Map();
   const evidenceDir = dirname(resolve(evidencePath));
   for (const { id, status, detail, artifacts } of evidence.checks) {
@@ -93,15 +114,17 @@ async function audit(contractPath, revision, evidencePath) {
         text(detail),
       'Invalid or duplicate result: ' + id
     );
-    if (status !== 'NOT_RUN') {
-      requireThat(Array.isArray(artifacts) && artifacts.length > 0, 'Evidence required: ' + id);
-      for (const artifact of artifacts) {
-        requireThat(text(artifact.path) && sha256.test(artifact.sha256), 'Invalid artifact: ' + id);
-        requireThat(
-          (await digest(resolve(evidenceDir, artifact.path))) === artifact.sha256,
-          'Artifact digest mismatch: ' + id
-        );
-      }
+    requireThat(
+      (status === 'NOT_RUN' && artifacts === undefined) ||
+        (Array.isArray(artifacts) && (status === 'NOT_RUN' || artifacts.length > 0)),
+      'Evidence required: ' + id
+    );
+    for (const artifact of artifacts ?? []) {
+      requireThat(text(artifact.path) && sha256.test(artifact.sha256), 'Invalid artifact: ' + id);
+      requireThat(
+        (await digest(resolve(evidenceDir, artifact.path))) === artifact.sha256,
+        'Artifact digest mismatch: ' + id
+      );
     }
     results.set(id, { status, detail });
   }
@@ -118,8 +141,25 @@ async function audit(contractPath, revision, evidencePath) {
   const incomplete = checks.some(check => check.status === 'NOT_RUN');
   const status = failed ? 'FAIL' : incomplete ? 'INCOMPLETE' : 'PASS';
   process.stdout.write(
-    JSON.stringify({ candidate, base: contract.base, scope, outOfScope, checks, status }, null, 2) +
-      '\n'
+    JSON.stringify(
+      {
+        candidate,
+        base: contract.base,
+        reviewedPlan,
+        reviewedBlobs,
+        requirements: contract.requirements.map(({ id, goal, goalRefs }) => ({
+          id,
+          goal,
+          goalRefs,
+        })),
+        scope,
+        outOfScope,
+        checks,
+        status,
+      },
+      null,
+      2
+    ) + '\n'
   );
   return failed ? 1 : incomplete ? 2 : 0;
 }

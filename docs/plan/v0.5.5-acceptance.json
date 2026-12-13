@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "base": "3386f2ef6128ae1a124593d881245d997417b8f3",
   "plan": "docs/plan/v0.5.5-plan.md",
   "projectGoal": "docs/goals/orion-code-项目级目标.md",
@@ -7,6 +7,10 @@
     {
       "id": "TURN-01",
       "goal": "长任务更稳定，减少人工接管与无效请求",
+      "goalRefs": [
+        "流式执行、补充指令、取消、上下文压缩和重启恢复后，任务仍然沿着原目标推进。",
+        "在保持交付质量的前提下，减少无效工具调用、模型往返、上下文消耗和用户等待时间。"
+      ],
       "paths": [
         "src/runtime/agent-runtime-controller.ts",
         "src/runtime/agent-runtime-runner.ts",
@@ -32,6 +36,9 @@
     {
       "id": "TURN-02",
       "goal": "故障恢复、工具记录和终态可核查",
+      "goalRefs": [
+        "工具调用、权限决定与结果归属清晰，遇到超时、断流或执行失败时能正确恢复，避免重复执行已完成的操作。"
+      ],
       "paths": [
         "src/framework/query.ts",
         "src/runtime/thread-runtime.ts",
@@ -44,6 +51,7 @@
     {
       "id": "IDE-01",
       "goal": "降低首次使用摩擦并正确交付工具结果",
+      "goalRefs": ["终端、编辑器和自动化入口共享这套运行时。"],
       "paths": [
         "extensions/vscode/",
         "src/acp/",
@@ -56,6 +64,10 @@
     {
       "id": "IDE-02",
       "goal": "编辑器利用同一共享运行时继续任务",
+      "goalRefs": [
+        "终端、编辑器和自动化入口共享这套运行时。",
+        "遇到长任务、失败或中断，Orion 能保留目标、上下文、已完成的工作和验证证据，并从正确位置继续。"
+      ],
       "paths": [
         "extensions/vscode/",
         "src/acp/",
@@ -69,12 +81,20 @@
     {
       "id": "QUAL-01",
       "goal": "真实交付与 Codex 同场景对测",
+      "goalRefs": [
+        "固定双方版本和源码提交，在相同仓库快照、任务、权限与环境下，通过正常入口配对运行。",
+        "模型或预算有差异时，记录差异及可比范围。"
+      ],
       "paths": [".agents/skills/orion-e2e-eval/", "docs/plan/evidence/v0.5.5/"],
       "checks": ["quality.paired-live-workflows", "quality.candidate-artifacts"]
     },
     {
       "id": "RSI-01",
       "goal": "自我改进生效、独立复验、可回滚",
+      "goalRefs": [
+        "多轮实测能从真实失败产生候选改进，验证收益，应用到实际运行时，并在独立任务中复现收益。",
+        "回滚实验能恢复到上一版的可用状态。"
+      ],
       "paths": [
         ".agents/skills/orion-rsi-loop/",
         "docs/plan/evidence/v0.5.5/",
@@ -86,6 +106,9 @@
     {
       "id": "VERIFY-01",
       "goal": "开发与项目目标及 Plan 之间保持可核查的追踪链",
+      "goalRefs": [
+        "独立验证改动和测试结果，记录任务成功率、人工介入、恢复结果、工具与模型调用、耗时和资源消耗。"
+      ],
       "paths": [
         ".agents/skills/orion-release-verification/",
         "docs/plan/v0.5.5-plan.md",
