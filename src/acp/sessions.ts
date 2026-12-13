@@ -10,6 +10,7 @@ import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 
 import { CONFIG_FILE_NAME } from '../product/identity';
+import { parseTargetCommand } from '../commands/target-command';
 import { getConfigDir } from '../product/paths';
 import type { StopDecision } from '../framework/stop-decision';
 import type { WorkspaceFileReview } from '../framework/tool';
@@ -19,6 +20,7 @@ import { FirstPartyMcpAdapterError, type FirstPartyMcpServerConfigV1 } from '../
 import { createProductUiRuntime } from '../runtime/product-bootstrap';
 import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
 import type { ThreadRuntimeV1 } from '../runtime/thread-runtime';
+import { goalUiSnapshot } from '../runtime/thread-ui-adapter';
 import { parseTurnCommitV1 } from '../runtime/turn-commit';
 import type { OrionCodeUiRuntime } from '../runtime/ui-events';
 import { acquireFileLockSync, FileLockBusyError } from '../services/file-lock';
@@ -138,6 +140,9 @@ class AcpSession {
   private active?: ActiveTurn;
   private configuring = false;
   private thread?: ThreadRuntimeV1;
+  private goalFlight?: Promise<void>;
+  private goalTurnId?: string;
+  private closed = false;
 
   constructor(
     readonly id: string,
@@ -145,9 +150,16 @@ class AcpSession {
     createRunner: NonNullable<OrionCodeUiRuntime['createAgentRunner']>,
     client: AgentContext,
     private readonly releaseLease: () => void,
-    private readonly workspaceReviews: boolean
+    private readonly workspaceReviews: boolean,
+    private readonly goalControls: boolean
   ) {
-    this.updates = new AcpSessionUpdates(id, client, () => this.cancel(), workspaceReviews);
+    this.updates = new AcpSessionUpdates(
+      id,
+      client,
+      () => this.cancel(),
+      workspaceReviews,
+      goalControls
+    );
     this.runner = createRunner(this.updates, {
       approvalHandler: request => this.updates.confirm(request),
       replayHistoryOnRestore: true,
@@ -197,7 +209,7 @@ class AcpSession {
     const controls = this.runtime.sessionComposerControls;
     if (!this.workspaceReviews || !controls)
       throw RequestError.methodNotFound('session/set_config_option');
-    if (this.active || this.configuring) {
+    if (this.active || this.configuring || this.goalFlight) {
       throw RequestError.invalidRequest(undefined, 'Change conversation settings between turns.');
     }
     const permission = PERMISSIONS.find(option => option.value === value);
@@ -237,6 +249,67 @@ class AcpSession {
     this.thread = thread;
   }
 
+  async goal(params: { readonly command?: string; readonly objective?: string }) {
+    if (!this.goalControls || !this.runner.controlGoal) {
+      throw RequestError.methodNotFound('_orion/goal');
+    }
+    const parsed = params.objective
+      ? ({ ok: true, input: { action: 'create', objective: params.objective } } as const)
+      : parseTargetCommand(params.command ?? '');
+    if (!parsed.ok) throw RequestError.invalidParams(undefined, parsed.error);
+    const { action } = parsed.input;
+    const reading = action === 'status';
+    const stopping = action === 'pause' || action === 'clear';
+    if (!reading && (this.active || this.configuring || (this.goalFlight && !stopping))) {
+      throw RequestError.invalidRequest(
+        undefined,
+        'Wait for the active turn, or pause the running Goal.'
+      );
+    }
+    if (!reading) this.configuring = true;
+    try {
+      if (stopping && this.goalTurnId) this.runner.interrupt?.(`Goal ${action}`);
+      const result = await this.runner.controlGoal(parsed.input);
+      if (result.scheduleContinuation) this.trackGoal();
+      await this.updates.flush();
+      return {
+        accepted: result.accepted,
+        message: result.message,
+        snapshot: result.state ? goalUiSnapshot(result.state) : null,
+        running: Boolean(this.goalFlight),
+      };
+    } catch (error) {
+      throw RequestError.internalError(undefined, diagnostic(error));
+    } finally {
+      if (!reading) this.configuring = false;
+    }
+  }
+
+  private trackGoal(): void {
+    const thread = this.thread;
+    if (!thread || this.goalFlight || this.closed) return;
+    this.updates.goalUpdate({ running: true });
+    let snapshot: ReturnType<typeof goalUiSnapshot> | null | undefined;
+    this.goalFlight = thread
+      .waitForIdle()
+      .then(async () => {
+        if (this.closed) return;
+        const result = await this.runner.controlGoal?.({ action: 'status' });
+        snapshot = result?.state ? goalUiSnapshot(result.state) : null;
+      })
+      .catch(() => {
+        // A failed refresh must still release the running indicator.
+      })
+      .finally(() => {
+        this.goalFlight = undefined;
+        if (!this.closed)
+          this.updates.goalUpdate({
+            running: false,
+            ...(snapshot !== undefined ? { snapshot } : {}),
+          });
+      });
+  }
+
   steer(turnId: string, text: string): void {
     if (!this.workspaceReviews) throw RequestError.methodNotFound('_orion/steer');
     if (!this.thread || this.active?.id !== turnId || this.active.abort.signal.aborted) {
@@ -253,18 +326,30 @@ class AcpSession {
 
   reviewWorkspaceWrite(turnId: string, callId: string, review: WorkspaceFileReview): void {
     // Publishing is deferred until the corresponding successful, committed tool event.
-    if (this.active?.id === turnId) this.updates.retainReview(callId, review);
+    if (this.active?.id === turnId || this.goalTurnId === turnId)
+      this.updates.retainReview(callId, review);
   }
 
   toolRunning(turnId: string, callId: string, name: string, command: unknown): void {
-    if (this.active?.id === turnId) this.updates.toolRunning(callId, name, command);
+    if (this.active?.id === turnId || this.goalTurnId === turnId)
+      this.updates.toolRunning(callId, name, command);
   }
 
   observe(events: readonly RuntimeEventEnvelopeV1[]): void {
     const turn = this.active;
-    if (!turn) return;
     for (const { turnId, payload } of events) {
       if (!turnId) continue;
+      if (this.goalControls && payload.type === 'turn.started' && payload.data.mode === 'goal') {
+        this.goalTurnId = turnId;
+        this.trackGoal();
+      }
+      if (
+        this.goalTurnId === turnId &&
+        ['turn.completed', 'turn.failed', 'turn.interrupted'].includes(payload.type)
+      ) {
+        this.goalTurnId = undefined;
+      }
+      if (!turn) continue;
       if (payload.type === 'turn.started' && payload.data.mode !== 'maintenance' && !turn.id) {
         turn.id = turnId;
         this.updates.promptAccepted(turnId, payload.data.input);
@@ -296,7 +381,7 @@ class AcpSession {
     blocks: readonly ContentBlock[],
     requestSignal: AbortSignal
   ): Promise<PromptResponse> {
-    if (this.active || this.configuring) {
+    if (this.active || this.configuring || this.goalFlight) {
       throw RequestError.invalidRequest(
         { sessionId: this.id },
         'This session has an active prompt'
@@ -342,6 +427,7 @@ class AcpSession {
   }
 
   shutdown(): Promise<void> {
+    this.closed = true;
     this.cancel();
     return this.runtime.shutdown().finally(this.releaseLease);
   }
@@ -359,7 +445,8 @@ export class AcpSessions {
     client: AgentContext,
     signal: AbortSignal,
     sessionId?: string,
-    workspaceReviews = false
+    workspaceReviews = false,
+    goalControls = false
   ): Promise<AcpSession> {
     if (this.closing || signal.aborted) throw RequestError.requestCancelled();
     if (params.additionalDirectories?.length || params.systemPrompt != null) {
@@ -375,7 +462,14 @@ export class AcpSessions {
       if (!SESSION_UUID.test(sessionId)) throw RequestError.sessionNotFound(sessionId);
       this.loading.add(sessionId);
     }
-    const operation = this.create(params, client, signal, sessionId, workspaceReviews);
+    const operation = this.create(
+      params,
+      client,
+      signal,
+      sessionId,
+      workspaceReviews,
+      goalControls
+    );
     this.opening.add(operation);
     try {
       const session = await operation;
@@ -415,7 +509,8 @@ export class AcpSessions {
     client: AgentContext,
     signal: AbortSignal,
     sessionId: string | undefined,
-    workspaceReviews: boolean
+    workspaceReviews: boolean,
+    goalControls: boolean
   ): Promise<AcpSession> {
     let runtime: OrionCodeUiRuntime | undefined;
     let session: AcpSession | undefined;
@@ -469,7 +564,8 @@ export class AcpSessions {
         runtime.createAgentRunner,
         client,
         releaseLease,
-        workspaceReviews
+        workspaceReviews,
+        goalControls
       );
       if (saved) {
         await session.restore();

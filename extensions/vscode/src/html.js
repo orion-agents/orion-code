@@ -47,6 +47,7 @@ function chatHtml(webview, extension) {
   <footer>
     <button type="button" id="latest" hidden>↓ Latest</button>
     <div id="activity" hidden><span id="spinner" aria-hidden="true" hidden></span><p id="status" role="status"></p></div>
+    <p id="goal-summary" hidden></p>
     <section id="queue" aria-label="Queued messages" hidden>
       <div class="queue-header"><span id="queue-label"></span><button type="button" id="resume-queue" hidden>Resume</button></div>
       <ul id="queue-items"></ul>
@@ -62,6 +63,7 @@ function chatHtml(webview, extension) {
       <div class="composer-actions">
         <button type="button" id="context" title="Add context" aria-label="Add context" aria-expanded="false" aria-controls="context-panel">＋</button>
         <button type="button" id="configuration" aria-label="Model and permissions" aria-expanded="false" aria-controls="configuration-panel">Model · Access ▾</button>
+        <button type="button" id="goal" title="Goal controls">Goal</button>
         <div class="send-actions">
           <button id="cancel" type="button" aria-label="Stop response" title="Stop response" hidden>■</button>
           <button id="send" type="submit" aria-label="Send message" title="Send message">↑</button>

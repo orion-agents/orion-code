@@ -75,7 +75,11 @@
       },
       {
         "command": "orion.setup",
-        "title": "Orion Code: Configure Model"
+        "title": "Orion Code: Configure Models"
+      },
+      {
+        "command": "orion.goal",
+        "title": "Orion Code: Goal Controls"
       },
       {
         "command": "orion.selectModel",

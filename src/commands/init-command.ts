@@ -4,23 +4,12 @@ import { atomicWriteFileSync } from '../services/atomic-write';
 import { ensureConfigDir, getGlobalConfigPath } from '../services/config-dir';
 import { withFileLockSync } from '../services/file-lock';
 import { serializeGlobalConfigDocumentStrict } from '../services/global-config';
-import { ModelClientPool, resolveProviderCredential } from '../services/model-client-pool';
+import { resolveProviderCredential } from '../services/model-client-pool';
+import {
+  isModelProviderUrl,
+  testModelProviderConnection,
+} from '../services/model-profile-settings';
 import type { ProviderConfig } from '../services/model-registry';
-
-function isProviderUrl(value: string): boolean {
-  try {
-    const url = new URL(value.trim());
-    return (
-      (url.protocol === 'https:' || url.protocol === 'http:') &&
-      !url.username &&
-      !url.password &&
-      !url.search &&
-      !url.hash
-    );
-  } catch {
-    return false;
-  }
-}
 
 function exists(path: string): boolean {
   try {
@@ -77,7 +66,7 @@ export async function runInitCommand(): Promise<number> {
       signal,
       'OpenAI-compatible provider URL [https://api.openai.com/v1]',
       value =>
-        value && !isProviderUrl(value)
+        value && !isModelProviderUrl(value)
           ? 'Enter an HTTP or HTTPS API base URL without credentials, a query, or a fragment.'
           : undefined
     );
@@ -118,15 +107,7 @@ export async function runInitCommand(): Promise<number> {
     );
     if (/^y/iu.test(checkConnection)) {
       try {
-        const result = await new ModelClientPool().getClient(provider).chat.completions.create(
-          {
-            model,
-            messages: [{ role: 'user', content: 'Reply with OK.' }],
-            max_tokens: 32,
-          },
-          { timeout: 10_000, maxRetries: 0, signal }
-        );
-        if (!result.choices?.length) throw new Error('Empty model response');
+        await testModelProviderConnection(provider, model, signal);
       } catch (error) {
         signal.throwIfAborted();
         const status = (error as { status?: unknown } | null)?.status;

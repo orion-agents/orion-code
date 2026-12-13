@@ -7,6 +7,7 @@ import type {
   ToolKind,
 } from '@agentclientprotocol/sdk';
 import type { WorkspaceFileReview } from '../framework/tool';
+import type { GoalRuntimeEvent } from '../runtime/goals/types';
 import type { FirstPartyApprovalRequestV1 } from '../runtime/first-party-tool-services';
 import { toolCommandForDisplay } from '../runtime/tool-transcript-entry';
 import type {
@@ -90,8 +91,27 @@ export class AcpSessionUpdates implements UiEventSink {
     private readonly sessionId: string,
     private readonly client: AgentContext,
     private readonly onWriteFailure: () => void,
-    private readonly workspaceReviews = false
+    private readonly workspaceReviews = false,
+    private readonly goalControls = false
   ) {}
+
+  goalEvent(event: GoalRuntimeEvent): void {
+    if (!this.goalControls) return;
+    if (event.type === 'goal_updated' || event.type === 'goal_restored') {
+      this.goalUpdate({ snapshot: event.goal });
+    } else if (event.type === 'goal_cleared') {
+      this.goalUpdate({ snapshot: null });
+    }
+  }
+
+  goalUpdate(goal: Record<string, unknown>): void {
+    if (!this.goalControls) return;
+    this.send({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '' },
+      _meta: { orion: { goal } },
+    });
+  }
 
   setReplaying(replaying: boolean): void {
     this.replaying = replaying;
