@@ -72,6 +72,11 @@ describe('v0.1.5 command migration roots', () => {
     });
   });
 
+  it('keeps session fork discoverable only in the TUI', () => {
+    expect(getVisibleCommands('tui').map(command => command.name)).toContain('fork');
+    expect(getVisibleCommands('terminal').map(command => command.name)).not.toContain('fork');
+  });
+
   it('lists the stable primary TUI commands', () => {
     const primary = getVisibleCommands('tui').filter(command => command.audience === 'primary');
     expect(primary.map(command => command.name)).toEqual([
@@ -81,6 +86,7 @@ describe('v0.1.5 command migration roots', () => {
       'review',
       'new',
       'resume',
+      'fork',
       'rename',
       'compact',
       'context',

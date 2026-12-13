@@ -20,6 +20,7 @@ const EXPECTED_REGISTRATION_ORDER = [
   'todos',
   'new',
   'resume',
+  'fork',
   'rename',
   'session',
   'compact',
