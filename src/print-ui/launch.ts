@@ -35,6 +35,7 @@ export interface PrintModeOptions {
   resumeSessionId?: string;
   eventStream?: PrintEventStreamV1;
   delivery?: PrintDelivery;
+  outputSignal?: AbortSignal;
 }
 
 export interface PrintModeResult {
@@ -395,15 +396,18 @@ export async function launchPrintMode(
   let hasLifecycleError = false;
   let failureReason: string | undefined;
   let cancelledBy: NodeJS.Signals | undefined;
+  const interruptTurn = () => controller.handle({ type: 'interrupt', source: 'programmatic' });
   const interrupt = (signal: NodeJS.Signals) => {
     if (cancelledBy) return;
     cancelledBy = signal;
-    controller.handle({ type: 'interrupt', source: 'programmatic' });
+    interruptTurn();
   };
+  const { outputSignal } = options;
+  outputSignal?.addEventListener('abort', interruptTurn, { once: true });
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
   try {
-    if (options.resumeSessionId) {
+    if (options.resumeSessionId && !outputSignal?.aborted) {
       restoring = true;
       controller.handle({
         type: 'select_session',
@@ -416,7 +420,7 @@ export async function launchPrintMode(
         failureReason = 'resume_failed';
       }
     }
-    if (!failureReason && !cancelledBy) {
+    if (!failureReason && !cancelledBy && !outputSignal?.aborted) {
       const result = controller.handle({ type: 'submit', text: input, source: 'programmatic' });
       if (result.type === 'exit_requested' || result.type === 'empty') {
         requestedExitCode = result.type === 'empty' ? 1 : 0;
@@ -449,7 +453,10 @@ export async function launchPrintMode(
   } finally {
     process.removeListener('SIGINT', interrupt);
     process.removeListener('SIGTERM', interrupt);
+    outputSignal?.removeEventListener('abort', interruptTurn);
   }
+
+  if (outputSignal?.aborted) return 1;
 
   let deliveryError: PrintDeliveryError | undefined;
   const completed: PrintOutcome = {
@@ -546,18 +553,49 @@ export async function launchPrintMode(
   return requestedExitCode ?? 0;
 }
 
-/** Keep the shell transport separate from incidental product stdout and restore it on exit. */
+interface PrintCommandOptions {
+  uiRenderer: UIRenderer;
+  outputFormat: PrintOutputFormat;
+  strictExit: boolean;
+  resumeSessionId?: string;
+  outputSchemaPath?: string;
+  lastMessagePath?: string;
+  outputOptionError?: string;
+}
+
+/** Own stream errors through Runtime shutdown and the final output write. */
 export async function runPrintCommand(
   promptArgs: readonly string[],
-  options: {
-    uiRenderer: UIRenderer;
-    outputFormat: PrintOutputFormat;
-    strictExit: boolean;
-    resumeSessionId?: string;
-    outputSchemaPath?: string;
-    lastMessagePath?: string;
-    outputOptionError?: string;
+  options: PrintCommandOptions
+): Promise<number> {
+  const output = new AbortController();
+  const failOutput = (error: Error) => output.abort(error);
+  const { stdout, stderr } = process;
+  stdout.on('error', failOutput);
+  stderr.on('error', failOutput);
+  try {
+    const exitCode = await executePrintCommand(promptArgs, options, output.signal).catch(error => {
+      if (!output.signal.aborted) throw error;
+      return 1;
+    });
+    if (!output.signal.aborted) return exitCode;
+
+    if (!stderr.destroyed) {
+      stderrLine('Orion could not deliver Print output.');
+      await flushStderr().catch(failOutput);
+    }
+    return 1;
+  } finally {
+    stdout.removeListener('error', failOutput);
+    stderr.removeListener('error', failOutput);
   }
+}
+
+/** Keep the JSONL transport separate from incidental product stdout and restore it on exit. */
+async function executePrintCommand(
+  promptArgs: readonly string[],
+  options: PrintCommandOptions,
+  outputSignal: AbortSignal
 ): Promise<number> {
   const jsonl = options.outputFormat === 'jsonl';
   const stdout = process.stdout;
@@ -618,8 +656,10 @@ export async function runPrintCommand(
       resumeSessionId: options.resumeSessionId,
       eventStream: stream,
       delivery,
+      outputSignal,
     });
   } catch (error) {
+    if (outputSignal.aborted) return 1;
     if (error instanceof PrintDeliveryError) return fail(error.reasonCode, error.message);
     if (!jsonl) throw error;
     if (error instanceof GlobalConfigDocumentValidationError) {
@@ -631,7 +671,7 @@ export async function runPrintCommand(
   } finally {
     if (jsonl) {
       stdout.write = originalWrite;
-      await Promise.all([flushStdout(), flushStderr()]);
+      if (!outputSignal.aborted) await Promise.all([flushStdout(), flushStderr()]);
     }
   }
 }

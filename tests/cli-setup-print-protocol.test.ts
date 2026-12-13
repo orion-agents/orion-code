@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   existsSync,
   mkdirSync,
@@ -214,8 +215,11 @@ describe('CLI automation events and model-only setup', () => {
       tool = pytestFixtureTool(body);
     } else if (prompt.startsWith('PROCESS_')) {
       tool = processFixtureTool(body, prompt);
-      if (prompt === 'PROCESS_INTERRUPT' && !tool) {
+      if (['PROCESS_INTERRUPT', 'PROCESS_OUTPUT_DISCONNECT'].includes(prompt) && !tool) {
         cancelling = true;
+        if (prompt === 'PROCESS_OUTPUT_DISCONNECT') {
+          releaseStream = () => sendChunk(response, { content: 'Write to the closed pipe' });
+        }
         return;
       }
     } else if (prompt === 'BLOCKED_READ' && !priorTool) {
@@ -700,7 +704,7 @@ describe('CLI automation events and model-only setup', () => {
   });
 
   const posixSignals = process.platform === 'win32' ? describe.skip : describe;
-  posixSignals('plain print signal handling', () => {
+  posixSignals('Print transport interruption', () => {
     test.each([
       ['text', 'SIGINT', 130],
       ['text', 'SIGTERM', 143],
@@ -736,6 +740,87 @@ describe('CLI automation events and model-only setup', () => {
       expect(resumed.code).toBe(0);
       expect(resumed.terminal).toMatchObject({ sessionId, status: 'completed' });
       expect(resumed.terminal.turnId).not.toBe(interrupted[0].turnId);
+    });
+
+    test.each(['text', 'jsonl'])('commits cancellation when %s stdout closes', async format => {
+      configure();
+      writeWaitingProcessFixture();
+      const run = orion(['-p', `--output-format=${format}`, 'PROCESS_OUTPUT_DISCONNECT']);
+      await waitFor(() => Boolean(releaseStream));
+      const pid = Number(readFileSync(join(cwd, 'fixture.pid'), 'utf8'));
+      let toolStillRunning = true;
+      try {
+        const closed = once(run.child.stdout, 'close');
+        run.child.stdout.destroy();
+        await closed;
+        releaseStream!();
+        const result = await run.done;
+        try {
+          process.kill(pid, 0);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+          toolStillRunning = false;
+        }
+        const events = savedPrintEvents();
+        const interrupted = events.filter(event => event.payload.type === 'turn.interrupted');
+        const committed = events.filter(event => event.payload.type === 'turn.committed');
+        expect({
+          code: result.code,
+          signal: result.signal,
+          toolStillRunning,
+          unhandledStreamError: result.stderr.includes('Unhandled'),
+          interrupted: interrupted.length,
+          committed: committed.length,
+        }).toEqual({
+          code: 1,
+          signal: null,
+          toolStillRunning: false,
+          unhandledStreamError: false,
+          interrupted: 1,
+          committed: 1,
+        });
+        expect(committed[0].turnId).toBe(interrupted[0].turnId);
+        expect(result.stderr).toContain('Orion could not deliver Print output.');
+        const resumed = await jsonLines(['--resume', interrupted[0].threadId, 'PROCESS_RESUME']);
+        expect(resumed.code).toBe(0);
+        expect(resumed.frames).toContainEqual(
+          expect.objectContaining({
+            type: 'tool.finished',
+            name: 'process_session',
+            status: 'failed',
+          })
+        );
+      } finally {
+        if (toolStillRunning) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+          }
+        }
+      }
+    });
+
+    test('preserves the completed turn when final JSON cannot be delivered', async () => {
+      configure();
+      const run = orion(['-p', '--output-format=json', 'STREAM_PROOF']);
+      await waitFor(() => Boolean(releaseStream));
+      const closed = once(run.child.stdout, 'close');
+      run.child.stdout.destroy();
+      await closed;
+      releaseStream!();
+
+      const result = await run.done;
+      expect(result).toMatchObject({ code: 1, signal: null });
+      expect(result.stderr).toContain('Orion could not deliver Print output.');
+      expect(result.stderr).not.toContain('Unhandled');
+      const events = savedPrintEvents();
+      const committed = events.filter(event => event.payload.type === 'turn.committed');
+      expect(committed).toHaveLength(1);
+      expect(JSON.parse(committed[0].payload.data.receipt)).toMatchObject({
+        terminal: 'completed',
+      });
+      expect(events.filter(event => event.payload.type === 'turn.interrupted')).toHaveLength(0);
     });
 
     test.each([
