@@ -125,6 +125,73 @@ describe('AgentRuntimeController v0.2 boundary', () => {
     await controller.waitForIdle();
   });
 
+  test('routes TUI Enter to the active Thread turn and leaves its runner and signal live', async () => {
+    const events: AgentRuntimeEvent[] = [];
+    const runner = {
+      ...deferredRunner(),
+      steer: jest.fn(() => ({ status: 'steered', turnId: 'turn-same' }) as const),
+    };
+    const controller = new AgentRuntimeController({
+      runtime: createRuntime(),
+      eventSink: { emit: event => void events.push(event) },
+      runner,
+      uiRenderer: 'tui',
+      echoSubmittedInput: false,
+    });
+
+    expect(controller.submit('first')).toEqual({ type: 'started' });
+    expect(
+      controller.handle({ type: 'submit', text: 'change direction', whileProcessing: true })
+    ).toEqual({ type: 'steered', turnId: 'turn-same' });
+    expect(runner.steer).toHaveBeenCalledWith('change direction', {
+      kind: 'foreground',
+      controllerTurnId: 1,
+    });
+    expect(runner.calls[0].signal?.aborted).toBe(false);
+    expect(events).not.toContainEqual(
+      expect.objectContaining({
+        type: 'transcript_append',
+        entry: expect.objectContaining({ content: 'change direction' }),
+      })
+    );
+
+    runner.calls[0].resolve();
+    await controller.waitForIdle();
+    expect(runner.runInput).toHaveBeenCalledTimes(1);
+    expect(events.filter(event => event.type === 'processing_changed')).toEqual([
+      { type: 'processing_changed', processing: true },
+      { type: 'processing_changed', processing: false },
+    ]);
+  });
+
+  test('leaves rejected TUI steering as a draft through unsupported and stale turn states', async () => {
+    const events: AgentRuntimeEvent[] = [];
+    const runner = deferredRunner();
+    const controller = new AgentRuntimeController({
+      runtime: createRuntime(),
+      eventSink: { emit: event => void events.push(event) },
+      runner,
+      uiRenderer: 'tui',
+    });
+
+    controller.submit('first');
+    expect(controller.submit('unsupported')).toEqual({ type: 'steer_rejected' });
+    runner.steer = jest.fn(() => ({ status: 'rejected', reason: 'turn_mismatch' }));
+    expect(controller.submit('stale')).toEqual({ type: 'steer_rejected' });
+    expect(runner.calls[0].signal?.aborted).toBe(false);
+    runner.calls[0].resolve();
+    await controller.waitForIdle();
+
+    expect(controller.handle({ type: 'submit', text: 'too late', whileProcessing: true })).toEqual({
+      type: 'steer_rejected',
+    });
+    expect(runner.runInput).toHaveBeenCalledTimes(1);
+    expect(runner.steer).toHaveBeenCalledTimes(1);
+    expect(events.slice(-1)).toEqual([
+      { type: 'status_changed', message: 'The active turn has ended. Draft kept.' },
+    ]);
+  });
+
   test('queues only visible text, enforces item CAS, and preserves resolved Context on edit', async () => {
     const runner = deferredRunner();
     const controller = new AgentRuntimeController({

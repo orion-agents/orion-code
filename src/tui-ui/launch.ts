@@ -224,7 +224,12 @@ export async function launchTuiUI(
     const selectedInput = consumeModelPickerSelection(rawInput);
     const runtimeInput: AgentRuntimeInput =
       typeof selectedInput === 'string'
-        ? { type: 'submit', text: selectedInput.trim(), source: 'composer' }
+        ? {
+            type: 'submit',
+            text: selectedInput.trim(),
+            source: 'composer',
+            whileProcessing: runner.getState().processing,
+          }
         : selectedInput;
     if (runtimeInput.type === 'submit' && !runtimeInput.text) return;
 
@@ -235,6 +240,7 @@ export async function launchTuiUI(
     if (
       result.type === 'followup_queue_full' ||
       result.type === 'followup_queue_rejected' ||
+      result.type === 'steer_rejected' ||
       result.type === 'command_rejected_busy' ||
       result.type === 'command_ignored'
     ) {
@@ -498,8 +504,6 @@ export async function launchTuiUI(
       // OrionSessionRunner projects the durable Thread user item. A second
       // controller-owned optimistic append would render every submission twice.
       echoSubmittedInput: false,
-      revisionStatus: 'Steer received',
-      restartingStatus: 'Applying steer',
       runningStatus: () => dispatchStatusSnapshot('running'),
       readyStatus: () => dispatchStatusSnapshot('ready'),
     });

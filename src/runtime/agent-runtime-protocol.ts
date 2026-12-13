@@ -25,6 +25,8 @@ export type AgentRuntimeInput =
       type: 'submit';
       text: string;
       source?: 'composer' | 'picker' | 'programmatic';
+      /** Keep a busy composer's submission on the turn it was addressed to. */
+      whileProcessing?: boolean;
       metadata?: Record<string, unknown>;
     }
   | {
@@ -80,6 +82,8 @@ export type AgentRuntimeSubmitResult =
   | { type: 'command_handled' }
   | { type: 'exit_requested' }
   | { type: 'started' }
+  | { type: 'steered'; turnId: string }
+  | { type: 'steer_rejected' }
   | { type: 'revision_requested' }
   | { type: 'command_queued'; commandId: string }
   | { type: 'command_rejected_busy'; commandId: string }

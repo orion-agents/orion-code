@@ -3,6 +3,8 @@ import type {
   AgentRuntimeCompactResultV1,
   AgentRuntimeRunnerV1,
   AgentRuntimeRunInputOptionsV1,
+  AgentRuntimeSteerResultV1,
+  AgentRuntimeSteerTargetV1,
 } from './agent-runtime-runner';
 import type { AgentTurnRequest } from './goals/types';
 import type { GoalRuntimeControlResultV2, GoalRuntimeControlV2 } from './goal-runtime-coordinator';
@@ -72,6 +74,15 @@ export class OrionSessionRunnerV1 implements AgentRuntimeRunnerV1 {
     const active = await this.ensureActive();
     this.assertFollowupSession(active, options);
     return active.adapter.runRequest(request, options);
+  }
+
+  steer(input: string, target: AgentRuntimeSteerTargetV1): AgentRuntimeSteerResultV1 {
+    if (this.closed) return { status: 'rejected', reason: 'shutdown' };
+    const active = this.active;
+    if (!active || this.transition || active.sessionId !== this.options.getSessionId()) {
+      return { status: 'rejected', reason: 'turn_mismatch' };
+    }
+    return active.adapter.steer(input, target);
   }
 
   admittedFollowups(sessionId: string, ids: readonly string[]): ReadonlySet<string> {

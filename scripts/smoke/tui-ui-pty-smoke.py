@@ -273,6 +273,39 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_chunk({"content": "queue-origin-active "})
                 self.server.queue_stream_continue.wait(timeout=15)
                 self.write_text_stream(["queue-origin-finished"], delay=0.04)
+            elif last_user == "stream revise":
+                self.write_chunk({"content": "revision-stream-active "})
+                if not self.server.steer_stream_continue.wait(timeout=15):
+                    raise AssertionError("The PTY did not release the original sample")
+                effect = shlex.quote(str(self.server.obsolete_steer_tool_effect))
+                self.write_exec_tool_call("call-obsolete-after-steer", f"touch {effect}")
+            elif last_user == "修正目标":
+                users = [message.get("content") for message in messages if message.get("role") == "user"]
+                matched = users.count("stream revise") == 1 and users.count(last_user) == 1
+                marker = "revision-final-response" if matched else "revision-context-invalid"
+                self.write_text_stream([marker], delay=0.05)
+            elif last_user == "steer during running tool":
+                gate = shlex.quote(str(self.server.steer_tool_gate))
+                effect = shlex.quote(str(self.server.steer_tool_effect))
+                self.write_exec_tool_call(
+                    "call-tool-live-when-steered",
+                    f"printf 'ran\\n' >> {effect}; until test -f {gate}; do sleep 0.05; done; "
+                    "printf '%s%s\\n' steered-tool -receipt",
+                )
+            elif last_user == "use the running tool result":
+                completed = [
+                    json.loads(message["content"])
+                    for message in messages
+                    if message.get("role") == "tool"
+                    and message.get("tool_call_id") == "call-tool-live-when-steered"
+                ]
+                matched = (
+                    len(completed) == 1
+                    and completed[0].get("success") is True
+                    and "steered-tool-receipt" in completed[0].get("output", "")
+                )
+                marker = "steered-tool-result-kept" if matched else "steered-tool-result-lost"
+                self.write_text_stream([marker], delay=0.04)
             elif "default exec probe" in last_user and has_tool_result:
                 receipt = next(
                     message for message in messages[last_user_index + 1 :]
@@ -338,8 +371,6 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 self.write_text_stream(["thinking-history-final-answer"], delay=0.1)
             elif last_user == "escape interrupt test":
                 self.write_text_stream(["escape-turn-started ", "escape-turn-finished"], delay=1.0)
-            elif "修正目标" in last_user:
-                self.write_text_stream(["revision-final-response "], delay=0.05)
             elif last_user == "long session reasoning-only probe":
                 self.write_chunk({"reasoning_content": "reasoning-only-session-probe"})
                 self.write_chunk(
@@ -657,6 +688,10 @@ def main() -> int:
     mock_server.v4_tool_gate = Path(config_dir) / "release-v4-tool"
     mock_server.v4_user_requests = []
     mock_server.queue_stream_continue = threading.Event()
+    mock_server.steer_stream_continue = threading.Event()
+    mock_server.obsolete_steer_tool_effect = Path(config_dir) / "obsolete-steer-tool-ran"
+    mock_server.steer_tool_gate = Path(config_dir) / "release-steered-tool"
+    mock_server.steer_tool_effect = Path(config_dir) / "steered-tool-runs"
     write_mock_orion_config(
         config_dir,
         base_url=mock_base_url,
@@ -664,6 +699,7 @@ def main() -> int:
     )
     resume_session_ids = seed_resume_sessions(config_dir, repo, orion_command)
     target_resume_session_id = resume_session_ids[2]
+    project_storage = Path(config_dir) / "projects" / encode_project_path(repo.resolve())
     launched_at = time.monotonic()
     process, master, slave = spawn_orion(repo, config_dir, orion_command)
     output: list[bytes] = []
@@ -680,6 +716,45 @@ def main() -> int:
         model.feed(raw[consumed:])
         consumed = len(raw)
         return "\n".join(model.lines())
+
+    def thread_events(session_id: str) -> list[dict]:
+        threads = project_storage / "threads-v2"
+        binding = json.loads((threads / "index.v1.json").read_text(encoding="utf-8"))
+        thread_id = binding["sessions"][session_id]["threadId"]
+        log = threads / f"{thread_id}.events.v1.jsonl"
+        records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        return [record.get("event", record) for record in records]
+
+    def assert_steered_turn(original: str, correction: str) -> list[dict]:
+        events = thread_events(target_resume_session_id)
+        started = [
+            event for event in events
+            if event["payload"]["type"] == "turn.started"
+            and event["payload"]["data"].get("input") in (original, correction)
+        ]
+        steered = [
+            event for event in events
+            if event["payload"]["type"] == "turn.steered"
+            and event["payload"]["data"]["input"] == correction
+        ]
+        if len(started) != 1 or len(steered) != 1 or started[0]["turnId"] != steered[0]["turnId"]:
+            raise AssertionError(f"Enter forked or lost a turn: {started!r} {steered!r}")
+        turn_events = [event for event in events if event.get("turnId") == started[0]["turnId"]]
+        event_types = [event["payload"]["type"] for event in turn_events]
+        if event_types.count("turn.completed") != 1 or any(
+            event_type in event_types
+            for event_type in ("turn.interrupt_requested", "turn.interrupted", "turn.failed")
+        ):
+            raise AssertionError(f"Steered turn did not complete once: {event_types!r}")
+        user_item_id = steered[0]["payload"]["data"]["itemId"]
+        user_completions = [
+            event["payload"]["data"].get("content")
+            for event in turn_events
+            if event["payload"]["type"] == "item.completed" and event.get("itemId") == user_item_id
+        ]
+        if user_completions != [correction]:
+            raise AssertionError(f"Expected one durable steered user item, got {user_completions!r}")
+        return turn_events
 
     def wait_for_composer(
         label: str,
@@ -1305,28 +1380,58 @@ def main() -> int:
         wait_for_composer("after visible recovery response")
         print("LONG_SESSION_VISIBLE_RECOVERY_OK", flush=True)
 
-        revision_start = len(b"".join(output))
         os.write(master, b"\x15stream revise\r")
-        wait_for(master, output, "first-response-part-1", timeout=8)
-        os.write(master, "修正目标".encode("utf-8"))
-        wait_for(master, output, "修正目标", timeout=5)
-        os.write(master, b"\r")
-        wait_for(master, output, ("Steer received", "Applying steer"), timeout=8)
-        wait_for(master, output, "revision-final-response", timeout=10)
-        wait_for(
-            master,
-            output,
-            "revision-final-response",
-            timeout=8,
-            start_offset=revision_start,
-        )
-        wait_for_composer("after revised response", working=False)
-        wait_for_visible("revision-final-response", "TUI did not keep the restarted response visible")
-        assert_user_submission_once(
-            "修正目标",
-            "TUI duplicated the runtime-owned revision",
-            model,
-        )
+        try:
+            wait_for_visible("revision-stream-active", "The original provider response did not stream")
+            os.write(master, "修正目标".encode("utf-8") + b"\r")
+            wait_for_visible("Updated the active turn instruction.", "The streaming turn did not accept Enter")
+            wait_for_composer("steer while the original response streams", "", working=True)
+            assert_user_submission_once("修正目标", "The accepted steer did not appear once", model)
+            record_screen("steer-streaming")
+        finally:
+            mock_server.steer_stream_continue.set()
+        wait_for_visible("revision-final-response", "The next sample did not receive the steer")
+        wait_for_composer("after live-steered response", "", working=False)
+        assert_steered_turn("stream revise", "修正目标")
+        if mock_server.obsolete_steer_tool_effect.exists():
+            raise AssertionError("The obsolete model sample executed a newly proposed tool")
+        print("TUI_SAME_TURN_STREAM_STEER_OK", flush=True)
+
+        os.write(master, b"steer during running tool\r")
+        correction = "use the running tool result"
+        try:
+            wait_for_visible("Running tools", "The actual shell command did not start")
+            deadline = time.monotonic() + 5
+            while not mock_server.steer_tool_effect.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not mock_server.steer_tool_effect.exists():
+                raise AssertionError("The held shell command did not reach its first side effect")
+            os.write(master, correction.encode("ascii") + b"\r")
+            wait_for_visible("Updated the active turn instruction.", "The running tool turn did not accept Enter")
+            wait_for_composer("steer while a shell command is held", "", working=True)
+            assert_user_submission_once(correction, "The running tool steer did not appear once", model)
+            record_screen("steer-running-tool")
+        finally:
+            mock_server.steer_tool_gate.touch()
+        wait_for_visible("steered-tool-result-kept", "The next sample lost the active command receipt")
+        wait_for_composer("after steered tool response", "", working=False)
+        events = assert_steered_turn("steer during running tool", correction)
+        tool_items = [
+            event["itemId"]
+            for event in events
+            if event["payload"]["type"] == "item.started"
+            and event["payload"]["data"].get("name") == "exec_command"
+        ]
+        completions = [
+            event
+            for event in events
+            if event["payload"]["type"] == "item.completed" and event.get("itemId") in tool_items
+        ]
+        if len(tool_items) != 1 or len(completions) != 1:
+            raise AssertionError("The held shell command did not get a single durable completion")
+        if mock_server.steer_tool_effect.read_text(encoding="utf-8").splitlines() != ["ran"]:
+            raise AssertionError("Steering reran the held command")
+        print("TUI_SAME_TURN_TOOL_STEER_OK", flush=True)
 
         # Tab queues a bounded FIFO follow-up without aborting the active turn.
         queue_start = len(b"".join(output))
@@ -1749,7 +1854,6 @@ def main() -> int:
         wait_for_visible("Queue · Next turn (2/16)", "The removed message stayed queued")
         record_screen("v4-queue-order")
 
-        project_storage = Path(config_dir) / "projects" / encode_project_path(repo.resolve())
         queue_path = project_storage / "sessions" / f"{resume_session_ids[0]}.followups.v1.json"
         submitted_queue = ["v4-queued-two-keep", "v4-queued-one-edited"]
         stored = json.loads(queue_path.read_text(encoding="utf-8"))
@@ -1759,8 +1863,8 @@ def main() -> int:
         wait_for_composer("after closing queue", draft, working=True)
         if model.col != draft_column:
             raise AssertionError("The original draft lost its caret during queue editing")
-        os.write(master, b"\x10" + target_resume_session_id.encode("ascii"))
-        wait_for_visible("config-repaired-answer", "Could not preview another session during a tool call")
+        os.write(master, b"\x10" + resume_session_ids[1].encode("ascii"))
+        wait_for_visible("resume fixture 2 content", "Could not preview another session during a tool call")
         os.write(master, b"\x1b")
         wait_for_composer("after preview with queued inputs", draft, working=True)
         if json.loads(queue_path.read_text(encoding="utf-8")) != stored:
@@ -1770,14 +1874,9 @@ def main() -> int:
         wait_for_composer("after queue admission", draft, working=False)
         if mock_server.v4_user_requests != submitted_queue:
             raise AssertionError(f"Wrong requests reached the provider: {mock_server.v4_user_requests!r}")
-        binding_path = project_storage / "threads-v2" / "index.v1.json"
-        binding = json.loads(binding_path.read_text(encoding="utf-8"))
-        thread_id = binding["sessions"][resume_session_ids[0]]["threadId"]
-        log = project_storage / "threads-v2" / f"{thread_id}.events.v1.jsonl"
         persisted = []
-        for line in log.read_text(encoding="utf-8").splitlines():
-            record = json.loads(line)
-            payload = record.get("event", record)["payload"]
+        for event in thread_events(resume_session_ids[0]):
+            payload = event["payload"]
             text = payload["data"].get("input", "") if payload["type"] == "turn.started" else ""
             if text.startswith(V4_QUEUE_PREFIX):
                 persisted.append(text)

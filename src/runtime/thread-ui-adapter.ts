@@ -3,6 +3,8 @@ import {
   PendingFollowupChangedError,
   type AgentRuntimeRunnerV1,
   type AgentRuntimeRunInputOptionsV1,
+  type AgentRuntimeSteerResultV1,
+  type AgentRuntimeSteerTargetV1,
 } from './agent-runtime-runner';
 import {
   createAgentRuntimeEventSinkFromUiEvents,
@@ -130,6 +132,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
   private cursorValue: number;
   private initialReplayComplete = false;
   private closed = false;
+  private foregroundTurn?: { controllerTurnId: number; turnId: string };
 
   constructor(options: ThreadUiAdapterOptionsV1) {
     if (Boolean(options.eventSink) === Boolean(options.uiEventSink)) {
@@ -206,7 +209,29 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
     return this.snapshot();
   }
 
-  /** AgentRuntimeRunner cannot express interrupt, so the concrete adapter exposes this narrow port. */
+  steer(input: string, target: AgentRuntimeSteerTargetV1): AgentRuntimeSteerResultV1 {
+    if (this.closed) return { status: 'rejected', reason: 'shutdown' };
+    const active = this.runtime.getAdmissionSnapshot().activeTurn;
+    if (!active) return { status: 'rejected', reason: 'no_active_turn' };
+    if (target.kind === 'foreground') {
+      if (
+        this.foregroundTurn?.controllerTurnId !== target.controllerTurnId ||
+        this.foregroundTurn.turnId !== active.turnId
+      ) {
+        return { status: 'rejected', reason: 'turn_mismatch' };
+      }
+    } else if (active.kind !== 'goal') {
+      return { status: 'rejected', reason: 'turn_mismatch' };
+    }
+    const result = this.runtime.dispatch({ type: 'turn.steer', data: { input } });
+    if (result.status === 'rejected') return result;
+    if (result.status !== 'steered') {
+      throw new ThreadUiAdapterError(`Unexpected turn.steer admission: ${result.status}`);
+    }
+    return { status: 'steered', turnId: result.activeTurnId };
+  }
+
+  /** Forward the explicit stop action to the Thread that owns the operation. */
   interrupt(reason = 'user interrupted'): ThreadCommandAdmissionV1 {
     if (this.closed) return { status: 'rejected', reason: 'shutdown' };
     return this.runtime.dispatch({
@@ -258,11 +283,17 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
       throw new ThreadUiAdapterError(`Unexpected turn.start admission: ${admission.status}`);
     }
 
+    const foregroundTurn =
+      admission.status === 'started' && typeof options.turnId === 'number'
+        ? { controllerTurnId: options.turnId, turnId: admission.turnId }
+        : undefined;
+    if (foregroundTurn) this.foregroundTurn = foregroundTurn;
     const detachAbort = forwardAbort(options.abortSignal, reason => this.interrupt(reason));
     try {
       pending?.onAdmitted();
       await this.waitForIdleAndFlush();
     } finally {
+      if (this.foregroundTurn === foregroundTurn) this.foregroundTurn = undefined;
       detachAbort();
     }
   }
@@ -723,7 +754,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
   }
 }
 
-function goalUiSnapshot(
+export function goalUiSnapshot(
   state: NonNullable<GoalRuntimePersistenceViewV2['state']>
 ): RuntimeGoalSnapshot {
   return {

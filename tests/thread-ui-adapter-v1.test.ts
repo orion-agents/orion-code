@@ -403,6 +403,65 @@ describe('ThreadUiAdapterV1', () => {
     }
   );
 
+  test('steers only the mapped foreground turn and rejects instructions after it seals', async () => {
+    const { events, sink } = collectAgentEvents();
+    let execution: ThreadTurnExecutionContextV1 | undefined;
+    let finish!: () => void;
+    const release = new Promise<void>(resolve => {
+      finish = resolve;
+    });
+    const runtime = new ThreadRuntimeV1({
+      store: createStore(),
+      runner: {
+        run: async context => {
+          execution = context;
+          await release;
+          return { status: 'completed' };
+        },
+      },
+    });
+    const adapter = new ThreadUiAdapterV1({ runtime, eventSink: sink });
+    const target = { kind: 'foreground', controllerTurnId: 7 } as const;
+    const running = adapter.runInput('original', { turnId: 7 });
+    await waitFor(() => execution !== undefined);
+
+    try {
+      expect(adapter.steer('not this turn', { ...target, controllerTurnId: 6 })).toEqual({
+        status: 'rejected',
+        reason: 'turn_mismatch',
+      });
+      expect(adapter.steer('not this goal', { kind: 'goal' })).toEqual({
+        status: 'rejected',
+        reason: 'turn_mismatch',
+      });
+      expect(adapter.steer('new direction', target)).toEqual({
+        status: 'steered',
+        turnId: execution?.turnId,
+      });
+      expect(execution?.takePendingSteering?.()).toEqual(['new direction']);
+      expect(execution?.takePendingSteering?.(true)).toEqual([]);
+      expect(adapter.steer('too late', target)).toEqual({
+        status: 'rejected',
+        reason: 'non_steerable',
+      });
+      expect(execution?.abortSignal.aborted).toBe(false);
+    } finally {
+      finish();
+      await running;
+      adapter.close();
+    }
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'transcript_finalize',
+        patch: { content: 'new direction' },
+      })
+    );
+    expect(Object.values(runtime.getProjection().turns)).toEqual([
+      expect.objectContaining({ status: 'completed' }),
+    ]);
+  });
+
   test('runs typed Goal requests and exposes a narrow durable interrupt port', async () => {
     const { events, sink } = collectAgentEvents();
     let execution: ThreadTurnExecutionContextV1 | undefined;
@@ -443,6 +502,13 @@ describe('ThreadUiAdapterV1', () => {
     await waitFor(() =>
       events.some(event => event.type === 'transcript_update' && event.patch.content === 'working')
     );
+
+    expect(adapter.steer('tighten the goal', { kind: 'goal' })).toEqual({
+      status: 'steered',
+      turnId: execution?.turnId,
+    });
+    expect(execution?.takePendingSteering?.()).toEqual(['tighten the goal']);
+    expect(execution?.abortSignal.aborted).toBe(false);
 
     const interrupt = adapter.interrupt('manual stop');
     expect(interrupt).toMatchObject({

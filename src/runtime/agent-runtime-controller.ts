@@ -382,7 +382,7 @@ export class AgentRuntimeController {
   handle(input: AgentRuntimeControllerInput): AgentRuntimeInputResult {
     switch (input.type) {
       case 'submit':
-        return this.submit(input.text);
+        return this.submitInput(input.text, false, input.whileProcessing);
       case 'queue_followup':
         return this.queueFollowup(input.text, input.resolvedText);
       case 'manage_followup_queue':
@@ -575,7 +575,11 @@ export class AgentRuntimeController {
     return this.submitInput(input);
   }
 
-  private submitInput(input: string, selectingSession = false): AgentRuntimeSubmitResult {
+  private submitInput(
+    input: string,
+    selectingSession = false,
+    whileProcessing = false
+  ): AgentRuntimeSubmitResult {
     const submitted = input.trim();
     if (!submitted) return { type: 'empty' };
 
@@ -672,6 +676,10 @@ export class AgentRuntimeController {
       return { type: 'command_handled' };
     }
 
+    if (this.options.uiRenderer === 'tui' && (whileProcessing || this.hasActiveTurn())) {
+      return this.steerActiveTurn(submitted);
+    }
+
     if (this.compacting || this.activeReview) return this.queueFollowup(submitted);
 
     if (this.turnController.hasActiveTurn()) {
@@ -698,6 +706,40 @@ export class AgentRuntimeController {
       generation: 0,
     };
     return this.submitTurnRequest(request);
+  }
+
+  private steerActiveTurn(input: string): AgentRuntimeSubmitResult {
+    const { status, activeTurnId } = this.turnController.getSnapshot();
+    this.turnController.clearExitIntent();
+    if (this.compacting || this.activeReview || status === 'aborting' || this.stopping) {
+      return this.rejectSteer('The active operation cannot be steered.');
+    }
+    const target =
+      activeTurnId !== undefined
+        ? ({ kind: 'foreground', controllerTurnId: activeTurnId } as const)
+        : this.goalRuntimeActive
+          ? ({ kind: 'goal' } as const)
+          : undefined;
+    if (!target) return this.rejectSteer('The active turn has ended.');
+    if (!this.runner.steer) return this.rejectSteer('This runtime cannot steer the active turn.');
+
+    try {
+      const result = this.runner.steer(input, target);
+      if (result.status === 'steered') {
+        return { type: 'steered', turnId: result.turnId };
+      }
+      const ended = result.reason === 'no_active_turn' || result.reason === 'turn_mismatch';
+      return this.rejectSteer(
+        ended ? 'The active turn has ended.' : 'The active turn is not accepting instructions.'
+      );
+    } catch {
+      return this.rejectSteer('The runtime could not save your instruction.');
+    }
+  }
+
+  private rejectSteer(message: string): { type: 'steer_rejected' } {
+    this.emitStatus(`${message} Draft kept.`);
+    return { type: 'steer_rejected' };
   }
 
   private rejectDuringSessionChange(command?: RegisteredSlashCommand): AgentRuntimeSubmitResult {
