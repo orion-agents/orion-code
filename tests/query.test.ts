@@ -2185,6 +2185,67 @@ describe('query generator', () => {
     expect(complete.usage).toEqual({ promptTokens: 10, completionTokens: 20 });
   });
 
+  test('uses steers admitted during compaction in the first model request and step binding', async () => {
+    const llm = makeMockLLM([], 'gpt-4');
+    const steers = ['Keep the test fixture unchanged.', 'Run the checks only.'];
+    const pending: string[] = [];
+    llm.chat.mockImplementationOnce(async () => {
+      pending.push(...steers);
+      return { content: 'compact summary', model: 'gpt-4' };
+    });
+    const sampled: Message[][] = [];
+    llm.chatStream.mockImplementation(async messages => {
+      sampled.push(messages.map(message => ({ ...message })));
+      return { content: 'Checked.', model: 'gpt-4' };
+    });
+    const history: Message[] = [
+      { role: 'system', content: 'You are a bot.' },
+      ...Array.from({ length: 30 }, (_, index) => ({
+        role: 'user' as const,
+        content: `large historical message ${index} ${'x'.repeat(4000)}`,
+      })),
+    ];
+    const coordinator = new CompactCoordinator({ modelId: 'gpt-4', llm });
+    const toolExecutor = async () => 'result';
+    const bindModelRequest = jest.fn(async () => ({ toolExecutor }));
+    const resolveStep = jest.fn(async () => ({
+      tools: [mockTool],
+      toolExecutor,
+      bindModelRequest,
+    }));
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages: history,
+      input: history.at(-1)?.content,
+      tools: [mockTool],
+      toolExecutor,
+      resolveStep,
+      takePendingSteering: () => pending.splice(0),
+      compactCoordinator: coordinator,
+      llm,
+    })) {
+      events.push(event);
+    }
+
+    expect(llm.chat).toHaveBeenCalled();
+    expect(sampled[0].map(message => message.content).slice(-2)).toEqual(steers);
+    expect(sampled).toHaveLength(1);
+    expect(resolveStep).toHaveBeenLastCalledWith(expect.objectContaining({ input: steers[1] }));
+    expect(bindModelRequest).toHaveBeenCalledTimes(1);
+    expect(bindModelRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ requestIndex: 0, messages: sampled[0] })
+    );
+    const complete = events.find(event => event.type === 'complete');
+    for (const history of [
+      complete?.compact?.modelHistory,
+      complete?.compact?.uncompactedHistory,
+    ]) {
+      expect(
+        history?.filter(message => steers.includes(message.content)).map(message => message.content)
+      ).toEqual(steers);
+    }
+  });
+
   test('runs predictive compact before sending an oversized request', async () => {
     const llm = makeMockLLM([{ content: 'Answer', model: 'gpt-4' }], 'gpt-4');
 
