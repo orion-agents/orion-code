@@ -676,6 +676,14 @@ def stop_process(process: subprocess.Popen[bytes], master: int | None, slave: in
             os.killpg(process.pid, signal.SIGTERM)
         except OSError:
             process.kill()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+        process.wait(timeout=5)
 
 
 def main() -> int:
