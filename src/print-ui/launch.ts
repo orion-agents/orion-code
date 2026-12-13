@@ -394,15 +394,14 @@ export async function launchPrintMode(
   let lifecycleError: unknown;
   let hasLifecycleError = false;
   let failureReason: string | undefined;
-  let cancelled = false;
-  const interrupt = () => {
-    cancelled = true;
+  let cancelledBy: NodeJS.Signals | undefined;
+  const interrupt = (signal: NodeJS.Signals) => {
+    if (cancelledBy) return;
+    cancelledBy = signal;
     controller.handle({ type: 'interrupt', source: 'programmatic' });
   };
-  if (options.eventStream) {
-    process.on('SIGINT', interrupt);
-    process.on('SIGTERM', interrupt);
-  }
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
   try {
     if (options.resumeSessionId) {
       restoring = true;
@@ -417,7 +416,7 @@ export async function launchPrintMode(
         failureReason = 'resume_failed';
       }
     }
-    if (!failureReason && !cancelled) {
+    if (!failureReason && !cancelledBy) {
       const result = controller.handle({ type: 'submit', text: input, source: 'programmatic' });
       if (result.type === 'exit_requested' || result.type === 'empty') {
         requestedExitCode = result.type === 'empty' ? 1 : 0;
@@ -448,10 +447,8 @@ export async function launchPrintMode(
     lifecycleError = error;
     hasLifecycleError = true;
   } finally {
-    if (options.eventStream) {
-      process.removeListener('SIGINT', interrupt);
-      process.removeListener('SIGTERM', interrupt);
-    }
+    process.removeListener('SIGINT', interrupt);
+    process.removeListener('SIGTERM', interrupt);
   }
 
   let deliveryError: PrintDeliveryError | undefined;
@@ -463,7 +460,7 @@ export async function launchPrintMode(
   const observedOutcome = options.eventStream?.resolveOutcome(completed);
   if (
     options.delivery &&
-    !cancelled &&
+    !cancelledBy &&
     !hasLifecycleError &&
     !failureReason &&
     requestedExitCode !== 1 &&
@@ -512,7 +509,7 @@ export async function launchPrintMode(
   if (hasOutputError) throw outputError;
   if (options.eventStream) {
     let fallback = completed;
-    if (cancelled) {
+    if (cancelledBy) {
       fallback = { status: 'cancelled', reasonCode: 'cancelled', resumable: true };
     } else if (deliveryError) {
       fallback = {
@@ -535,7 +532,7 @@ export async function launchPrintMode(
     }
     return options.eventStream.finish(
       fallback,
-      cancelled ||
+      cancelledBy !== undefined ||
         hasLifecycleError ||
         !!failureReason ||
         !!deliveryError ||
@@ -544,6 +541,7 @@ export async function launchPrintMode(
           (events.hasErrors() || requestedExitCode === 1))
     );
   }
+  if (cancelledBy) return cancelledBy === 'SIGTERM' ? 143 : 130;
   if (failureReason || events.hasErrors()) return 1;
   return requestedExitCode ?? 0;
 }

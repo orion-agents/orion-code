@@ -122,6 +122,10 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 `resume_failed`。选择默认文本或 `--output-format json` 时，输出和默认退出行为继续适用。
 为这两类输出加 `--strict-exit` 可启用上表退出码。
 
+非交互任务收到 `SIGINT` 或 `SIGTERM` 时，运行时会中断当前回合并保存状态供恢复。
+普通文本和 JSON 在收到 `SIGINT` 时退出码为 `130`，收到 `SIGTERM` 时为 `143`。
+JSONL 与严格退出模式统一用 `130` 表示取消。
+
 在原工作目录和 profile 下传入 `--resume`，通过新提示继续已保存的会话。新进程使用之前的
 历史与工具回执，JSONL 流只发出本次请求的事件。也可通过 stdin 管道传入新提示。
 
