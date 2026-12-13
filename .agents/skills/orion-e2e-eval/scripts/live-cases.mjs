@@ -457,7 +457,8 @@ function pty(binary, scripts, python, run, surface, evidence) {
   const screen = result.stdout?.trim() ? JSON.parse(result.stdout) : {};
   const [turn] = turns(run.profile);
   Object.assign(evidence, screen, turn ? { turn: summary(turn) } : {});
-  check(screen.ready && screen.draftVisible, 'The PTY did not acknowledge the CJK draft.');
+  check(screen.ready, 'The PTY composer did not become ready.');
+  check(screen.draftVisible, 'The PTY did not acknowledge the CJK draft.');
   completed(turn, surface);
   check(
     result.status === 0 && screen.answerVisible && screen.turnRecorded,
