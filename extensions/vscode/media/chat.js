@@ -365,6 +365,7 @@ transcript.addEventListener('scroll', () => {
 find('latest').addEventListener('click', scrollBottom);
 find('cancel').addEventListener('click', () => send('cancel', { key: scope }));
 find('setup').addEventListener('click', () => send('setup'));
+find('goal').addEventListener('click', () => send('goalMenu', { key: scope }));
 find('new-session').addEventListener('click', () => {
   closePopover();
   send('newSession', { key: scope });
@@ -492,7 +493,7 @@ function renderConfiguration(data) {
   if (data.setupState === 'missingCli') {
     sections.push(element('p', 'muted', 'Install the Orion CLI or set its full path in VS Code settings.'));
   } else {
-    sections.push(button('Configure provider…', () => {
+    sections.push(button('Configure providers and models…', () => {
       closePopover(true);
       send('setup');
     }));
@@ -713,12 +714,24 @@ window.addEventListener('message', ({ data }) => {
   find('setup').hidden = data.setupState !== 'needsSetup';
   find('onboarding').hidden = rendered.size > 0 && !['needsSetup', 'missingCli'].includes(data.setupState);
   find('setup-status').textContent = ({
-    needsSetup: 'Configure a model in Orion, then return here to send your message.',
+    needsSetup: 'Configure a provider and model to start a conversation.',
     missingCli: 'Install the Orion CLI or set its full path in VS Code settings.',
     noFolder: 'Open a local folder in VS Code to get started.',
     unchecked: 'Orion connects when you send a message or load conversation options.',
     ready: 'Connected to Orion.',
   })[data.setupState] || '';
+  const goalControl = find('goal');
+  goalControl.disabled = data.busy || data.goalSupported === false;
+  goalControl.title = data.goalSupported === false ? 'Update Orion CLI to use Goal controls' : 'Goal controls';
+  const goalSummary = find('goal-summary');
+  const goal = data.goal;
+  goalSummary.hidden = !goal;
+  if (goal) {
+    const budget = goal.tokenBudget ? ` / ${goal.tokenBudget.toLocaleString()}` : '';
+    const time = goal.timeBudgetMs ? ` · ${Math.round(goal.timeUsedMs / 1000)} / ${Math.round(goal.timeBudgetMs / 1000)} s` : '';
+    goalSummary.textContent = `Goal · ${goal.status} · ${goal.tokensUsed.toLocaleString()}${budget} tokens${time} · ${goal.objective}`;
+    goalSummary.title = [goalSummary.textContent, goal.stopReason].filter(Boolean).join('\n');
+  }
   find('cancel').hidden = !data.hasActiveTurn;
   find('cancel').disabled = data.phase === 'stopping';
   const sendControl = find('send');

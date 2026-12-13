@@ -63,7 +63,7 @@ export interface FilesystemSkillWatchHandleV1 {
 
 export type FilesystemSkillWatchFactoryV1 = (
   path: string,
-  invalidate: (event: string) => void
+  invalidate: (event: string, filename?: string) => void
 ) => FilesystemSkillWatchHandleV1;
 
 export interface FilesystemSkillProviderOptionsV1 {
@@ -191,6 +191,7 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
   private readonly maxWatchPaths: number;
   private readonly listeners = new Set<(value: SkillInvalidationV1) => void>();
   private readonly watchers = new Map<string, FilesystemSkillWatchHandleV1>();
+  private watchTargets = new Map<string, ReadonlySet<string> | null>();
   private readonly records = new Map<string, SkillRecordV1>();
   private readonly resourceManifests = new Map<string, ReadonlyMap<string, ResourceRecordV1>>();
   private readonly mutableStats: MutableProviderStats = {
@@ -611,17 +612,24 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
 
   private reconcileWatchers(paths: readonly string[]): void {
     if (!this.watchEnabled || this.listeners.size === 0) return;
-    const desired = [
-      ...new Set(
-        paths
-          .map(path => nearestWatchablePath(path))
-          .filter((path): path is string => Boolean(path))
-      ),
-    ]
-      .sort()
-      .slice(0, this.maxWatchPaths);
+    const targets = new Map<string, Set<string> | null>();
+    for (const target of paths) {
+      const path = nearestWatchablePath(target);
+      if (!path) continue;
+      if (path === resolve(target)) {
+        targets.set(path, null);
+      } else {
+        const names = targets.get(path);
+        if (names === null) continue;
+        const selected = names ?? new Set<string>();
+        selected.add(basename(target));
+        targets.set(path, selected);
+      }
+    }
+    const desired = [...targets.keys()].sort().slice(0, this.maxWatchPaths);
+    this.watchTargets = new Map(desired.map(path => [path, targets.get(path)!]));
     for (const [path, watcher] of this.watchers) {
-      if (desired.includes(path)) continue;
+      if (this.watchTargets.has(path)) continue;
       watcher.close();
       this.watchers.delete(path);
     }
@@ -630,7 +638,12 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
       try {
         this.watchers.set(
           path,
-          this.watchFactory(path, event => this.scheduleInvalidation(event))
+          this.watchFactory(path, (event, filename) => {
+            const names = this.watchTargets.get(path);
+            const child = filename?.split(sep, 1)[0];
+            if (names === undefined || (names && child && !names.has(child))) return;
+            this.scheduleInvalidation(event);
+          })
         );
       } catch {
         this.mutableStats.watchErrors++;
@@ -663,6 +676,7 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
     this.watchTimer = undefined;
     for (const watcher of this.watchers.values()) watcher.close();
     this.watchers.clear();
+    this.watchTargets.clear();
   }
 }
 
@@ -1020,23 +1034,22 @@ function defaultBuiltinRoot(): string {
 
 function defaultWatchFactory(
   path: string,
-  invalidate: (event: string) => void
+  invalidate: (event: string, filename?: string) => void
 ): FilesystemSkillWatchHandleV1 {
+  const onChange = (event: string, filename: string | null): void =>
+    invalidate(event, filename ?? undefined);
   let watcher: FSWatcher;
   try {
-    watcher = watchFilesystem(path, { recursive: true, persistent: false }, event =>
-      invalidate(event)
-    );
+    watcher = watchFilesystem(path, { recursive: true, persistent: false }, onChange);
   } catch {
-    watcher = watchFilesystem(path, { persistent: false }, event => invalidate(event));
+    watcher = watchFilesystem(path, { persistent: false }, onChange);
   }
   return { close: () => watcher.close() };
 }
 
 function nearestWatchablePath(path: string): string | undefined {
   let candidate = resolve(path);
-  // At most the direct parent: never turn a missing project Skill directory into
-  // a recursive watch of the whole workspace.
+  // The parent is only needed to observe creation or replacement of this root.
   for (let depth = 0; depth <= 1; depth++) {
     if (existsSync(candidate)) {
       try {

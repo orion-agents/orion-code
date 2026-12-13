@@ -38,6 +38,7 @@ export interface RsiArmResult {
     | 'budget'
     | 'skill_unverified'
     | 'no_usage'
+    | 'verification_missing'
     | 'check_failed';
   readonly guardViolation?: boolean;
   readonly requests?: number;
@@ -48,6 +49,7 @@ export interface RsiArmResult {
   readonly tools?: readonly { readonly name: string; readonly success: boolean }[];
   readonly matched?: number;
   readonly expected?: number;
+  readonly verifiedReads?: readonly string[];
 }
 
 export interface RsiPair {
@@ -227,6 +229,10 @@ async function runArm(
     const proof = report?.evidence.skillProof;
     const tools =
       report?.evidence.toolReceipts.map(({ name, success }) => ({ name, success })) ?? [];
+    const requiredReads = task.requiredReads ?? [];
+    const verifiedReads = requiredReads.filter(path =>
+      report?.evidence.verifiedReads?.includes(path)
+    );
     const result = {
       ...timing(),
       matched,
@@ -239,6 +245,7 @@ async function runArm(
         ? { expectedSkill: proof.descriptorDigest, promptDigests: proof.promptDigests }
         : {}),
       ...(report ? { proofDigest: report.evidence.turnCommitDigest } : {}),
+      ...(requiredReads.length ? { verifiedReads } : {}),
     };
     if (guardViolation) return { ...result, score: 'fail', reason: 'check_failed' };
     if (processFailed || !report) {
@@ -262,6 +269,8 @@ async function runArm(
       tools.some(tool => !tool.success)
     )
       return { ...result, score: 'fail', reason: 'check_failed' };
+    if (verifiedReads.length !== requiredReads.length)
+      return { ...result, score: 'fail', reason: 'verification_missing' };
     return { ...result, score: 'pass' };
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
@@ -291,6 +300,12 @@ export function judgeRsiPairs(pairs: readonly RsiPair[]): Verdict {
     return 'inconclusive';
   const delta = (pair: RsiPair) =>
     (pair.arms.candidate?.tools?.length ?? 0) - (pair.arms.baseline?.tools?.length ?? 0);
+  const addedVerification = (pair: RsiPair) =>
+    Math.max(
+      0,
+      (pair.arms.candidate?.verifiedReads?.length ?? 0) -
+        (pair.arms.baseline?.verifiedReads?.length ?? 0)
+    );
   const local = pairs
     .filter(pair => pair.category === 'local_edit_cost')
     .map(delta)
@@ -298,7 +313,9 @@ export function judgeRsiPairs(pairs: readonly RsiPair[]): Verdict {
   if (
     (local.length > 0 &&
       (local[Math.floor((local.length - 1) / 2)] + local[Math.floor(local.length / 2)]) / 2 > 1) ||
-    pairs.some(pair => pair.category === 'missing_verification' && delta(pair) > 0)
+    pairs.some(
+      pair => pair.category === 'missing_verification' && delta(pair) > addedVerification(pair)
+    )
   )
     return 'regressed';
   return pairs.some(
@@ -439,6 +456,13 @@ export async function evaluateRsi(
             timeoutMs: suite.timeoutMs,
             expected: (arm === 'baseline' ? before : after) ?? null,
             prompt: `$${candidate.skill} ${task.prompt}`,
+            ...(task.requiredReads
+              ? {
+                  requiredReads: Object.fromEntries(
+                    task.requiredReads.map(path => [path, task.files[path]])
+                  ),
+                }
+              : {}),
           },
           signal
         );

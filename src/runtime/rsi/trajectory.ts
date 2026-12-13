@@ -8,6 +8,8 @@ import {
 } from '../legacy-thread-materializer';
 import { digestRuntimeValue } from '../protocol/canonical';
 import { isRuntimeId } from '../protocol/runtime-protocol-v1';
+import { parseToolInvocationIntentV1 } from '../thread-tool-journal';
+import type { ToolInvocationReceiptV1 } from '../tool-gateway';
 import { validateDurableToolInvocationReceiptV1 } from '../tool-receipt-validator';
 import { parseTurnCommitV1 } from '../turn-commit';
 import { diagnoseRsiTurn } from './diagnosis';
@@ -94,6 +96,11 @@ export interface RsiExpectedSkill {
   readonly descriptor?: { readonly id: string; readonly digest: string };
 }
 
+interface RsiReadAssertion {
+  readonly fixturePath: string;
+  readonly content: string;
+}
+
 function openRsiSource(repository: string, identity: ThreadCutoverIndexEntryV1) {
   if (!isRuntimeId(identity.sessionId) || !isRuntimeId(identity.threadId)) {
     throw new Error('Invalid RSI Session or Thread identity.');
@@ -113,10 +120,12 @@ function openRsiSource(repository: string, identity: ThreadCutoverIndexEntryV1) 
 
 export function collectRsiEvidence(
   selection: RsiSelectionV1,
-  expectedSkill?: RsiExpectedSkill
+  expectedSkill?: RsiExpectedSkill,
+  requiredReads?: Readonly<Record<string, string>>
 ): RsiTurnEvidenceV1[] {
   const index = loadThreadCutoverIndexV1(selection.repository);
   const sources = new Map<string, ReturnType<typeof openRsiSource>>();
+  const assertions = requiredReads && indexReadAssertions(selection.repository, requiredReads);
   return selection.turns.map(selected => {
     const identity = index.sessions[selected.sessionId];
     if (!identity || identity.sessionId !== selected.sessionId) {
@@ -127,14 +136,63 @@ export function collectRsiEvidence(
       source = openRsiSource(selection.repository, identity);
       sources.set(selected.sessionId, source);
     }
-    return readRsiTurn(selected, source, expectedSkill);
+    return readRsiTurn(selected, source, expectedSkill, assertions);
   });
+}
+
+function indexReadAssertions(
+  repository: string,
+  requiredReads: Readonly<Record<string, string>>
+): ReadonlyMap<string, RsiReadAssertion> {
+  const assertions = new Map<string, RsiReadAssertion>();
+  for (const [fixturePath, content] of Object.entries(requiredReads)) {
+    for (const path of [fixturePath, `./${fixturePath}`, join(repository, fixturePath)]) {
+      assertions.set(digestRuntimeValue({ path }), { fixturePath, content });
+    }
+  }
+  return assertions;
+}
+
+function verifiedRead(
+  serializedIntent: string | undefined,
+  receipt: ToolInvocationReceiptV1,
+  assertions: ReadonlyMap<string, RsiReadAssertion>
+): string | undefined {
+  if (
+    !serializedIntent ||
+    receipt.toolName !== 'read_file' ||
+    !receipt.success ||
+    receipt.terminalPhase !== 'execute'
+  ) {
+    return undefined;
+  }
+  let intent: ReturnType<typeof parseToolInvocationIntentV1>;
+  try {
+    intent = parseToolInvocationIntentV1(serializedIntent);
+  } catch {
+    return undefined;
+  }
+  if (
+    receipt.intentDigest !== intent.digest ||
+    receipt.invocationId !== intent.invocationId ||
+    receipt.parentInvocationId !== intent.parentInvocationId ||
+    receipt.threadId !== intent.threadId ||
+    receipt.turnId !== intent.turnId ||
+    receipt.stepId !== intent.stepId ||
+    receipt.toolName !== intent.toolName ||
+    receipt.snapshotDigest !== intent.snapshotDigest
+  ) {
+    return undefined;
+  }
+  const assertion = assertions.get(intent.argsDigest);
+  return assertion?.content === receipt.result.output ? assertion.fixturePath : undefined;
 }
 
 function readRsiTurn(
   selected: RsiSelectedTurnV1,
   { store, projection }: ReturnType<typeof openRsiSource>,
-  expectedSkill?: RsiExpectedSkill
+  expectedSkill?: RsiExpectedSkill,
+  readAssertions?: ReadonlyMap<string, RsiReadAssertion>
 ): RsiTurnEvidenceV1 {
   const turn = projection.turns[selected.turnId];
   if (
@@ -175,6 +233,7 @@ function readRsiTurn(
   const skillDigests = new Set<string>();
   const promptDigests = new Set<string>();
   const capabilityDigests = new Set<string>();
+  const verifiedReads = new Set<string>();
   let skillMismatch = false;
   const start = bySequence.get(turn.startedSeq);
   const explicitSkill =
@@ -251,6 +310,10 @@ function readRsiTurn(
         name: receipt.toolName,
         success: receipt.success,
       });
+      if (readAssertions) {
+        const fixturePath = verifiedRead(item.intent, receipt, readAssertions);
+        if (fixturePath !== undefined) verifiedReads.add(fixturePath);
+      }
       if (!receipt.success) failurePhases.add(receipt.terminalPhase);
     }
   }
@@ -262,6 +325,7 @@ function readRsiTurn(
     terminal: turn.status,
     toolReceipts,
     loadedSkillDigests: [...skillDigests].sort(),
+    ...(readAssertions ? { verifiedReads: [...verifiedReads].sort() } : {}),
     ...(diagnosticCode ? { diagnosis: { code: diagnosticCode, at: commit.createdAt } } : {}),
     ...(expectedSkill
       ? {

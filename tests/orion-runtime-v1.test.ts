@@ -686,27 +686,33 @@ describe('OrionRuntimeV1 production composition root', () => {
     const root = mkdtempSync(join(tmpdir(), 'orion-active-steer-'));
     roots.push(root);
     writeFileSync(join(root, 'fixture.txt'), 'known file contents');
-    let startProvider!: () => void;
-    let finishProvider!: () => void;
-    const startedProvider = new Promise<void>(resolve => {
-      startProvider = resolve;
+    let startTool!: () => void;
+    let finishTool!: () => void;
+    const startedTool = new Promise<void>(resolve => {
+      startTool = resolve;
     });
-    const providerResponse = new Promise<void>(resolve => {
-      finishProvider = resolve;
+    const toolResponse = new Promise<void>(resolve => {
+      finishTool = resolve;
     });
-    const llm = createLoopLlm([{ content: 'Check completed.', model: 'model-test' }]);
-    jest.mocked(llm.chatStream).mockImplementationOnce(async () => {
-      startProvider();
-      await providerResponse;
-      return execFixture('read-before-steer', 'cat fixture.txt');
-    });
+    const llm = createLoopLlm([
+      execFixture('read-before-steer', 'cat fixture.txt'),
+      { content: 'Check completed.', model: 'model-test' },
+    ]);
+    const runningTool: OrionCodeTool = {
+      ...execCommandTool,
+      execute: async (args, context) => {
+        startTool();
+        await toolResponse;
+        return execCommandTool.execute(args, context);
+      },
+    };
     const fixture = createFixture(
       roots,
       runtimes,
       { root, eventRoot: join(root, 'events'), threadId: randomUUID() },
       {
         modelExecutor: llm,
-        toolCatalog: createBuiltinToolCatalogV1([execCommandTool]),
+        toolCatalog: createBuiltinToolCatalogV1([runningTool]),
         resolveCapabilityConfiguration: () => capabilityConfiguration(root, true),
       }
     );
@@ -716,13 +722,13 @@ describe('OrionRuntimeV1 production composition root', () => {
       data: { input: 'Read fixture.txt', mode: 'build' },
     });
     if (turn.status !== 'started') throw new Error('Expected a started turn.');
-    await startedProvider;
+    await startedTool;
     const steering = 'Then summarize the exact contents.';
     const admission = fixture.runtime.thread.dispatch({
       type: 'turn.steer',
       data: { input: steering },
     });
-    finishProvider();
+    finishTool();
     expect(admission).toMatchObject({ status: 'steered', activeTurnId: turn.turnId });
     await fixture.runtime.thread.waitForIdle();
 
