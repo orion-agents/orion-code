@@ -770,6 +770,7 @@ def main() -> int:
         timeout: float = 5.0,
         *,
         working: bool | None = None,
+        after_full_repaint: int | None = None,
     ) -> int:
         """Poll complete terminal paints for the editable composer and footer."""
         deadline = time.monotonic() + timeout
@@ -777,6 +778,8 @@ def main() -> int:
         while time.monotonic() < deadline:
             visible = sync_screen()
             try:
+                if after_full_repaint is not None and model.full_repaint_count <= after_full_repaint:
+                    raise AssertionError(f"{label}: waiting for a complete full repaint:\n{visible}")
                 row = assert_composer(model, label, expected_input)
                 if working is not None and bool(activity_above_composer(visible, row)) != working:
                     raise AssertionError(f"{label}: expected working={working}:\n{visible}")
@@ -905,11 +908,13 @@ def main() -> int:
             "\n".join((model.primary or model).scrollback_lines()) + "\n", encoding="utf-8"
         )
 
-    def resize_screen(rows: int, cols: int) -> None:
+    def resize_screen(rows: int, cols: int) -> int:
         sync_screen()
+        before_resize = model.full_repaint_count
         model.resize(rows=rows, cols=cols)
         set_window_size(slave, rows=rows, cols=cols)
         os.killpg(process.pid, signal.SIGWINCH)
+        return before_resize
 
     def last_active(project: Path) -> bytes | None:
         path = Path(config_dir) / "projects" / encode_project_path(project.resolve()) / "last-active-session.json"
@@ -1826,8 +1831,13 @@ def main() -> int:
         wait_for_visible("Explored 2 calls · 1 read · 1 search", "Read and search were not grouped")
         wait_for_visible("Running tools", "The gated shell command did not start")
         for cols in (90, 42, 24, 100):
-            resize_screen(24, cols)
-            row = wait_for_composer(f"V4 tool and grouping at {cols} columns", "", working=True)
+            before_resize = resize_screen(24, cols)
+            row = wait_for_composer(
+                f"V4 tool and grouping at {cols} columns",
+                "",
+                working=True,
+                after_full_repaint=before_resize,
+            )
             visible = "\n".join(model.lines())
             if len(RUNNING_PHASE_RE.findall(visible)) != 1 or "Esc" not in activity_above_composer(visible, row):
                 raise AssertionError(f"Duplicated or hidden activity at {cols} columns:\n{visible}")

@@ -32,6 +32,30 @@ smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 `;
 
+test('counts a full repaint only after receiving the complete synchronized frame', () => {
+  runPython(String.raw`
+import sys
+sys.path.insert(0, 'scripts/smoke')
+from pty_terminal_screen import SYNC_FRAME_END, SYNC_FRAME_START, TerminalModel
+
+screen = TerminalModel(rows=6, cols=42)
+screen.feed(b'Running tools')
+screen.resize(rows=6, cols=24)
+assert screen.full_repaint_count == 0
+
+screen.feed((SYNC_FRAME_START + '\x1b[H\x1b[2J' + 'Running tools · Esc').encode())
+assert screen.full_repaint_count == 0
+assert screen.lines()[0].strip() == 'Running tools'
+screen.feed(SYNC_FRAME_END.encode())
+assert screen.full_repaint_count == 1
+assert screen.lines()[0].strip() == 'Running tools · Esc'
+
+screen.feed((SYNC_FRAME_START + '\x1b[2;1H' + '› ' + SYNC_FRAME_END).encode())
+assert screen.full_repaint_count == 1
+assert screen.lines()[1].startswith('› ')
+`);
+});
+
 describe('technical terminal smoke fixture isolation', () => {
   test('models split UTF-8 and ANSI chunks as the same visible terminal frame', () => {
     runPython(`${loadSmoke}

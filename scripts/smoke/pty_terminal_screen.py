@@ -21,6 +21,7 @@ class TerminalModel:
         self.pending_wrap = False
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.pending_escape = ""
+        self.full_repaint_count = 0
         self.scrollback: list[list[str]] = []
         self.screen = [[" "] * cols for _ in range(rows)]
         self.primary: TerminalModel | None = None
@@ -34,9 +35,12 @@ class TerminalModel:
                 # A PTY read can split one DEC synchronized repaint. Publish
                 # its cells and cursor together when the terminal would.
                 start = index + len(SYNC_FRAME_START)
-                if text.find(SYNC_FRAME_END, start) == -1:
+                end = text.find(SYNC_FRAME_END, start)
+                if end == -1:
                     self.pending_escape = text[index:]
                     break
+                if "\x1b[2J" in text[start:end]:
+                    self.full_repaint_count += 1
                 index = start
                 continue
             char = text[index]
