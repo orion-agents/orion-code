@@ -27,6 +27,12 @@ const secret = 'setup-invalid-credential-sentinel';
 const validCredential = 'only-a-local-fixture-key';
 const blockerCause = 'The fixture tests failed because assertions did not match the file contents.';
 const blockerFixtureSecret = 'sk-blocker-fixture-placeholder';
+const readPagingFixture = Array.from(
+  { length: 40 },
+  (_, index) => `line-${index + 1}|${'界'.repeat(100)}`
+).join('\n');
+const readPagingNotice =
+  /\n\n\[\.\.\. truncated, \d+ more lines; showing lines (\d+)-(\d+) of (\d+)\]$/u;
 const python = ['python3', 'python'].find(
   command => spawnSync(command, ['--version'], { timeout: 3000 }).status === 0
 );
@@ -255,6 +261,33 @@ describe('CLI automation events and model-only setup', () => {
       !body.messages.some(message => message.tool_call_id === 'fixture-check')
     ) {
       tool = { id: 'fixture-check', name: 'exec_command', args: { command: 'npm test' } };
+    } else if (prompt === 'READ_FILE_PAGES') {
+      const serialized = body.messages
+        .filter(message => message.tool_call_id?.startsWith('read-page-'))
+        .map(message => message.content ?? '');
+      const pages = serialized.map(message => JSON.parse(message) as ToolResult);
+      const range = pages.at(-1)?.output.match(readPagingNotice);
+      if (pages.length) {
+        const combined = pages.map(page => page.output.replace(readPagingNotice, '')).join('\n');
+        if (
+          pages.some(page => !page.success) ||
+          serialized.some(message => Buffer.byteLength(message, 'utf8') > 4_096) ||
+          (combined !== readPagingFixture &&
+            (!range || !readPagingFixture.startsWith(combined + '\n')))
+        ) {
+          finishText(response, 'File page is oversized, incomplete, or has an invalid line range.');
+          return;
+        }
+        if (combined === readPagingFixture) {
+          finishText(response, 'READ_FILE_PAGES_COMPLETE');
+          return;
+        }
+      }
+      tool = {
+        id: `read-page-${pages.length + 1}`,
+        name: 'read_file',
+        args: { path: 'numbered.ts', offset: range ? Number(range[2]) + 1 : 1, maxLines: 100 },
+      };
     }
     if (tool) {
       sendChunk(response, {
@@ -647,6 +680,19 @@ describe('CLI automation events and model-only setup', () => {
       }
     }
   );
+
+  test('reads the full file through byte-limited pages without skipping lines', async () => {
+    configure();
+    const file = join(cwd, 'numbered.ts');
+    writeFileSync(file, readPagingFixture);
+    const run = await jsonLines(['READ_FILE_PAGES']);
+    expect(run.code).toBe(0);
+    expect(
+      run.frames.filter(frame => frame.type === 'item.completed').map(frame => frame.content)
+    ).toEqual(['READ_FILE_PAGES_COMPLETE']);
+    expect(run.terminal.metrics).toEqual({ llmRequests: 5, toolCalls: 4 });
+    expect(readFileSync(file, 'utf-8')).toBe(readPagingFixture);
+  });
 
   test('uses strict incomplete exits for a blocked tool and preserves legacy JSON status', async () => {
     configure();

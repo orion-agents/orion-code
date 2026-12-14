@@ -1,67 +1,66 @@
-/**
- * Bug-hunt round 6 evidence: read_file byte limit uses code-unit slice, not bytes.
- *
- * readFileSync_ enforces a 50KB *byte* limit, but implements it with
- * `content.slice(0, maxBytes)`. String.slice counts UTF-16 code units, not
- * bytes, so for multi-byte UTF-8 content (CJK, emoji) the returned output is
- * far larger than maxBytes in actual bytes - defeating the size guard that is
- * meant to keep tool output bounded for the model context.
- *
- * It can also split a surrogate pair (emoji) or a multi-byte sequence,
- * producing a lone surrogate / mojibake in the output.
- */
-import * as fs from 'fs';
-import * as path from 'path';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
+import { join } from 'path';
+import { coreTool as readFileTool } from '../src/tools/core/read-file';
 
-const TOOLS = require('./support/legacy-tools').TOOLS;
-const readFileTool = TOOLS.find((t: any) => t.name === 'read_file');
+const MAX_BYTES = 51_200;
 
-const ctx = { cwd: process.cwd(), config: { name: 'orion-code', mode: 'development' } };
-const MAX_BYTES = 51200; // 50KB, the limit baked into readFileSync_
-
-describe('read_file byte limit (bug-hunt round 6)', () => {
+describe('read_file byte-limited pagination', () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(tmpdir(), 'openhorse-readfile-bug-'));
-  });
-  afterEach(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
+    dir = mkdtempSync(join(tmpdir(), 'orion-readfile-pages-'));
   });
 
-  it('keeps CJK output within the byte limit (not the code-unit limit)', async () => {
-    // 100 lines (<= default maxLines=500, so the line-truncation path is NOT
-    // taken), each line 200 CJK chars. Each CJK char is 3 bytes in UTF-8, so
-    // total ~= 100 * 200 * 3 = 60000 bytes > 50KB, triggering the byte guard.
-    const cjk = '漢'.repeat(200);
-    const file = path.join(dir, 'cjk.txt');
-    fs.writeFileSync(file, (cjk + '\n').repeat(100), 'utf-8');
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-    const result = await readFileTool.execute({ path: file }, ctx);
-    const output = (result as { output: string }).output;
+  function read(args: { offset?: number; maxLines?: number } = {}) {
+    return readFileTool.execute(
+      { path: 'fixture.txt', ...args },
+      { cwd: dir, config: { name: 'orion-code-test', mode: 'test' } }
+    );
+  }
 
-    // The whole-point of the guard is to bound output bytes. Before the fix,
-    // slice(0, 51200) returned 51200 CJK chars (~153KB) - 3x over the limit.
-    expect(Buffer.byteLength(output, 'utf8')).toBeLessThanOrEqual(MAX_BYTES + 200); // +slack for the truncation notice
+  it('stops on a complete UTF-8 line and resumes at the next unread line', async () => {
+    const lines = Array.from({ length: 100 }, (_, index) => `${index + 1}|${'漢'.repeat(200)}`);
+    const source = lines.join('\n');
+    writeFileSync(join(dir, 'fixture.txt'), source);
+
+    const first = await read({ maxLines: 100 });
+    const expected = lines.slice(0, 84).join('\n');
+    expect(first).toMatchObject({
+      success: true,
+      output: expected + '\n\n[... truncated, 16 more lines; showing lines 1-84 of 100]',
+    });
+    expect(Buffer.byteLength(expected)).toBeLessThanOrEqual(MAX_BYTES);
+    expect(Buffer.byteLength(expected + '\n' + lines[84])).toBeGreaterThan(MAX_BYTES);
+
+    const second = await read({ offset: 85 });
+    expect(second).toMatchObject({ success: true, output: lines.slice(84).join('\n') });
+    expect(expected + '\n' + second.output).toBe(source);
   });
 
-  it('does not emit a lone surrogate when truncating emoji content', async () => {
-    // Each emoji is a surrogate pair (2 code units, 4 UTF-8 bytes). 26000 emoji
-    // = 52000 code units = 104000 bytes on a single line (<=500 lines), so the
-    // byte guard fires AND slice(0,51200) actually truncates. With one leading
-    // ASCII char, the 51200 cut lands mid-surrogate-pair.
-    const file = path.join(dir, 'emoji.txt');
-    // Prefix with one ASCII char so the 51200 cut lands mid-surrogate-pair.
-    fs.writeFileSync(file, 'X' + '😀'.repeat(26000), 'utf-8');
+  it('preserves UTF-8 when showing a partial oversized line and can read the following line', async () => {
+    writeFileSync(join(dir, 'fixture.txt'), 'X' + '😀'.repeat(26_000) + '\nfollowing line');
 
-    const result = await readFileTool.execute({ path: file }, ctx);
-    const output = (result as { output: string }).output;
+    const first = await read();
+    expect(first).toMatchObject({
+      success: true,
+      output:
+        'X' +
+        '😀'.repeat(12_799) +
+        '\n\n[... truncated at 51197B of 104001B]' +
+        '\n\n[... truncated, 1 more lines; showing lines 1-1 of 2]',
+    });
+    expect(await read({ offset: 2 })).toMatchObject({ success: true, output: 'following line' });
+  });
 
-    // A lone surrogate means JSON.stringify (used to ship tool results) would
-    // produce malformed output, and the string is not valid for transport.
-    // Assert the output is well-formed: no lone surrogates.
-    // eslint-disable-next-line no-control-regex
-    expect(output).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+  it('retains line-count pagination and CRLF text when the byte budget is sufficient', async () => {
+    writeFileSync(join(dir, 'fixture.txt'), 'first\r\n\r\nlast');
+    expect(await read({ maxLines: 2 })).toMatchObject({
+      success: true,
+      output: 'first\r\n\r\n\n[... truncated, 1 more lines; showing lines 1-2 of 3]',
+    });
+    expect(await read({ offset: 3 })).toMatchObject({ success: true, output: 'last' });
   });
 });

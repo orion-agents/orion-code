@@ -52,6 +52,12 @@ import {
   projectProcessMetadata,
   serializeToolResult,
 } from './tool-serializer';
+import {
+  fitReadFilePage,
+  parseReadFilePage,
+  readFilePageLines,
+  type ReadFilePage,
+} from './read-file-page';
 import { verificationToolStatus } from './verification-command';
 import {
   createContextUsageSnapshot,
@@ -850,7 +856,11 @@ function summarizeModelVisibleToolResult(
   const compactError = rawError ? truncateModelField(rawError, 192) : undefined;
   const minimalError = rawError ? truncateModelField(rawError, 64) : undefined;
   const compactSummary = summary ? truncateModelField(summary, 192) : undefined;
-  const serializeCompact = (compactOutput: string, includeDetails: boolean): string =>
+  const serializeCompact = (
+    compactOutput: string,
+    includeDetails: boolean,
+    readFilePage?: ReadFilePage
+  ): string =>
     serializeToolResult({
       success: executed.success,
       output: compactOutput,
@@ -863,6 +873,7 @@ function summarizeModelVisibleToolResult(
         originalResultBytes: rawBytes,
         ...budgetMetadata,
         ...processMetadata,
+        ...(readFilePage ? { readFilePage } : {}),
         ...(verification
           ? { verification: includeDetails ? detailedVerification : verification }
           : {}),
@@ -872,14 +883,36 @@ function summarizeModelVisibleToolResult(
 
   const includeDetails =
     byteLength(serializeCompact(truncateForModel(output, 128), true)) <= maxBytes;
-  const outputBytes = byteLength(output);
+  const readPage =
+    toolName === 'read_file' && executed.success
+      ? parseReadFilePage(envelope.metadata?.readFilePage)
+      : undefined;
+  // The footer describes the original tool page. Keep only its data lines
+  // when projecting a new page or falling back to a non-paginated excerpt.
+  const readLines = readPage ? readFilePageLines(output, readPage) : undefined;
+  const readProjection =
+    readPage && readLines && !readPage.partialLine
+      ? fitReadFilePage(
+          readLines,
+          readPage,
+          (text, page) => byteLength(serializeCompact(text, includeDetails, page)) <= maxBytes
+        )
+      : undefined;
+  if (readProjection) {
+    const result = serializeCompact(readProjection.output, includeDetails, readProjection.page);
+    const bytes = byteLength(result);
+    return { result, bytes, summarizedBytes: Math.max(0, fullOutputBytes - bytes) };
+  }
+
+  const excerpt = readLines?.join('\n') ?? output;
+  const outputBytes = byteLength(excerpt);
   let low = 0;
   let high = Math.min(outputBytes, maxBytes);
-  let compact = serializeCompact(truncateForModel(output, 0, outputBytes), includeDetails);
+  let compact = serializeCompact(truncateForModel(excerpt, 0, outputBytes), includeDetails);
   while (low <= high) {
     const middle = Math.floor((low + high) / 2);
     const candidate = serializeCompact(
-      truncateForModel(output, middle, outputBytes),
+      truncateForModel(excerpt, middle, outputBytes),
       includeDetails
     );
     if (byteLength(candidate) <= maxBytes) {

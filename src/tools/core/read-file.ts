@@ -1,5 +1,6 @@
 import { existsSync } from 'fs';
 
+import { formatReadFilePage, type ReadFilePage } from '../../framework/read-file-page';
 import { buildTool, type ToolResult } from '../../framework/tool';
 import {
   coreToolDescriptorV1,
@@ -113,34 +114,38 @@ async function readFileSync_(
     }
 
     const startIndex = offset - 1;
-    const selectedLines = lines.slice(startIndex, startIndex + maxLines);
-    const selected = selectedLines.join('\n');
-    const remainingLines = Math.max(0, lines.length - startIndex - selectedLines.length);
-
-    if (remainingLines > 0) {
-      const byteLen = Buffer.byteLength(selected, 'utf8');
-      const notice = `\n\n[... truncated, ${remainingLines} more lines; showing lines ${offset}-${offset + selectedLines.length - 1} of ${lines.length}]`;
-      if (byteLen > maxBytes) {
-        const cut = truncateToBytes(selected, maxBytes);
-        return {
-          success: true,
-          output: cut.text + `\n\n[... truncated at ${cut.bytes}B]`,
-        };
-      }
-      return { success: true, output: selected + notice };
+    const endIndex = Math.min(lines.length, startIndex + maxLines);
+    let nextIndex = startIndex;
+    let bytes = 0;
+    for (; nextIndex < endIndex; nextIndex++) {
+      const lineBytes = Buffer.byteLength(lines[nextIndex], 'utf8');
+      const bytesWithLine = bytes + lineBytes + (nextIndex === startIndex ? 0 : 1);
+      if (bytesWithLine > maxBytes) break;
+      bytes = bytesWithLine;
     }
 
-    // Also apply byte limit to the selected page.
-    const byteLen = Buffer.byteLength(selected, 'utf8');
-    if (byteLen > maxBytes) {
-      const cut = truncateToBytes(selected, maxBytes);
-      return {
-        success: true,
-        output: cut.text + `\n\n[... truncated at ${cut.bytes}B of ${byteLen}B]`,
-      };
+    let output: string;
+    const partialLine = nextIndex === startIndex;
+    if (partialLine) {
+      // An oversized first line still advances the line cursor.
+      const line = lines[nextIndex++];
+      const cut = truncateToBytes(line, maxBytes);
+      output =
+        cut.text + `\n\n[... truncated at ${cut.bytes}B of ${Buffer.byteLength(line, 'utf8')}B]`;
+    } else {
+      output = lines.slice(startIndex, nextIndex).join('\n');
     }
-
-    return { success: true, output: selected };
+    const page: ReadFilePage = {
+      startLine: offset,
+      endLine: nextIndex,
+      totalLines: lines.length,
+      ...(partialLine ? { partialLine: true } : {}),
+    };
+    return {
+      success: true,
+      output: formatReadFilePage(output, page),
+      metadata: { readFilePage: page },
+    };
   } catch (err) {
     return { success: false, output: '', error: errorMessage(err) };
   }
