@@ -12,7 +12,6 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
-import { promisify } from 'util';
 import { withFileLockSync } from '../../services/file-lock';
 import { digestRuntimeValue } from '../protocol/canonical';
 import {
@@ -25,7 +24,6 @@ import type { RsiWorkerInput, RsiWorkerResult } from './evaluation-worker';
 import { resolveRsiCandidate } from './proposal';
 import { readRsiFile, readRsiJson, readRsiReceipt, readRsiState, writeRsiState } from './receipt';
 
-const runChild = promisify(execFile);
 type Arm = 'baseline' | 'candidate';
 type Verdict = 'screened_out' | 'improved' | 'unchanged' | 'regressed' | 'inconclusive';
 
@@ -189,25 +187,32 @@ async function runArm(
     );
     let processFailed = false;
     try {
-      await runChild(
-        process.execPath,
-        [join(__dirname, 'evaluation-worker.js'), inputPath, outputPath],
-        {
-          cwd,
-          signal,
-          timeout: suite.timeoutMs,
-          killSignal: 'SIGKILL',
-          maxBuffer: 2 * 1024 * 1024,
-          env: {
-            ...inherited,
-            HOME: sandbox,
-            USERPROFILE: sandbox,
-            NO_COLOR: '1',
-            ORION_CODE_CONFIG_DIR: config,
-            ORION_CODE_DISABLE_ENV_FILES: '1',
+      await new Promise<void>(closed => {
+        const worker = execFile(
+          process.execPath,
+          [join(__dirname, 'evaluation-worker.js'), inputPath, outputPath],
+          {
+            cwd,
+            signal,
+            timeout: suite.timeoutMs,
+            killSignal: 'SIGKILL',
+            maxBuffer: 2 * 1024 * 1024,
+            env: {
+              ...inherited,
+              HOME: sandbox,
+              USERPROFILE: sandbox,
+              NO_COLOR: '1',
+              ORION_CODE_CONFIG_DIR: config,
+              ORION_CODE_DISABLE_ENV_FILES: '1',
+            },
           },
-        }
-      );
+          error => {
+            processFailed = Boolean(error);
+          }
+        );
+        // Abort can report an error before the worker has stopped using the sandbox.
+        worker.once('close', closed);
+      });
     } catch {
       processFailed = true;
     }
@@ -429,7 +434,11 @@ export async function evaluateRsi(
             return undefined;
           }
         }
-        if (pairs.some(pair => pair.taskId === task.id && pair.repeat === repeat)) return undefined;
+        if (pairs.some(pair => pair.taskId === task.id && pair.repeat === repeat)) {
+          // Persist orphan recovery even when there is no new pair to claim.
+          if (active) save(state, pairs, state.phase);
+          return undefined;
+        }
         const pair: RsiPair = {
           taskId: task.id,
           repeat,
