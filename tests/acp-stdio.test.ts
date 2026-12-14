@@ -28,6 +28,7 @@ jest.setTimeout(45_000);
 const root = resolve(__dirname, '..');
 const entry = process.env.ORION_ACP_TEST_ENTRY ?? join(root, 'bin', 'orion');
 const literalMcpValue = '$' + '{ACP_MUST_STAY_LITERAL}';
+const partialOutput = 'A saved first section · 已完成';
 const execFileAsync = promisify(execFile);
 
 test('projects resource stops in ACP v1 and keeps the historical request-count reason', () => {
@@ -166,7 +167,7 @@ async function waitFor(condition: () => boolean, notice: () => string): Promise<
 function chunk(
   response: ServerResponse,
   delta: object,
-  finishReason: 'stop' | 'tool_calls' | null = null
+  finishReason: 'stop' | 'tool_calls' | 'length' | null = null
 ): void {
   response.write(
     'data: ' +
@@ -326,6 +327,12 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
     chunk(response, { content: 'waiting for cancellation' });
     return;
   }
+  if (input === 'FIXTURE_OUTPUT_LIMIT') {
+    chunk(response, { content: partialOutput });
+    chunk(response, {}, 'length');
+    response.end('data: [DONE]\n\n');
+    return;
+  }
 
   const returned = new Set(
     messages.filter(msg => msg.role === 'tool').map(msg => msg.tool_call_id)
@@ -405,6 +412,11 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
       )
         ? 'history-present'
         : 'history-absent';
+    }
+    if (input === 'CHECK_OUTPUT_LIMIT_HISTORY') {
+      answer = messages.some(msg => msg.role === 'assistant' && msg.content === partialOutput)
+        ? 'partial-history-present'
+        : 'partial-history-absent';
     }
     chunk(response, { content: 'Orion · ' });
     await new Promise(ready => setTimeout(ready, 25));
@@ -921,6 +933,30 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(readFileSync(join(project, 'answer.txt'), 'utf8')).toBe('ACP verified\n');
     await prompt(peer, otherId, 'ACP_WRITE_FIXTURE');
     expect(readFileSync(join(other, 'answer.txt'), 'utf8')).toBe('ACP verified\n');
+  });
+
+  test('reports a provider output limit and retains partial text for the next prompt', async () => {
+    const peer = client();
+    await initialize(peer);
+    const id = await newSession(peer);
+    const assistantText = () =>
+      peer
+        .updates(id)
+        .filter(update => update.sessionUpdate === 'agent_message_chunk')
+        .map(update => update.content?.text ?? '')
+        .join('');
+
+    await expect(prompt(peer, id, 'FIXTURE_OUTPUT_LIMIT')).resolves.toEqual({
+      stopReason: 'max_tokens',
+      _meta: { orion: { reasonCode: 'provider_output_limit' } },
+    });
+    expect(assistantText()).toBe(partialOutput);
+    await expect(prompt(peer, id, 'CHECK_OUTPUT_LIMIT_HISTORY')).resolves.toEqual({
+      stopReason: 'end_turn',
+    });
+    expect(assistantText()).toBe(partialOutput + 'Orion · partial-history-present\n完成');
+    assertProtocol(peer);
+    expect(await peer.exit()).toBe(0);
   });
 
   test('cancels exactly one active prompt, rejects concurrent work, and resumes after cancellation', async () => {

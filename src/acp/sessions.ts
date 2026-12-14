@@ -407,6 +407,9 @@ class AcpSession {
       ) {
         return { stopReason: 'cancelled' };
       }
+      if (turn.terminal === 'failed' && decision?.reason.code === 'provider_output_limit') {
+        return acpPausedOutcome(decision.reason.code);
+      }
       if (turn.terminal && (decision?.status === 'stopped' || decision?.status === 'blocked')) {
         return acpPausedOutcome(decision.reason.code);
       }
