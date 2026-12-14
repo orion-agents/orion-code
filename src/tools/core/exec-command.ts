@@ -8,8 +8,8 @@ import {
   DEFAULT_PROCESS_YIELD_MS,
   MAX_PROCESS_YIELD_MS,
 } from '../../runtime/shell-process-sessions';
+import { CommandOutputBuffer } from '../../utils/command-output';
 import { signalCommandProcess, spawnCommandProcess } from '../../utils/command-process';
-import { truncateToBytes } from '../../utils/utf8';
 import { assessCommandSecurity, containsRecursiveRm, isReadOnlyCommand } from '../bash_security';
 import { describeSandboxPlan, planSandboxedCommand, resolveSandboxSettings } from '../sandbox';
 import {
@@ -144,38 +144,25 @@ export const coreTool = buildTool({
   },
 });
 
-interface CommandOutput {
-  text: string;
-  bytes: number;
-  truncated: boolean;
-}
-
-function collectOutput(stream: Readable, maxBytes: number): CommandOutput {
-  const output: CommandOutput = { text: '', bytes: 0, truncated: false };
+function collectOutput(
+  stream: Readable,
+  maxBytes: number,
+  name: 'stdout' | 'stderr'
+): CommandOutputBuffer {
+  const output = new CommandOutputBuffer(maxBytes, `\n[... ${name} truncated]\n`);
   // Let the stream resolve UTF-8 characters split across pipe buffers.
   stream.setEncoding('utf8');
-  stream.on('data', (chunk: string) => {
-    if (output.truncated) return;
-    const bounded = truncateToBytes(chunk, maxBytes - output.bytes);
-    output.text += bounded.text;
-    output.bytes += bounded.bytes;
-    output.truncated = bounded.text.length < chunk.length;
-  });
+  stream.on('data', (chunk: string) => output.append(chunk));
   return output;
 }
 
-function formatOutput(output: CommandOutput, maxBytes: number, name: 'stdout' | 'stderr'): string {
-  const content = output.text.trim();
-  if (!output.truncated && Buffer.byteLength(content, 'utf8') <= maxBytes) return content;
-  const marker = '\n[... ' + name + ' truncated]';
-  const markerBytes = Buffer.byteLength(marker, 'utf8');
-  if (maxBytes <= markerBytes) return truncateToBytes(marker.trimStart(), maxBytes).text;
-  return truncateToBytes(content, maxBytes - markerBytes).text + marker;
-}
-
-function failedOutput(stdout: CommandOutput, stderr: CommandOutput, maxBytes: number): string {
-  if (!stderr.truncated && !stderr.text.trim()) return formatOutput(stdout, maxBytes, 'stdout');
-  if (!stdout.truncated && !stdout.text.trim()) return formatOutput(stderr, maxBytes, 'stderr');
+function failedOutput(
+  stdout: CommandOutputBuffer,
+  stderr: CommandOutputBuffer,
+  maxBytes: number
+): string {
+  if (!stderr.truncated && !stderr.render().trim()) return stdout.render().trim();
+  if (!stdout.truncated && !stdout.render().trim()) return stderr.render().trim();
 
   // Reserve space for both streams. Put stderr first so the diagnostic
   // survives even when the model-visible preview is smaller than this result.
@@ -186,9 +173,9 @@ function failedOutput(stdout: CommandOutput, stderr: CommandOutput, maxBytes: nu
   const stderrLimit = room - Math.min(stdout.bytes, stdoutLimit);
   return (
     stderrHeader +
-    formatOutput(stderr, stderrLimit, 'stderr') +
+    stderr.render(stderrLimit).trim() +
     stdoutHeader +
-    formatOutput(stdout, stdoutLimit, 'stdout')
+    stdout.render(stdoutLimit).trim()
   );
 }
 
@@ -303,8 +290,8 @@ async function execCommand(
     // Close it immediately so the child receives EOF and can proceed.
     child.stdin?.end();
 
-    const stdout = collectOutput(child.stdout, maxBytes);
-    const stderr = collectOutput(child.stderr, maxBytes);
+    const stdout = collectOutput(child.stdout, maxBytes, 'stdout');
+    const stderr = collectOutput(child.stderr, maxBytes, 'stderr');
     let interrupted: 'aborted' | 'timeout' | null = null;
 
     // Issue #32 #3.2: AbortSignal 处理
@@ -375,8 +362,8 @@ async function execCommand(
       }
       finish({
         success: true,
-        output: formatOutput(stdout, maxBytes, 'stdout') || '(no output)',
-        error: formatOutput(stderr, maxBytes, 'stderr') || undefined,
+        output: stdout.render().trim() || '(no output)',
+        error: stderr.render().trim() || undefined,
       });
     });
 

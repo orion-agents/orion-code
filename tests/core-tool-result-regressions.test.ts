@@ -99,8 +99,8 @@ describe('first-party tool result regressions', () => {
   test('keeps both UTF-8 streams within a shared failure limit (#395)', async () => {
     writeFileSync(
       join(context.cwd, 'emit.cjs'),
-      `process.stdout.write('进度🙂'.repeat(1000));
-       process.stderr.write('诊断🚀'.repeat(1000));
+      `process.stdout.write('进度🙂'.repeat(1000) + '\\nstdout assertion summary');
+       process.stderr.write('诊断🚀'.repeat(1000) + '\\nstderr failure location');
        process.exitCode = 3;`
     );
 
@@ -114,6 +114,8 @@ describe('first-party tool result regressions', () => {
     expect(result.output).toContain('进度🙂');
     expect(result.output).toContain('stderr truncated');
     expect(result.output).toContain('stdout truncated');
+    expect(result.output).toContain('stdout assertion summary');
+    expect(result.output).toContain('stderr failure location');
     expect(result.output).not.toContain('\ufffd');
     expect(Buffer.byteLength(result.output, 'utf8')).toBeLessThanOrEqual(1024);
   });

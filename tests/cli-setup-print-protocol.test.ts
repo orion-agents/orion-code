@@ -262,6 +262,35 @@ describe('CLI automation events and model-only setup', () => {
         finishText(response, tailPreserved ? 'Saw the failing tail' : 'Failing tail missing');
         return;
       }
+    } else if (prompt.startsWith('ONESHOT_OUTPUT_TAIL')) {
+      const result = fixtureReceipt(body, 'oneshot-tail');
+      if (!result) {
+        tool = {
+          id: 'oneshot-tail',
+          name: 'exec_command',
+          args: {
+            command: `exec '${process.execPath}' oneshot-fixture.cjs`,
+            ...(prompt.endsWith('1024') ? { maxOutput: 1024 } : {}),
+          },
+        };
+      } else {
+        const { output, metadata } = result;
+        const tailPreserved =
+          !result.success &&
+          metadata?.exitCode === 7 &&
+          output.includes('[stderr]\nONE_SHOT_DIAGNOSTIC') &&
+          output.includes('[stdout]\nONE_SHOT_HEADER') &&
+          output.includes(prompt.endsWith('1024') ? 'stdout truncated' : 'truncated') &&
+          output.endsWith('ONE_SHOT_ASSERTION_FAILURE') &&
+          !output.includes('\uFFFD') &&
+          Buffer.byteLength(output) <= (prompt.endsWith('1024') ? 1024 : 4096) &&
+          Buffer.byteLength(JSON.stringify(result)) <= 4096;
+        finishText(
+          response,
+          tailPreserved ? 'One-shot diagnosis received' : 'One-shot diagnosis missing'
+        );
+        return;
+      }
     } else if (prompt === 'VERIFY_PYTEST') {
       tool = pytestFixtureTool(body);
     } else if (prompt.startsWith('PROCESS_')) {
@@ -1100,6 +1129,29 @@ describe('CLI automation events and model-only setup', () => {
       })
     );
   });
+
+  test.each(['1024', 'default'])(
+    'reads a one-shot failure tail with the %s budget',
+    async budget => {
+      configure();
+      writeFileSync(
+        join(cwd, 'oneshot-fixture.cjs'),
+        `
+      process.stdout.write('ONE_SHOT_HEADER\\n' + '测试🎉'.repeat(8_000) + '\\nONE_SHOT_ASSERTION_FAILURE\\n');
+      process.stderr.write('ONE_SHOT_DIAGNOSTIC\\n');
+      process.exitCode = 7;
+      `
+      );
+      const run = await jsonLines([`ONESHOT_OUTPUT_TAIL ${budget}`]);
+      expect(run.code).toBe(0);
+      expect(run.frames).toContainEqual(
+        expect.objectContaining({ type: 'item.completed', content: 'One-shot diagnosis received' })
+      );
+      expect(run.frames).toContainEqual(
+        expect.objectContaining({ type: 'tool.finished', name: 'exec_command', status: 'failed' })
+      );
+    }
+  );
 });
 
 const setupDriver = [

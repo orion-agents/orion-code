@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from 'child_process';
 import { randomUUID } from 'crypto';
 import { resolve } from 'path';
 import type { ToolResult } from '../framework/tool';
+import { CommandOutputBuffer } from '../utils/command-output';
 import { signalCommandProcess, spawnCommandProcess } from '../utils/command-process';
 
 export const DEFAULT_PROCESS_YIELD_MS = 500;
@@ -143,11 +144,12 @@ class ShellProcess {
   private termination?: Promise<void>;
   private inputError?: string;
   private inputPending = false;
-  private output: ProcessOutputBuffer;
+  private output: CommandOutputBuffer;
+  private outputStream?: 'stdout' | 'stderr';
   private notify?: () => void;
 
   constructor(readonly options: ProcessLaunch) {
-    this.output = new ProcessOutputBuffer(options.maxOutputBytes);
+    this.output = new CommandOutputBuffer(options.maxOutputBytes, PROCESS_OUTPUT_OMISSION);
     this.child = spawnCommandProcess(options.file, options.args, options.cwd);
     const { child } = this;
     this.started = new Promise(done => {
@@ -209,7 +211,7 @@ class ShellProcess {
   wait(yieldMs: number, signal?: AbortSignal, wroteInput = false): Promise<void> | void {
     if (
       this.exit ||
-      this.output.hasData ||
+      this.output.bytes ||
       (wroteInput && this.inputError) ||
       !yieldMs ||
       signal?.aborted
@@ -266,12 +268,19 @@ class ShellProcess {
         ...(this.inputError ? { stdinError: this.inputError } : {}),
       },
     };
-    this.output = new ProcessOutputBuffer(this.options.maxOutputBytes);
+    this.output = new CommandOutputBuffer(this.options.maxOutputBytes, PROCESS_OUTPUT_OMISSION);
+    this.outputStream = undefined;
     return result;
   }
 
   private append(stream: 'stdout' | 'stderr', chunk: string): void {
-    this.output.append(stream, chunk);
+    const previous = this.outputStream;
+    const section =
+      previous === stream || (!previous && stream === 'stdout')
+        ? chunk
+        : `${previous ? '\n' : ''}[${stream}]\n${chunk}`;
+    this.outputStream = stream;
+    this.output.append(section);
     this.notify?.();
   }
 
@@ -293,72 +302,6 @@ class ShellProcess {
       clearTimeout(escalation);
       if (process.platform !== 'win32') signalCommandProcess(child, 'SIGKILL');
     }
-  }
-}
-
-/** Collect exact text until overflow, then keep a fixed prefix and a rolling suffix. */
-class ProcessOutputBuffer {
-  private head = '';
-  private headBytes = 0;
-  private tail?: Buffer;
-  private tailOffset = 0;
-  private stream?: 'stdout' | 'stderr';
-  private readonly omission: string;
-
-  constructor(private readonly maxBytes: number) {
-    this.omission = maxBytes > PROCESS_OUTPUT_OMISSION.length ? PROCESS_OUTPUT_OMISSION : '';
-  }
-
-  get hasData(): boolean {
-    return this.headBytes > 0 || this.truncated;
-  }
-
-  get truncated(): boolean {
-    return this.tail !== undefined;
-  }
-
-  append(stream: 'stdout' | 'stderr', chunk: string): void {
-    const section =
-      this.stream === stream || (!this.stream && stream === 'stdout')
-        ? chunk
-        : `${this.stream ? '\n' : ''}[${stream}]\n${chunk}`;
-    this.stream = stream;
-    let bytes = Buffer.from(section, 'utf8');
-
-    if (!this.tail) {
-      if (this.headBytes + bytes.length <= this.maxBytes) {
-        this.head += section;
-        this.headBytes += bytes.length;
-        return;
-      }
-
-      bytes = Buffer.concat([Buffer.from(this.head, 'utf8'), bytes]);
-      const contentBudget = this.maxBytes - this.omission.length;
-      const headBudget = Math.floor(contentBudget / 2);
-      let headEnd = headBudget;
-      while (headEnd > 0 && (bytes[headEnd] & 0xc0) === 0x80) headEnd--;
-      this.head = bytes.toString('utf8', 0, headEnd);
-      this.headBytes = headEnd;
-      this.tail = Buffer.alloc(contentBudget - headBudget);
-    }
-
-    const tail = this.tail;
-    if (!tail.length) return;
-    const retained = bytes.subarray(Math.max(0, bytes.length - tail.length));
-    const beforeWrap = Math.min(retained.length, tail.length - this.tailOffset);
-    retained.copy(tail, this.tailOffset, 0, beforeWrap);
-    if (beforeWrap < retained.length) retained.copy(tail, 0, beforeWrap);
-    this.tailOffset = (this.tailOffset + retained.length) % tail.length;
-  }
-
-  render(): string {
-    if (!this.tail) return this.head;
-    const tail = this.tailOffset
-      ? Buffer.concat([this.tail.subarray(this.tailOffset), this.tail.subarray(0, this.tailOffset)])
-      : this.tail;
-    let start = 0;
-    while (start < tail.length && (tail[start] & 0xc0) === 0x80) start++;
-    return this.head + this.omission + tail.toString('utf8', start);
   }
 }
 
