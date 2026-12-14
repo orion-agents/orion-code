@@ -26,7 +26,9 @@ const runtimeFlags = entry.endsWith('.ts') ? ['--require', register] : [];
 const secret = 'setup-invalid-credential-sentinel';
 const validCredential = 'only-a-local-fixture-key';
 const partialResetText = 'Partial reply before TCP reset.';
-const finishedResetText = 'Final reply before the response socket reset.';
+const finishedResetPrefix = 'Final reply ';
+const finishedResetSuffix = 'before the response socket reset.';
+const finishedResetText = finishedResetPrefix + finishedResetSuffix;
 const blockerCause = 'The fixture tests failed because assertions did not match the file contents.';
 const blockerFixtureSecret = 'sk-blocker-fixture-placeholder';
 const python = ['python3', 'python'].find(
@@ -62,7 +64,8 @@ type Frame = {
 function sendChunk(
   response: ServerResponse,
   delta: Record<string, unknown>,
-  finishReason: 'stop' | 'tool_calls' | null = null
+  finishReason: 'stop' | 'tool_calls' | null = null,
+  messageContent?: string
 ): void {
   response.write(
     'data: ' +
@@ -71,7 +74,14 @@ function sendChunk(
         object: 'chat.completion.chunk',
         created: 1,
         model: 'fixture',
-        choices: [{ index: 0, delta, finish_reason: finishReason }],
+        choices: [
+          {
+            index: 0,
+            delta,
+            finish_reason: finishReason,
+            ...(messageContent === undefined ? {} : { message: { content: messageContent } }),
+          },
+        ],
       }) +
       '\n\n'
   );
@@ -202,14 +212,21 @@ describe('CLI automation events and model-only setup', () => {
       return;
     }
     if (
-      ['STREAM_RESET_FINAL', 'STREAM_RESET_FINAL_WITH_TOOL', 'STREAM_ERROR_FINAL'].includes(prompt)
+      [
+        'STREAM_RESET_FINAL',
+        'STREAM_RESET_FINAL_SNAPSHOT',
+        'STREAM_RESET_FINAL_WITH_TOOL',
+        'STREAM_ERROR_FINAL',
+      ].includes(prompt)
     ) {
       if (++streamResetRequests === 1) {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
+        const snapshot = prompt === 'STREAM_RESET_FINAL_SNAPSHOT';
+        if (snapshot) sendChunk(response, { content: finishedResetPrefix });
         sendChunk(
           response,
           {
-            content: finishedResetText,
+            ...(snapshot ? {} : { content: finishedResetText }),
             ...(prompt === 'STREAM_RESET_FINAL_WITH_TOOL' && {
               tool_calls: [
                 {
@@ -224,7 +241,8 @@ describe('CLI automation events and model-only setup', () => {
               ],
             }),
           },
-          'stop'
+          'stop',
+          snapshot ? finishedResetText : undefined
         );
         releaseStream =
           prompt === 'STREAM_ERROR_FINAL'
@@ -806,6 +824,7 @@ describe('CLI automation events and model-only setup', () => {
 
   test.each([
     ['STREAM_RESET_FINAL', 0, 'completed', 1],
+    ['STREAM_RESET_FINAL_SNAPSHOT', 0, 'completed', 1],
     ['STREAM_RESET_FINAL_WITH_TOOL', 1, 'failed', 2],
     ['STREAM_ERROR_FINAL', 1, 'failed', 2],
   ] as const)(
@@ -813,7 +832,9 @@ describe('CLI automation events and model-only setup', () => {
     async (prompt, code, status, requests) => {
       configure();
       const run = orion(['-p', '--output-format=jsonl', prompt]);
-      await waitFor(() => Boolean(releaseStream) && run.stdout.includes(finishedResetText));
+      const visibleEnd =
+        prompt === 'STREAM_RESET_FINAL_SNAPSHOT' ? finishedResetSuffix : finishedResetText;
+      await waitFor(() => Boolean(releaseStream) && run.stdout.includes(visibleEnd));
       releaseStream!();
       const result = await run.done;
       const { frames, terminal } = parseProtocol(result.stdout);
@@ -836,6 +857,11 @@ describe('CLI automation events and model-only setup', () => {
         replies: status === 'completed' ? [finishedResetText] : [],
       });
       expect(frames.filter(frame => frame.type === 'tool.started')).toHaveLength(0);
+      if (prompt === 'STREAM_RESET_FINAL_SNAPSHOT') {
+        expect(
+          frames.filter(frame => frame.type === 'item.delta').map(frame => frame.delta)
+        ).toEqual([finishedResetPrefix, finishedResetSuffix]);
+      }
       expect(existsSync(join(cwd, 'interrupted.txt'))).toBe(false);
     }
   );

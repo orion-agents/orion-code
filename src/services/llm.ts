@@ -983,7 +983,13 @@ export class LLMService {
           const choice = chunk.choices?.[0];
           const delta = choice?.delta;
           const message = choice?.message;
-          const text = delta?.content ?? (content ? '' : (message?.content ?? ''));
+          const deltaText = delta?.content ?? '';
+          const snapshotText = message?.content;
+          // Keep the streamed prefix and emit only what a full message adds to it.
+          const text =
+            typeof snapshotText === 'string' && snapshotText.startsWith(content + deltaText)
+              ? snapshotText.slice(content.length)
+              : deltaText;
           if (text) {
             content += text;
             emitStreamText(text, bufferForRecovery, reporter);
