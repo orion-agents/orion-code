@@ -106,6 +106,9 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 交互受阻时的 `approval.requested`，以及运行命令产生的 `output`。工具事件有 `itemId`
 和工具名称，已提交的工具终态携带 `receiptDigest`。诊断信息使用 stderr。
 
+一次性 `exec_command` 的进程正常退出时，`tool.finished.exitCode` 提供该命令的实际退出码。
+超时、中断或命令未执行时，这个字段可省略。
+
 最后一行始终为 `result`，包含 `status`、`reasonCode`、`exitCode` 与 `resumable`。
 进程退出码与该行一致。
 当当前回合的持久化回执包含用量时，`result.metrics.llmRequests` 和 `result.metrics.toolCalls` 提供模型请求数和工具调用数。

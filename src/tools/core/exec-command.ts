@@ -374,6 +374,7 @@ async function execCommand(
         return;
       }
       finish({
+        metadata: { exitCode: code },
         success: true,
         output: formatOutput(stdout, maxBytes, 'stdout') || '(no output)',
         error: formatOutput(stderr, maxBytes, 'stderr') || undefined,
