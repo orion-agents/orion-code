@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 2,
+  "base": "6f0dd734031fabd3bd0ee86c76a6b2c83c0ee9b1",
+  "plan": "docs/plan/v0.5.6-plan-v2.md",
+  "projectGoal": "docs/goals/orion-code-项目级目标.md",
+  "requirements": [
+    {
+      "id": "M0",
+      "goal": "确认实际入口的恢复信息缺失和重复成本",
+      "goalRefs": ["独立验证改动和测试结果，记录任务成功率、人工介入、恢复结果、工具与模型调用、耗时和资源消耗。"],
+      "paths": ["docs/plan/v0.5.6-plan-v2.md", "docs/plan/v0.5.6-runtime-recovery-acceptance.json", "docs/plan/evidence/v0.5.6-runtime-recovery/"],
+      "checks": ["recovery.reproduced-baseline"]
+    },
+    {
+      "id": "M1",
+      "goal": "按来源回合恢复可核查的状态和工具事实",
+      "goalRefs": ["工具调用、权限决定与结果归属清晰，遇到超时、断流或执行失败时能正确恢复，避免重复执行已完成的操作。"],
+      "paths": ["src/runtime/task-context-recovery.ts", "src/runtime/task-context-service.ts", "src/runtime/orion-runtime-v1.ts", "src/runtime/turn-commit.ts", "src/runtime/durable-tool-receipt-reader.ts", "tests/orion-runtime-v1.test.ts", "tests/acp-stdio.test.ts"],
+      "checks": ["recovery.receipt-and-repeat-restart"]
+    },
+    {
+      "id": "M2",
+      "goal": "同一会话恢复后首次采样获得可用任务上下文",
+      "goalRefs": ["遇到长任务、失败或中断，Orion 能保留目标、上下文、已完成的工作和验证证据，并从正确位置继续。"],
+      "paths": ["src/runtime/product-orion-runtime.ts", "src/runtime/task-context-recovery.ts", "src/runtime/orion-runtime-v1.ts", "tests/orion-product-runtime-v1.test.ts", "tests/acp-stdio.test.ts", "tests/cli-setup-print-protocol.test.ts"],
+      "checks": ["recovery.first-request-and-no-replay"]
+    },
+    {
+      "id": "M3",
+      "goal": "通过产品入口和实际工程结果验证质量收益",
+      "goalRefs": ["固定双方版本和源码提交，在相同仓库快照、任务、权限与环境下，通过正常入口配对运行。"],
+      "paths": [".agents/skills/orion-e2e-eval/", "scripts/smoke/tui-runtime-recovery-pty-smoke.py", "docs/plan/evidence/v0.5.6-runtime-recovery/", "docs/cli-guide.md"],
+      "checks": ["recovery.real-entrypoints", "recovery.paired-model-and-holdout"]
+    }
+  ]
+}

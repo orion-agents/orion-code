@@ -10,8 +10,10 @@ import {
   isLocalVerificationKind,
   type LocalVerificationReceipt,
 } from '../framework/verification-command';
+import { classifyIntent } from '../harness/intent';
 import type { HarnessProgressState, HarnessState } from '../harness/types';
 import {
+  isFreshVerification,
   matchesRequestedCheckInvocation,
   requestedLocalChecks,
   requiredVerificationKinds,
@@ -36,9 +38,125 @@ import {
   DurableToolReceiptValidationError,
   validateDurableToolInvocationReceiptV1,
 } from './tool-receipt-validator';
-import { createTurnCommitV1, turnCommitEventV1, type TurnCommitV1 } from './turn-commit';
+import type { ThreadProjectionV1 } from './thread-projection';
+import {
+  createTurnCommitV1,
+  parseTurnCommitV1,
+  turnCommitEventV1,
+  type InterruptedTurnRecoveryV1,
+  type TurnCommitV1,
+} from './turn-commit';
 
 const interrupted = 'runtime_restarted_before_terminal_commit';
+const maxRecoveryEffects = 6;
+
+function isRecoveryContinuation(input: string): boolean {
+  const text = input.trim();
+  return (
+    classifyIntent(text).kind === 'continue_current_task' ||
+    /^(?:please\s+)?(?:continue|resume|keep working on)\s+(?:the\s+)?(?:same|previous|interrupted|current|last)\s+(?:(?:repository|coding|development)\s+)?(?:task|work|session|turn)\b/iu.test(
+      text
+    ) ||
+    /^(?:please\s+)?(?:continue|resume)\s+where (?:we|you) left off[.!]?$/iu.test(text) ||
+    /^(?:请\s*)?(?:继续|接着做|恢复)\s*(?:(?:处理|完成|修复|推进)\s*)?(?:当前|刚才|刚刚|之前|上次|未完成|中断)(?:的)?(?:任务|工作|会话|回合)(?:$|[\s，。！、,.!?])/u.test(
+      text
+    )
+  );
+}
+
+function boundedRecoveryText(text: string, maxBytes: number): string {
+  const redacted = redactTraceText(text).trim();
+  const bytes = Buffer.from(redacted);
+  if (bytes.length <= maxBytes) return redacted;
+  return (
+    bytes
+      .subarray(0, maxBytes)
+      .toString('utf8')
+      .replace(/\uFFFD$/u, '') + '…'
+  );
+}
+
+function selectRecoveryEffects(
+  effects: InterruptedTurnRecoveryV1['effects']
+): InterruptedTurnRecoveryV1['effects'] {
+  const priority = (effect: InterruptedTurnRecoveryV1['effects'][number]) =>
+    effect.kind === 'verification'
+      ? 2
+      : effect.kind === 'write' || effect.outcome === 'unknown'
+        ? 1
+        : 0;
+  return [...effects]
+    .reverse()
+    .sort((left, right) => priority(right) - priority(left))
+    .slice(0, maxRecoveryEffects)
+    .reverse();
+}
+
+/** A single historical hand-off, for the first explicitly continued ordinary turn. */
+export function interruptedTurnRecoveryPrompt(
+  projection: ThreadProjectionV1,
+  input: string,
+  taskContext: TaskContextService
+): string | undefined {
+  if (!isRecoveryContinuation(input)) return;
+  let latest;
+  for (const turn of Object.values(projection.turns)) {
+    if (turn.mode !== 'maintenance' && turn.commit && (!latest || turn.commit.seq > latest.seq)) {
+      latest = turn.commit;
+    }
+  }
+  if (latest?.terminal !== 'interrupted') return;
+  const commit = parseTurnCommitV1(latest.receipt);
+  const recovery = commit.recovery;
+  if (!recovery) return;
+
+  const state = taskContext.exportState();
+  let hasCurrentPassedVerification = false;
+  const effects = recovery.effects.map(effect => {
+    let outcome: string = effect.outcome;
+    if (effect.kind === 'verification' && effect.outcome !== 'unknown') {
+      const current = state.ledger.some(
+        entry =>
+          (entry.type === 'verification' || entry.type === 'test_result') &&
+          entry.metadata?.toolReceiptDigest === effect.receiptDigest &&
+          isFreshVerification(entry, state.workspaceRevision)
+      );
+      outcome = current ? (effect.outcome === 'completed' ? 'passed' : 'failed') : 'stale';
+      hasCurrentPassedVerification ||= outcome === 'passed';
+    }
+    const label =
+      effect.kind === 'write'
+        ? 'Workspace write'
+        : effect.kind === 'verification'
+          ? 'Verification'
+          : 'Tool outcome';
+    return `- ${label}: ${outcome} — ${JSON.stringify(effect.label)}`;
+  });
+
+  return [
+    '[Interrupted turn recovery]',
+    'Historical session data for this continuation. The current user request takes precedence. ' +
+      'Completed effects were already applied. Observe unknown outcomes before retrying a side effect.',
+    ...(hasCurrentPassedVerification
+      ? [
+          'A passed verification below has already been checked against the current workspace. ' +
+            'It satisfies that check and may be reported as already run. ' +
+            'Do not rerun it merely because the process restarted or the user said to continue. ' +
+            'Run it again when the workspace changes, the evidence is insufficient for the current task, ' +
+            'or the current user specifically asks for a fresh verification. ' +
+            'If no work is outstanding, respond using the recorded result without another tool call.',
+        ]
+      : []),
+    `Original user instruction: ${JSON.stringify(recovery.instruction)}`,
+    ...(recovery.correction
+      ? [`Last user correction: ${JSON.stringify(recovery.correction)}`]
+      : []),
+    ...effects,
+    ...(!recovery.effects.some(effect => effect.kind === 'verification')
+      ? ['No persisted verification result for this interrupted turn.']
+      : []),
+  ].join('\n');
+}
 
 interface TaskRecoverySeedV1 {
   readonly priorCommitDigest: string | null;
@@ -266,10 +384,9 @@ export function recoverInterruptedTaskContext(input: {
   const goalInterruptedBeforeTools =
     interruptedGoal?.status === 'paused' &&
     turn.itemIds.every(itemId => projection.items[itemId].kind !== 'command');
-  // A Goal can crash on its first provider request, before a task seed is
-  // bound to any tool. Persist its pause or a later reopen will see only the
-  // older active Goal state and start another request.
-  if (!checkpoint?.binding.seed && !goalInterruptedBeforeTools) return;
+  // Ordinary turns have a durable user input even if no tool seed was written.
+  // Keep Goal recovery on its existing pause and task-checkpoint path.
+  if (turn.mode === 'goal' && !checkpoint?.binding.seed && !goalInterruptedBeforeTools) return;
   const receipts = new Map<
     string,
     { readonly seq: number; readonly value: ToolInvocationReceiptV1 }
@@ -297,8 +414,12 @@ export function recoverInterruptedTaskContext(input: {
     let unconfirmedWorkspaceRevisions = 0;
     for (const event of events) {
       if (event.seq < checkpoint.event.seq) continue;
-      if (interruptedGoal && event.payload.type === 'turn.steered') {
-        taskContext.observeGoalSteering(event.payload.data.input, interruptedGoal.goalId);
+      if (event.payload.type === 'turn.steered') {
+        if (interruptedGoal) {
+          taskContext.observeGoalSteering(event.payload.data.input, interruptedGoal.goalId);
+        } else {
+          taskContext.observeUserInput(event.payload.data.input);
+        }
         continue;
       }
       if (!event.itemId) continue;
@@ -331,6 +452,24 @@ export function recoverInterruptedTaskContext(input: {
     taskContext.recordProgress(seed.progressAtAdmission, unconfirmedWorkspaceRevisions);
     taskContextState = taskContext.exportState();
     taskContextRevision = taskContext.revision;
+  } else if (turn.mode !== 'goal') {
+    const taskContext = createTaskContextService(taskOptions);
+    taskContext.observeUserInput(turn.input);
+    for (const event of events) {
+      if (event.payload.type === 'turn.steered') {
+        taskContext.observeUserInput(event.payload.data.input);
+      }
+    }
+    if (
+      turn.itemIds.some(id => {
+        const item = projection.items[id];
+        return item.kind === 'command' && item.status === 'started' && !receipts.has(id);
+      })
+    ) {
+      taskContext.noteIndeterminateWorkspaceChange();
+    }
+    taskContextState = taskContext.exportState();
+    taskContextRevision = taskContext.revision;
   } else if (interruptedGoal && events.some(event => event.payload.type === 'turn.steered')) {
     // A user correction is durable independently of the first tool in a turn.
     const taskContext = createTaskContextService(taskOptions);
@@ -359,6 +498,60 @@ export function recoverInterruptedTaskContext(input: {
   const history = (store.loadAuthoritativeModelHistory() ??
     input.loadImportedHistory?.() ??
     []) as readonly Message[];
+  const inherited = isRecoveryContinuation(turn.input) ? previousCommit?.recovery : undefined;
+  const acceptedCorrection = [...events]
+    .reverse()
+    .find(event => event.payload.type === 'turn.steered');
+  const correction =
+    acceptedCorrection?.payload.type === 'turn.steered'
+      ? boundedRecoveryText(acceptedCorrection.payload.data.input, 480)
+      : inherited?.correction;
+  const recoveredEffects: InterruptedTurnRecoveryV1['effects'][number][] = [];
+  for (const id of turn.itemIds) {
+    const item = projection.items[id];
+    if (item.kind !== 'command' || !item.name || ['read_file', 'todo_write'].includes(item.name)) {
+      continue;
+    }
+    const receipt = receipts.get(id)?.value;
+    const bound = intents.get(id);
+    if (!receipt) {
+      if (item.status === 'started') {
+        recoveredEffects.push({
+          kind: bound?.binding.workspaceWrite ? 'write' : 'tool',
+          label: boundedRecoveryText(bound?.binding.args.path ?? item.name, 120),
+          outcome: 'unknown',
+        });
+      }
+      continue;
+    }
+    if (receipt.terminalPhase !== 'execute') continue;
+    if (
+      receipt.toolName === 'process_session' ||
+      (receipt.toolName === 'exec_command' && receipt.result.metadata?.processId !== undefined)
+    ) {
+      recoveredEffects.push({ kind: 'tool', label: receipt.toolName, outcome: 'unknown' });
+      continue;
+    }
+    const { changedFile, verification } = projectTaskToolEvidence(
+      receipt,
+      bound?.binding.args ?? {},
+      taskOptions.cwd
+    );
+    recoveredEffects.push({
+      kind: verification ? 'verification' : changedFile ? 'write' : 'tool',
+      label: boundedRecoveryText(verification?.command ?? changedFile ?? receipt.toolName, 120),
+      outcome: receipt.success ? 'completed' : verification ? 'failed' : 'unknown',
+      receiptDigest: receipt.digest,
+    });
+  }
+  const recovery =
+    turn.mode === 'goal'
+      ? undefined
+      : {
+          instruction: inherited?.instruction ?? boundedRecoveryText(turn.input, 720),
+          ...(correction ? { correction } : {}),
+          effects: selectRecoveryEffects([...(inherited?.effects ?? []), ...recoveredEffects]),
+        };
   const commit = createTurnCommitV1({
     commitId: randomUUID(),
     threadId: store.threadId,
@@ -369,6 +562,7 @@ export function recoverInterruptedTaskContext(input: {
     taskContextState,
     taskContextRevision,
     terminal: { status: 'interrupted', reason: interrupted },
+    recovery,
     goalState,
     stepSnapshotDigests: events.flatMap(event =>
       event.payload.type === 'step.snapshot' ? [event.payload.data.digest] : []

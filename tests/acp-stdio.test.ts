@@ -219,11 +219,18 @@ const mcpFailureDiagnostic = 'Echo rejected the requested value';
 let crashFixtureRequests = 0;
 let crashFixtureWaiting = false;
 let resumedVerificationSeen = false;
+let recoveryProbeWaiting = false;
+let recoveryProviderCalls = 0;
+let recoverySection: string | undefined;
 const reviewUnstaged = 'pre-existing unstaged note';
 const reviewSourceBefore = 'old line\n' + reviewUnstaged + '\n';
 const reviewSourceAfter = 'new line\n' + reviewUnstaged + '\n';
 
-function crashFixtureTool(returned: ReadonlySet<string | undefined>, writeAfterCheck: boolean) {
+function crashFixtureTool(
+  returned: ReadonlySet<string | undefined>,
+  writeAfterCheck: boolean,
+  laterObservations: boolean
+) {
   const implement = { content: 'Create crash-proof.txt', activeForm: 'Creating crash-proof.txt' };
   const check = { content: 'Run npm test', activeForm: 'Running npm test', verification: ['test'] };
   if (!returned.has('crash-plan')) {
@@ -260,6 +267,18 @@ function crashFixtureTool(returned: ReadonlySet<string | undefined>, writeAfterC
   if (!returned.has('crash-test')) {
     return { id: 'crash-test', name: 'exec_command', args: { command: 'npm test' } };
   }
+  if (laterObservations) {
+    for (let index = 0; index < 7; index++) {
+      const id = `crash-observation-${index}`;
+      if (!returned.has(id)) {
+        return {
+          id,
+          name: 'exec_command',
+          args: { command: `printf 'Observation ${index}\n'` },
+        };
+      }
+    }
+  }
   if (writeAfterCheck && !returned.has('crash-new-write')) {
     return {
       id: 'crash-new-write',
@@ -294,7 +313,14 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
     model: string;
     tools?: Array<{ function: { name: string } }>;
   };
+  recoveryProviderCalls++;
   const input = messages.filter(message => message.role === 'user').pop()?.content ?? '';
+  recoverySection =
+    messages.find(
+      message =>
+        message.role === 'system' && message.content?.includes('[Interrupted turn recovery]')
+    )?.content ?? undefined;
+
   if (input === 'Reply with OK.') {
     if (request.headers.authorization !== 'Bearer EXPANDED_BY_MISTAKE') {
       response.writeHead(401, { 'content-type': 'application/json' });
@@ -321,6 +347,11 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
     return;
   }
   response.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (input.includes('EARLY_RECOVERY_MARKER')) {
+    recoveryProbeWaiting = true;
+    chunk(response, { content: 'partial reply before any tool' });
+    return;
+  }
   if (input === 'FIXTURE_WAIT') {
     response.once('close', () => disconnects++);
     chunk(response, { content: 'waiting for cancellation' });
@@ -342,7 +373,14 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
   }
   if (input.includes('ACP_CRASH_FIXTURE')) {
     crashFixtureRequests++;
-    call = crashFixtureTool(returned, input.includes('STALE_CHECK'));
+    call =
+      input.includes('WAIT_BEFORE_TEST') && returned.has('crash-write')
+        ? undefined
+        : crashFixtureTool(
+            returned,
+            input.includes('STALE_CHECK'),
+            input.includes('LATER_OBSERVATIONS')
+          );
     if (!call) {
       crashFixtureWaiting = true;
       return;
@@ -466,6 +504,9 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     crashFixtureRequests = 0;
     crashFixtureWaiting = false;
     resumedVerificationSeen = false;
+    recoveryProbeWaiting = false;
+    recoveryProviderCalls = 0;
+    recoverySection = undefined;
     server = createServer((request, response) => {
       void reply(request, response).catch(() => response.destroy());
     });
@@ -971,10 +1012,97 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
   });
 
   test.each([
+    ['a continuation', '继续', true],
+    ['an unrelated file restore', '恢复之前的 README.md。', false],
+    ['an unrelated server request', 'Resume previous server configuration.', false],
+  ] as const)(
+    'recovers the pre-tool interruption when the next input is %s',
+    async (_label, nextInput, continuation) => {
+      const active = client();
+      await initialize(active);
+      const id = await newSession(active);
+      const running = prompt(active, id, 'Edit only the parser. Preserve EARLY_RECOVERY_MARKER.');
+      void running.catch(() => undefined);
+      await waitFor(
+        () => recoveryProbeWaiting,
+        () => 'The pre-tool response did not start.'
+      );
+      await active.exit('SIGKILL');
+      const before = recoveryProviderCalls;
+      const resumed = client();
+      await initialize(resumed);
+      await expect(
+        resumed.request('session/load', { cwd: project, sessionId: id, mcpServers: [] })
+      ).resolves.toEqual({});
+      expect(recoveryProviderCalls).toBe(before);
+
+      const filename = readdirSync(configDir, { recursive: true, encoding: 'utf8' }).find(
+        path => path.includes('threads-v2') && path.endsWith('.events.v1.jsonl')
+      )!;
+      const facts = readFactRecords(join(configDir, filename));
+      const recovered = facts.filter(record => record.event.payload.type === 'turn.committed');
+      expect(recovered).toHaveLength(1);
+      expect(JSON.parse(String(recovered[0].event.payload.data.receipt))).toMatchObject({
+        terminal: 'interrupted',
+        recovery: { instruction: expect.stringContaining('EARLY_RECOVERY_MARKER'), effects: [] },
+      });
+      expect(facts.filter(record => record.event.payload.type === 'turn.interrupted')).toHaveLength(
+        1
+      );
+
+      await expect(prompt(resumed, id, nextInput)).resolves.toEqual({ stopReason: 'end_turn' });
+      expect(recoveryProviderCalls).toBe(before + 1);
+      if (continuation) {
+        expect(recoverySection).toContain('EARLY_RECOVERY_MARKER');
+        expect(recoverySection).toContain('No persisted verification result');
+      } else {
+        expect(recoverySection).toBeUndefined();
+      }
+      expect(await resumed.exit()).toBe(0);
+    }
+  );
+
+  test('recovers a confirmed write with verification still pending', async () => {
+    const active = client();
+    await initialize(active);
+    const id = await newSession(active);
+    const running = prompt(
+      active,
+      id,
+      'ACP_CRASH_FIXTURE WAIT_BEFORE_TEST Create crash-proof.txt and run npm test.'
+    );
+    void running.catch(() => undefined);
+    await waitFor(
+      () => crashFixtureWaiting,
+      () => 'The fixture did not finish writing.'
+    );
+    await active.exit('SIGKILL');
+    const before = recoveryProviderCalls;
+    const path = join(project, 'crash-proof.txt');
+    expect(readFileSync(path, 'utf8')).toBe('ACP crash proof\n');
+    const resumed = client();
+    await initialize(resumed);
+    await expect(
+      resumed.request('session/load', { cwd: project, sessionId: id, mcpServers: [] })
+    ).resolves.toEqual({});
+    expect(recoveryProviderCalls).toBe(before);
+    await expect(prompt(resumed, id, '继续')).resolves.toEqual({ stopReason: 'end_turn' });
+    expect(recoveryProviderCalls).toBe(before + 1);
+    expect(recoverySection).toContain('Workspace write: completed');
+    expect(recoverySection).toContain('crash-proof.txt');
+    expect(recoverySection).toContain('No persisted verification result');
+    expect(readFileSync(path, 'utf8')).toBe('ACP crash proof\n');
+    expect(existsSync(join(project, 'test-executions.txt'))).toBe(false);
+    expect(await resumed.exit()).toBe(0);
+  });
+
+  test.each([
     'complete receipts',
     'unfinished receipt',
     'stale check',
     'unfinished later write',
+    'workspace changed after recovery',
+    'many later observations',
     'imported history',
   ])('recovers an interrupted task from %s without rerunning tools', async scenario => {
     writeFileSync(
@@ -1015,7 +1143,8 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       active,
       id,
       'ACP_CRASH_FIXTURE Create crash-proof.txt and run npm test to verify.' +
-        (laterWrite ? ' STALE_CHECK' : '')
+        (laterWrite ? ' STALE_CHECK' : '') +
+        (scenario === 'many later observations' ? ' LATER_OBSERVATIONS' : '')
     );
     void running.catch(() => undefined);
     await waitFor(
@@ -1159,11 +1288,29 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       expect(readFileSync(join(project, 'crash-proof.txt'), 'utf8')).toBe(
         laterWrite ? 'After the verification\n' : 'ACP crash proof\n'
       );
-      if (reopen === 1 && scenario === 'complete receipts') {
+      if (reopen === 1 && scenario !== 'imported history') {
+        if (scenario === 'workspace changed after recovery') {
+          writeFileSync(join(project, 'crash-proof.txt'), 'External edit after load\n');
+        }
         await expect(prompt(resumed, id, 'Continue the same task.')).resolves.toEqual({
           stopReason: 'end_turn',
         });
-        expect(resumedVerificationSeen).toBe(true);
+        expect(recoverySection).toContain('ACP_CRASH_FIXTURE');
+        expect(recoverySection).toContain('Workspace write: completed');
+        if (scenario === 'complete receipts' || scenario === 'many later observations') {
+          expect(resumedVerificationSeen).toBe(true);
+          expect(recoverySection).toContain('Verification: passed');
+          expect(recoverySection).toContain('may be reported as already run');
+        } else if (scenario === 'unfinished receipt') {
+          expect(recoverySection).toContain('Tool outcome: unknown');
+          expect(recoverySection).not.toContain('Verification: passed');
+        } else {
+          expect(recoverySection).toContain('Verification: stale');
+          expect(recoverySection).not.toContain('may be reported as already run');
+          if (scenario === 'unfinished later write') {
+            expect(recoverySection).toContain('Workspace write: unknown');
+          }
+        }
         expect(readFileSync(join(project, 'test-executions.txt'), 'utf8')).toBe('test ran once\n');
       }
       if (reopen === 1 && scenario === 'imported history') {
