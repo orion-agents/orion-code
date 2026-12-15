@@ -18,6 +18,7 @@ import { DEFAULT_PROVIDER_RESILIENCE_CONFIG } from './types';
 import { classifyProviderError } from './error-classifier';
 import type { GateLease, ProviderRequestGate } from './request-gate';
 import { incrementDiagnosticMetric } from '../../utils/observability';
+import { LLMProviderError } from '../provider-diagnostics';
 
 export class ProviderResilienceCoordinator {
   private readonly config: ProviderResilienceConfig;
@@ -63,36 +64,61 @@ export class ProviderResilienceCoordinator {
       unknownBilledAttemptCount: 0,
     };
 
-    const startedAt = Date.now();
+    const deadline = Date.now() + this.config.maxElapsedMs;
+    const remainingMs = () => deadline - Date.now();
     let lastError: unknown;
+    const elapsedError = () => {
+      diagnostics.finalState = 'retry_exhausted';
+      const cause =
+        lastError ??
+        new LLMProviderError({
+          type: 'provider_busy',
+          code: 'provider_admission_timeout',
+          retryable: true,
+          providerMessage: '',
+          hint: 'The request expired while waiting for provider capacity.',
+        });
+      return new ProviderRetryExhaustedError(diagnostics, 'max elapsed time exceeded', cause);
+    };
     let currentModel = ctx.requestedModel;
     let currentProviderKey = ctx.providerKey;
     let fallbackUsed = false;
     let recoveredStream = false;
 
     for (let attempt = 1; attempt <= this.config.maxTotalAttempts; attempt++) {
-      // Check elapsed budget
-      if (Date.now() - startedAt >= this.config.maxElapsedMs) {
-        diagnostics.finalState = 'retry_exhausted';
-        throw new ProviderRetryExhaustedError(diagnostics, 'max elapsed time exceeded', lastError);
-      }
-
       // Check abort
       if (ctx.abortSignal?.aborted) {
         diagnostics.finalState = 'aborted';
         throw new ProviderRetryExhaustedError(diagnostics, 'aborted by signal');
       }
+      if (remainingMs() <= 0) throw elapsedError();
 
       const attemptRecord = this.startAttempt(ctx, attempt, currentModel, currentProviderKey);
       diagnostics.attempts.push(attemptRecord);
       let gateLease: GateLease | undefined;
+      const gateDeadline =
+        this.requestGate && Number.isFinite(deadline) ? new AbortController() : undefined;
 
       try {
-        gateLease = await this.requestGate?.acquire({
-          priority: 0,
-          providerKey: currentProviderKey,
-          ...(ctx.abortSignal ? { abortSignal: ctx.abortSignal } : {}),
-        });
+        if (this.requestGate) {
+          const abortSignal =
+            gateDeadline && ctx.abortSignal
+              ? AbortSignal.any([gateDeadline.signal, ctx.abortSignal])
+              : (gateDeadline?.signal ?? ctx.abortSignal);
+          const timer = gateDeadline && setTimeout(() => gateDeadline.abort(), remainingMs());
+          try {
+            gateLease = await this.requestGate.acquire({
+              priority: 0,
+              providerKey: currentProviderKey,
+              abortSignal,
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+          // A slot can become available after the deadline but before the timer fires.
+          if (remainingMs() <= 0) gateDeadline?.abort();
+          gateDeadline?.signal.throwIfAborted();
+        }
         const result = await transport(
           attempt,
           ctx.abortSignal,
@@ -116,9 +142,10 @@ export class ProviderResilienceCoordinator {
 
         return { result: result.response, diagnostics };
       } catch (error) {
-        lastError = error;
         attemptRecord.endedAt = Date.now();
         attemptRecord.outcome = 'failed';
+        if (gateDeadline?.signal.aborted && !ctx.abortSignal?.aborted) throw elapsedError();
+        lastError = error;
 
         const classification = classifyProviderError(error, attemptRecord.semanticDeltaSeen);
         if (classification.kind === 'aborted') {
@@ -198,6 +225,11 @@ export class ProviderResilienceCoordinator {
               );
             }
             const delay = computeProviderBackoff(this.config, attempt, classification.retryAfterMs);
+            const cooldownDelay =
+              this.requestGate && classification.kind === 'rate_limit'
+                ? (classification.retryAfterMs ?? 0)
+                : 0;
+            if (Math.max(delay, cooldownDelay) >= remainingMs()) throw elapsedError();
             attemptRecord.backoffMs = delay;
             diagnostics.totalBackoffMs += delay;
             diagnostics.retryCount++;

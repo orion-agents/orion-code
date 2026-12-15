@@ -162,6 +162,67 @@ describe('ProviderResilienceCoordinator backoff', () => {
     jest.restoreAllMocks();
   });
 
+  it('expires a queued request without sending it when the slot eventually opens', async () => {
+    jest.useFakeTimers();
+    const gate = new ProviderRequestGate({ maxConcurrent: 1 });
+    const held = await gate.acquire(request(0));
+    const transport = jest.fn().mockResolvedValue({ response: 'expired request' });
+    const execution = new ProviderResilienceCoordinator({ maxElapsedMs: 100 }, gate)
+      .execute(
+        {
+          logicalRequestId: 'expired-in-queue',
+          operation: 'root_chat',
+          providerKey: 'provider-a',
+          requestedModel: 'model-a',
+        },
+        transport
+      )
+      .catch(error => error);
+
+    await jest.advanceTimersByTimeAsync(100);
+    const waitingAtDeadline = gate.snapshot().waitingCount;
+    held.release();
+    expect(await execution).toMatchObject({
+      message: expect.stringContaining('max elapsed time exceeded'),
+      diagnostics: { finalState: 'retry_exhausted' },
+      originalError: { diagnostic: { code: 'provider_admission_timeout' } },
+    });
+    expect(waitingAtDeadline).toBe(0);
+    expect(transport).not.toHaveBeenCalled();
+    expect(gate.snapshot()).toMatchObject({ activeCount: 0, waitingCount: 0 });
+  });
+
+  it.each([429, 503])('does not wait for an impossible retry after HTTP %s', async status => {
+    jest.useFakeTimers();
+    const gate = new ProviderRequestGate({ maxConcurrent: 1 });
+    const coordinator = new ProviderResilienceCoordinator({ maxElapsedMs: 1_000 }, gate);
+    const failure = Object.assign(new Error('wait'), { status, headers: { 'retry-after': '2' } });
+    const transport = jest.fn().mockRejectedValue(failure);
+    const started = Date.now();
+    const execution = coordinator
+      .execute(
+        {
+          logicalRequestId: 'retry-cannot-fit',
+          operation: 'root_chat',
+          providerKey: 'provider-a',
+          requestedModel: 'model-a',
+        },
+        transport
+      )
+      .catch(error => ({ error, elapsed: Date.now() - started }));
+
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(await execution).toMatchObject({
+      elapsed: 0,
+      error: {
+        originalError: failure,
+        diagnostics: { finalState: 'retry_exhausted', retryCount: 0, totalBackoffMs: 0 },
+      },
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(gate.snapshot()).toMatchObject({ activeCount: 0, waitingCount: 0 });
+  });
+
   it('records exponential jitter backoff steps across retries', async () => {
     jest.useFakeTimers();
     jest.spyOn(Math, 'random').mockReturnValue(0);
