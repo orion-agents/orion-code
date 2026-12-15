@@ -2,8 +2,8 @@ import type { ChildProcessWithoutNullStreams } from 'child_process';
 import { randomUUID } from 'crypto';
 import { resolve } from 'path';
 import type { ToolResult } from '../framework/tool';
+import { CommandOutputBuffer } from '../utils/command-output';
 import { signalCommandProcess, spawnCommandProcess } from '../utils/command-process';
-import { truncateToBytes } from '../utils/utf8';
 
 export const DEFAULT_PROCESS_YIELD_MS = 500;
 export const MAX_PROCESS_YIELD_MS = 5_000;
@@ -11,6 +11,7 @@ export const MAX_PROCESS_INPUT_BYTES = 65_536;
 
 const MAX_PROCESS_SESSIONS = 8;
 const KILL_GRACE_MS = 500;
+const PROCESS_OUTPUT_OMISSION = '\n...[process output truncated]...\n';
 
 type StoppedBy = 'cancelled' | 'timed_out' | 'aborted';
 type ProcessAction = 'poll' | 'write' | 'cancel';
@@ -143,15 +144,12 @@ class ShellProcess {
   private termination?: Promise<void>;
   private inputError?: string;
   private inputPending = false;
-  private output: {
-    text: string;
-    bytes: number;
-    truncated: boolean;
-    stream?: 'stdout' | 'stderr';
-  } = { text: '', bytes: 0, truncated: false };
+  private output: CommandOutputBuffer;
+  private outputStream?: 'stdout' | 'stderr';
   private notify?: () => void;
 
   constructor(readonly options: ProcessLaunch) {
+    this.output = new CommandOutputBuffer(options.maxOutputBytes, PROCESS_OUTPUT_OMISSION);
     this.child = spawnCommandProcess(options.file, options.args, options.cwd);
     const { child } = this;
     this.started = new Promise(done => {
@@ -258,7 +256,7 @@ class ShellProcess {
               : undefined)));
     const result: ToolResult = {
       success: !error,
-      output: output.text,
+      output: output.render(),
       ...(error ? { error } : {}),
       metadata: {
         processId: this.id,
@@ -270,22 +268,19 @@ class ShellProcess {
         ...(this.inputError ? { stdinError: this.inputError } : {}),
       },
     };
-    this.output = { text: '', bytes: 0, truncated: false };
+    this.output = new CommandOutputBuffer(this.options.maxOutputBytes, PROCESS_OUTPUT_OMISSION);
+    this.outputStream = undefined;
     return result;
   }
 
   private append(stream: 'stdout' | 'stderr', chunk: string): void {
-    const { output } = this;
-    if (output.truncated) return;
+    const previous = this.outputStream;
     const section =
-      output.stream === stream || (!output.stream && stream === 'stdout')
+      previous === stream || (!previous && stream === 'stdout')
         ? chunk
-        : `${output.stream ? '\n' : ''}[${stream}]\n${chunk}`;
-    const bounded = truncateToBytes(section, this.options.maxOutputBytes - output.bytes);
-    output.text += bounded.text;
-    output.bytes += bounded.bytes;
-    output.truncated = bounded.text.length < section.length;
-    output.stream = stream;
+        : `${previous ? '\n' : ''}[${stream}]\n${chunk}`;
+    this.outputStream = stream;
+    this.output.append(section);
     this.notify?.();
   }
 

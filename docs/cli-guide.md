@@ -154,7 +154,9 @@ Agent 可以用 `exec_command` 的 `interactive: true` 启动需要 stdin 或持
 `cancel` 停止进程。需要换行的命令须在 `input` 中包含换行。交互进程由当前回合持有，回合结束或中断会回收。
 
 JSONL 的交互工具终态会带上 `processId`、`processStatus` 和 `outputTruncated`，
-实际退出时可带 `exitCode`。默认一次性命令继续在完成后返回输出，并在启动时关闭 stdin。
+实际退出时可带 `exitCode`。单次交互读取超过 `maxOutput` 时，回执保留开头和最新尾部，并在中间标记省略。
+默认一次性命令在启动时关闭 stdin，在完成后返回输出。长输出保留开头和末尾，
+失败回执在同一个字节上限内包含 stdout 与 stderr。
 交互方式使用管道，适用于行式程序，当前不支持 Docker sandbox 或要求 PTY 的程序。
 
 ## ACP 接入
