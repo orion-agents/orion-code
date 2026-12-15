@@ -18,6 +18,8 @@ import { findCommand } from '../src/commands';
 import { Store } from '../src/framework/store';
 import { TOOLS } from './support/legacy-tools';
 import { loadConfig } from '../src/services/config';
+import { acquireFileLockSync } from '../src/services/file-lock';
+import type { Message } from '../src/services/llm';
 import {
   appendSessionMessage,
   appendSessionMessages,
@@ -26,6 +28,7 @@ import {
   deleteSession,
   endSession,
   listProjectSessions,
+  loadSessionHarnessState,
   loadSessionHistoryWithDiagnostics,
   loadSessionMeta,
   loadSessionRestoreBundle,
@@ -35,7 +38,10 @@ import {
 import type { CommandContext } from '../src/commands/types';
 import type { RuntimeSessionRestoredEvent, TranscriptEntry } from '../src/runtime/ui-events';
 import { createContextUsageSnapshot } from '../src/services/model-context';
-import { materializeLegacyThreadV1 } from '../src/runtime/legacy-thread-materializer';
+import {
+  materializeLegacyThreadV1,
+  openSessionStorageV1,
+} from '../src/runtime/legacy-thread-materializer';
 import type { ThreadTranscriptHistorySource } from '../src/runtime/thread-session-index';
 import type { ThreadSessionRuntimeActivationV1 } from '../src/runtime/thread-session-view';
 import {
@@ -209,7 +215,11 @@ describe('session commands', () => {
     expect(ctx.getSession?.()?.endTime).toBeUndefined();
   });
 
-  function createV2OnlySession(userContent: string, assistantContent: string): SessionMeta {
+  function createV2OnlySession(
+    userContent: string,
+    assistantContent: string,
+    priorHistory: readonly Message[] = []
+  ): SessionMeta {
     const session = createSession(projectDir, 'gpt-4o');
     const materialized = materializeLegacyThreadV1({
       projectPath: realpathSync(projectDir),
@@ -263,6 +273,7 @@ describe('session commands', () => {
     new ThreadTurnCommitJournalV1(store).commit({
       turnId,
       history: [
+        ...priorHistory,
         { role: 'user', content: userContent },
         { role: 'assistant', content: assistantContent },
       ],
@@ -789,5 +800,168 @@ describe('session commands', () => {
     } finally {
       rmSync(otherProject, { recursive: true, force: true });
     }
+  });
+
+  test('/fork inherits completed text while excluding later interrupted and execution state', async () => {
+    const source = createV2OnlySession('fork source prompt', 'fork source answer', [
+      { role: 'system', content: 'old authority' },
+      { role: 'user', content: '[Orion Code Context State v2]\nold task' },
+      { role: 'assistant', content: 'I will continue from this Orion Code Context State.' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          { id: 'read-old', type: 'function', function: { name: 'read_file', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool', content: 'old tool receipt', tool_call_id: 'read-old' },
+    ]);
+    const opened = openSessionStorageV1(projectDir, source.id);
+    if (!('store' in opened)) throw new Error('Fixture is missing its durable Thread.');
+    const parent = opened.store;
+    const completed = Object.values(parent.loadProjection().turns).find(turn => turn.commit)!;
+    const tail = randomUUID();
+    parent.appendDurable({
+      turnId: tail,
+      payload: { type: 'turn.started', data: { mode: 'build', input: 'interrupted fork tail' } },
+    });
+    new ThreadTurnCommitJournalV1(parent).commit({
+      turnId: tail,
+      history: [{ role: 'user', content: 'interrupted fork tail' }],
+      taskContextState: { ledger: [], updatedAt: Date.now() },
+      taskContextRevision: 0,
+      terminal: { status: 'interrupted', reason: 'fixture cancellation' },
+    });
+    parent.appendDurable({
+      turnId: tail,
+      payload: { type: 'turn.interrupted', data: { reason: 'fixture cancellation' } },
+    });
+    const cursor = parent.getCursor();
+    const { ctx, restored } = makeContext('tui');
+    ctx.setSession?.(source);
+    ctx.activateSessionRuntime = async child => ctx.setSession?.(child);
+
+    const fork = await findCommand('fork')!.execute(ctx, '');
+
+    const child = restored.at(-1)!;
+    expect(fork).toMatchObject({ success: true, output: expect.stringContaining(child.id) });
+    expect(child.id).not.toBe(source.id);
+    expect(child.forkedFrom).toEqual({ sessionId: source.id, turnId: completed.turnId });
+    expect(loadSessionRestoreBundle(child.id).history.messages).toEqual([
+      { role: 'user', content: 'fork source prompt' },
+      { role: 'assistant', content: 'fork source answer' },
+    ]);
+    expect(loadSessionHarnessState(child.id)).toBeNull();
+    expect(parent.getCursor()).toBe(cursor);
+    expect(loadSessionRestoreBundle(source.id).history.messages).toEqual([
+      { role: 'user', content: 'interrupted fork tail' },
+    ]);
+  });
+
+  test('/fork rejects a foreign workspace, missing completed commit or damaged source', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'orion-fork-foreign-'));
+    try {
+      const foreign = createSession(workspace, 'gpt-4o');
+      const incomplete = createIncompleteV2Session();
+      const damaged = createV2OnlySession('fork damage source', 'fork damage reply');
+      const opened = openSessionStorageV1(projectDir, damaged.id);
+      if (!('store' in opened)) throw new Error('Fixture is missing its durable Thread.');
+      const log = join(
+        getProjectThreadsV2Dir(projectDir),
+        opened.store.threadId + '.events.v1.jsonl'
+      );
+      const before = listProjectSessions(projectDir).map(session => session.id);
+      writeFileSync(log, readFileSync(log, 'utf8').replace('fork damage reply', 'altered reply'));
+      const { ctx } = makeContext('tui');
+      ctx.setSession?.(incomplete);
+      ctx.activateSessionRuntime = jest.fn();
+      const fork = findCommand('fork')!;
+
+      expect(await fork.execute(ctx, foreign.id)).toMatchObject({
+        success: false,
+        error: 'Source session not found in this workspace.',
+      });
+      expect(await fork.execute(ctx, incomplete.id)).toMatchObject({
+        success: false,
+        error: expect.stringContaining('No verified completed turn'),
+      });
+      await expect(fork.execute(ctx, damaged.id)).rejects.toThrow();
+      expect(ctx.activateSessionRuntime).not.toHaveBeenCalled();
+      expect(ctx.getSession?.()?.id).toBe(incomplete.id);
+      expect(listProjectSessions(projectDir).map(session => session.id)).toEqual(before);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  test('/fork leaves no selectable child when activation fails', async () => {
+    const source = createV2OnlySession('fork activation source', 'fork activation answer');
+    const { ctx } = makeContext('tui');
+    ctx.setSession?.(source);
+    const before = listProjectSessions(projectDir).map(session => session.id);
+    const activate = jest.fn(async () => {
+      throw new Error('failed child activation');
+    });
+    ctx.activateSessionRuntime = activate;
+
+    await expect(findCommand('fork')!.execute(ctx, source.id)).rejects.toThrow(
+      'failed child activation'
+    );
+    expect(activate).toHaveBeenCalledTimes(1);
+    expect(ctx.getSession?.()?.id).toBe(source.id);
+    expect(listProjectSessions(projectDir).map(session => session.id)).toEqual(before);
+  });
+
+  test('/fork preserves a valid child opened by a different runtime', async () => {
+    const source = createV2OnlySession('fork ownership source', 'fork ownership answer');
+    const { ctx } = makeContext('tui');
+    ctx.setSession?.(source);
+    let release: (() => void) | undefined;
+    const activate = jest.fn(async (child: SessionMeta) => {
+      const opened = openSessionStorageV1(projectDir, child.id);
+      if (!('store' in opened)) throw new Error('Fork did not materialize.');
+      release = acquireFileLockSync(opened.store.runtimeOwnerPath, { waitMs: 0 });
+      throw new Error('child activation returned a wrapped error');
+    });
+    ctx.activateSessionRuntime = activate;
+
+    try {
+      await expect(findCommand('fork')!.execute(ctx, source.id)).rejects.toThrow(
+        'child activation returned a wrapped error'
+      );
+    } finally {
+      release?.();
+    }
+    const child = activate.mock.calls[0][0];
+    expect(ctx.getSession?.()?.id).toBe(source.id);
+    expect(loadSessionMeta(child.id)?.forkedFrom?.sessionId).toBe(source.id);
+    expect(loadSessionRestoreBundle(child.id).history.messages.at(-1)?.content).toBe(
+      'fork ownership answer'
+    );
+  });
+
+  test('/fork retains a child with a durable start and no terminal commit', async () => {
+    const source = createV2OnlySession('fork crash source', 'fork crash answer');
+    const { ctx } = makeContext('tui');
+    ctx.setSession?.(source);
+    const activeTurn = randomUUID();
+    const activate = jest.fn(async (child: SessionMeta) => {
+      const opened = openSessionStorageV1(projectDir, child.id);
+      if (!('store' in opened)) throw new Error('Fork did not materialize.');
+      opened.store.appendDurable({
+        turnId: activeTurn,
+        payload: { type: 'turn.started', data: { mode: 'build', input: 'unfinished child task' } },
+      });
+      throw new Error('other runtime exited before commit');
+    });
+    ctx.activateSessionRuntime = activate;
+    await expect(findCommand('fork')!.execute(ctx, source.id)).rejects.toThrow(
+      'other runtime exited before commit'
+    );
+    const child = activate.mock.calls[0][0];
+    expect(ctx.getSession?.()?.id).toBe(source.id);
+    const stored = openSessionStorageV1(projectDir, child.id);
+    if (!('store' in stored)) throw new Error('Fork lost its durable Thread.');
+    expect(stored.store.loadProjection().turns[activeTurn]).toMatchObject({ status: 'active' });
   });
 });

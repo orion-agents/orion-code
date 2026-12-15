@@ -272,6 +272,7 @@ export function threadEventStorePerformanceCountersV1(): ThreadEventStorePerform
  */
 export class ThreadEventStore {
   readonly logPath: string;
+  readonly runtimeOwnerPath: string;
   readonly projectionPath: string;
   readonly headPath: string;
   readonly compactStatePath: string;
@@ -298,6 +299,7 @@ export class ThreadEventStore {
       );
     }
     this.logPath = join(rootDir, `${threadId}.events.v1.jsonl`);
+    this.runtimeOwnerPath = `${this.logPath}.runtime-owner`;
     this.projectionPath = join(rootDir, `${threadId}.projection.v1.json`);
     this.headPath = join(rootDir, `${threadId}.head.v1.json`);
     this.compactStatePath = join(rootDir, `${threadId}.compact-state.v1.json`);

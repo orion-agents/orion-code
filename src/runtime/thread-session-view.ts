@@ -1,7 +1,9 @@
 import type { Message } from '../services/llm';
+import { stripSyntheticCompactMessages } from '../services/compact/compact';
 import { realpathSync } from 'fs';
 import { resolve } from 'path';
 import { openSessionCheckpointStorageV1, openSessionStorageV1 } from './legacy-thread-materializer';
+import { digestRuntimeValue } from './protocol/canonical';
 import type { RuntimeEventEnvelopeV1 } from './protocol/runtime-protocol-v1';
 import {
   normalizeSessionModelHistoryV1,
@@ -28,6 +30,7 @@ import {
   type ThreadResumeDisplayV1,
 } from './thread-session-index';
 import type { PlanReviewProjectionV1 } from './thread-projection';
+import { parseTurnCommitV1 } from './turn-commit';
 
 export type {
   ThreadSessionTranscriptMessageV1,
@@ -135,6 +138,42 @@ export function loadThreadSessionViewV1(
   sessionId: string
 ): ThreadSessionViewV1 | undefined {
   return openThreadSessionViewV1(projectPath, sessionId)?.view;
+}
+
+/** Capture only conversational context from a completed, durable source turn. */
+export function captureSessionForkHistory(
+  projectPath: string,
+  sessionId: string
+): { readonly turnId: string; readonly messages: readonly Message[] } | undefined {
+  const opened = openSessionStorageV1(projectPath, sessionId);
+  if (!('store' in opened)) return undefined;
+
+  const projection = opened.store.loadProjection();
+  const boundary = Object.values(projection.turns)
+    .filter(turn => turn.mode !== 'maintenance' && turn.status === 'completed' && turn.commit)
+    .sort((left, right) => (right.terminalSeq ?? 0) - (left.terminalSeq ?? 0))[0];
+  if (!boundary?.commit) return undefined;
+
+  const commit = parseTurnCommitV1(boundary.commit.receipt);
+  if (
+    commit.threadId !== projection.threadId ||
+    commit.turnId !== boundary.turnId ||
+    commit.digest !== boundary.commit.digest ||
+    commit.terminal !== 'completed'
+  ) {
+    throw new ThreadSessionViewError('The source turn does not have a valid completed receipt.');
+  }
+  const history: unknown = JSON.parse(commit.history);
+  if (!Array.isArray(history) || digestRuntimeValue(history) !== commit.historyDigest) {
+    throw new ThreadSessionViewError('The source turn model history is invalid.');
+  }
+  const { conversation } = stripSyntheticCompactMessages(parseModelHistory(history));
+  const messages = conversation
+    .filter(
+      message => (message.role === 'user' || message.role === 'assistant') && message.content.trim()
+    )
+    .map(({ role, content }) => ({ role, content }));
+  return messages.length > 0 ? { turnId: boundary.turnId, messages } : undefined;
 }
 
 /** Capture the restore view and retain its already-verified Store for Runtime activation. */

@@ -399,7 +399,7 @@ function pinnedContextMessages(options: CompactOptions): Message[] {
   return [];
 }
 
-function stripSyntheticCompactMessages(messages: readonly Message[]): {
+export function stripSyntheticCompactMessages(messages: readonly Message[]): {
   priorSummary?: Message;
   conversation: Message[];
 } {

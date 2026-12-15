@@ -10,8 +10,10 @@ import {
   readFileSync,
   appendFileSync,
   readdirSync,
+  mkdirSync,
   renameSync,
   unlinkSync,
+  rmSync,
   statSync,
   promises as fsPromises,
 } from 'fs';
@@ -36,7 +38,7 @@ import {
 } from './config-dir';
 import { getProjectSessionFollowupQueuePath } from '../product/paths';
 import { atomicWriteFileSync } from './atomic-write';
-import { withFileLockSync } from './file-lock';
+import { FileLockBusyError, withFileLockSync } from './file-lock';
 import { deleteSessionIndex, updateSessionIndex, updateSessionIndexBatch } from './session-index';
 import { assertToolCallGroups, sealToolCallGroups } from './compact/tool-call-groups';
 import { redactTraceText } from './redaction';
@@ -76,6 +78,7 @@ import type {
   SessionHistoryResolvedSourceV1,
 } from '../runtime/session-history-recovery';
 import { parseTurnCommitV1 } from '../runtime/turn-commit';
+import { ThreadEventStore } from '../runtime/thread-event-store';
 import {
   summarizeHarnessStateForMeta,
   upgradeHarnessState,
@@ -114,6 +117,8 @@ export interface SessionMeta {
   cwd?: string;
   /** Origin of externally driven sessions. Legacy and interactive sessions omit it. */
   source?: 'acp';
+  /** Durable source boundary of a conversation-only fork. */
+  forkedFrom?: { readonly sessionId: string; readonly turnId: string };
   /** 使用的模型 */
   model: string;
   /** 开始时间 (timestamp ms) */
@@ -1632,11 +1637,22 @@ export function createSession(
   model: string,
   options?: { readonly gitBranch?: string; readonly source?: SessionMeta['source'] }
 ): SessionMeta {
+  const session = newSessionMeta(projectPath, model, options);
+  saveSessionMeta(session);
+  rememberLastActiveSession(session);
+  return session;
+}
+
+function newSessionMeta(
+  projectPath: string,
+  model: string,
+  options?: { readonly gitBranch?: string; readonly source?: SessionMeta['source'] }
+): SessionMeta {
   ensureConfigDir();
   const canonicalProjectPath = resolveProjectPath(projectPath);
   const now = Date.now();
 
-  const session: SessionMeta = {
+  return {
     id: randomUUID(),
     projectPath: canonicalProjectPath,
     projectKey: encodeProjectPath(canonicalProjectPath),
@@ -1655,10 +1671,62 @@ export function createSession(
     tokenCount: 0,
     cost: 0,
   };
+}
 
-  saveSessionMeta(session);
-  rememberLastActiveSession(session);
-  return session;
+/** Publish a fork only after its entire conversation seed is durable. */
+export function createForkedSession(
+  projectPath: string,
+  model: string,
+  source: NonNullable<SessionMeta['forkedFrom']>,
+  history: readonly Pick<SessionMessage, 'role' | 'content'>[]
+): SessionMeta {
+  const child = newSessionMeta(projectPath, model);
+  const seed =
+    history
+      .map(({ role, content }) => JSON.stringify({ role, content, timestamp: child.startTime }))
+      .join('\n') + '\n';
+  child.forkedFrom = source;
+  child.messageCount = history.length;
+  child.historySizeBytes = Buffer.byteLength(seed);
+  ensureProjectDir(child.projectPath);
+  const seedPath = getProjectSessionMessagesPath(child.projectPath, child.id);
+  atomicWriteFileSync(seedPath, seed, { mode: 0o600, fsync: true, createOnly: true });
+  try {
+    saveSessionMeta(child);
+  } catch (error) {
+    rmSync(getProjectSessionMetaPath(child.projectPath, child.id), { force: true });
+    rmSync(seedPath, { force: true });
+    throw error;
+  }
+  return child;
+}
+
+/** Discard a failed fork only while no Runtime can use its new Thread. */
+export function discardUnopenedFork(child: SessionMeta): void {
+  if (!child.forkedFrom) return;
+  try {
+    const threadsDir = getProjectThreadsV2Dir(child.projectPath);
+    mkdirSync(threadsDir, { recursive: true, mode: 0o700 });
+    // Fresh Session UUIDs are retained as Thread IDs by the materializer.
+    const store = new ThreadEventStore(threadsDir, child.id);
+    withFileLockSync(
+      store.runtimeOwnerPath,
+      () => {
+        const opened = readLastActiveSessionId(getLastActiveSessionPath(child.projectPath));
+        const seedCursor =
+          loadThreadCutoverIndexV1(child.projectPath)?.sessions[child.id]?.cursor ?? 0;
+        const hasNewTurn = Object.values(store.loadProjection().turns).some(
+          turn => turn.startedSeq > seedCursor
+        );
+        if (opened !== child.id && !hasNewTurn) deleteSession(child.id);
+      },
+      { waitMs: 0 }
+    );
+  } catch (error) {
+    if (!(error instanceof FileLockBusyError)) {
+      debugError('session-storage.discardUnopenedFork', error, child.id);
+    }
+  }
 }
 
 /**
@@ -3252,7 +3320,7 @@ function restoreLegacyHarnessState(
   const sidecarPath = getProjectSessionHarnessPath(session.projectPath, session.id);
   const sidecar = existsSync(sidecarPath) ? parseHarnessSidecarFile(sidecarPath) : null;
   const state = sidecar?.state ?? session.harnessState ?? null;
-  if (!state && messages.length === 0) return null;
+  if (!state && (session.forkedFrom || messages.length === 0)) return null;
   return upgradeHarnessState(state, {
     cwd: session.cwd ?? session.projectPath,
     messages: messages.map(message => structuredClone(message)),

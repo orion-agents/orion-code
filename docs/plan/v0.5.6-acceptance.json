@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 2,
+  "base": "6f0dd734031fabd3bd0ee86c76a6b2c83c0ee9b1",
+  "plan": "docs/plan/v0.5.6-plan.md",
+  "projectGoal": "docs/goals/orion-code-项目级目标.md",
+  "requirements": [
+    {
+      "id": "FORK-01",
+      "goal": "可核查的会话派生和保留上下文",
+      "goalRefs": [
+        "遇到长任务、失败或中断，Orion 能保留目标、上下文、已完成的工作和验证证据，并从正确位置继续。"
+      ],
+      "paths": [
+        "src/commands/registry.ts",
+        "src/commands/session-commands.ts",
+        "src/commands/session-command-handlers.ts",
+        "src/runtime/thread-session-view.ts",
+        "src/services/compact/compact.ts",
+        "tests/session-commands.test.ts",
+        "tests/command-migration.test.ts",
+        "tests/command-module-boundaries.test.ts"
+      ],
+      "checks": ["fork.durable-boundary"]
+    },
+    {
+      "id": "FORK-02",
+      "goal": "继承会话上下文时保持执行与状态隔离",
+      "goalRefs": [
+        "工具调用、权限决定与结果归属清晰，遇到超时、断流或执行失败时能正确恢复，避免重复执行已完成的操作。"
+      ],
+      "paths": [
+        "src/runtime/agent-runtime-controller.ts",
+        "src/runtime/orion-runtime-v1.ts",
+        "src/runtime/thread-event-store.ts",
+        "src/services/session-storage.ts",
+        "tests/session-commands.test.ts",
+        "tests/session-storage.test.ts"
+      ],
+      "checks": ["fork.isolated-state"]
+    },
+    {
+      "id": "VERIFY-01",
+      "goal": "通过实际 CLI 与外部记录验收",
+      "goalRefs": [
+        "独立验证改动和测试结果，记录任务成功率、人工介入、恢复结果、工具与模型调用、耗时和资源消耗。"
+      ],
+      "paths": [
+        "docs/plan/v0.5.6-plan.md",
+        "docs/plan/v0.5.6-acceptance.json",
+        "docs/cli-guide.md",
+        "scripts/smoke/tui-session-fork-pty-smoke.py"
+      ],
+      "checks": ["fork.pty-restart-isolation"]
+    }
+  ]
+}
