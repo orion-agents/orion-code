@@ -471,6 +471,68 @@ describe('LLMService', () => {
     });
   });
 
+  describe('chatStream final message snapshot', () => {
+    test.each([
+      {
+        scenario: 'a snapshot without any prior delta',
+        prefix: '',
+        delta: undefined,
+        snapshot: '完整回复',
+        chunks: ['完整回复'],
+      },
+      {
+        scenario: 'a snapshot extending the streamed prefix',
+        prefix: '完整',
+        delta: undefined,
+        snapshot: '完整回复',
+        chunks: ['完整', '回复'],
+      },
+      {
+        scenario: 'a delta alongside its snapshot',
+        prefix: '完整',
+        delta: '回',
+        snapshot: '完整回复',
+        chunks: ['完整', '回复'],
+      },
+      {
+        scenario: 'a snapshot that repeats the streamed text',
+        prefix: '完整回复',
+        delta: undefined,
+        snapshot: '完整回复',
+        chunks: ['完整回复'],
+      },
+      {
+        scenario: 'a snapshot that disagrees with text already shown',
+        prefix: 'original text',
+        delta: undefined,
+        snapshot: 'replacement text',
+        chunks: ['original text'],
+      },
+    ])('preserves append-only text for $scenario', async ({ prefix, delta, snapshot, chunks }) => {
+      const llm = new LLMService({ apiKey: 'test-key', model: 'gpt-4o' });
+      const create = jest.fn(async function* () {
+        yield { choices: [{ delta: { content: prefix } }] };
+        yield {
+          choices: [
+            {
+              delta: { content: delta },
+              message: { content: snapshot },
+              finish_reason: 'stop',
+            },
+          ],
+        };
+      });
+      (llm as any).client = { chat: { completions: { create } } };
+      const onChunk = jest.fn();
+
+      const result = await llm.chatStream([{ role: 'user', content: 'Reply' }], onChunk);
+
+      expect(result).toMatchObject({ content: chunks.join(''), finishReason: 'stop' });
+      expect(onChunk.mock.calls.map(([text]) => text)).toEqual(chunks);
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('chatStream tool calls', () => {
     test('parses multiple tool calls from a single streaming delta chunk', async () => {
       const llm = new LLMService({

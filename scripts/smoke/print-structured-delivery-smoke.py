@@ -63,6 +63,12 @@ class FixtureProvider(BaseHTTPRequestHandler):
         elif prompt == "compatible" and not tools:
             self.chunk({"content": "interim text outside the final reply"})
             self.tool("read_file", {"path": "sample.txt"}, 0)
+        elif prompt == "split final message":
+            self.chunk({"content": REPORT[:9]})
+            self.end_stream("stop", message=REPORT)
+        elif prompt == "check snapshot history":
+            count = sum(m["role"] == "assistant" and m["content"] == REPORT for m in messages)
+            self.answer("SNAPSHOT_HISTORY_OK" if count == 1 else "Final reply missing from history")
         else:
             reply = {
                 "mismatch": '{"date":42}',
@@ -104,12 +110,15 @@ class FixtureProvider(BaseHTTPRequestHandler):
             else "process interaction did not finish as expected"
         )
 
-    def chunk(self, delta, finish=None):
+    def chunk(self, delta, finish=None, *, message=None):
+        choice = {"index": 0, "delta": delta, "finish_reason": finish}
+        if message is not None:
+            choice["message"] = {"role": "assistant", "content": message}
         chunk = {
             "id": "chatcmpl-orion-delivery",
             "object": "chat.completion.chunk",
             "model": "mock-print-delivery",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            "choices": [choice],
         }
         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
         self.wfile.flush()
@@ -127,8 +136,8 @@ class FixtureProvider(BaseHTTPRequestHandler):
         }]})
         self.end_stream("tool_calls")
 
-    def end_stream(self, reason):
-        self.chunk({}, reason)
+    def end_stream(self, reason, *, message=None):
+        self.chunk({}, reason, message=message)
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
@@ -263,6 +272,19 @@ def verify_delivery(server, workspace, command, env):
     assert plain.returncode == 0, plain
     assert report.read_text() == "literal flag prompt\n"
     assert json.loads(plain.stdout)["content"] == "literal flag prompt"
+
+    snapshot = run([*output_args, "split final message"])
+    rows = result_records(snapshot.stdout, snapshot.returncode, 0)
+    assert report.read_text(encoding="utf-8") == REPORT + "\n"
+    assert "".join(row["delta"] for row in rows if row["type"] == "item.delta") == REPORT
+    assert [row.get("content") for row in rows if row["type"] == "item.completed"] == [REPORT]
+    resumed = run(["--resume", rows[-1]["sessionId"], "check snapshot history"])
+    resumed_rows = result_records(resumed.stdout, resumed.returncode, 0)
+    assert resumed_rows[-1]["sessionId"] == rows[-1]["sessionId"]
+    assert any(row.get("content") == "SNAPSHOT_HISTORY_OK" for row in resumed_rows)
+    for prompt in ("split final message", "check snapshot history"):
+        assert sum(name == prompt for name, _ in server.requests) == 1
+    print("PRINT_FINAL_SNAPSHOT_DELIVERY_AND_RESUME_OK")
 
     report.write_text(PREVIOUS, encoding="utf-8")
     with subprocess.Popen(

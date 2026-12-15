@@ -27,6 +27,7 @@ import {
 } from './provider-resilience';
 import { assertToolCallGroups } from './compact/tool-call-groups';
 import { estimateMessagesTokens } from '../utils/token-estimate';
+import { hasVisibleAssistantText } from '../utils/terminal-text';
 import {
   buildProviderEffortParams,
   resolveEffort,
@@ -976,58 +977,88 @@ export class LLMService {
       const bufferForRecovery = visibleStreamText.length > 0;
       const toolCallsMap = new Map<number, StreamToolCall>();
 
-      for await (const chunk of stream) {
-        throwIfAborted(signal);
-        const choice = chunk.choices?.[0];
-        const delta = choice?.delta;
-        const message = choice?.message;
-        const text = delta?.content ?? (content ? '' : (message?.content ?? ''));
-        if (text) {
-          content += text;
-          emitStreamText(text, bufferForRecovery, reporter);
-        }
-        if (delta?.reasoning_content) onThinkingText?.(delta.reasoning_content);
+      try {
+        for await (const chunk of stream) {
+          throwIfAborted(signal);
+          const choice = chunk.choices?.[0];
+          const delta = choice?.delta;
+          const message = choice?.message;
+          const deltaText = delta?.content ?? '';
+          const snapshotText = message?.content;
+          // Keep the streamed prefix and emit only what a full message adds to it.
+          const text =
+            typeof snapshotText === 'string' && snapshotText.startsWith(content + deltaText)
+              ? snapshotText.slice(content.length)
+              : deltaText;
+          if (text) {
+            content += text;
+            emitStreamText(text, bufferForRecovery, reporter);
+          }
+          if (delta?.reasoning_content) onThinkingText?.(delta.reasoning_content);
 
-        const calls = delta?.tool_calls ?? message?.tool_calls ?? [];
-        if (calls.length > 0) {
-          reporter?.onToolCallDelta();
-          if (process.env.ORION_CODE_DEBUG_TOOLS === 'true') {
-            console.log('[DEBUG] Raw chunk:', JSON.stringify(chunk, null, 2));
+          const calls = delta?.tool_calls ?? message?.tool_calls ?? [];
+          if (calls.length > 0) {
+            reporter?.onToolCallDelta();
+            if (process.env.ORION_CODE_DEBUG_TOOLS === 'true') {
+              console.log('[DEBUG] Raw chunk:', JSON.stringify(chunk, null, 2));
+            }
+          }
+          for (const [position, call] of calls.entries()) {
+            const index = call.index ?? position;
+            const previous = toolCallsMap.get(index);
+            if (!delta?.tool_calls && !call.id && !previous) continue;
+            const fragment = call.function?.arguments ?? '';
+            // Some gateways use message frames for deltas. A full named call
+            // in a message frame can also carry the authoritative snapshot.
+            const snapshot =
+              !delta?.tool_calls && call.function?.name && parseStreamToolArguments(fragment);
+            toolCallsMap.set(index, {
+              id: call.id ?? previous?.id ?? 'call_' + index,
+              type: 'function',
+              function: {
+                name: call.function?.name || previous?.function.name || '',
+                arguments: snapshot ? fragment : (previous?.function.arguments ?? '') + fragment,
+              },
+            });
+          }
+
+          if (chunk.usage) {
+            usage = this.annotateEffortUsage(
+              extractLLMUsage(chunk.usage, chunk, chunk.id ?? providerRequestId),
+              route.effort
+            );
+          }
+          providerRequestId = chunk.id ?? providerRequestId;
+          usedModel = chunk.model ?? usedModel;
+          endTurn = readEndTurn(chunk) ?? endTurn;
+          const finish = rawFinishReason(choice?.finish_reason);
+          if (finish) {
+            providerFinishReason = finish;
+            reporter?.onFinishReason(finish);
           }
         }
-        for (const [position, call] of calls.entries()) {
-          const index = call.index ?? position;
-          const previous = toolCallsMap.get(index);
-          if (!delta?.tool_calls && !call.id && !previous) continue;
-          const fragment = call.function?.arguments ?? '';
-          // Some gateways use message frames for deltas. A full named call
-          // in a message frame can also carry the authoritative snapshot.
-          const snapshot =
-            !delta?.tool_calls && call.function?.name && parseStreamToolArguments(fragment);
-          toolCallsMap.set(index, {
-            id: call.id ?? previous?.id ?? 'call_' + index,
-            type: 'function',
-            function: {
-              name: call.function?.name || previous?.function.name || '',
-              arguments: snapshot ? fragment : (previous?.function.arguments ?? '') + fragment,
-            },
-          });
+      } catch (error) {
+        if (
+          signal?.aborted ||
+          !(stream instanceof ChatCompletionSseStream) ||
+          !stream.wasBodyInterrupted
+        ) {
+          throw error;
         }
 
-        if (chunk.usage) {
-          usage = this.annotateEffortUsage(
-            extractLLMUsage(chunk.usage, chunk, chunk.id ?? providerRequestId),
-            route.effort
-          );
+        const receivedFinalReply =
+          normalizeFinishReason(providerFinishReason) === 'stop' &&
+          endTurn !== false &&
+          toolCallsMap.size === 0 &&
+          hasVisibleAssistantText(content);
+        if (!receivedFinalReply) {
+          if (content && !providerFinishReason && endTurn !== true) {
+            incompleteAttempt = { model: usedModel, usage };
+          }
+          throw error;
         }
-        providerRequestId = chunk.id ?? providerRequestId;
-        usedModel = chunk.model ?? usedModel;
-        endTurn = readEndTurn(chunk) ?? endTurn;
-        const finish = rawFinishReason(choice?.finish_reason);
-        if (finish) {
-          providerFinishReason = finish;
-          reporter?.onFinishReason(finish);
-        }
+        // A reset while reading optional trailing usage cannot invalidate the
+        // provider's explicit stop for an already received text-only reply.
       }
 
       throwIfAborted(signal);
