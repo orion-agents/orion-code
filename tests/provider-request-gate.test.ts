@@ -276,6 +276,51 @@ describe('ProviderResilienceCoordinator backoff', () => {
     held.release();
     expect(gate.snapshot().activeCount).toBe(0);
   });
+
+  it('gives another provider the slot during backoff and preserves the rate-limited cooldown', async () => {
+    jest.useFakeTimers();
+    const gate = new ProviderRequestGate({ maxConcurrent: 1 });
+    const coordinator = new ProviderResilienceCoordinator({ maxTotalAttempts: 2 }, gate);
+    const transport = jest
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(new Error('rate limited'), { status: 429, headers: { 'retry-after': '2' } })
+      )
+      .mockResolvedValueOnce({ response: 'retried' });
+    const retrying = coordinator.execute(
+      {
+        logicalRequestId: 'rate-limited',
+        operation: 'root_chat',
+        providerKey: 'provider-a',
+        requestedModel: 'model-a',
+      },
+      transport
+    );
+    const started: string[] = [];
+    const sameProvider = gate.acquire(request(0)).then(lease => {
+      started.push('provider-a');
+      lease.release();
+    });
+    const otherProvider = gate.acquire({ priority: 0, providerKey: 'provider-b' }).then(lease => {
+      started.push('provider-b');
+      lease.release();
+    });
+
+    await jest.advanceTimersByTimeAsync(1999);
+    expect(started).toEqual(['provider-b']);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(gate.snapshot('provider-a')).toMatchObject({ activeCount: 0, waitingCount: 1 });
+
+    await jest.advanceTimersByTimeAsync(1);
+    await Promise.all([sameProvider, otherProvider]);
+    await expect(retrying).resolves.toMatchObject({
+      result: 'retried',
+      diagnostics: { retryCount: 1, totalBackoffMs: 2000 },
+    });
+    expect(started).toEqual(['provider-b', 'provider-a']);
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(gate.snapshot()).toMatchObject({ activeCount: 0, waitingCount: 0 });
+  });
 });
 
 function deferred<T>() {

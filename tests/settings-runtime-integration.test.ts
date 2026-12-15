@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { findCommand } from '../src/commands';
@@ -363,6 +364,95 @@ describe('Settings runtime integration', () => {
     });
   });
 
+  it('allows an independent Session to finish during shared-provider retry backoff', async () => {
+    const requests: string[] = [];
+    let markFirstResponse!: () => void;
+    const firstResponse = new Promise<void>(ready => (markFirstResponse = ready));
+    const provider = createServer(async (request, response) => {
+      if (request.method === 'GET') {
+        response.writeHead(200, { 'content-type': 'application/json' }).end('{"data":[]}');
+        return;
+      }
+      let body = '';
+      for await (const bytes of request) body += bytes;
+      const { messages } = JSON.parse(body) as { messages: { role: string; content: string }[] };
+      const prompt = messages.filter(message => message.role === 'user').at(-1)?.content ?? '';
+      requests.push(prompt);
+      if (prompt === 'Wait for retry.') {
+        response
+          .writeHead(503, {
+            'content-type': 'application/json',
+            'retry-after': '8',
+          })
+          .end('{"error":{"message":"Fixture service is temporarily unavailable"}}');
+        markFirstResponse();
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      const event = {
+        id: 'peer-reply',
+        model: 'reasoner-wire',
+        choices: [{ index: 0, delta: { content: 'Peer completed.' }, finish_reason: 'stop' }],
+      };
+      response.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+    });
+    await new Promise<void>(ready => provider.listen(0, '127.0.0.1', ready));
+    const address = provider.address();
+    if (!address || typeof address === 'string') throw new Error('No fixture provider port.');
+    writeRuntimeConfig({ baseUrl: `http://127.0.0.1:${address.port}/v1` });
+
+    const owner = await createProductUiRuntime({ cwd: root });
+    const kernel = owner.workspaceRuntimeKernel!;
+    const peer = await createProductUiRuntime({ cwd: root, workspaceRuntimeKernel: kernel });
+    // Model five concurrent requests so the two Sessions contend for the last slot.
+    const busy = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        kernel.providerRequestGate.acquire({ priority: 0, providerKey: 'fixture-load' })
+      )
+    );
+    const firstAbort = new AbortController();
+    const runnerOptions = { approvalHandler: async () => false };
+    const firstRunner = owner.createAgentRunner!(createUiEvents(), runnerOptions);
+    const peerUi = createUiEvents();
+    const peerRunner = peer.createAgentRunner!(peerUi, runnerOptions);
+    let firstFinished = false;
+    const firstRun = firstRunner
+      .runInput('Wait for retry.', { abortSignal: firstAbort.signal })
+      .finally(() => (firstFinished = true));
+    try {
+      await Promise.race([
+        firstResponse,
+        firstRun.then(() => {
+          throw new Error('The first Session ended before the HTTP fixture responded.');
+        }),
+      ]);
+      await peerRunner.runInput('Finish independently.', {
+        abortSignal: AbortSignal.timeout(2500),
+      });
+      expect(requests).toEqual(['Wait for retry.', 'Finish independently.']);
+      expect(peerUi.finalize).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ content: 'Peer completed.' })
+      );
+      expect(firstFinished).toBe(false);
+      expect(kernel.providerRequestGate.snapshot()).toMatchObject({
+        activeCount: 5,
+        waitingCount: 0,
+      });
+    } finally {
+      firstAbort.abort();
+      await Promise.allSettled([firstRun]);
+      busy.forEach(lease => lease.release());
+      try {
+        await peer.shutdown();
+        await owner.shutdown();
+      } finally {
+        provider.closeAllConnections();
+        await new Promise<void>(closed => provider.close(() => closed()));
+      }
+    }
+  });
+
   it('does not turn a failed product shutdown into success on retry', async () => {
     writeRuntimeConfig({});
     const runtime = await createProductUiRuntime({ cwd: root });
@@ -467,6 +557,7 @@ describe('Settings runtime integration', () => {
     globalEffort?: 'low';
     projectEffort?: 'high';
     defaultModel?: 'reasoner' | 'alternate';
+    baseUrl?: string;
     alternateSupportedLevels?: Array<'minimal' | 'low' | 'medium' | 'high'>;
   }): void {
     writeFileSync(
@@ -479,7 +570,7 @@ describe('Settings runtime integration', () => {
           providers: [
             {
               id: 'test-provider',
-              baseUrl: 'https://example.invalid/v1',
+              baseUrl: options.baseUrl ?? 'https://example.invalid/v1',
               apiKey: 'test-key',
               protocol: 'openai-completions',
             },

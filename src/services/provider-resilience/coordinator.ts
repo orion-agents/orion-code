@@ -208,6 +208,9 @@ export class ProviderResilienceCoordinator {
               incrementDiagnosticMetric('provider.stream_recovery');
             }
 
+            // Cooldown controls admission while this attempt releases its slot.
+            gateLease?.release();
+            gateLease = undefined;
             await this.sleep(delay, ctx.abortSignal);
             break;
 
