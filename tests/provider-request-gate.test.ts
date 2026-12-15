@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import {
   ProviderRequestGate,
   ProviderResilienceCoordinator,
@@ -320,6 +321,44 @@ describe('ProviderResilienceCoordinator backoff', () => {
     expect(started).toEqual(['provider-b', 'provider-a']);
     expect(transport).toHaveBeenCalledTimes(2);
     expect(gate.snapshot()).toMatchObject({ activeCount: 0, waitingCount: 0 });
+  });
+
+  it('removes cancellation listeners after repeated backoffs on the same signal', async () => {
+    jest.useFakeTimers();
+    const coordinator = new ProviderResilienceCoordinator({ maxTotalAttempts: 2 });
+    const abort = new AbortController();
+    const temporaryFailure = Object.assign(new Error('retry'), { status: 503 });
+    const context = {
+      logicalRequestId: 'repeated-backoffs',
+      operation: 'root_chat' as const,
+      providerKey: 'provider-a',
+      requestedModel: 'model-a',
+      abortSignal: abort.signal,
+    };
+
+    for (let index = 0; index < 12; index++) {
+      const transport = jest
+        .fn()
+        .mockRejectedValueOnce(temporaryFailure)
+        .mockResolvedValueOnce({ response: 'recovered' });
+      const execution = coordinator.execute(context, transport);
+      await jest.advanceTimersByTimeAsync(500);
+      await expect(execution).resolves.toMatchObject({ result: 'recovered' });
+      expect(transport).toHaveBeenCalledTimes(2);
+    }
+    expect(getEventListeners(abort.signal, 'abort')).toHaveLength(0);
+
+    const transport = jest.fn().mockRejectedValue(temporaryFailure);
+    const interrupted = coordinator.execute(context, transport);
+    const outcome = expect(interrupted).rejects.toMatchObject({
+      diagnostics: { finalState: 'aborted' },
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(getEventListeners(abort.signal, 'abort')).toHaveLength(1);
+    abort.abort();
+    await outcome;
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(getEventListeners(abort.signal, 'abort')).toHaveLength(0);
   });
 });
 

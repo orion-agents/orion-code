@@ -18,3 +18,15 @@ HTTP Provider. Fill the other slots, return HTTP 503 with Retry-After to one Ses
 the second Session can finish while the first is still waiting. Use a deterministic 429 test to
 verify an independent provider can start during the wait and that the rate-limited provider
 only resumes after its cooldown.
+
+## Retire cancellation listeners after backoff
+
+Timer expiry resolves the delay while its cancel listener stays attached to the request's
+signal. A long turn can use one signal for many provider calls. Recovered attempts leave one
+listener each until that signal aborts or is collected.
+
+Use one settlement path to remove the listener after either timer expiry or cancellation.
+Run repeated 503-then-success responses over loopback HTTP through the workspace Runtime's
+provider client with one signal. Measure registered listeners after every recovery and after
+cancelling a pending delay. Verify that the cancelled request never retries.
+[Codex current retry loop](https://github.com/openai/codex/blob/a1ff1703b360af16d2c905a7536ba9ba41500425/codex-rs/codex-client/src/retry.rs#L95-L116)
