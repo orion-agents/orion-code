@@ -29,6 +29,7 @@ export function acpPausedOutcome(
 ): PromptResponse {
   switch (reasonCode) {
     case 'goal_token_budget':
+    case 'provider_output_limit':
       return { stopReason: 'max_tokens', _meta: { orion: { reasonCode } } };
     case 'goal_time_budget':
     case 'provider_preflight_budget':
