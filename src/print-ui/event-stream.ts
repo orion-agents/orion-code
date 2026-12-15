@@ -28,7 +28,7 @@ interface PrintItem {
   role?: 'assistant';
   tool?: string;
   receiptDigest?: string;
-  processReceiptEvent?: RuntimeEventEnvelopeV1;
+  shellReceiptEvent?: RuntimeEventEnvelopeV1;
 }
 
 type PrintEvent =
@@ -243,7 +243,7 @@ export class PrintEventStreamV1 {
     } else if (payload.type === 'tool.receipt' && item.tool) {
       item.receiptDigest = payload.data.receiptDigest;
       if (item.tool === 'exec_command' || item.tool === 'process_session') {
-        item.processReceiptEvent = event;
+        item.shellReceiptEvent = event;
       }
     } else if (
       payload.type === 'item.completed' ||
@@ -264,7 +264,7 @@ export class PrintEventStreamV1 {
           name: item.tool,
           status: status[payload.type],
           ...(item.receiptDigest ? { receiptDigest: item.receiptDigest } : {}),
-          ...readProcessMetadata(item, itemId, event),
+          ...readShellMetadata(item, itemId, event),
         });
       } else if (payload.type === 'item.completed') {
         if (this.captureFinalReply) this.lastAssistantReply = payload.data.content;
@@ -275,19 +275,34 @@ export class PrintEventStreamV1 {
   }
 }
 
-function readProcessMetadata(
+function readShellMetadata(
   item: PrintItem,
   itemId: string,
   event: RuntimeEventEnvelopeV1
-): ProcessToolMetadata | undefined {
-  if (!item.tool || !item.processReceiptEvent) return undefined;
+): Partial<ProcessToolMetadata> | undefined {
+  if (!item.tool || !item.shellReceiptEvent) return undefined;
   try {
     const receipt = validateDurableToolInvocationReceiptV1({
       item: { itemId, toolName: item.tool },
       terminalEvent: event,
-      factEvent: item.processReceiptEvent,
+      factEvent: item.shellReceiptEvent,
     });
-    return projectProcessMetadata(receipt.result.metadata);
+    const metadata = receipt.result.metadata;
+    const processMetadata = projectProcessMetadata(metadata);
+    if (processMetadata) return processMetadata;
+
+    const exitCode = metadata?.exitCode;
+    if (
+      receipt.toolName === 'exec_command' &&
+      receipt.terminalPhase === 'execute' &&
+      (receipt.terminal === 'completed' || receipt.terminal === 'failed') &&
+      metadata?.processId === undefined &&
+      typeof exitCode === 'number' &&
+      Number.isSafeInteger(exitCode)
+    ) {
+      return { exitCode };
+    }
+    return undefined;
   } catch {
     return undefined;
   }

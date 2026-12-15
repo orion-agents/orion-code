@@ -361,6 +361,7 @@ async function execCommand(
         return;
       }
       finish({
+        metadata: { exitCode: code },
         success: true,
         output: stdout.render().trim() || '(no output)',
         error: stderr.render().trim() || undefined,

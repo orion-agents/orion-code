@@ -395,6 +395,15 @@ describe('CLI automation events and model-only setup', () => {
       }
     } else if (prompt === 'VERIFY_PYTEST') {
       tool = pytestFixtureTool(body);
+    } else if (prompt.startsWith('SHELL_EXIT_FIXTURE ') && !priorTool) {
+      tool = {
+        id: 'fixture-call',
+        name: 'exec_command',
+        args: {
+          command: 'node shell-exit.cjs',
+          ...(prompt.endsWith('timeout') ? { timeout: 200 } : {}),
+        },
+      };
     } else if (prompt.startsWith('PROCESS_')) {
       tool = processFixtureTool(body, prompt);
       if (['PROCESS_INTERRUPT', 'PROCESS_OUTPUT_DISCONNECT'].includes(prompt) && !tool) {
@@ -782,15 +791,14 @@ describe('CLI automation events and model-only setup', () => {
     expect(first.code).toBe(0);
     expect(first.terminal.metrics).toEqual({ llmRequests: 2, toolCalls: 1 });
     expect(startTool).toMatchObject({ name: 'write_file', turnId: first.terminal.turnId });
-    expect(first.frames).toContainEqual(
-      expect.objectContaining({
-        type: 'tool.finished',
-        itemId: startTool?.itemId,
-        name: 'write_file',
-        status: 'completed',
-        receiptDigest: expect.any(String),
-      })
-    );
+    const tool = first.frames.find(frame => frame.type === 'tool.finished');
+    expect(tool).toMatchObject({
+      itemId: startTool?.itemId,
+      name: 'write_file',
+      status: 'completed',
+      receiptDigest: expect.any(String),
+    });
+    expect(tool).not.toHaveProperty('exitCode');
     const note = join(cwd, 'note.txt');
     expect(readFileSync(note, 'utf8')).toBe('Verified note\n');
     const writtenAt = statSync(note).mtimeMs;
@@ -807,6 +815,37 @@ describe('CLI automation events and model-only setup', () => {
     expect(second.frames.some(frame => frame.type === 'tool.started')).toBe(false);
     expect(resumeSawTool).toBe(true);
     expect(statSync(note).mtimeMs).toBe(writtenAt);
+  });
+
+  test.each([
+    { scenario: 'zero', status: 'completed', childCode: 0 },
+    { scenario: 'nonzero', status: 'failed', childCode: 7 },
+    { scenario: 'timeout', status: 'failed', childCode: undefined },
+  ])('reports the one-shot shell exit in Print JSONL for $scenario', async testCase => {
+    configure();
+    writeFileSync(
+      join(cwd, 'shell-exit.cjs'),
+      testCase.childCode === undefined
+        ? 'setTimeout(() => {}, 10_000);'
+        : `process.exitCode = ${testCase.childCode};`
+    );
+    const run = await jsonLines([`SHELL_EXIT_FIXTURE ${testCase.scenario}`]);
+    expect(run.code).toBe(0);
+    expect(run.terminal).toMatchObject({
+      status: 'completed',
+      exitCode: 0,
+      metrics: { llmRequests: 2, toolCalls: 1 },
+    });
+    const tool = run.frames.find(frame => frame.type === 'tool.finished');
+    expect(tool).toMatchObject({
+      itemId: run.frames.find(frame => frame.type === 'tool.started')?.itemId,
+      name: 'exec_command',
+      status: testCase.status,
+      receiptDigest: expect.any(String),
+    });
+    if (testCase.childCode === undefined) expect(tool).not.toHaveProperty('exitCode');
+    else expect(tool).toHaveProperty('exitCode', testCase.childCode);
+    expect(tool).not.toHaveProperty('processId');
   });
 
   test('keeps the same process handle through tool-result compaction and Print JSONL', async () => {
@@ -933,6 +972,9 @@ describe('CLI automation events and model-only setup', () => {
       metrics: { llmRequests: 1, toolCalls: 1 },
     });
     expect(blocked.code).toBe(2);
+    const tool = blocked.frames.find(frame => frame.type === 'tool.finished');
+    expect(tool).toMatchObject({ name: 'exec_command' });
+    expect(tool).not.toHaveProperty('exitCode');
     expect((await orion(['-p', '--strict-exit', 'BLOCKED_READ']).done).code).toBe(2);
     expect((await orion(['-p', '--output-format', 'json', 'BLOCKED_READ']).done).code).toBe(0);
   });
