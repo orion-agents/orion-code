@@ -10,10 +10,16 @@ import {
   hasNonzeroShellExitCode,
   type VerificationToolFeedback,
 } from '../framework/verification-command';
-import { ARTIFACT_THRESHOLD, storeArtifact, truncateForContext } from '../core/tool-artifacts';
+import {
+  ARTIFACT_THRESHOLD,
+  TOOL_ARTIFACT_PREVIEW_BYTES,
+  storeArtifact,
+  truncateForContext,
+} from '../core/tool-artifacts';
 import { digestRuntimeValue } from './protocol/canonical';
 import { isRuntimeId } from './protocol/runtime-protocol-v1';
 import { describeCompoundVerification } from './verification-feedback';
+import { fitReadFilePage, parseReadFilePage, readFilePageLines } from '../framework/read-file-page';
 
 export type AgentBaseModeV1 = 'build' | 'plan' | 'auto';
 export type ToolEffectV1 = 'none' | 'workspace_read' | 'workspace_write' | 'external_write';
@@ -498,9 +504,27 @@ function persistLargeToolOutput(
 
   const artifact = storeArtifact(projectPath, toolName, rawOutput, rawBytes);
   if (!artifact) return { ...result, output: rawOutput, outputBytes };
+
+  const page =
+    toolName === 'read_file' && result.success
+      ? parseReadFilePage(result.metadata?.readFilePage)
+      : undefined;
+  const lines = page ? readFilePageLines(rawOutput, page) : undefined;
+  const preview =
+    page && lines && !page.partialLine
+      ? fitReadFilePage(
+          lines,
+          page,
+          text => Buffer.byteLength(text, 'utf8') <= TOOL_ARTIFACT_PREVIEW_BYTES
+        )
+      : undefined;
+  const metadata = { ...result.metadata };
+  if (preview) metadata.readFilePage = preview.page;
+  else if (page) delete metadata.readFilePage;
   return {
     ...result,
-    output: truncateForContext(rawOutput),
+    output: preview?.output ?? truncateForContext(lines?.join('\n') ?? rawOutput),
+    ...(page ? { metadata } : {}),
     outputBytes: rawBytes,
     artifactRef: { id: artifact.id, outputBytes: rawBytes },
   };

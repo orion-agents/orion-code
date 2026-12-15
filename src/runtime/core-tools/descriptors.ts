@@ -29,7 +29,7 @@ export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV
   {
     name: 'read_file',
     aliases: [],
-    description: '读取文件内容，支持从指定行开始分页。返回文件内容字符串。',
+    description: '读取文件内容，按行分页，每页最多 50 KiB 文本。下一页的 offset 是已显示末行加一。',
     parameters: {
       type: 'object',
       properties: {

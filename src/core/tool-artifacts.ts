@@ -13,6 +13,7 @@ import { redactTraceText } from '../services/redaction';
 
 /** Maximum output size before truncation + artifact storage (10KB) */
 export const ARTIFACT_THRESHOLD = 10_240;
+export const TOOL_ARTIFACT_PREVIEW_BYTES = 4096;
 const DEFAULT_ARTIFACT_TOOL_NAME = 'tool';
 const MAX_ARTIFACT_TOOL_NAME_LENGTH = 64;
 /** Browser-safe derivative suffix. It deliberately does not end in `.txt`. */
@@ -192,7 +193,7 @@ export function findArtifact(projectPath: string, idOrPrefix: string): ToolArtif
  * Truncate a large output for inline context display.
  * Shows the first portion and last portion with an ellipsis in between.
  */
-export function truncateForContext(output: string, maxBytes = 4096): string {
+export function truncateForContext(output: string, maxBytes = TOOL_ARTIFACT_PREVIEW_BYTES): string {
   const byteLen = Buffer.byteLength(output, 'utf8');
   if (byteLen <= maxBytes) return output;
 

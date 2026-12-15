@@ -2,12 +2,13 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
+import type { ToolResult } from '../src/framework/tool';
 
 interface ModuleProbeReceipt {
   beforeConstruction: string[];
   afterConstruction: string[];
   afterExecution: string[];
-  result: { success: boolean; output: string; error?: string };
+  result: ToolResult;
   stats: {
     monolithicModuleLoads: number;
     shardModuleLoads: number;
@@ -106,7 +107,11 @@ describe('first-party core fresh-process module loading', () => {
   test('read_file loads only its exact shard and shared containment helpers', () => {
     const receipt = runFreshModuleProbe('read_file', { path: 'src/sample.txt' });
 
-    expect(receipt.result).toEqual({ success: true, output: 'exact shard\n' });
+    expect(receipt.result).toEqual({
+      success: true,
+      output: 'exact shard\n',
+      metadata: { readFilePage: { startLine: 1, endLine: 2, totalLines: 2 } },
+    });
     expect(receipt.afterExecution).toEqual([
       'src/tools/core/common.ts',
       'src/tools/core/read-file.ts',
