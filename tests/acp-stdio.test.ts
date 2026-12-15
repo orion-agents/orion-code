@@ -223,6 +223,7 @@ let resumedVerificationSeen = false;
 let recoveryProbeWaiting = false;
 let recoveryProviderCalls = 0;
 let recoverySection: string | undefined;
+let resetOutputLimitResponse: (() => void) | undefined;
 const reviewUnstaged = 'pre-existing unstaged note';
 const reviewSourceBefore = 'old line\n' + reviewUnstaged + '\n';
 const reviewSourceAfter = 'new line\n' + reviewUnstaged + '\n';
@@ -342,7 +343,10 @@ async function reply(
       pauseFixture = resolve;
     });
   }
-  if (input === 'FIXTURE_FAIL') {
+  if (
+    input === 'FIXTURE_FAIL' ||
+    (input === 'FIXTURE_OUTPUT_LIMIT_RESET' && resetOutputLimitResponse)
+  ) {
     response.writeHead(400, { 'content-type': 'application/json' });
     response.end(
       JSON.stringify({
@@ -366,6 +370,25 @@ async function reply(
     chunk(response, { content: partialOutput });
     chunk(response, {}, 'length');
     response.end('data: [DONE]\n\n');
+    return;
+  }
+  if (input === 'FIXTURE_OUTPUT_LIMIT_RESET') {
+    resetOutputLimitResponse = () => response.destroy();
+    chunk(
+      response,
+      {
+        content: partialOutput,
+        tool_calls: [
+          {
+            index: 0,
+            id: 'cut-off-write',
+            type: 'function',
+            function: { name: 'write_file', arguments: '{"path":"cut-off.txt",' },
+          },
+        ],
+      },
+      'length'
+    );
     return;
   }
 
@@ -529,6 +552,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     recoveryProbeWaiting = false;
     recoveryProviderCalls = 0;
     recoverySection = undefined;
+    resetOutputLimitResponse = undefined;
     server = createServer((request, response) => {
       void reply(request, response, markers => observedGuidance.push(markers)).catch(() =>
         response.destroy()
@@ -1011,29 +1035,47 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(readFileSync(join(other, 'answer.txt'), 'utf8')).toBe('ACP verified\n');
   });
 
-  test('reports a provider output limit and retains partial text for the next prompt', async () => {
-    const peer = client();
-    await initialize(peer);
-    const id = await newSession(peer);
-    const assistantText = () =>
-      peer
-        .updates(id)
-        .filter(update => update.sessionUpdate === 'agent_message_chunk')
-        .map(update => update.content?.text ?? '')
-        .join('');
+  test.each(['done', 'reset'] as const)(
+    'reports a provider output limit and retains partial text after %s',
+    async ending => {
+      const peer = client();
+      await initialize(peer);
+      const id = await newSession(peer);
+      const assistantText = () =>
+        peer
+          .updates(id)
+          .filter(update => update.sessionUpdate === 'agent_message_chunk')
+          .map(update => update.content?.text ?? '')
+          .join('');
 
-    await expect(prompt(peer, id, 'FIXTURE_OUTPUT_LIMIT')).resolves.toEqual({
-      stopReason: 'max_tokens',
-      _meta: { orion: { reasonCode: 'provider_output_limit' } },
-    });
-    expect(assistantText()).toBe(partialOutput);
-    await expect(prompt(peer, id, 'CHECK_OUTPUT_LIMIT_HISTORY')).resolves.toEqual({
-      stopReason: 'end_turn',
-    });
-    expect(assistantText()).toBe(partialOutput + 'Orion · partial-history-present\n完成');
-    assertProtocol(peer);
-    expect(await peer.exit()).toBe(0);
-  });
+      const running = prompt(
+        peer,
+        id,
+        ending === 'reset' ? 'FIXTURE_OUTPUT_LIMIT_RESET' : 'FIXTURE_OUTPUT_LIMIT'
+      );
+      if (ending === 'reset') {
+        await waitFor(
+          () => assistantText() === partialOutput,
+          () => 'No output before the reset'
+        );
+        resetOutputLimitResponse!();
+      }
+      await expect(running).resolves.toEqual({
+        stopReason: 'max_tokens',
+        _meta: { orion: { reasonCode: 'provider_output_limit' } },
+      });
+      expect(assistantText()).toBe(partialOutput);
+      expect(recoveryProviderCalls).toBe(1);
+      expect(peer.updates(id).some(update => update.sessionUpdate === 'tool_call')).toBe(false);
+      expect(existsSync(join(project, 'cut-off.txt'))).toBe(false);
+      await expect(prompt(peer, id, 'CHECK_OUTPUT_LIMIT_HISTORY')).resolves.toEqual({
+        stopReason: 'end_turn',
+      });
+      expect(assistantText()).toBe(partialOutput + 'Orion · partial-history-present\n完成');
+      assertProtocol(peer);
+      expect(await peer.exit()).toBe(0);
+    }
+  );
 
   test('cancels exactly one active prompt, rejects concurrent work, and resumes after cancellation', async () => {
     const peer = client();

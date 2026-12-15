@@ -1065,19 +1065,21 @@ export class LLMService {
           throw error;
         }
 
-        const receivedFinalReply =
-          normalizeFinishReason(providerFinishReason) === 'stop' &&
-          endTurn !== false &&
-          toolCallsMap.size === 0 &&
-          hasVisibleAssistantText(content);
-        if (!receivedFinalReply) {
+        const finishReason = normalizeFinishReason(providerFinishReason);
+        const receivedTerminalFrame =
+          finishReason === 'length' ||
+          (finishReason === 'stop' &&
+            endTurn !== false &&
+            toolCallsMap.size === 0 &&
+            hasVisibleAssistantText(content));
+        if (!receivedTerminalFrame) {
           if (content && !providerFinishReason && endTurn !== true) {
             incompleteAttempt = { model: usedModel, usage };
           }
           throw error;
         }
-        // A reset while reading optional trailing usage cannot invalidate the
-        // provider's explicit stop for an already received text-only reply.
+        // A reset while reading optional usage leaves the received terminal frame intact.
+        // The length path below retains partial text and drops truncated tool calls.
       }
 
       throwIfAborted(signal);
