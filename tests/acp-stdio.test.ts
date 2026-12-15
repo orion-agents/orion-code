@@ -167,7 +167,7 @@ async function waitFor(condition: () => boolean, notice: () => string): Promise<
 function chunk(
   response: ServerResponse,
   delta: object,
-  finishReason: 'stop' | 'tool_calls' | 'length' | null = null
+  finishReason: 'stop' | 'tool_calls' | 'length' | 'content_filter' | null = null
 ): void {
   response.write(
     'data: ' +
@@ -352,6 +352,27 @@ async function reply(
     return;
   }
   response.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (input === 'FIXTURE_PROVIDER_REFUSAL') {
+    chunk(
+      response,
+      {
+        tool_calls: [
+          {
+            id: 'filtered-write',
+            index: 0,
+            type: 'function',
+            function: {
+              name: 'write_file',
+              arguments: JSON.stringify({ path: 'filtered.txt', content: 'do not execute' }),
+            },
+          },
+        ],
+      },
+      'content_filter'
+    );
+    response.end('data: [DONE]\n\n');
+    return;
+  }
   if (input.includes('EARLY_RECOVERY_MARKER')) {
     recoveryProbeWaiting = true;
     chunk(response, { content: 'partial reply before any tool' });
@@ -1055,6 +1076,27 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     );
     await expect(prompt(peer, id, 'after cancel')).resolves.toEqual({ stopReason: 'end_turn' });
     await expect(prompt(peer, id, 'FIXTURE_FAIL')).rejects.toMatchObject({ code: -32603 });
+    assertProtocol(peer);
+    expect(await peer.exit()).toBe(0);
+  });
+
+  test('reports a provider content filter as a refusal and keeps the session usable', async () => {
+    const peer = client();
+    await initialize(peer);
+    const id = await newSession(peer);
+
+    await expect(prompt(peer, id, 'FIXTURE_PROVIDER_REFUSAL')).resolves.toEqual({
+      stopReason: 'refusal',
+      _meta: { orion: { reasonCode: 'provider_content_filter' } },
+    });
+    expect(recoveryProviderCalls).toBe(1);
+    expect(peer.updates(id).some(update => update.sessionUpdate === 'tool_call')).toBe(false);
+    expect(existsSync(join(project, 'filtered.txt'))).toBe(false);
+
+    await expect(prompt(peer, id, 'normal request after refusal')).resolves.toEqual({
+      stopReason: 'end_turn',
+    });
+    expect(recoveryProviderCalls).toBe(2);
     assertProtocol(peer);
     expect(await peer.exit()).toBe(0);
   });
