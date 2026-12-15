@@ -36,6 +36,7 @@ function showCliHelp(): void {
   console.log('  orion diff        Summarize current git workspace changes');
   console.log('  orion commit      Create a read-only commit plan and suggested message');
   console.log('  orion -p "task"   Run a non-interactive task');
+  console.log('  orion -p -        Read the entire Print prompt from stdin');
   console.log('  orion --help      Show this help message');
   console.log('  orion --version   Show version');
   console.log('  orion --ui tui    Start the default TUI renderer explicitly');

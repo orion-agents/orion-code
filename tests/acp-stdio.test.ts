@@ -1162,7 +1162,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       const activeLog = readFileSync(threadLog, 'utf8');
       // The contender enters through the CLI, so it cannot rely on ACP's
       // separate session-specific lock to reject taking over this Thread.
-      const competing = await execFileAsync(
+      const contender = execFileAsync(
         process.execPath,
         [entry, '--print', '--output-format', 'json', `/resume ${id}`],
         {
@@ -1174,7 +1174,13 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
           },
           timeout: 10_000,
         }
-      ).catch(error => ({ stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
+      );
+      // Print waits for stdin EOF before starting when the caller opens a pipe.
+      contender.child.stdin?.end();
+      const competing = await contender.catch(error => ({
+        stdout: error.stdout ?? '',
+        stderr: error.stderr ?? '',
+      }));
       expect(competing.stdout + competing.stderr).toContain(
         'already has an active OrionRuntime owner'
       );

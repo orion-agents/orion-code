@@ -338,17 +338,21 @@ export class PrintEventSink implements UiEventSink {
   }
 }
 
-export async function readPromptFromStdinIfAvailable(
-  stdin: NodeJS.ReadStream = process.stdin
-): Promise<string> {
-  if (stdin.isTTY) return '';
+async function resolvePrintPrompt(promptArgs: readonly string[]): Promise<string> {
+  const prompt = promptArgs.join(' ').trim();
+  const stdin = process.stdin;
+  if (stdin.isTTY && prompt !== '-') return prompt;
 
   stdin.setEncoding('utf8');
-  let data = '';
+  let input = '';
   for await (const chunk of stdin) {
-    data += String(chunk);
+    input += String(chunk);
   }
-  return data.trim();
+  if (!prompt || prompt === '-') return input.trim();
+  if (!input.trim()) return prompt;
+
+  const newline = input.endsWith('\n') ? '' : '\n';
+  return `${prompt}\n\n<stdin>\n${input}${newline}</stdin>`;
 }
 
 export async function launchPrintMode(
@@ -629,7 +633,7 @@ async function executePrintCommand(
     if (options.outputOptionError) {
       return fail('invalid_output_option', options.outputOptionError);
     }
-    const prompt = promptArgs.join(' ').trim() || (await readPromptFromStdinIfAvailable());
+    const prompt = await resolvePrintPrompt(promptArgs);
     if (!prompt) {
       stderrLine('Print mode requires a prompt argument or piped stdin.');
       return fail('prompt_required');

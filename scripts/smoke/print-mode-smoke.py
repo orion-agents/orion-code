@@ -404,6 +404,27 @@ def main() -> int:
         if "print-mode ok: pipe task" not in piped.stdout:
             raise AssertionError(f"stdin print stdout missing answer:\n{piped.stdout}\nSTDERR:\n{piped.stderr}")
 
+        pipe_cases = [
+            (["review diff"], "  中文行\n    +old", "review diff\n\n<stdin>\n  中文行\n    +old\n</stdin>"),
+            (["-"], "显式管道提示\n", "显式管道提示"),
+            (["review diff"], " \n", "review diff"),
+        ]
+        for args, stdin, expected in pipe_cases:
+            result = run_cli(
+                workspace, base_command, env,
+                ["--print", "--output-format", "json", *args], stdin=stdin,
+            )
+            assert_success(result, f"print stdin {args}")
+            if json.loads(result.stdout).get("content") != f"print-mode ok: {expected}":
+                raise AssertionError(f"unexpected model prompt for {args}: {result.stdout}")
+
+        missing = run_cli(
+            workspace, base_command, env,
+            ["--print", "--output-format", "jsonl", "-"], stdin=" \n",
+        )
+        missing_result = json.loads(missing.stdout.splitlines()[-1])
+        assert missing.returncode == 1 and missing_result["reasonCode"] == "prompt_required", missing
+
         write = run_cli(
             workspace, base_command, env,
             ["--print", "--output-format", "json", "workspace write probe"],
