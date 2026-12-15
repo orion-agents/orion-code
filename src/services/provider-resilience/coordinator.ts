@@ -208,6 +208,9 @@ export class ProviderResilienceCoordinator {
               incrementDiagnosticMetric('provider.stream_recovery');
             }
 
+            // Cooldown controls admission while this attempt releases its slot.
+            gateLease?.release();
+            gateLease = undefined;
             await this.sleep(delay, ctx.abortSignal);
             break;
 
@@ -284,16 +287,19 @@ export class ProviderResilienceCoordinator {
   }
 
   private sleep(ms: number, signal?: AbortSignal): Promise<void> {
-    return new Promise((resolve, _reject) => {
+    return new Promise(resolve => {
       if (signal?.aborted) {
         resolve();
         return;
       }
-      const timer = setTimeout(resolve, ms);
+      const finish = (): void => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
       const onAbort = (): void => {
         clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        resolve(); // Don't reject — abort is not an error for backoff
+        finish();
       };
       signal?.addEventListener('abort', onAbort, { once: true });
     });

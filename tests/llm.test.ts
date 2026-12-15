@@ -7,6 +7,7 @@
  * - 工具调用处理
  */
 
+import { getEventListeners } from 'node:events';
 import {
   LLMProviderError,
   LLMService,
@@ -403,13 +404,17 @@ describe('LLMService', () => {
   });
 
   describe('chatStream cancellation', () => {
-    test('passes abort signal to OpenAI request options', async () => {
+    test('detaches the SDK cancellation bridge after consuming the response', async () => {
       const llm = new LLMService({
         apiKey: 'test-key',
         model: 'gpt-4o',
       });
       const controller = new AbortController();
-      const create = jest.fn(async function* () {
+      const create = jest.fn(async function* (
+        _params: unknown,
+        { signal }: { signal: AbortSignal }
+      ) {
+        signal.addEventListener('abort', () => undefined, { once: true });
         yield {
           choices: [{ delta: { content: 'ok' } }],
           model: 'gpt-4o',
@@ -435,10 +440,8 @@ describe('LLMService', () => {
       );
 
       expect(response.content).toBe('ok');
-      expect(create).toHaveBeenCalledWith(
-        expect.objectContaining({ stream: true }),
-        expect.objectContaining({ signal: controller.signal })
-      );
+      expect(create.mock.calls[0][1].signal).not.toBe(controller.signal);
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
     });
 
     test('stops processing stream chunks after abort', async () => {

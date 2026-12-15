@@ -40,8 +40,6 @@ import type { ProviderProtocol } from './model-registry';
 import type { ProviderRequestGate } from './provider-resilience/request-gate';
 import { ProviderStreamIncompleteError } from './provider-resilience/error-classifier';
 
-type RequestOptions = OpenAI.RequestOptions;
-
 export { LLMProviderError } from './provider-diagnostics';
 export type { ProviderErrorDiagnostic, ProviderErrorType } from './provider-diagnostics';
 
@@ -368,6 +366,24 @@ function throwIfAborted(signal?: AbortSignal): void {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError';
+}
+
+/** Give SDK listeners an attempt-local signal and retain cancellation through response consumption. */
+async function withProviderSignal<T>(
+  signal: AbortSignal | undefined,
+  request: (attemptSignal?: AbortSignal) => Promise<T>
+): Promise<T> {
+  if (!signal) return request();
+
+  throwIfAborted(signal);
+  const attempt = new AbortController();
+  const abort = () => attempt.abort(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    return await request(attempt.signal);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
 }
 
 /** 指数退避计算 */
@@ -794,9 +810,11 @@ export class LLMService {
             };
             if (tools && tools.length > 0) params.tools = tools as ChatCompletionTool[];
             return {
-              response: await route.client.chat.completions.create(
-                params as unknown as ChatCompletionCreateParams,
-                signal ? ({ signal } as RequestOptions) : undefined
+              response: await withProviderSignal(signal, attemptSignal =>
+                route.client.chat.completions.create(
+                  params as unknown as ChatCompletionCreateParams,
+                  attemptSignal ? { signal: attemptSignal } : undefined
+                )
               ),
             };
           }
@@ -813,10 +831,11 @@ export class LLMService {
           ...buildProviderEffortParams(effort),
         };
         if (tools && tools.length > 0) params.tools = tools as ChatCompletionTool[];
-        const signal = options?.abortSignal;
-        response = (await this.client.chat.completions.create(
-          params as unknown as ChatCompletionCreateParams,
-          signal ? { signal } : undefined
+        response = (await withProviderSignal(options?.abortSignal, signal =>
+          this.client.chat.completions.create(
+            params as unknown as ChatCompletionCreateParams,
+            signal ? { signal } : undefined
+          )
         )) as unknown as WireChatCompletion;
       }
     } catch (error) {
@@ -1165,7 +1184,9 @@ export class LLMService {
             await this.assertProviderRequestAllowed('chat_stream', attempt, messages, model);
             const route = this.requestRoute(modelSnapshot, model, providerKey);
 
-            return readAttempt(route, model, attempt, signal, reporter);
+            return withProviderSignal(signal, attemptSignal =>
+              readAttempt(route, model, attempt, attemptSignal, reporter)
+            );
           }
         );
 
@@ -1191,11 +1212,8 @@ export class LLMService {
               ? modelSnapshot.fallback
               : this.requestRoute(modelSnapshot, this.config.model);
 
-          const { response } = await readAttempt(
-            route,
-            this.config.model,
-            attempt,
-            options?.abortSignal
+          const { response } = await withProviderSignal(options?.abortSignal, signal =>
+            readAttempt(route, this.config.model, attempt, signal)
           );
           this.consecutive529Errors = 0;
           return response;
@@ -1383,9 +1401,11 @@ export class LLMService {
           const lease = gate.tryAcquireSpeculative(providerKey);
           if (!lease) throw new Error('No idle provider slot for compact summary.');
           try {
-            const response = (await client.chat.completions.create(
-              { model, messages: this.toOpenAIMessages(messages), max_tokens: maxTokens },
-              { signal, timeout: 8_000, maxRetries: 0 }
+            const response = (await withProviderSignal(signal, attemptSignal =>
+              client.chat.completions.create(
+                { model, messages: this.toOpenAIMessages(messages), max_tokens: maxTokens },
+                { signal: attemptSignal, timeout: 8_000, maxRetries: 0 }
+              )
             )) as unknown as WireChatCompletion;
             signal?.throwIfAborted();
             if (revision !== this.compactTransportRevision || model !== this.config.model) {
