@@ -300,7 +300,11 @@ function crashFixtureTool(
   }
 }
 
-async function reply(request: IncomingMessage, response: ServerResponse): Promise<void> {
+async function reply(
+  request: IncomingMessage,
+  response: ServerResponse,
+  observeGuidance: (markers: string[]) => void
+): Promise<void> {
   if (request.method === 'GET') {
     response.setHeader('content-type', 'application/json');
     response.end(JSON.stringify({ data: [{ id: 'mock-acp' }] }));
@@ -437,6 +441,10 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
     chunk(response, {}, 'tool_calls');
   } else {
     let answer = input;
+    if (input === 'ACP_GUIDANCE_PROBE') {
+      const systemPrompt = JSON.stringify(messages.filter(message => message.role === 'system'));
+      observeGuidance(systemPrompt.match(/\bGUIDANCE_[A-Z_]+\b/g) ?? []);
+    }
     if (input === 'CHECK_HISTORY') {
       answer = messages.some(
         msg => msg.role === 'user' && msg.content?.includes('prior marker 你好')
@@ -488,6 +496,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
   let configDir: string;
   let clients: AcpClient[];
   let server: ReturnType<typeof createServer>;
+  let observedGuidance: string[][];
 
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), 'orion-acp-test-'));
@@ -496,6 +505,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     configDir = join(directory, 'profile');
     for (const dir of [project, other, configDir]) mkdirSync(dir);
     clients = [];
+    observedGuidance = [];
     disconnects = 0;
     pauseFixture = undefined;
     selectedModel = undefined;
@@ -508,7 +518,9 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     recoveryProviderCalls = 0;
     recoverySection = undefined;
     server = createServer((request, response) => {
-      void reply(request, response).catch(() => response.destroy());
+      void reply(request, response, markers => observedGuidance.push(markers)).catch(() =>
+        response.destroy()
+      );
     });
     await new Promise<void>(listening => server.listen(0, '127.0.0.1', listening));
     const address = server.address();
@@ -586,6 +598,29 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(peer.frames).toHaveLength(peer.stdout.length);
     expect(peer.frames.every(frame => frame.jsonrpc === '2.0')).toBe(true);
   }
+
+  test('uses updated and removed project guidance on the next turn of the same session', async () => {
+    const rules = join(project, 'AGENTS.md');
+    writeFileSync(rules, 'Use GUIDANCE_ORIGINAL.\n');
+    const peer = client();
+    await initialize(peer);
+    const id = await newSession(peer);
+
+    async function expectGuidance(expected: string[]) {
+      const previousRequests = observedGuidance.length;
+      await expect(prompt(peer, id, 'ACP_GUIDANCE_PROBE')).resolves.toEqual({
+        stopReason: 'end_turn',
+      });
+      expect(observedGuidance.slice(previousRequests)).toEqual([expected]);
+    }
+
+    await expectGuidance(['GUIDANCE_ORIGINAL']);
+    writeFileSync(rules, 'Use GUIDANCE_UPDATED_RULE.\n');
+    await expectGuidance(['GUIDANCE_UPDATED_RULE']);
+    rmSync(rules);
+    await expectGuidance([]);
+    assertProtocol(peer);
+  });
 
   test('edits model profiles before opening a session and returns only credential metadata', async () => {
     const peer = client();

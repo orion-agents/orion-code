@@ -19,6 +19,7 @@ import {
   updateSessionThreadReadModel,
 } from '../services/session-storage';
 import { lookupProfile } from '../services/model-registry';
+import { refreshProjectInstructions } from '../services/prompt-context';
 import type { ProviderRequestGate } from '../services/provider-resilience/request-gate';
 import { estimateTokens } from '../utils/token-estimate';
 import { debugError } from '../utils/debug-log';
@@ -806,6 +807,7 @@ async function buildProductMessages(
   const durable = latestDurableHistory(projection);
   const history = durable ?? legacyHistory(sessionId);
   const withoutOldSystem = history.filter(message => message.role !== 'system');
+  refreshProjectInstructions(options.store, options.cwd);
   const snapshot = options.store.getSnapshot();
   const goalContent = mode === 'goal' ? buildGoalRuntimeContext(composition.goal.state) : undefined;
   const review = projection.planReview;
