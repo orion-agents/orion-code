@@ -1,4 +1,5 @@
 import { execFile, execFileSync, type ExecFileOptions } from 'child_process';
+import { EventEmitter } from 'events';
 import {
   existsSync,
   mkdirSync,
@@ -40,7 +41,7 @@ type WorkerBehavior = (context: {
   readonly report: WorkerReport;
 }) => WorkerReport | 'missing' | 'error';
 
-const worker = execFile as unknown as jest.Mock<void, WorkerArgs>;
+const worker = execFile as unknown as jest.Mock<EventEmitter, WorkerArgs>;
 const SKILL_PATH = '.agents/skills/caller-check/SKILL.md';
 const BASE_SKILL = [
   '---',
@@ -170,7 +171,10 @@ describe('RSI evaluation runner', () => {
 
   afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-  function start(behavior: WorkerBehavior = ({ report }) => report) {
+  function start(
+    behavior: WorkerBehavior = ({ report }) => report,
+    beforeErrorClose?: (cwd: string) => void
+  ) {
     const invocations: { task: string; candidate: boolean; cwd: string }[] = [];
     worker.mockImplementation((_node, [, inputPath, outputPath], options, callback) => {
       const input = readRsiJson(inputPath) as RsiWorkerInput;
@@ -202,12 +206,15 @@ describe('RSI evaluation runner', () => {
         hitBudget: false,
       };
       const response = behavior({ task, candidate, cwd, options, report });
-      if (response === 'error') {
-        callback(new Error('worker exited'));
-        return;
-      }
-      if (response !== 'missing') writeRsiState(outputPath, response);
-      callback(null, '', '');
+      const child = new EventEmitter();
+      if (response !== 'error' && response !== 'missing') writeRsiState(outputPath, response);
+      if (response === 'error') callback(new Error('worker exited'));
+      setImmediate(() => {
+        if (response === 'error') beforeErrorClose?.(cwd);
+        else callback(null, '', '');
+        child.emit('close');
+      });
+      return child;
     });
     return invocations;
   }
@@ -254,14 +261,21 @@ describe('RSI evaluation runner', () => {
 
   test('preserves cancelled pair evidence and continues only unstarted holdout tasks', async () => {
     const cancellation = new AbortController();
-    const calls = start(({ task, candidate, report }) => {
-      if (task.id === 'callers' && candidate) {
-        cancellation.abort();
-        return 'error';
-      }
-      return report;
-    });
+    const fixtureAtClose: boolean[] = [];
+    const calls = start(
+      ({ task, candidate, report }) => {
+        if (task.id === 'callers' && candidate) {
+          cancellation.abort();
+          return 'error';
+        }
+        return report;
+      },
+      cwd => fixtureAtClose.push(existsSync(cwd))
+    );
     const stopped = await evaluateRsi(output, suiteFile, cancellation.signal);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(fixtureAtClose).toEqual([true]);
+    expect(calls.every(call => !existsSync(call.cwd))).toBe(true);
     expect(stopped.phase).toBe('cancelled');
     expect(stopped.pairs.map(pair => pair.state)).toEqual(['complete', 'indeterminate']);
     expect(stopped.pairs[1].arms).toEqual({
@@ -308,6 +322,39 @@ describe('RSI evaluation runner', () => {
     expect(recovered.verdict).toBe('inconclusive');
     expect(recovered.pairs).toEqual([{ ...active, state: 'indeterminate', owner: undefined }]);
     expect(calls).toHaveLength(0);
+  });
+
+  test('finalizes a dead owner in the last holdout pair without replaying either arm', async () => {
+    const calls = start();
+    const {
+      digest: _digest,
+      verdict: _verdict,
+      ...evaluated
+    } = await evaluateRsi(output, suiteFile, signal());
+    const finished = evaluated.pairs.slice(0, -1);
+    const last = evaluated.pairs.at(-1)!;
+    const abandoned = {
+      ...last,
+      state: 'running' as const,
+      owner: 2_147_483_647,
+      arms: { baseline: last.arms.baseline },
+    };
+    writeRsiState(join(output, 'comparison.json'), {
+      ...evaluated,
+      phase: 'evaluating',
+      pairs: [...finished, abandoned],
+    });
+
+    const previousCalls = calls.length;
+    const recovered = await evaluateRsi(output, undefined, signal());
+    expect(recovered).toMatchObject({ phase: 'evaluated', verdict: 'inconclusive' });
+    expect(recovered.pairs).toEqual([
+      ...finished,
+      { ...abandoned, state: 'indeterminate', owner: undefined },
+    ]);
+    expect(readRsiComparison(output, receiptDigest)).toEqual(recovered);
+    await expect(evaluateRsi(output, undefined, signal())).resolves.toEqual(recovered);
+    expect(calls).toHaveLength(previousCalls);
   });
 
   test('screens out a candidate with unexpected file changes without running the holdout', async () => {

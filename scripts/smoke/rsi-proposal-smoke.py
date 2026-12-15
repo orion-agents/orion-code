@@ -68,7 +68,8 @@ class FixtureProvider(BaseHTTPRequestHandler):
         self.server.offered_tools.update(offered)
         scenario = next(word for word in user.split() if word.startswith("RSI_CASE_"))
         self.server.calls.append((scenario, candidate))
-        if self.server.mode == "cancel" and scenario == "RSI_CASE_HOLDOUT":
+        if ((self.server.mode == "cancel" and scenario == "RSI_CASE_HOLDOUT") or
+                (self.server.mode == "orphan-final" and scenario == "RSI_CASE_TOOL" and candidate)):
             self.server.waiting.set()
             self.server.release.wait(20)
         if not has_result:
@@ -364,6 +365,53 @@ def main():
             assert not any(case in {"RSI_CASE_DEVELOPMENT", "RSI_CASE_HOLDOUT"}
                            for case, _ in server.calls[offset:])
             print("RSI_CANCEL_RESUME_WITHOUT_REPLAY_OK")
+
+            server.mode = "orphan-final"
+            server.waiting.clear()
+            server.release.clear()
+            orphaned = root / "orphaned"
+            worker_scratch = root / "orphan-worker"
+            worker_scratch.mkdir()
+            progress = subprocess.Popen(
+                [*rsi, "run", "--target", "skill", "--input", str(selection), "--suite", str(suite),
+                 "--out", str(orphaned)],
+                cwd=project,
+                env={**env, "TMPDIR": str(worker_scratch), "TMP": str(worker_scratch),
+                     "TEMP": str(worker_scratch)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                start_new_session=os.name == "posix",
+            )
+            try:
+                assert server.waiting.wait(30), "The final pair's candidate arm never started"
+                before_crash = status(orphaned)["comparison"]
+                assert before_crash["phase"] == "evaluating", before_crash
+                assert len(before_crash["pairs"]) == 7, before_crash
+                completed, last = before_crash["pairs"][:-1], before_crash["pairs"][-1]
+                assert all(pair["state"] == "complete" for pair in completed)
+                assert last["taskId"] == "heldout-tool" and last["state"] == "running", last
+                assert last["owner"] == progress.pid and set(last["arms"]) == {"baseline"}, last
+            finally:
+                if progress.poll() is None:
+                    if os.name == "posix":
+                        os.killpg(progress.pid, signal.SIGKILL)
+                    else:
+                        progress.kill()
+                server.release.set()
+                progress.communicate(timeout=20)
+                server.mode = "normal"
+            assert progress.returncode != 0
+
+            offset = len(server.calls)
+            run([*rsi, "resume", "--run", str(orphaned)])
+            recovered = status(orphaned)["comparison"]
+            assert recovered["phase"] == "evaluated" and recovered["verdict"] == "inconclusive", recovered
+            expected_last = {**last, "state": "indeterminate"}
+            del expected_last["owner"]
+            assert recovered["pairs"] == [*completed, expected_last], recovered
+            run([*rsi, "resume", "--run", str(orphaned)])
+            assert status(orphaned)["comparison"]["digest"] == recovered["digest"]
+            assert len(server.calls) == offset, server.calls[offset:]
+            print("RSI_FINAL_ORPHAN_RECOVERY_WITHOUT_REPLAY_OK")
 
             created = root / "new-skill"
             second_session, second_turn = capture_turn(project, "caller-check")
