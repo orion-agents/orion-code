@@ -30,3 +30,17 @@ Run repeated 503-then-success responses over loopback HTTP through the workspace
 provider client with one signal. Measure registered listeners after every recovery and after
 cancelling a pending delay. Verify that the cancelled request never retries.
 [Codex current retry loop](https://github.com/openai/codex/blob/a1ff1703b360af16d2c905a7536ba9ba41500425/codex-rs/codex-client/src/retry.rs#L95-L116)
+
+## Scope SDK cancellation to the provider attempt
+
+The loopback probe attributes one remaining turn-signal listener per HTTP call to the OpenAI
+SDK. Give the SDK a separate cancellation signal for each Orion attempt. Keep the connection
+to the turn signal until the attempt finishes consuming its response, then remove that
+connection on success or failure. Apply this at the SDK boundary for streaming, non-streaming
+and background summary requests.
+
+Repeat the twelve 503 recoveries and check the turn signal after each. Cancel separate calls
+while waiting for response headers, after a streamed chunk, and during backoff. Check that the
+HTTP connection closes without a retry when cancelled. Compare against the most recent
+[Codex HTTP retry loop](https://github.com/openai/codex/blob/f80815276939fe3b81945deff0cda4fac7108ef5/codex-rs/codex-client/src/retry.rs#L86-L120)
+and [stable 0.177.4](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/codex-client/src/retry.rs#L86-L119).
