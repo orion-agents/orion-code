@@ -142,6 +142,31 @@ describe('ProviderRequestGate', () => {
     leaseB.release();
   });
 
+  it('splits a long cooldown at Node timer limits without waking the request early', async () => {
+    jest.useFakeTimers();
+    const timerLimit = 2_147_483_647;
+    const setTimer = jest.spyOn(globalThis, 'setTimeout');
+    const gate = new ProviderRequestGate({ maxConcurrent: 1 });
+    const cooldownUntil = Date.now() + timerLimit + 250;
+    gate.enterCooldown('provider-a', cooldownUntil, 'long cooldown');
+    const waiting = gate.acquire(request(0));
+    expect(setTimer).toHaveBeenLastCalledWith(expect.any(Function), timerLimit);
+
+    await jest.advanceTimersByTimeAsync(timerLimit);
+    expect(gate.snapshot('provider-a')).toMatchObject({ cooldownUntil, waitingCount: 1 });
+    expect(setTimer).toHaveBeenLastCalledWith(expect.any(Function), 251);
+    await jest.advanceTimersByTimeAsync(251);
+    const lease = await waiting;
+    expect(gate.snapshot('provider-a')).toMatchObject({ cooldownUntil: null, waitingCount: 0 });
+    lease.release();
+  });
+
+  it('ignores a non-finite cooldown deadline', () => {
+    const gate = new ProviderRequestGate();
+    gate.enterCooldown('provider-a', Number.POSITIVE_INFINITY, 'invalid deadline');
+    expect(gate.snapshot('provider-a').cooldownUntil).toBeNull();
+  });
+
   it('clamps invalid concurrency to one slot', async () => {
     const gate = new ProviderRequestGate({ maxConcurrent: Number.NaN });
     const first = await gate.acquire(request(1));
