@@ -1068,6 +1068,7 @@ export class LLMService {
         const finishReason = normalizeFinishReason(providerFinishReason);
         const receivedTerminalFrame =
           finishReason === 'length' ||
+          finishReason === 'content_filter' ||
           (finishReason === 'stop' &&
             endTurn !== false &&
             toolCallsMap.size === 0 &&
@@ -1079,7 +1080,7 @@ export class LLMService {
           throw error;
         }
         // A reset while reading optional usage leaves the received terminal frame intact.
-        // The length path below retains partial text and drops truncated tool calls.
+        // Length and filter stops below retain partial text and discard tool proposals.
       }
 
       throwIfAborted(signal);
