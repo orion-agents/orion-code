@@ -43,13 +43,31 @@ export class ChatCompletionSseStream<Chunk> extends Stream<Chunk> {
       try {
         for await (const event of _iterSSEMessages(response, controller)) {
           clearTimeout(idleTimer);
-          if (event.data.trim() === '[DONE]') {
+          const isErrorEvent = event.event === 'error';
+          if (!isErrorEvent && event.data.trim() === '[DONE]') {
             stream.doneEvent = true;
             return;
           }
-          const data = JSON.parse(event.data) as { error?: object } | null;
-          if (data?.error) {
-            throw new OpenAI.APIError(undefined, data.error, undefined, response.headers);
+          let data: { error?: object } | null;
+          try {
+            data = JSON.parse(event.data) as typeof data;
+          } catch (error) {
+            if (!isErrorEvent) throw error;
+            throw new OpenAI.APIError(
+              undefined,
+              undefined,
+              'Provider sent an invalid SSE error event.',
+              response.headers
+            );
+          }
+          if (isErrorEvent || data?.error) {
+            const errorBody = data?.error ?? (data && typeof data === 'object' ? data : undefined);
+            throw new OpenAI.APIError(
+              undefined,
+              errorBody,
+              'Provider sent an SSE error event.',
+              response.headers
+            );
           }
           if (data && typeof data === 'object') yield data as Item;
           idleTimer = armIdleTimer();
