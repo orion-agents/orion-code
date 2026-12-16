@@ -20,7 +20,6 @@ import type { ProviderErrorType } from './provider-diagnostics';
 import {
   extractRetryAfterMs,
   ProviderRetryExhaustedError,
-  reconcileStreamOverlap,
   type ProviderAttemptReporter,
   type ProviderFailureKind,
   type ProviderRequestDiagnosticsV2,
@@ -917,9 +916,7 @@ export class LLMService {
 
     const finalizeStreamText = (attemptText: string, bufferForRecovery: boolean): string => {
       if (!bufferForRecovery) return attemptText;
-      const suffix = attemptText.startsWith(visibleStreamText)
-        ? attemptText.slice(visibleStreamText.length)
-        : reconcileStreamOverlap(visibleStreamText, attemptText).suffix;
+      const suffix = attemptText.slice(visibleStreamText.length);
       if (suffix) {
         visibleStreamText += suffix;
         onChunk?.(suffix);
@@ -1086,8 +1083,11 @@ export class LLMService {
       throwIfAborted(signal);
       const sawDoneEvent = stream instanceof ChatCompletionSseStream && stream.sawDoneEvent;
       let finishReason = normalizeFinishReason(providerFinishReason);
+      // The retry replays the original request. It can extend already emitted
+      // text only when it actually reproduces that prefix.
+      const divergentReplay = bufferForRecovery && !content.startsWith(visibleStreamText);
       const toolCalls =
-        finishReason === 'length' || finishReason === 'content_filter'
+        divergentReplay || finishReason === 'length' || finishReason === 'content_filter'
           ? []
           : [...toolCallsMap.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
       if (
@@ -1098,14 +1098,18 @@ export class LLMService {
         throw new ProviderStreamIncompleteError();
       }
       if (!providerFinishReason) reporter?.onFinishReason(sawDoneEvent ? '[DONE]' : 'end_turn');
+      if (divergentReplay && finishReason !== 'content_filter') finishReason = 'incomplete';
       finishReason ??= toolCalls.length > 0 ? 'tool_calls' : 'stop';
       const response: LLMResponse = {
-        content: finalizeStreamText(content, bufferForRecovery),
+        content: divergentReplay
+          ? visibleStreamText
+          : finalizeStreamText(content, bufferForRecovery),
         model: usedModel,
         usage,
         finishReason,
-        rawFinishReason: providerFinishReason,
-        endTurn,
+        rawFinishReason:
+          divergentReplay && finishReason === 'incomplete' ? undefined : providerFinishReason,
+        endTurn: divergentReplay ? undefined : endTurn,
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
       };
       incompleteAttempt = undefined;
