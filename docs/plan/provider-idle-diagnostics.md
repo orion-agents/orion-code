@@ -14,3 +14,9 @@ Codex 区分 SSE 等待超时，已核对 [官方 main 3cf6869](https://github.c
 - 通过真实本地 HTTP Provider 覆盖重试耗尽、首次空闲后恢复、部分输出耗尽和取消。每次请求只在真实空闲时触发计时器，重试和终态可计数。
 - 使用基线及候选的实际 Print CLI，默认配置和同一个 SSE fixture，要求两次请求、一次失败终态、零重复消息。候选终态须包含明确的超时代码和提示。
 - 运行构建、全量 Jest 回归及项目级 Harness / ACP fixture E2E。
+
+## v0.5.6 发布后的复验
+
+官方 `main` 更新至 `7f8e52b836d50aa0b9ef6d5292e1cb8621351417`，同步前检查发现两笔上游提交只修改发布元数据、版本和文档。继续在原 PR 分支合入此基线，用各自编译的 v0.5.6 实际 CLI 重跑同一 SSE 探针，并执行一样的构建、回归与 Harness / ACP 验收。
+
+Codex 官方主线复核于 [5158940](https://github.com/openai/codex/blob/5158940af5b2ca4289ee7b273f1b3daeb320aa8f/codex-rs/codex-api/src/sse/responses.rs#L658-L675)，最新稳定版 [rust-v0.178.0](https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/codex-rs/codex-api/src/sse/responses.rs#L650-L665) 同样明确报告 SSE 空闲超时。
