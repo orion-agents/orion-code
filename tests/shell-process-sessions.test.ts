@@ -109,6 +109,47 @@ describe('turn-owned shell processes', () => {
     });
   });
 
+  test.each(['last chunk', 'empty chunk'])('delivers EOF after the %s', async scenario => {
+    const started = await start(`
+      let input = '';
+      process.stdout.write('READY\\n');
+      process.stdin.setEncoding('utf8').on('data', chunk => { input += chunk; });
+      process.stdin.on('end', () => { process.stdout.write(input); process.exitCode = 7; });
+    `);
+    expect(started.output).toBe('READY\n');
+    const id = started.metadata?.processId;
+    const finalInput = scenario === 'last chunk' ? 'apple\n' : '';
+    const initialInput = finalInput ? 'pear\n' : 'pear\napple\n';
+    expect(await operate(id, 'write', { input: initialInput, yieldMs: 50 })).toMatchObject({
+      success: true,
+      output: '',
+      metadata: { processStatus: 'running' },
+    });
+    const terminal = await drain(
+      id,
+      await operate(id, 'write', { input: finalInput, eof: true, yieldMs: 150 })
+    );
+    expect(terminal).toMatchObject({
+      success: false,
+      output: 'pear\napple\n',
+      metadata: { processStatus: 'exited', exitCode: 7 },
+    });
+  });
+
+  test('validates EOF before a process operation', () => {
+    expect(
+      processSession.validateInput?.({
+        processId: 'fixture',
+        action: 'write',
+        input: '',
+        eof: 'true',
+      })
+    ).toMatch(/eof.*boolean/u);
+    expect(
+      processSession.validateInput?.({ processId: 'fixture', action: 'poll', eof: true })
+    ).toMatch(/eof.*write/u);
+  });
+
   test('rejects a foreign handle, then cancels a live process and reaps it', async () => {
     const result = await start(`
       process.on('SIGTERM', () => {});
