@@ -623,11 +623,15 @@ function parseStreamToolArguments(text: string): Record<string, unknown> | undef
   return undefined;
 }
 
-function normalizeCompleteStreamToolCalls(calls: readonly StreamToolCall[]): boolean {
+function normalizeCompleteStreamToolCalls(
+  calls: readonly StreamToolCall[],
+  requireExplicitArguments: boolean
+): boolean {
   const ids = new Set<string>();
   for (const call of calls) {
     if (!call.id || ids.has(call.id) || !call.function.name.trim()) return false;
-    const args = parseStreamToolArguments(call.function.arguments.trim() || '{}');
+    const argsText = call.function.arguments.trim();
+    const args = parseStreamToolArguments(requireExplicitArguments ? argsText : argsText || '{}');
     if (!args) return false;
     ids.add(call.id);
     call.function.arguments = JSON.stringify(args);
@@ -998,6 +1002,7 @@ export class LLMService {
       const bufferForRecovery = visibleStreamText.length > 0;
       const toolCallsMap = new Map<number, PendingStreamToolCall>();
       let conflictingToolCallIds = false;
+      let resetAfterToolStop = false;
 
       try {
         for await (const chunk of stream) {
@@ -1074,7 +1079,10 @@ export class LLMService {
         }
 
         const finishReason = normalizeFinishReason(providerFinishReason);
+        resetAfterToolStop =
+          finishReason === 'tool_calls' && endTurn !== true && toolCallsMap.size > 0;
         const receivedTerminalFrame =
+          resetAfterToolStop ||
           finishReason === 'length' ||
           finishReason === 'content_filter' ||
           (finishReason === 'stop' &&
@@ -1088,7 +1096,7 @@ export class LLMService {
           throw error;
         }
         // A reset while reading optional usage leaves the received terminal frame intact.
-        // Length and filter stops below retain partial text and discard tool proposals.
+        // Tool stops still need a complete batch with explicit IDs and arguments.
       }
 
       throwIfAborted(signal);
@@ -1102,11 +1110,14 @@ export class LLMService {
           ? []
           : [...toolCallsMap.entries()]
               .sort(([a], [b]) => a - b)
-              .map(([index, call]) => ({ ...call, id: call.id ?? 'call_' + index }));
+              .map(([index, call]) => ({
+                ...call,
+                id: call.id ?? (resetAfterToolStop ? '' : 'call_' + index),
+              }));
       if (
         (!providerFinishReason && endTurn !== true && !sawDoneEvent) ||
         (toolCalls.length > 0 && conflictingToolCallIds) ||
-        !normalizeCompleteStreamToolCalls(toolCalls)
+        !normalizeCompleteStreamToolCalls(toolCalls, resetAfterToolStop)
       ) {
         incompleteAttempt = { model: usedModel, usage };
         throw new ProviderStreamIncompleteError();
