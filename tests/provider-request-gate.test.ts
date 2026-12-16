@@ -220,7 +220,10 @@ describe('ProviderResilienceCoordinator backoff', () => {
   it.each([429, 503])('does not wait for an impossible retry after HTTP %s', async status => {
     jest.useFakeTimers();
     const gate = new ProviderRequestGate({ maxConcurrent: 1 });
-    const coordinator = new ProviderResilienceCoordinator({ maxElapsedMs: 1_000 }, gate);
+    const coordinator = new ProviderResilienceCoordinator(
+      { maxElapsedMs: 1_000, maxRetryAfterMs: 100 },
+      gate
+    );
     const failure = Object.assign(new Error('wait'), { status, headers: { 'retry-after': '2' } });
     const transport = jest.fn().mockRejectedValue(failure);
     const started = Date.now();
@@ -364,19 +367,19 @@ describe('ProviderResilienceCoordinator backoff', () => {
     expect(gate.snapshot().activeCount).toBe(0);
   });
 
-  it('gives another provider the slot during backoff and preserves the rate-limited cooldown', async () => {
+  it.each([429, 503])('shares HTTP %s cooldown with only the affected provider', async status => {
     jest.useFakeTimers();
     const gate = new ProviderRequestGate({ maxConcurrent: 1 });
     const coordinator = new ProviderResilienceCoordinator({ maxTotalAttempts: 2 }, gate);
     const transport = jest
       .fn()
       .mockRejectedValueOnce(
-        Object.assign(new Error('rate limited'), { status: 429, headers: { 'retry-after': '2' } })
+        Object.assign(new Error('retry later'), { status, headers: { 'retry-after': '2' } })
       )
       .mockResolvedValueOnce({ response: 'retried' });
     const retrying = coordinator.execute(
       {
-        logicalRequestId: 'rate-limited',
+        logicalRequestId: 'provider-cooldown',
         operation: 'root_chat',
         providerKey: 'provider-a',
         requestedModel: 'model-a',
@@ -407,6 +410,26 @@ describe('ProviderResilienceCoordinator backoff', () => {
     expect(started).toEqual(['provider-b', 'provider-a']);
     expect(transport).toHaveBeenCalledTimes(2);
     expect(gate.snapshot()).toMatchObject({ activeCount: 0, waitingCount: 0 });
+  });
+
+  it('does not share a cooldown for HTTP 503 without Retry-After', async () => {
+    const gate = new ProviderRequestGate({ maxConcurrent: 1 });
+    const coordinator = new ProviderResilienceCoordinator({ maxTotalAttempts: 1 }, gate);
+    const failure = Object.assign(new Error('temporarily unavailable'), { status: 503 });
+    await expect(
+      coordinator.execute(
+        {
+          logicalRequestId: 'no-server-cooldown',
+          operation: 'root_chat',
+          providerKey: 'provider-a',
+          requestedModel: 'model-a',
+        },
+        async () => {
+          throw failure;
+        }
+      )
+    ).rejects.toMatchObject({ originalError: failure });
+    expect(gate.snapshot('provider-a').cooldownUntil).toBeNull();
   });
 
   it('removes cancellation listeners after repeated backoffs on the same signal', async () => {

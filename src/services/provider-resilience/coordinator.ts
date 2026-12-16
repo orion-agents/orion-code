@@ -157,11 +157,19 @@ export class ProviderResilienceCoordinator {
           incrementDiagnosticMetric('provider.request.aborted');
           throw new ProviderRetryExhaustedError(diagnostics, 'aborted by signal', error);
         }
-        if (classification.kind === 'rate_limit' && classification.retryAfterMs) {
+        const cooldownDelay =
+          this.requestGate &&
+          (classification.kind === 'rate_limit' ||
+            (classification.kind === 'server_error' && classification.status === 503))
+            ? (classification.retryAfterMs ?? 0)
+            : 0;
+        if (cooldownDelay > 0) {
+          const reason =
+            classification.kind === 'rate_limit' ? 'Provider rate limit' : 'Provider unavailable';
           this.requestGate?.enterCooldown(
             currentProviderKey,
-            Date.now() + classification.retryAfterMs,
-            `Provider rate limit; retry-after ${classification.retryAfterMs}ms`
+            Date.now() + cooldownDelay,
+            `${reason}; retry-after ${cooldownDelay}ms`
           );
         }
         attemptRecord.failureKind = classification.kind;
@@ -225,10 +233,6 @@ export class ProviderResilienceCoordinator {
               );
             }
             const delay = computeProviderBackoff(this.config, attempt, classification.retryAfterMs);
-            const cooldownDelay =
-              this.requestGate && classification.kind === 'rate_limit'
-                ? (classification.retryAfterMs ?? 0)
-                : 0;
             if (Math.max(delay, cooldownDelay) >= remainingMs()) throw elapsedError();
             attemptRecord.backoffMs = delay;
             diagnostics.totalBackoffMs += delay;
