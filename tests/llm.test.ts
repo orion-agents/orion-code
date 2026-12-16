@@ -689,6 +689,46 @@ describe('LLMService', () => {
       expect(create).toHaveBeenCalledTimes(1);
     });
 
+    test.each([
+      ['call-0', 'call-0'],
+      ['call-0', ''],
+    ])('rejects a tool batch with call IDs %j and %j before dispatch', async (firstId, lastId) => {
+      const llm = createService();
+      const create = jest.fn(async function* () {
+        yield {
+          choices: [
+            {
+              delta: {
+                content: 'Visible before the invalid calls',
+                tool_calls: [firstId, lastId].map((id, index) => ({
+                  id,
+                  index,
+                  type: 'function',
+                  function: {
+                    name: 'read_file',
+                    arguments: JSON.stringify({ path: `file-${index}` }),
+                  },
+                })),
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        };
+      });
+      (llm as any).client = { chat: { completions: { create } } };
+      const onChunk = jest.fn();
+
+      const result = await llm.chatStream([{ role: 'user', content: 'Inspect' }], onChunk);
+
+      expect(result).toMatchObject({
+        content: 'Visible before the invalid calls',
+        finishReason: 'incomplete',
+      });
+      expect(result.toolCalls).toBeUndefined();
+      expect(onChunk.mock.calls).toEqual([['Visible before the invalid calls']]);
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
     test('retries a usage-only EOF and keeps only the completed attempt', async () => {
       const llm = createService(2);
       const create = jest

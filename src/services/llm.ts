@@ -623,11 +623,15 @@ function parseStreamToolArguments(text: string): Record<string, unknown> | undef
   return undefined;
 }
 
-function normalizeCompleteStreamToolCall(call: StreamToolCall): boolean {
-  if (!call.function.name.trim()) return false;
-  const args = parseStreamToolArguments(call.function.arguments.trim() || '{}');
-  if (!args) return false;
-  call.function.arguments = JSON.stringify(args);
+function normalizeCompleteStreamToolCalls(calls: readonly StreamToolCall[]): boolean {
+  const ids = new Set<string>();
+  for (const call of calls) {
+    if (!call.id || ids.has(call.id) || !call.function.name.trim()) return false;
+    const args = parseStreamToolArguments(call.function.arguments.trim() || '{}');
+    if (!args) return false;
+    ids.add(call.id);
+    call.function.arguments = JSON.stringify(args);
+  }
   return true;
 }
 
@@ -1089,7 +1093,7 @@ export class LLMService {
           : [...toolCallsMap.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
       if (
         (!providerFinishReason && endTurn !== true && !sawDoneEvent) ||
-        !toolCalls.every(normalizeCompleteStreamToolCall)
+        !normalizeCompleteStreamToolCalls(toolCalls)
       ) {
         incompleteAttempt = { model: usedModel, usage };
         throw new ProviderStreamIncompleteError();
