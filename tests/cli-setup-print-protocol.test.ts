@@ -29,6 +29,16 @@ const partialResetText = 'Partial reply before TCP reset.';
 const finishedResetPrefix = 'Final reply ';
 const finishedResetSuffix = 'before the response socket reset.';
 const finishedResetText = finishedResetPrefix + finishedResetSuffix;
+const finishedToolResetArguments = JSON.stringify({ path: 'terminal-tool.txt', content: 'saved' });
+const finishedToolResetFixtures = new Map([
+  ['STREAM_RESET_TOOL_BATCH', { id: 'terminal-write', args: finishedToolResetArguments }],
+  ['STREAM_RESET_TOOL_BATCH_NO_ID', { id: undefined, args: finishedToolResetArguments }],
+  ['STREAM_RESET_TOOL_BATCH_EMPTY_ARGS', { id: 'terminal-write', args: '' }],
+  [
+    'STREAM_RESET_TOOL_BATCH_PARTIAL',
+    { id: 'terminal-write', args: '{"path":"terminal-tool.txt"' },
+  ],
+]);
 const blockerCause = 'The fixture tests failed because assertions did not match the file contents.';
 const blockerFixtureSecret = 'sk-blocker-fixture-placeholder';
 const readPagingFixture = Array.from(
@@ -215,6 +225,39 @@ describe('CLI automation events and model-only setup', () => {
     if (prompt === 'CANCEL_PROVIDER') {
       cancelling = true;
       cancelProviderRequests++;
+      return;
+    }
+    const terminalTool = finishedToolResetFixtures.get(prompt);
+    if (terminalTool) {
+      if (++streamResetRequests === 1) {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        sendChunk(
+          response,
+          {
+            content: finishedResetText,
+            tool_calls: [
+              {
+                id: terminalTool.id,
+                index: 0,
+                type: 'function',
+                function: { name: 'write_file', arguments: terminalTool.args },
+              },
+            ],
+          },
+          'tool_calls'
+        );
+        releaseStream = () => response.socket!.resetAndDestroy();
+      } else if (
+        body.messages.some(
+          message => message.role === 'tool' && message.tool_call_id === terminalTool.id
+        )
+      ) {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        finishText(response, 'Received the terminal tool receipt.');
+      } else {
+        response.writeHead(401, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'Retry refused', type: 'auth_error' } }));
+      }
       return;
     }
     if (
@@ -1118,6 +1161,40 @@ describe('CLI automation events and model-only setup', () => {
         ).toEqual([finishedResetPrefix, finishedResetSuffix]);
       }
       expect(existsSync(join(cwd, 'interrupted.txt'))).toBe(false);
+    }
+  );
+
+  test.each([...finishedToolResetFixtures.keys()])(
+    'dispatches only a complete batch after a TCP reset at tool finish (%s)',
+    async prompt => {
+      configure();
+      const run = orion(['-p', '--output-format=jsonl', prompt]);
+      await waitFor(() => Boolean(releaseStream) && run.stdout.includes(finishedResetText));
+      releaseStream!();
+      const { code, stdout } = await run.done;
+      const { frames, terminal } = parseProtocol(stdout);
+      const valid = prompt === 'STREAM_RESET_TOOL_BATCH';
+      const artifact = join(cwd, 'terminal-tool.txt');
+
+      expect({
+        code,
+        status: terminal.status,
+        reasonCode: terminal.reasonCode,
+        requests: streamResetRequests,
+        tools: frames.filter(frame => frame.type === 'tool.started').length,
+        reply: frames.filter(frame => frame.type === 'item.completed').map(frame => frame.content),
+        artifact: existsSync(artifact) ? readFileSync(artifact, 'utf8') : null,
+      }).toEqual({
+        code: valid ? 0 : 1,
+        status: valid ? 'completed' : 'failed',
+        reasonCode: valid ? 'completed' : 'provider_stream_incomplete',
+        requests: 2,
+        tools: valid ? 1 : 0,
+        reply: valid
+          ? [finishedResetText, 'Received the terminal tool receipt.']
+          : [finishedResetText],
+        artifact: valid ? 'saved' : null,
+      });
     }
   );
 
