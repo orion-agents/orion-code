@@ -131,6 +131,11 @@ describe('provider error classifier', () => {
     });
   });
 
+  it('ignores a Retry-After that overflows when converted to milliseconds', () => {
+    const error = { status: 429, headers: { 'retry-after': String(Number.MAX_VALUE) } };
+    expect(classifyProviderError(error, false).retryAfterMs).toBeUndefined();
+  });
+
   it('extracts numeric statusCode and supported Retry-After formats', () => {
     expect(
       classifyProviderError(

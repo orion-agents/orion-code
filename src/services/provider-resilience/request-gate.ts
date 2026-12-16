@@ -6,6 +6,8 @@
  * ensures Retry-After is respected across all request sources.
  */
 
+const MAX_NODE_TIMEOUT_MS = 2_147_483_647;
+
 export interface GateRequest {
   priority: number;
   providerKey: string;
@@ -110,6 +112,7 @@ export class ProviderRequestGate {
    * the shared concurrency budget. Existing requests are not aborted.
    */
   enterCooldown(providerKey: string, until: number, reason: string): void {
+    if (!Number.isFinite(until)) return;
     const current = this.cooldowns.get(providerKey);
     if (!current || until > current.until) {
       this.cooldowns.set(providerKey, { until, reason });
@@ -190,14 +193,16 @@ export class ProviderRequestGate {
     }
     if (this.cooldownTimer && this.cooldownTimerDue <= earliest) return;
     if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
-    this.cooldownTimerDue = earliest;
+    const now = Date.now();
+    // Re-evaluate long cooldowns in supported timer intervals without changing their deadline.
+    this.cooldownTimerDue = Math.min(earliest, now + MAX_NODE_TIMEOUT_MS - 1);
     this.cooldownTimer = setTimeout(
       () => {
         this.cooldownTimer = null;
         this.cooldownTimerDue = 0;
         this.tryDispatch();
       },
-      Math.max(0, earliest - Date.now()) + 1
+      Math.max(0, this.cooldownTimerDue - now) + 1
     );
     const timer = this.cooldownTimer as { unref?: () => void };
     timer.unref?.();

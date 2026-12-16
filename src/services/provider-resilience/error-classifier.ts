@@ -273,8 +273,10 @@ export function extractRetryAfterMs(error: unknown): number | undefined {
 
   const retryAfter = readHeader(headers, 'retry-after');
   if (retryAfter === undefined) return undefined;
-  const seconds = Number(retryAfter);
-  if (Number.isFinite(seconds) && seconds > 0) return seconds * 1000;
+  const millisecondsFromSeconds = Number(retryAfter) * 1000;
+  if (Number.isFinite(millisecondsFromSeconds) && millisecondsFromSeconds > 0) {
+    return millisecondsFromSeconds;
+  }
 
   const dateMs = Date.parse(retryAfter) - Date.now();
   if (Number.isFinite(dateMs) && dateMs > 0) return dateMs;

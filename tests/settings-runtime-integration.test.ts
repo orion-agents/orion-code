@@ -379,12 +379,13 @@ describe('Settings runtime integration', () => {
       const prompt = messages.filter(message => message.role === 'user').at(-1)?.content ?? '';
       requests.push(prompt);
       if (prompt === 'Wait for retry.') {
+        // A request-local retry delay lets another Session use the same provider.
         response
-          .writeHead(503, {
+          .writeHead(500, {
             'content-type': 'application/json',
             'retry-after': '8',
           })
-          .end('{"error":{"message":"Fixture service is temporarily unavailable"}}');
+          .end('{"error":{"message":"Fixture request failed transiently"}}');
         markFirstResponse();
         return;
       }
