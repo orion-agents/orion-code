@@ -992,6 +992,7 @@ export class LLMService {
         requestDiagnostics.lastRetryStatus = diagnostic.status;
         stream = await openStream();
       }
+      if (stream instanceof ChatCompletionSseStream) stream.setIdleTimeout(this.config.timeout);
 
       let content = '';
       let usedModel = model;
@@ -1268,6 +1269,7 @@ export class LLMService {
         ...requestDiagnostics,
         retryErrorTypes: [...requestDiagnostics.retryErrorTypes],
       };
+      throwIfAborted(options?.abortSignal);
       if (
         error instanceof ProviderRetryExhaustedError &&
         error.originalError instanceof ProviderRequestPreflightError

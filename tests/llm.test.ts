@@ -7,7 +7,9 @@
  * - 工具调用处理
  */
 
-import { getEventListeners } from 'node:events';
+import { getEventListeners, once } from 'node:events';
+import { createServer, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
   LLMProviderError,
   LLMService,
@@ -832,6 +834,123 @@ describe('LLMService', () => {
       });
       expect(onChunk.mock.calls).toEqual([['Visible before EOF']]);
       expect(create).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('SSE idle timeout', () => {
+    function streamText(response: ServerResponse, content: string, last = false): void {
+      const event = {
+        choices: [{ index: 0, delta: { content }, finish_reason: last ? 'stop' : null }],
+      };
+      response.write('data: ' + JSON.stringify(event) + '\n\n');
+      if (last) response.end('data: [DONE]\n\n');
+    }
+
+    async function withProvider(
+      reply: (response: ServerResponse) => void,
+      run: (llm: LLMService) => Promise<void>
+    ): Promise<void> {
+      const server = createServer((request, response) => {
+        request.resume();
+        request.once('end', () => {
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          response.flushHeaders();
+          reply(response);
+        });
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      try {
+        const service = new LLMService({
+          apiKey: 'test-key',
+          model: 'fixture',
+          timeout: 300,
+          baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+        });
+        service.resilience = new ProviderResilienceCoordinator({
+          maxTotalAttempts: 2,
+          baseDelayMs: 0,
+          maxDelayMs: 0,
+        });
+        await run(service);
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    }
+
+    test.each(['', 'Partial'] as const)('recovers a stalled stream after %j', async partial => {
+      let requests = 0;
+      let firstConnectionClosed = false;
+      await withProvider(
+        response => {
+          if (++requests === 1) {
+            response.once('close', () => {
+              firstConnectionClosed = true;
+            });
+            if (partial) streamText(response, partial);
+            return;
+          }
+          streamText(response, partial + ' Result.', true);
+        },
+        async llm => {
+          const received: string[] = [];
+          const result = await llm.chatStream(
+            [{ role: 'user', content: 'Test idle recovery.' }],
+            chunk => received.push(chunk),
+            undefined,
+            { abortSignal: AbortSignal.timeout(2200) }
+          );
+          expect(result).toMatchObject({ finishReason: 'stop', content: partial + ' Result.' });
+          expect(received.join('')).toBe(partial + ' Result.');
+          expect(requests).toBe(2);
+          expect(firstConnectionClosed).toBe(true);
+        }
+      );
+    });
+
+    test('restarts the idle deadline as events arrive', async () => {
+      let requests = 0;
+      await withProvider(
+        response => {
+          requests++;
+          let remaining = 7;
+          const interval = setInterval(() => streamText(response, 'x', --remaining === 0), 70);
+          response.once('close', () => clearInterval(interval));
+        },
+        async llm => {
+          const result = await llm.chatStream(
+            [{ role: 'user', content: 'Continue streaming.' }],
+            undefined,
+            undefined,
+            { abortSignal: AbortSignal.timeout(2200) }
+          );
+          expect(result).toMatchObject({ finishReason: 'stop', content: 'xxxxxxx' });
+          expect(requests).toBe(1);
+        }
+      );
+    });
+
+    test('retains user cancellation without admitting an idle retry', async () => {
+      const controller = new AbortController();
+      let requests = 0;
+      await withProvider(
+        response => {
+          requests++;
+          streamText(response, 'Partial');
+        },
+        async llm => {
+          await expect(
+            llm.chatStream(
+              [{ role: 'user', content: 'Cancel the conversation.' }],
+              () => controller.abort(),
+              undefined,
+              { abortSignal: controller.signal }
+            )
+          ).rejects.toMatchObject({ name: 'AbortError' });
+          expect(requests).toBe(1);
+        }
+      );
     });
   });
 
