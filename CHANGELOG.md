@@ -22,6 +22,20 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.5.6] — UNRELEASED
+
+- Resume interrupted tasks with the original instructions, latest correction, and current verification evidence. Avoid replaying completed side effects when reopening a session.
+- Fork a saved conversation from its latest verified completed turn with `/fork`, preserving independent session histories.
+- Preserve partial replies and explicit Provider termination frames across stream resets. Recover stalled SSE streams with the existing request timeout.
+- Validate streamed tool-call identities before execution and reject divergent replay text and tool proposals.
+- Release shared Provider capacity during retry backoff, enforce queue and retry deadlines, and retire cancellation listeners.
+- Refresh repository guidance before each turn and keep file pagination aligned with the lines actually shown.
+- Retain command output tails, preserve piped Print context, report ordinary shell exit codes, and send EOF to retained shell processes.
+- Report Provider output limits and content filters accurately through ACP.
+- Persist recovery of the final interrupted RSI evaluation pair and wait for cancelled child processes before workspace cleanup.
+- Synchronize VS Code extension version metadata with the CLI release.
+
+
 ## [0.5.5] — 2026-12-13 (Published)
 
 The npm package was built from `564340c79aee5ebbe2322eb7378336e84b960507` and published by
