@@ -689,6 +689,105 @@ describe('LLMService', () => {
       expect(create).toHaveBeenCalledTimes(1);
     });
 
+    test.each([
+      ['call-0', 'call-0'],
+      ['call-0', ''],
+    ])('rejects a tool batch with call IDs %j and %j before dispatch', async (firstId, lastId) => {
+      const llm = createService();
+      const create = jest.fn(async function* () {
+        yield {
+          choices: [
+            {
+              delta: {
+                content: 'Visible before the invalid calls',
+                tool_calls: [firstId, lastId].map((id, index) => ({
+                  id,
+                  index,
+                  type: 'function',
+                  function: {
+                    name: 'read_file',
+                    arguments: JSON.stringify({ path: `file-${index}` }),
+                  },
+                })),
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        };
+      });
+      (llm as any).client = { chat: { completions: { create } } };
+      const onChunk = jest.fn();
+
+      const result = await llm.chatStream([{ role: 'user', content: 'Inspect' }], onChunk);
+
+      expect(result).toMatchObject({
+        content: 'Visible before the invalid calls',
+        finishReason: 'incomplete',
+      });
+      expect(result.toolCalls).toBeUndefined();
+      expect(onChunk.mock.calls).toEqual([['Visible before the invalid calls']]);
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+      { name: 'changed ID', firstId: 'first', lastId: 'second', resultId: undefined },
+      { name: 'repeated ID', firstId: 'first', lastId: 'first', resultId: 'first' },
+      { name: 'late ID', firstId: undefined, lastId: 'first', resultId: 'first' },
+      { name: 'omitted ID', firstId: 'first', lastId: undefined, resultId: 'first' },
+      { name: 'absent ID', firstId: undefined, lastId: undefined, resultId: 'call_0' },
+    ])(
+      'preserves call identity across fragments with $name',
+      async ({ firstId, lastId, resultId }) => {
+        const llm = createService();
+        const create = jest.fn(async function* () {
+          yield {
+            choices: [
+              {
+                delta: {
+                  content: 'Visible before the tool call',
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: firstId,
+                      function: { name: 'read_file', arguments: '{"path":' },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+          yield {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [{ index: 0, id: lastId, function: { arguments: '"a.ts"}' } }],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          };
+        });
+        (llm as any).client = { chat: { completions: { create } } };
+
+        const result = await llm.chatStream([{ role: 'user', content: 'Inspect' }]);
+
+        expect(result.content).toBe('Visible before the tool call');
+        expect(result.finishReason).toBe(resultId ? 'tool_calls' : 'incomplete');
+        expect(result.toolCalls).toEqual(
+          resultId
+            ? [
+                {
+                  id: resultId,
+                  type: 'function',
+                  function: { name: 'read_file', arguments: '{"path":"a.ts"}' },
+                },
+              ]
+            : undefined
+        );
+        expect(create).toHaveBeenCalledTimes(1);
+      }
+    );
+
     test('retries a usage-only EOF and keeps only the completed attempt', async () => {
       const llm = createService(2);
       const create = jest
