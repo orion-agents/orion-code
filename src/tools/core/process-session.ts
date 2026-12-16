@@ -15,7 +15,7 @@ export const coreTool = buildTool({
   description: descriptor.description,
   parameters: structuredClone(descriptor.parameters),
   async execute(args, context) {
-    const { action, input, processId, yieldMs } = args;
+    const { action, input, eof, processId, yieldMs } = args;
     if (!context.shellProcesses) {
       return {
         success: false,
@@ -27,6 +27,7 @@ export const coreTool = buildTool({
       processId: processId as string,
       action: action as 'poll' | 'write' | 'cancel',
       input: input as string | undefined,
+      eof: eof === true,
       projectRoot: context.cwd,
       yieldMs: (yieldMs as number | undefined) ?? DEFAULT_PROCESS_YIELD_MS,
       signal: context.abortSignal,
@@ -48,6 +49,10 @@ export const coreTool = buildTool({
       }
     } else if (args.input !== undefined) {
       return 'process_session input is only valid for write';
+    }
+    if (args.eof !== undefined) {
+      if (args.action !== 'write') return 'process_session eof is only valid for write';
+      if (typeof args.eof !== 'boolean') return 'process_session eof must be boolean';
     }
     return validateOptionalSafeInteger(args, 'process_session', 'yieldMs', 0, MAX_PROCESS_YIELD_MS);
   },

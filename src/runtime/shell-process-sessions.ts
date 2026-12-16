@@ -34,6 +34,7 @@ interface ProcessRequest {
   projectRoot: string;
   action: ProcessAction;
   input?: string;
+  eof?: boolean;
   yieldMs: number;
   signal?: AbortSignal;
 }
@@ -96,7 +97,7 @@ export class TurnShellProcesses {
         return this.read(session);
       }
       if (request.action === 'write') {
-        const problem = session.write(request.input ?? '');
+        const problem = session.write(request.input ?? '', request.eof === true);
         if (problem) return failure(problem);
       }
       await session.wait(request.yieldMs, request.signal, request.action === 'write');
@@ -188,23 +189,26 @@ class ShellProcess {
     return this.exit !== undefined;
   }
 
-  write(input: string): string | undefined {
+  write(input: string, eof: boolean): string | undefined {
     const { child } = this;
     if (this.exit || child.exitCode !== null || child.signalCode !== null || this.stoppedBy) {
       return 'The process has stopped accepting input. Poll to read its final output.';
     }
+    if (child.stdin.writableEnded) return 'Process stdin is closed. Poll for its final output.';
     if (this.inputError || !child.stdin.writable) {
       return `Process stdin is unavailable${this.inputError ? `: ${this.inputError}` : '.'}`;
     }
     if (this.inputPending) return 'A previous stdin write is still pending.';
     this.inputPending = true;
-    child.stdin.write(input, error => {
+    const onWrite = (error?: Error | null): void => {
       this.inputPending = false;
       if (error) {
         this.inputError = error.message;
         this.notify?.();
       }
-    });
+    };
+    if (eof) child.stdin.end(input, onWrite);
+    else child.stdin.write(input, onWrite);
     return undefined;
   }
 

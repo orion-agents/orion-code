@@ -149,6 +149,10 @@ export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV
           type: 'string',
           description: 'write 时必填，不自动追加换行，最多 65536 UTF-8 字节',
         },
+        eof: {
+          type: 'boolean',
+          description: '仅 write 可用，发送 input 后关闭 stdin。只发送 EOF 时用空字符串作为 input',
+        },
         yieldMs: {
           type: 'number',
           description: '等新增输出或退出的最长时长 ms（默认 500）',
