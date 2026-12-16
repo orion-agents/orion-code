@@ -5,6 +5,7 @@ import { Stream, _iterSSEMessages } from 'openai/core/streaming';
 export class ChatCompletionSseStream<Chunk> extends Stream<Chunk> {
   private doneEvent = false;
   private bodyInterrupted = false;
+  private idleTimeoutMs = 0;
 
   get sawDoneEvent(): boolean {
     return this.doneEvent;
@@ -12,6 +13,10 @@ export class ChatCompletionSseStream<Chunk> extends Stream<Chunk> {
 
   get wasBodyInterrupted(): boolean {
     return this.bodyInterrupted;
+  }
+
+  setIdleTimeout(timeoutMs: number): void {
+    this.idleTimeoutMs = timeoutMs;
   }
 
   static override fromSSEResponse<Item>(
@@ -25,8 +30,19 @@ export class ChatCompletionSseStream<Chunk> extends Stream<Chunk> {
         throw new OpenAI.OpenAIError('Cannot iterate over a consumed completion stream.');
       consumed = true;
       let exhaustedBody = false;
+      let idleExpired = false;
+      const armIdleTimer = () => {
+        if (stream.idleTimeoutMs <= 0) return undefined;
+        return setTimeout(() => {
+          if (controller.signal.aborted) return;
+          idleExpired = true;
+          controller.abort();
+        }, stream.idleTimeoutMs);
+      };
+      let idleTimer = armIdleTimer();
       try {
         for await (const event of _iterSSEMessages(response, controller)) {
+          clearTimeout(idleTimer);
           if (event.data.trim() === '[DONE]') {
             stream.doneEvent = true;
             return;
@@ -36,15 +52,25 @@ export class ChatCompletionSseStream<Chunk> extends Stream<Chunk> {
             throw new OpenAI.APIError(undefined, data.error, undefined, response.headers);
           }
           if (data && typeof data === 'object') yield data as Item;
+          idleTimer = armIdleTimer();
         }
-        exhaustedBody = true;
+        exhaustedBody = !idleExpired;
       } catch (error) {
         // Node fetch reports a broken HTTP response body as a TypeError. Keep
         // API error frames and JSON parse errors distinguishable from a reset.
-        stream.bodyInterrupted = error instanceof TypeError;
-        throw error;
+        if (!idleExpired) {
+          stream.bodyInterrupted = error instanceof TypeError;
+          throw error;
+        }
       } finally {
+        clearTimeout(idleTimer);
         if (!exhaustedBody && !stream.doneEvent) controller.abort();
+      }
+      if (idleExpired) {
+        stream.bodyInterrupted = true;
+        throw new OpenAI.APIConnectionTimeoutError({
+          message: 'Provider SSE idle timeout waiting for the next event.',
+        });
       }
     }
     const stream = new ChatCompletionSseStream<Item>(chunks, controller, client);
