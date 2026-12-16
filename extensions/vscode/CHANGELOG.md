@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.6
+
+- Align the extension package version with Orion Code 0.5.6.
+- Use the improved ACP interruption, output-limit and refusal reporting when connected to CLI 0.5.6.
+
 ## 0.5.5
 
 - Configure an Orion model, retry a failed connection, and return to your conversation from the extension.
