@@ -610,6 +610,7 @@ function readCompletionTermination(response: WireChatCompletion) {
 }
 
 type StreamToolCall = NonNullable<LLMResponse['toolCalls']>[number];
+type PendingStreamToolCall = Omit<StreamToolCall, 'id'> & { id?: string };
 
 function parseStreamToolArguments(text: string): Record<string, unknown> | undefined {
   try {
@@ -998,7 +999,8 @@ export class LLMService {
       let providerFinishReason: string | undefined;
       let endTurn: boolean | undefined;
       const bufferForRecovery = visibleStreamText.length > 0;
-      const toolCallsMap = new Map<number, StreamToolCall>();
+      const toolCallsMap = new Map<number, PendingStreamToolCall>();
+      let conflictingToolCallIds = false;
 
       try {
         for await (const chunk of stream) {
@@ -1030,13 +1032,18 @@ export class LLMService {
             const index = call.index ?? position;
             const previous = toolCallsMap.get(index);
             if (!delta?.tool_calls && !call.id && !previous) continue;
+            const id = call.id ?? previous?.id;
+            if (previous?.id !== undefined && id !== previous.id) {
+              conflictingToolCallIds = true;
+              continue;
+            }
             const fragment = call.function?.arguments ?? '';
             // Some gateways use message frames for deltas. A full named call
             // in a message frame can also carry the authoritative snapshot.
             const snapshot =
               !delta?.tool_calls && call.function?.name && parseStreamToolArguments(fragment);
             toolCallsMap.set(index, {
-              id: call.id ?? previous?.id ?? 'call_' + index,
+              id,
               type: 'function',
               function: {
                 name: call.function?.name || previous?.function.name || '',
@@ -1090,9 +1097,12 @@ export class LLMService {
       const toolCalls =
         finishReason === 'length' || finishReason === 'content_filter'
           ? []
-          : [...toolCallsMap.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
+          : [...toolCallsMap.entries()]
+              .sort(([a], [b]) => a - b)
+              .map(([index, call]) => ({ ...call, id: call.id ?? 'call_' + index }));
       if (
         (!providerFinishReason && endTurn !== true && !sawDoneEvent) ||
+        (toolCalls.length > 0 && conflictingToolCallIds) ||
         !normalizeCompleteStreamToolCalls(toolCalls)
       ) {
         incompleteAttempt = { model: usedModel, usage };
