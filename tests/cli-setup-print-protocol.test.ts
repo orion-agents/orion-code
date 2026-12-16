@@ -70,7 +70,7 @@ type Frame = {
 function sendChunk(
   response: ServerResponse,
   delta: Record<string, unknown>,
-  finishReason: 'stop' | 'tool_calls' | null = null,
+  finishReason: 'stop' | 'tool_calls' | 'content_filter' | null = null,
   messageContent?: string
 ): void {
   response.write(
@@ -222,18 +222,20 @@ describe('CLI automation events and model-only setup', () => {
         'STREAM_RESET_FINAL',
         'STREAM_RESET_FINAL_SNAPSHOT',
         'STREAM_RESET_FINAL_WITH_TOOL',
+        'STREAM_RESET_CONTENT_FILTER',
         'STREAM_ERROR_FINAL',
       ].includes(prompt)
     ) {
       if (++streamResetRequests === 1) {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         const snapshot = prompt === 'STREAM_RESET_FINAL_SNAPSHOT';
+        const filtered = prompt === 'STREAM_RESET_CONTENT_FILTER';
         if (snapshot) sendChunk(response, { content: finishedResetPrefix });
         sendChunk(
           response,
           {
             ...(snapshot ? {} : { content: finishedResetText }),
-            ...(prompt === 'STREAM_RESET_FINAL_WITH_TOOL' && {
+            ...((filtered || prompt === 'STREAM_RESET_FINAL_WITH_TOOL') && {
               tool_calls: [
                 {
                   id: 'uncommitted-write',
@@ -247,7 +249,7 @@ describe('CLI automation events and model-only setup', () => {
               ],
             }),
           },
-          'stop',
+          filtered ? 'content_filter' : 'stop',
           snapshot ? finishedResetText : undefined
         );
         releaseStream =
@@ -259,6 +261,9 @@ describe('CLI automation events and model-only setup', () => {
                     '\n\n'
                 )
             : () => response.socket!.resetAndDestroy();
+      } else if (prompt === 'STREAM_RESET_CONTENT_FILTER') {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        finishText(response, finishedResetText + ' Unexpected retry.');
       } else {
         response.writeHead(401, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ error: { message: 'Retry refused', type: 'auth_error' } }));
@@ -1044,6 +1049,7 @@ describe('CLI automation events and model-only setup', () => {
     ['STREAM_RESET_FINAL', 0, 'completed', 1],
     ['STREAM_RESET_FINAL_SNAPSHOT', 0, 'completed', 1],
     ['STREAM_RESET_FINAL_WITH_TOOL', 1, 'failed', 2],
+    ['STREAM_RESET_CONTENT_FILTER', 1, 'failed', 1],
     ['STREAM_ERROR_FINAL', 1, 'failed', 2],
   ] as const)(
     'handles a stream failure after a finish frame (%s)',
@@ -1056,6 +1062,7 @@ describe('CLI automation events and model-only setup', () => {
       releaseStream!();
       const result = await run.done;
       const { frames, terminal } = parseProtocol(result.stdout);
+      const filtered = prompt === 'STREAM_RESET_CONTENT_FILTER';
       const commit = savedPrintEvents().find(
         event => event.turnId === terminal.turnId && event.payload.type === 'turn.committed'
       );
@@ -1072,8 +1079,9 @@ describe('CLI automation events and model-only setup', () => {
         status,
         requests,
         committed: status,
-        replies: status === 'completed' ? [finishedResetText] : [],
+        replies: status === 'completed' || filtered ? [finishedResetText] : [],
       });
+      if (filtered) expect(terminal.reasonCode).toBe('provider_content_filter');
       expect(frames.filter(frame => frame.type === 'tool.started')).toHaveLength(0);
       if (prompt === 'STREAM_RESET_FINAL_SNAPSHOT') {
         expect(
