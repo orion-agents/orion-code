@@ -34,7 +34,7 @@ orion --version
 orion doctor
 ```
 
-Install v0.5.6 from npm.
+v0.5.6 is published on npm.
 
 ```bash
 npm install -g @orion-agents/orion-code@0.5.6

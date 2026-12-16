@@ -22,7 +22,10 @@ which is **not** a pass.
 
 ## [Unreleased]
 
-## [0.5.6] — UNRELEASED
+## [0.5.6] — 2026-12-16 (Published)
+
+The npm package was built from `850bf96c692f1728b91f29819e1011cd6de89816` and published by
+[GitHub Actions](https://github.com/orion-agents/orion-code/actions/runs/49812211605).
 
 - Resume interrupted tasks with the original instructions, latest correction, and current verification evidence. Avoid replaying completed side effects when reopening a session.
 - Fork a saved conversation from its latest verified completed turn with `/fork`, preserving independent session histories.
@@ -34,7 +37,6 @@ which is **not** a pass.
 - Report Provider output limits and content filters accurately through ACP.
 - Persist recovery of the final interrupted RSI evaluation pair and wait for cancelled child processes before workspace cleanup.
 - Synchronize VS Code extension version metadata with the CLI release.
-
 
 ## [0.5.5] — 2026-12-13 (Published)
 
