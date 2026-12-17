@@ -39,6 +39,18 @@ const finishedToolResetFixtures = new Map([
     { id: 'terminal-write', args: '{"path":"terminal-tool.txt"' },
   ],
 ]);
+const namedSseErrorFixtures = new Map([
+  [
+    'NAMED_SSE_ERROR_FLAT',
+    'event: error\ndata: {"code":"invalid_api_key","message":"Invalid API key"}\n\n',
+  ],
+  ['NAMED_SSE_ERROR_MALFORMED', 'event: error\ndata: [DONE]\n\n'],
+  [
+    'NAMED_SSE_ERROR_WRAPPED',
+    'data: {"error":{"code":"invalid_api_key","message":"Invalid API key"}}\n\n',
+  ],
+  ['NAMED_SSE_ERROR_CONTROL', ''],
+]);
 const blockerCause = 'The fixture tests failed because assertions did not match the file contents.';
 const blockerFixtureSecret = 'sk-blocker-fixture-placeholder';
 const readPagingFixture = Array.from(
@@ -173,6 +185,7 @@ describe('CLI automation events and model-only setup', () => {
   let cancelling: boolean;
   let cancelProviderRequests: number;
   let streamResetRequests: number;
+  let namedSseRequests: number;
   let resumeSawTool: boolean;
   let priorProcessId: string | undefined;
   let setupRequests: Array<{ model: string; authorization?: string }>;
@@ -225,6 +238,31 @@ describe('CLI automation events and model-only setup', () => {
     if (prompt === 'CANCEL_PROVIDER') {
       cancelling = true;
       cancelProviderRequests++;
+      return;
+    }
+    const namedErrorFrame = namedSseErrorFixtures.get(prompt);
+    if (namedErrorFrame !== undefined) {
+      namedSseRequests++;
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (body.messages.some(message => message.tool_call_id === 'named-sse-write')) {
+        finishText(response, 'Received the tool result.');
+        return;
+      }
+      sendChunk(
+        response,
+        {
+          tool_calls: [
+            {
+              id: 'named-sse-write',
+              index: 0,
+              type: 'function',
+              function: { name: 'write_file', arguments: finishedToolResetArguments },
+            },
+          ],
+        },
+        'tool_calls'
+      );
+      response.end(namedErrorFrame + 'data: [DONE]\n\n');
       return;
     }
     const terminalTool = finishedToolResetFixtures.get(prompt);
@@ -815,6 +853,7 @@ describe('CLI automation events and model-only setup', () => {
     cancelling = false;
     cancelProviderRequests = 0;
     streamResetRequests = 0;
+    namedSseRequests = 0;
     resumeSawTool = false;
     priorProcessId = undefined;
     setupRequests = [];
@@ -1195,6 +1234,33 @@ describe('CLI automation events and model-only setup', () => {
           : [finishedResetText],
         artifact: valid ? 'saved' : null,
       });
+    }
+  );
+
+  test.each([
+    ['NAMED_SSE_ERROR_FLAT', 'failed', 'provider_auth_failed', 0, 1],
+    ['NAMED_SSE_ERROR_MALFORMED', 'failed', 'provider_unknown_provider_error', 0, 2],
+    ['NAMED_SSE_ERROR_WRAPPED', 'failed', 'provider_auth_failed', 0, 1],
+    ['NAMED_SSE_ERROR_CONTROL', 'completed', 'completed', 1, 2],
+  ])(
+    'respects a provider SSE error after a tool stop (%s)',
+    async (prompt, status, reasonCode, tools, requests) => {
+      configure();
+      const actual = await jsonLines([prompt]);
+      expect({
+        code: actual.code,
+        status: actual.terminal.status,
+        reasonCode: actual.terminal.reasonCode,
+        calls: actual.frames.filter(frame => frame.type === 'tool.started').length,
+        artifact: existsSync(join(cwd, 'terminal-tool.txt')),
+      }).toEqual({
+        code: status === 'completed' ? 0 : 1,
+        status,
+        reasonCode,
+        calls: tools,
+        artifact: tools > 0,
+      });
+      expect(namedSseRequests).toBe(requests);
     }
   );
 
