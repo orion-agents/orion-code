@@ -1,6 +1,7 @@
 import type { Message } from '../llm';
 import { redactTraceText } from '../redaction';
 import { estimateMessagesTokens } from '../../utils/token-estimate';
+import { TOOL_RESULT_SCHEMA_VERSION } from '../../framework/tool-serializer';
 import type { CompactMessageGroup } from './planner';
 
 export type ContextItemKind =
@@ -124,14 +125,42 @@ function extractPaths(messages: readonly Message[]): string[] {
   return paths;
 }
 
-function inferStatus(text: string): ContextItem['status'] {
-  if (/\b(pass(?:ed)?|success(?:ful)?|ok|complete(?:d)?)\b|通过|成功/iu.test(text)) {
-    return 'passed';
+function executionStatus(message: Message, toolName: string): ContextItem['status'] {
+  // The orchestrator owns the outer envelope. Source excerpts, nested JSON and
+  // assistant claims are data, never execution evidence. Inspect before truncation.
+  let result: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(message.content);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'unknown';
+    result = parsed as Record<string, unknown>;
+  } catch {
+    return 'unknown';
   }
-  if (/\b(fail(?:ed|ure)?|error|blocked|timeout)\b|失败|错误|阻塞|超时/iu.test(text)) {
-    return 'failed';
+  if (result.schemaVersion !== TOOL_RESULT_SCHEMA_VERSION) return 'unknown';
+  if (result.success === false) return 'failed';
+  if (toolName === 'exec_command' || toolName === 'process_session') {
+    const metadata = result.metadata;
+    if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+      const { exitCode, processStatus } = metadata as Record<string, unknown>;
+      if (processStatus === 'running') return 'unknown';
+      if (typeof exitCode === 'number' && Number.isSafeInteger(exitCode)) {
+        return exitCode === 0 ? 'passed' : 'failed';
+      }
+    }
   }
-  return 'unknown';
+  return result.success === true ? 'passed' : 'unknown';
+}
+
+function groupExecutionStatus(group: CompactMessageGroup): ContextItem['status'] {
+  const calls = group.messages.flatMap(message => message.tool_calls ?? []);
+  if (calls.length === 0) return 'unknown';
+  const results = group.messages.filter(message => message.role === 'tool');
+  const statuses = calls.map(call => {
+    const own = results.filter(message => message.tool_call_id === call.id);
+    return own.length === 1 ? executionStatus(own[0], call.function.name) : 'unknown';
+  });
+  if (statuses.includes('failed')) return 'failed';
+  return statuses.every(status => status === 'passed') ? 'passed' : 'unknown';
 }
 
 function contextItem(group: CompactMessageGroup, taskEpoch: number): ContextItem {
@@ -149,10 +178,23 @@ function contextItem(group: CompactMessageGroup, taskEpoch: number): ContextItem
   if (toolCalls.length > 0 || head.role === 'tool') {
     kind = 'tool_group';
     const results = toolResults.map(message => compactBothEnds(message.content, 360));
+    const commands = toolCalls.flatMap(call => {
+      if (call.function.name !== 'exec_command') return [];
+      try {
+        const args = JSON.parse(call.function.arguments) as Record<string, unknown>;
+        return typeof args.command === 'string'
+          ? [`Command: ${compactBothEnds(args.command, 180)}`]
+          : [];
+      } catch {
+        return [];
+      }
+    });
     text = compactBothEnds(
-      [toolNames.length > 0 ? `Tools: ${toolNames.join(', ')}` : 'Tool result', ...results].join(
-        ' | '
-      )
+      [
+        toolNames.length > 0 ? `Tools: ${toolNames.join(', ')}` : 'Tool result',
+        ...commands,
+        ...results,
+      ].join(' | ')
     );
   } else if (head.role === 'user') {
     kind = 'turn';
@@ -164,7 +206,7 @@ function contextItem(group: CompactMessageGroup, taskEpoch: number): ContextItem
     kind = 'decision';
     text = compactBothEnds(head.content);
   }
-  const status = kind === 'tool_group' ? inferStatus(text) : undefined;
+  const status = kind === 'tool_group' ? groupExecutionStatus(group) : undefined;
   const verificationTool = toolNames.some(name =>
     /test|lint|build|check|verify|typecheck/iu.test(name)
   );
@@ -179,7 +221,7 @@ function contextItem(group: CompactMessageGroup, taskEpoch: number): ContextItem
         : kind === 'turn'
           ? 'high'
           : kind === 'tool_group'
-            ? status === 'failed' || verificationTool
+            ? status !== 'passed' || verificationTool
               ? 'high'
               : 'evictable'
             : 'normal',
@@ -228,20 +270,21 @@ export function extractCompactSummary(
       )
       .map(item => item.text)
   );
-  const blockers = unique(
-    items
+  const blockers = unique([
+    ...toolOutcomes.filter(item => item.status === 'failed').map(item => item.text),
+    ...assistantItems
       .filter(item =>
         /\b(blocked|cannot|unable|error|failed)\b|阻塞|无法|失败|错误/iu.test(item.text)
       )
-      .map(item => item.text)
-  );
+      .map(item => item.text),
+  ]);
   const pending = unique(
-    items
+    [...userItems, ...assistantItems]
       .filter(item => /\b(pending|todo|remaining|next)\b|待办|尚未|下一步/iu.test(item.text))
       .map(item => item.text)
   );
   const completed = unique(
-    items
+    assistantItems
       .filter(item =>
         /\b(done|completed|passed|implemented|fixed)\b|完成|通过|已修复/iu.test(item.text)
       )

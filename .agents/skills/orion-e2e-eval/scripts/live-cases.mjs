@@ -307,6 +307,9 @@ const textOf = (updates, kind = 'agent_message_chunk') =>
 const prompt = (request, sessionId, text) =>
   request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
 
+// Share profile isolation and committed-turn observations with the fixed-corpus benchmark.
+export { readModel, caseEnv, turns };
+
 async function harness(binary, run) {
   const answer = 'E2E-ANSWER: ' + run.marker;
   writeFileSync(
