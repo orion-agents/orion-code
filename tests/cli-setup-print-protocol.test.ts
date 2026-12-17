@@ -1238,13 +1238,13 @@ describe('CLI automation events and model-only setup', () => {
   );
 
   test.each([
-    ['NAMED_SSE_ERROR_FLAT', 'failed', 'provider_auth_failed', 0],
-    ['NAMED_SSE_ERROR_MALFORMED', 'failed', 'provider_unknown_provider_error', 0],
-    ['NAMED_SSE_ERROR_WRAPPED', 'failed', 'provider_auth_failed', 0],
-    ['NAMED_SSE_ERROR_CONTROL', 'completed', 'completed', 1],
+    ['NAMED_SSE_ERROR_FLAT', 'failed', 'provider_auth_failed', 0, 1],
+    ['NAMED_SSE_ERROR_MALFORMED', 'failed', 'provider_unknown_provider_error', 0, 2],
+    ['NAMED_SSE_ERROR_WRAPPED', 'failed', 'provider_auth_failed', 0, 1],
+    ['NAMED_SSE_ERROR_CONTROL', 'completed', 'completed', 1, 2],
   ])(
     'respects a provider SSE error after a tool stop (%s)',
-    async (prompt, status, reasonCode, tools) => {
+    async (prompt, status, reasonCode, tools, requests) => {
       configure();
       const actual = await jsonLines([prompt]);
       expect({
@@ -1260,7 +1260,7 @@ describe('CLI automation events and model-only setup', () => {
         calls: tools,
         artifact: tools > 0,
       });
-      expect(namedSseRequests).toBe(2);
+      expect(namedSseRequests).toBe(requests);
     }
   );
 
