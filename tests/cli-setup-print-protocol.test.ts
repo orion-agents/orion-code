@@ -72,6 +72,7 @@ type Frame = {
   status?: string;
   reasonCode?: string;
   reasonMessage?: string;
+  receiptDigest?: string;
   metrics?: { llmRequests: number; toolCalls: number };
   content?: string;
   delta?: string;
@@ -893,6 +894,7 @@ describe('CLI automation events and model-only setup', () => {
   test.each([
     { scenario: 'zero', status: 'completed', childCode: 0 },
     { scenario: 'nonzero', status: 'failed', childCode: 7 },
+    { scenario: 'exits-124', status: 'failed', childCode: 124 },
     { scenario: 'timeout', status: 'failed', childCode: undefined },
   ])('reports the one-shot shell exit in Print JSONL for $scenario', async testCase => {
     configure();
@@ -916,8 +918,20 @@ describe('CLI automation events and model-only setup', () => {
       status: testCase.status,
       receiptDigest: expect.any(String),
     });
-    if (testCase.childCode === undefined) expect(tool).not.toHaveProperty('exitCode');
-    else expect(tool).toHaveProperty('exitCode', testCase.childCode);
+    if (testCase.childCode === undefined) {
+      expect(tool).toHaveProperty('timedOut', true);
+      expect(tool).not.toHaveProperty('exitCode');
+      const failed = savedPrintEvents().find(
+        event => event.itemId === tool?.itemId && event.payload.type === 'item.failed'
+      );
+      expect(JSON.parse(failed.payload.data.receipt)).toMatchObject({
+        digest: tool?.receiptDigest,
+        result: { success: false, metadata: { timedOut: true } },
+      });
+    } else {
+      expect(tool).toHaveProperty('exitCode', testCase.childCode);
+      expect(tool).not.toHaveProperty('timedOut');
+    }
     expect(tool).not.toHaveProperty('processId');
   });
 
