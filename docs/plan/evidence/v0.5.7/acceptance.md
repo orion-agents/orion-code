@@ -19,7 +19,7 @@
 | 真实模型 ACP | Qwen 真实对话、4 类工具、修改 normalize.mjs、npm test、同会话恢复通过，宿主复验，无虚假完成 | `final-2-live-acp/receipt.json` |
 | 精确 tgz 消费者安装 | 安装、version/help、原生依赖、CLI-only/YAML 校验通过 | `release-check-2.json` |
 
-`release:check` 的整体退出码为 1：唯一失败项为发布分支 `codex/v0.5.7` 对包版本 0.5.7 的要求。本轮按管理员约定不升级包版本，因此仍为 0.5.6；没有绕过检查或将本轮称为可发布 release。`--skip-tests` 只跳过这个发布命令里的重复测试，完整 Jest 已独立运行通过。
+初次在 `codex/v0.5.7` 执行 `release:check` 退出 1，唯一失败项为发布分支要求包版本 0.5.7。按管理员约定保持 0.5.6，并将分支明确改名为 `codex/iteration-v0.5.7` 后，完整发布预检退出 0，version、包安装、lint、typecheck 和 Git 检查通过，见宿主 `release-check-iteration.json`。旧发布标签只产生预期的 post-release 提示。没有放宽发布检查，也没有将本轮发布为 release。`--skip-tests` 只跳过该命令里的重复测试，完整 Jest 已独立运行通过。
 
 ## 同模型协议与边界
 
@@ -92,3 +92,5 @@ Token 为供应商流中观测到的累计值；缓存输入是输入的子集�
 | map-keyed-prototype | candidate | 2 | 超过 16 次请求尝试；宿主目标检查 exit=0，新增回归 exit=0 |
 
 按预先冻结的准出条件，主场景没有退化且减少调用；独立留样总完成数不低于基线，因此整体准出。pMapSettled 单项从 3/3 降为 2/3 是已知局部退化；候选仍有两次预算内未完成，不能宣称完美解决长任务问题。本轮没有根据这些留样改动源码或提高预算。逐轮原始计数、失败原因、模型身份和源树摘要见 [quality.json](quality.json)。
+
+Harness confluence 检查通过：单一 Runtime/Loop/TaskContext 所有者，0 findings、0 禁用导入/导出或全局单例、1000 次资源循环无泄漏。宿主证据 `confluence-summary.json`。
