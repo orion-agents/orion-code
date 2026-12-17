@@ -910,6 +910,54 @@ describe('LLMService', () => {
       );
     });
 
+    test('diagnoses an idle stream after the retry budget is exhausted', async () => {
+      let requests = 0;
+      await withProvider(
+        () => {
+          requests++;
+        },
+        async llm => {
+          await expect(
+            llm.chatStream(
+              [{ role: 'user', content: 'Test exhausted idle retries.' }],
+              undefined,
+              undefined,
+              { abortSignal: AbortSignal.timeout(2200) }
+            )
+          ).rejects.toMatchObject({
+            diagnostic: {
+              type: 'stream_idle_timeout',
+              retryable: true,
+              hint: expect.stringContaining('Retry or select another provider.'),
+            },
+          });
+          expect(requests).toBe(2);
+        }
+      );
+    });
+
+    test('retains visible text when idle recovery also stalls', async () => {
+      let requests = 0;
+      await withProvider(
+        response => {
+          requests++;
+          streamText(response, 'Partial');
+        },
+        async llm => {
+          const received: string[] = [];
+          const result = await llm.chatStream(
+            [{ role: 'user', content: 'Test exhausted idle recovery.' }],
+            chunk => received.push(chunk),
+            undefined,
+            { abortSignal: AbortSignal.timeout(2200) }
+          );
+          expect(result).toMatchObject({ finishReason: 'incomplete', content: 'Partial' });
+          expect(received.join('')).toBe('Partial');
+          expect(requests).toBe(2);
+        }
+      );
+    });
+
     test('restarts the idle deadline as events arrive', async () => {
       let requests = 0;
       await withProvider(

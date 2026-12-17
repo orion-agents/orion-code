@@ -1,5 +1,6 @@
 import OpenAI from 'openai';
 import { Stream, _iterSSEMessages } from 'openai/core/streaming';
+import { ProviderStreamIdleTimeoutError } from './provider-resilience/error-classifier';
 
 /** Keep the SDK's SSE framing while exposing the Chat Completions end marker. */
 export class ChatCompletionSseStream<Chunk> extends Stream<Chunk> {
@@ -68,9 +69,7 @@ export class ChatCompletionSseStream<Chunk> extends Stream<Chunk> {
       }
       if (idleExpired) {
         stream.bodyInterrupted = true;
-        throw new OpenAI.APIConnectionTimeoutError({
-          message: 'Provider SSE idle timeout waiting for the next event.',
-        });
+        throw new ProviderStreamIdleTimeoutError();
       }
     }
     const stream = new ChatCompletionSseStream<Item>(chunks, controller, client);
