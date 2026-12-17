@@ -5,6 +5,7 @@
  * and RetryDisposition. Typed signals take priority over string matching.
  */
 
+import { APIUserAbortError } from 'openai/core/error';
 import type { ProviderFailureKind, RetryDisposition } from './types';
 
 export interface ClassificationResult {
@@ -169,15 +170,10 @@ function isProviderRequestPreflightError(error: unknown): boolean {
 }
 
 function isAbortError(error: unknown): boolean {
-  if (error instanceof Error) {
-    return (
-      error.name === 'AbortError' ||
-      error.name === 'CanceledError' ||
-      error.message?.includes('abort') ||
-      error.message?.includes('cancel')
-    );
-  }
-  return false;
+  return (
+    error instanceof APIUserAbortError ||
+    (error instanceof Error && (error.name === 'AbortError' || error.name === 'CanceledError'))
+  );
 }
 
 function extractStatus(error: unknown): number | undefined {

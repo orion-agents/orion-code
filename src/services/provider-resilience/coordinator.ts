@@ -148,7 +148,7 @@ export class ProviderResilienceCoordinator {
         lastError = error;
 
         const classification = classifyProviderError(error, attemptRecord.semanticDeltaSeen);
-        if (classification.kind === 'aborted') {
+        if (ctx.abortSignal?.aborted || classification.kind === 'aborted') {
           attemptRecord.outcome = 'aborted';
           attemptRecord.failureKind = 'aborted';
           attemptRecord.retryDisposition = 'fail_fast';

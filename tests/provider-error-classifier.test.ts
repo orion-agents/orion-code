@@ -1,3 +1,4 @@
+import { APIUserAbortError } from 'openai/core/error';
 import { classifyProviderError } from '../src/services/provider-resilience/error-classifier';
 
 describe('provider error classifier', () => {
@@ -16,14 +17,24 @@ describe('provider error classifier', () => {
     for (const error of [
       Object.assign(new Error('stopped'), { name: 'AbortError' }),
       Object.assign(new Error('stopped'), { name: 'CanceledError' }),
-      new Error('request abort requested'),
-      new Error('request cancel requested'),
+      new APIUserAbortError(),
     ]) {
       expect(classifyProviderError(error, false)).toEqual({
         kind: 'aborted',
         disposition: 'fail_fast',
       });
     }
+  });
+
+  it.each([
+    [503, 'The upstream aborted the request', 'server_error', 'retry_precommit'],
+    [401, 'The upstream cancelled the request', 'auth_failed', 'fail_fast'],
+  ])('uses HTTP %s even when the provider reports %s', (status, message, kind, disposition) => {
+    expect(classifyProviderError(Object.assign(new Error(message), { status }), false)).toEqual({
+      status,
+      kind,
+      disposition,
+    });
   });
 
   it.each([
