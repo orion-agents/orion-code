@@ -213,6 +213,7 @@ describe('LLMService', () => {
       ['tool_use', 'tool_calls'],
       ['function_call', 'tool_calls'],
       ['safety', 'content_filter'],
+      ['error', 'incomplete'],
       ['provider_custom_reason', 'unknown'],
     ] as const)('normalizes provider finish reason %s to %s', (raw, normalized) => {
       expect(normalizeFinishReason(raw)).toBe(normalized);
