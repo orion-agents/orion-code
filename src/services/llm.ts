@@ -246,6 +246,7 @@ export function normalizeFinishReason(value: unknown): LLMFinishReason | undefin
   if (['content_filter', 'content_filtered', 'safety', 'blocked'].includes(reason)) {
     return 'content_filter';
   }
+  if (reason === 'error') return 'incomplete';
   return 'unknown';
 }
 
@@ -1086,6 +1087,7 @@ export class LLMService {
           resetAfterToolStop ||
           finishReason === 'length' ||
           finishReason === 'content_filter' ||
+          finishReason === 'incomplete' ||
           (finishReason === 'stop' &&
             endTurn !== false &&
             toolCallsMap.size === 0 &&
@@ -1107,7 +1109,10 @@ export class LLMService {
       // text only when it actually reproduces that prefix.
       const divergentReplay = bufferForRecovery && !content.startsWith(visibleStreamText);
       const toolCalls =
-        divergentReplay || finishReason === 'length' || finishReason === 'content_filter'
+        divergentReplay ||
+        finishReason === 'length' ||
+        finishReason === 'content_filter' ||
+        finishReason === 'incomplete'
           ? []
           : [...toolCallsMap.entries()]
               .sort(([a], [b]) => a - b)
