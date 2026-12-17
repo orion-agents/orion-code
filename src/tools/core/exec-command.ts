@@ -1,5 +1,5 @@
 import { mkdirSync } from 'fs';
-import { isAbsolute, resolve } from 'path';
+import { resolve } from 'path';
 import type { Readable } from 'stream';
 
 import { buildTool, type ToolContext, type ToolResult } from '../../framework/tool';
@@ -188,9 +188,6 @@ function resolveExecCommandPaths(
   if (!cwd) return { workdir: projectRoot, projectRoot };
 
   const normalizedCwd = normalizeToolPath(cwd);
-  if (isAbsolute(normalizedCwd)) {
-    throw new Error('exec_command cwd must be a workspace-relative path');
-  }
   const workdir = safePath(normalizedCwd, projectRoot);
   if (!isExecCwdWithinWorkspace(workdir, projectRoot)) {
     throw new Error('exec_command cwd must stay within the workspace');
