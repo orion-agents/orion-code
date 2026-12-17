@@ -120,9 +120,9 @@ function seedResponse(body) {
 
 const server = createServer(async (request, response) => {
   try {
-    let bytes = '';
-    for await (const part of request) bytes += part;
-    const body = JSON.parse(bytes);
+    const input = [];
+    for await (const part of request) input.push(Buffer.from(part));
+    const body = JSON.parse(Buffer.concat(input).toString('utf8'));
     if (state.phase === 'seed') {
       if (!body.stream) {
         state.summaryRequests++;
@@ -177,13 +177,13 @@ const server = createServer(async (request, response) => {
       'content-type': upstream.headers.get('content-type') ?? 'application/json',
       connection: 'close',
     });
-    let stream = '';
+    const chunks = [];
     for await (const part of upstream.body) {
       const buffer = Buffer.from(part);
       response.write(buffer);
-      stream += buffer.toString('utf8');
+      chunks.push(buffer);
     }
-    for (const line of stream.split('\n')) {
+    for (const line of Buffer.concat(chunks).toString('utf8').split('\n')) {
       if (!line.startsWith('data: ') || line.slice(6).trim() === '[DONE]') continue;
       try {
         const event = JSON.parse(line.slice(6));
@@ -436,6 +436,15 @@ try {
           error = failure.name + ': ' + failure.message;
         }
         const observed = turns(fixture.profile).at(-1);
+        // Retain each round before the reusable profile is restored. The
+        // evidence must remain independently inspectable after later rounds.
+        writeFileSync(
+          join(record, 'turn-observation.json'),
+          JSON.stringify(observed ?? null, null, 2)
+        );
+        cpSync(join(fixture.profile, 'projects'), join(record, 'durable-projects'), {
+          recursive: true,
+        });
         const host = command(
           process.execPath,
           ['--test', '.orion-eval-check.mjs'],
@@ -468,6 +477,7 @@ try {
         const failures = assessSample({
           error,
           terminal,
+          finishReason: observed?.finishReason,
           hostExit: host.status,
           regressionExit: regression.status,
           regressionOutput: regression.stdout,
@@ -493,6 +503,7 @@ try {
           failures,
           error,
           terminal,
+          finishReason: observed?.finishReason,
           hostExit: host.status,
           regressionExit: regression.status,
           protectedChanges,

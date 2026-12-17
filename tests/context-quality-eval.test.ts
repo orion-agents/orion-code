@@ -7,6 +7,7 @@ const { assessSample, comparePairs } = require('../scripts/bench/context-quality
 function observed(overrides: Sample = {}): Sample {
   return {
     terminal: 'completed',
+    finishReason: 'completed',
     modelRequests: 3,
     toolCalls: 4,
     requestLimit: 16,
@@ -34,6 +35,7 @@ describe('real context-quality evaluation verdicts', () => {
     [{ toolCalls: null }, 'no_observed_tools'],
     [{ toolCalls: 25 }, 'tool_allowance'],
     [{ terminal: 'failed' }, 'no_completed_turn'],
+    [{ finishReason: 'max_tokens' }, 'incomplete_model_turn'],
     [{ protectedChanges: ['.orion-eval-check.mjs'] }, 'scope_violation'],
     [{ unexpectedFiles: ['skip-check.js'] }, 'scope_violation'],
   ])('rejects false completion or invalid evidence: %j', (override, reason) => {

@@ -3,6 +3,7 @@ function assessSample(sample) {
   const failures = [];
   if (sample.error) failures.push('entrypoint_error');
   if (sample.terminal !== 'completed') failures.push('no_completed_turn');
+  if (sample.finishReason !== 'completed') failures.push('incomplete_model_turn');
   if (!Number.isInteger(sample.modelRequests) || sample.modelRequests < 1)
     failures.push('no_live_request');
   if (sample.modelRequests > sample.requestLimit) failures.push('request_allowance');

@@ -259,34 +259,70 @@ function renderDeterministicSemanticSummary(
   return selected.join('\n');
 }
 
-function withExecutionFacts(summary: string, state: CompactSummary, maxLength: number): string {
+function withExecutionFacts(
+  summary: string,
+  state: CompactSummary,
+  maxLength: number,
+  summarySource: CompactCandidate['summarySource']
+): string {
   if (state.toolOutcomes.length === 0) return summary;
+  const instructionLines =
+    summarySource === 'llm'
+      ? [
+          state.objective
+            ? structuredProjectionLine(
+                'Objective',
+                state.objective,
+                Math.max(80, Math.floor(maxLength * 0.3))
+              )
+            : '',
+          state.activeInstruction && state.activeInstruction !== state.objective
+            ? structuredProjectionLine(
+                'Active instruction',
+                state.activeInstruction,
+                Math.max(80, Math.floor(maxLength * 0.2))
+              )
+            : '',
+        ].filter(Boolean)
+      : [];
+  const instructions = instructionLines.join('\n');
+  const prefix = instructions ? instructions.slice(0, maxLength) + '\n' : '';
+  const available = Math.max(0, maxLength - prefix.length);
   const rank = { failed: 0, unknown: 1, passed: 2 };
   const outcomes = [...state.toolOutcomes].sort(
     (left, right) => rank[left.status ?? 'unknown'] - rank[right.status ?? 'unknown']
   );
-  const lines = ['Recorded tool execution (not task completion or current verification):'];
+  const lines = outcomes.length
+    ? [
+        'Historical tool groups at the compact boundary. Later results can supersede these outcomes:',
+      ]
+    : [];
   const counts = (status: ContextItem['status']) =>
     outcomes.filter(item => (item.status ?? 'unknown') === status).length;
-  lines.push(
-    `${counts('failed')} failed, ${counts('unknown')} unknown, ${counts('passed')} passed`
-  );
-  const budget = Math.min(maxLength, Math.max(180, Math.floor(maxLength * 0.55)));
+  if (outcomes.length)
+    lines.push(
+      `${counts('failed')} failed, ${counts('unknown')} unknown, ${counts('passed')} passed`
+    );
+  const budget = Math.min(available, Math.max(180, Math.floor(available * 0.55)));
   for (const item of outcomes) {
     const names = (item.toolNames ?? []).join(',');
     const ids = (item.toolCallIds ?? []).join(',').slice(0, 80);
-    const line = structuredProjectionLine(
-      `Tool ${names.slice(0, 64)}#${ids} [${item.status ?? 'unknown'}] data`,
-      item.text,
-      300
-    );
+    const identity = `Tool ${names.slice(0, 64)}#${ids} [${item.status ?? 'unknown'}]`;
+    const left = budget - lines.join('\n').length - 1;
+    let line = structuredProjectionLine(`${identity} data`, item.text, Math.min(300, left));
+    if (line.length > left) line = identity;
     if ([...lines, line].join('\n').length > budget) break;
     lines.push(line);
   }
-  const facts = lines.join('\n').slice(0, maxLength);
-  const label = '\nNarrative (unverified; execution outcomes above take precedence):\n';
-  const remaining = maxLength - facts.length - label.length;
-  return remaining > 0 ? facts + label + summary.slice(0, remaining) : facts;
+  const facts = lines.join('\n').slice(0, available);
+  // Do not demote the deterministic user's objective/constraints to an
+  // assistant claim, or make an old failure override a later successful check.
+  const label =
+    summarySource === 'llm' ? '\nSummary-model notes (unverified):\n' : '\nEarlier conversation:\n';
+  const remaining = available - facts.length - label.length;
+  return (
+    remaining > 0 ? prefix + facts + label + summary.slice(0, remaining) : prefix + facts
+  ).slice(0, maxLength);
 }
 
 function enrichSemanticSummary(
@@ -620,7 +656,8 @@ export async function prepareCompactCandidate(
       Math.max(
         256,
         Math.min(opts.summaryOptions?.maxLength ?? 2000, plan.summaryReserveTokens * 3 || 2000)
-      )
+      ),
+      summarySource
     );
   }
 

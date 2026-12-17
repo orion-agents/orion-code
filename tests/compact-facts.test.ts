@@ -139,6 +139,13 @@ describe('compaction execution facts', () => {
       expect(candidate.summary).toMatch(/check-1.*\[failed\]/);
       expect(candidate.summary).toContain('unverified');
       expect(candidate.summary).toContain('Command: npm test');
+      expect(candidate.summary).toContain('Repair the regression');
+      expect(candidate.summary).toContain('Later results can supersede');
+      if (!useLlm) expect(candidate.summary).not.toContain('Summary-model notes');
+      else
+        expect(candidate.summary.indexOf('Objective:')).toBeLessThan(
+          candidate.summary.indexOf('Summary-model notes')
+        );
       expect(
         candidate.semanticSummary.completed.some(text => text.includes('Tests: 1 failed'))
       ).toBe(false);
@@ -166,5 +173,19 @@ describe('compaction execution facts', () => {
     expect(second.summary).toContain('Repair the regression');
     expect(second.semanticSummary.toolOutcomes).toHaveLength(0);
     expect(second.summary.length).toBeLessThanOrEqual(2000);
+  });
+
+  test('a minimal compact budget still carries failed execution identity without overflow', async () => {
+    const candidate = await prepareCompactCandidate(
+      history({ success: false, output: 'x'.repeat(3000) }),
+      {
+        maxMessages: 1,
+        safeInputBudget: 12000,
+        summaryOptions: { maxLength: 300 },
+      }
+    );
+    expect(candidate.summary).toContain('1 failed');
+    expect(candidate.summary).toContain('check-1 [failed]');
+    expect(candidate.summary.length).toBeLessThanOrEqual(300);
   });
 });
