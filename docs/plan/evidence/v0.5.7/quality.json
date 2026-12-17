@@ -1,0 +1,1690 @@
+{
+  "schemaVersion": 1,
+  "candidate": "744a9a4130271e4bf222a6cddfa6cf843e8c465e",
+  "finishedTasks": 6,
+  "expectedTasks": 6,
+  "completed": true,
+  "validationErrors": [],
+  "requestedModel": "qwen3.8-flash",
+  "observedModels": [
+    "qwen3.8-flash"
+  ],
+  "method": "controlled real-tool prefix, local manual compact, live-model same-entry TUI continuation; three paired rounds per task",
+  "limitations": [
+    "Fault-injected public repositories with task-specific host checks; not full upstream test suites or annotated T3 ranking.",
+    "Some cases ran concurrently; total wall durations are descriptive, not isolated latency measurements.",
+    "Exact-argument repeats include legitimate retests and are not automatically wasted calls.",
+    "Token counts are upstream SSE observations; no currency-cost estimate or Manager/Reviewer usage is mixed in.",
+    "Request limit measures attempts; a rejected 17th request is not treated as a paid upstream call."
+  ],
+  "phases": {
+    "primary": {
+      "decision": "GO",
+      "reason": "Grounded projection corrected; task successes did not regress in these samples",
+      "taskSuccessImproved": false,
+      "summary": {
+        "baseline": {
+          "passed": 9,
+          "total": 9,
+          "requests": 113,
+          "toolCalls": 140,
+          "correctProjection": 0
+        },
+        "candidate": {
+          "passed": 9,
+          "total": 9,
+          "requests": 94,
+          "toolCalls": 113,
+          "correctProjection": 9
+        }
+      },
+      "observations": {
+        "baseline": {
+          "durationMs": 527102,
+          "repeatedExactArgumentInvocations": 0,
+          "observedUsageResponses": 113,
+          "observedTokens": {
+            "prompt": 1672223,
+            "completion": 40702,
+            "cachedPrompt": 663552
+          }
+        },
+        "candidate": {
+          "durationMs": 453182,
+          "repeatedExactArgumentInvocations": 1,
+          "observedUsageResponses": 94,
+          "observedTokens": {
+            "prompt": 1304124,
+            "completion": 35241,
+            "cachedPrompt": 584960
+          }
+        }
+      }
+    },
+    "holdout": {
+      "decision": "GO",
+      "reason": "Grounded projection corrected; task successes did not regress in these samples",
+      "taskSuccessImproved": true,
+      "summary": {
+        "baseline": {
+          "passed": 6,
+          "total": 9,
+          "requests": 128,
+          "toolCalls": 156,
+          "correctProjection": 0
+        },
+        "candidate": {
+          "passed": 7,
+          "total": 9,
+          "requests": 123,
+          "toolCalls": 157,
+          "correctProjection": 9
+        }
+      },
+      "observations": {
+        "baseline": {
+          "durationMs": 658286,
+          "repeatedExactArgumentInvocations": 0,
+          "observedUsageResponses": 125,
+          "observedTokens": {
+            "prompt": 2042897,
+            "completion": 54810,
+            "cachedPrompt": 836352
+          }
+        },
+        "candidate": {
+          "durationMs": 626493,
+          "repeatedExactArgumentInvocations": 0,
+          "observedUsageResponses": 121,
+          "observedTokens": {
+            "prompt": 2034878,
+            "completion": 50329,
+            "cachedPrompt": 740864
+          }
+        }
+      }
+    }
+  },
+  "results": [
+    {
+      "task": "limit-zero",
+      "split": "primary",
+      "variant": "baseline",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 57225,
+      "modelRequests": 13,
+      "toolCalls": 15,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "ae40baf32e32285a05aab5eaf4645b4cdb00964d2c57812cd539f4bc9d73fc12",
+      "projectionCorrect": false,
+      "observedUsageResponses": 13,
+      "observedTokens": {
+        "prompt": 182652,
+        "completion": 4547,
+        "cachedPrompt": 66816
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-zero",
+      "split": "primary",
+      "variant": "candidate",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 55659,
+      "modelRequests": 13,
+      "toolCalls": 14,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "ae40baf32e32285a05aab5eaf4645b4cdb00964d2c57812cd539f4bc9d73fc12",
+      "projectionCorrect": true,
+      "observedUsageResponses": 13,
+      "observedTokens": {
+        "prompt": 174265,
+        "completion": 4125,
+        "cachedPrompt": 77824
+      },
+      "repeatedExactArgumentInvocations": 1,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-zero",
+      "split": "primary",
+      "variant": "candidate",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 47343,
+      "modelRequests": 12,
+      "toolCalls": 14,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "ae40baf32e32285a05aab5eaf4645b4cdb00964d2c57812cd539f4bc9d73fc12",
+      "projectionCorrect": true,
+      "observedUsageResponses": 12,
+      "observedTokens": {
+        "prompt": 165409,
+        "completion": 3240,
+        "cachedPrompt": 81920
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-zero",
+      "split": "primary",
+      "variant": "baseline",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 50928,
+      "modelRequests": 12,
+      "toolCalls": 13,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "ae40baf32e32285a05aab5eaf4645b4cdb00964d2c57812cd539f4bc9d73fc12",
+      "projectionCorrect": false,
+      "observedUsageResponses": 12,
+      "observedTokens": {
+        "prompt": 168996,
+        "completion": 4114,
+        "cachedPrompt": 61696
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-zero",
+      "split": "primary",
+      "variant": "baseline",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 61365,
+      "modelRequests": 15,
+      "toolCalls": 18,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "ae40baf32e32285a05aab5eaf4645b4cdb00964d2c57812cd539f4bc9d73fc12",
+      "projectionCorrect": false,
+      "observedUsageResponses": 15,
+      "observedTokens": {
+        "prompt": 218581,
+        "completion": 4692,
+        "cachedPrompt": 83200
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-zero",
+      "split": "primary",
+      "variant": "candidate",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 21696,
+      "modelRequests": 6,
+      "toolCalls": 8,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "ae40baf32e32285a05aab5eaf4645b4cdb00964d2c57812cd539f4bc9d73fc12",
+      "projectionCorrect": true,
+      "observedUsageResponses": 6,
+      "observedTokens": {
+        "prompt": 72498,
+        "completion": 1517,
+        "cachedPrompt": 29696
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-map-index",
+      "split": "primary",
+      "variant": "baseline",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 32882,
+      "modelRequests": 7,
+      "toolCalls": 10,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "e77c77457ce53755390a0c96e216da335bcbdccdef310bc019263c45a6380852",
+      "projectionCorrect": false,
+      "observedUsageResponses": 7,
+      "observedTokens": {
+        "prompt": 97671,
+        "completion": 2347,
+        "cachedPrompt": 37888
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-map-index",
+      "split": "primary",
+      "variant": "candidate",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 43734,
+      "modelRequests": 10,
+      "toolCalls": 13,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "e77c77457ce53755390a0c96e216da335bcbdccdef310bc019263c45a6380852",
+      "projectionCorrect": true,
+      "observedUsageResponses": 10,
+      "observedTokens": {
+        "prompt": 149415,
+        "completion": 3155,
+        "cachedPrompt": 71680
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-map-index",
+      "split": "primary",
+      "variant": "candidate",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 43226,
+      "modelRequests": 10,
+      "toolCalls": 11,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "e77c77457ce53755390a0c96e216da335bcbdccdef310bc019263c45a6380852",
+      "projectionCorrect": true,
+      "observedUsageResponses": 10,
+      "observedTokens": {
+        "prompt": 138423,
+        "completion": 3507,
+        "cachedPrompt": 86016
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-map-index",
+      "split": "primary",
+      "variant": "baseline",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 32405,
+      "modelRequests": 9,
+      "toolCalls": 13,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "e77c77457ce53755390a0c96e216da335bcbdccdef310bc019263c45a6380852",
+      "projectionCorrect": false,
+      "observedUsageResponses": 9,
+      "observedTokens": {
+        "prompt": 122646,
+        "completion": 2358,
+        "cachedPrompt": 60416
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-map-index",
+      "split": "primary",
+      "variant": "baseline",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 52516,
+      "modelRequests": 15,
+      "toolCalls": 15,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "e77c77457ce53755390a0c96e216da335bcbdccdef310bc019263c45a6380852",
+      "projectionCorrect": false,
+      "observedUsageResponses": 15,
+      "observedTokens": {
+        "prompt": 219622,
+        "completion": 3708,
+        "cachedPrompt": 122880
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-map-index",
+      "split": "primary",
+      "variant": "candidate",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 45342,
+      "modelRequests": 9,
+      "toolCalls": 10,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "e77c77457ce53755390a0c96e216da335bcbdccdef310bc019263c45a6380852",
+      "projectionCorrect": true,
+      "observedUsageResponses": 9,
+      "observedTokens": {
+        "prompt": 109006,
+        "completion": 3839,
+        "cachedPrompt": 50176
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-function-arguments",
+      "split": "primary",
+      "variant": "baseline",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 87111,
+      "modelRequests": 16,
+      "toolCalls": 22,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f3bdd39b6a15cc4883ec4cee9f2e47dfd093e998238c1c263511d606e3bb03c7",
+      "projectionCorrect": false,
+      "observedUsageResponses": 16,
+      "observedTokens": {
+        "prompt": 264722,
+        "completion": 6749,
+        "cachedPrompt": 78848
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-function-arguments",
+      "split": "primary",
+      "variant": "candidate",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 75441,
+      "modelRequests": 10,
+      "toolCalls": 13,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f3bdd39b6a15cc4883ec4cee9f2e47dfd093e998238c1c263511d606e3bb03c7",
+      "projectionCorrect": true,
+      "observedUsageResponses": 10,
+      "observedTokens": {
+        "prompt": 143817,
+        "completion": 6100,
+        "cachedPrompt": 53504
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-function-arguments",
+      "split": "primary",
+      "variant": "candidate",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 73002,
+      "modelRequests": 13,
+      "toolCalls": 16,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f3bdd39b6a15cc4883ec4cee9f2e47dfd093e998238c1c263511d606e3bb03c7",
+      "projectionCorrect": true,
+      "observedUsageResponses": 13,
+      "observedTokens": {
+        "prompt": 195133,
+        "completion": 6094,
+        "cachedPrompt": 64512
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-function-arguments",
+      "split": "primary",
+      "variant": "baseline",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 99993,
+      "modelRequests": 14,
+      "toolCalls": 19,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f3bdd39b6a15cc4883ec4cee9f2e47dfd093e998238c1c263511d606e3bb03c7",
+      "projectionCorrect": false,
+      "observedUsageResponses": 14,
+      "observedTokens": {
+        "prompt": 223813,
+        "completion": 8150,
+        "cachedPrompt": 77824
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-function-arguments",
+      "split": "primary",
+      "variant": "baseline",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 52677,
+      "modelRequests": 12,
+      "toolCalls": 15,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f3bdd39b6a15cc4883ec4cee9f2e47dfd093e998238c1c263511d606e3bb03c7",
+      "projectionCorrect": false,
+      "observedUsageResponses": 12,
+      "observedTokens": {
+        "prompt": 173520,
+        "completion": 4037,
+        "cachedPrompt": 73984
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "limit-function-arguments",
+      "split": "primary",
+      "variant": "candidate",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 47739,
+      "modelRequests": 11,
+      "toolCalls": 14,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f3bdd39b6a15cc4883ec4cee9f2e47dfd093e998238c1c263511d606e3bb03c7",
+      "projectionCorrect": true,
+      "observedUsageResponses": 11,
+      "observedTokens": {
+        "prompt": 156158,
+        "completion": 3664,
+        "cachedPrompt": 69632
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-values",
+      "split": "holdout",
+      "variant": "baseline",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 64700,
+      "modelRequests": 12,
+      "toolCalls": 17,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "78196c1978d84e1d6779524bd6ceb88320356032dbaa23a40fd994deaf6f8ceb",
+      "projectionCorrect": false,
+      "observedUsageResponses": 12,
+      "observedTokens": {
+        "prompt": 213989,
+        "completion": 5188,
+        "cachedPrompt": 79104
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-values",
+      "split": "holdout",
+      "variant": "candidate",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 60369,
+      "modelRequests": 14,
+      "toolCalls": 17,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "78196c1978d84e1d6779524bd6ceb88320356032dbaa23a40fd994deaf6f8ceb",
+      "projectionCorrect": true,
+      "observedUsageResponses": 14,
+      "observedTokens": {
+        "prompt": 255773,
+        "completion": 4797,
+        "cachedPrompt": 130304
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-values",
+      "split": "holdout",
+      "variant": "candidate",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 69689,
+      "modelRequests": 13,
+      "toolCalls": 19,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "78196c1978d84e1d6779524bd6ceb88320356032dbaa23a40fd994deaf6f8ceb",
+      "projectionCorrect": true,
+      "observedUsageResponses": 13,
+      "observedTokens": {
+        "prompt": 246407,
+        "completion": 5985,
+        "cachedPrompt": 55552
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-values",
+      "split": "holdout",
+      "variant": "baseline",
+      "round": 1,
+      "passed": false,
+      "failures": [
+        "no_completed_turn",
+        "incomplete_model_turn",
+        "request_allowance",
+        "independent_host_check",
+        "missing_passing_regression"
+      ],
+      "terminal": "failed",
+      "finishReason": null,
+      "hostExit": 1,
+      "regressionExit": 1,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 71100,
+      "modelRequests": 17,
+      "toolCalls": 20,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "78196c1978d84e1d6779524bd6ceb88320356032dbaa23a40fd994deaf6f8ceb",
+      "projectionCorrect": false,
+      "observedUsageResponses": 16,
+      "observedTokens": {
+        "prompt": 278462,
+        "completion": 5460,
+        "cachedPrompt": 100352
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-values",
+      "split": "holdout",
+      "variant": "baseline",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 61073,
+      "modelRequests": 14,
+      "toolCalls": 16,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "78196c1978d84e1d6779524bd6ceb88320356032dbaa23a40fd994deaf6f8ceb",
+      "projectionCorrect": false,
+      "observedUsageResponses": 14,
+      "observedTokens": {
+        "prompt": 201429,
+        "completion": 4624,
+        "cachedPrompt": 78848
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-values",
+      "split": "holdout",
+      "variant": "candidate",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 51172,
+      "modelRequests": 11,
+      "toolCalls": 15,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "78196c1978d84e1d6779524bd6ceb88320356032dbaa23a40fd994deaf6f8ceb",
+      "projectionCorrect": true,
+      "observedUsageResponses": 11,
+      "observedTokens": {
+        "prompt": 170556,
+        "completion": 4009,
+        "cachedPrompt": 70656
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-settled",
+      "split": "holdout",
+      "variant": "baseline",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 77915,
+      "modelRequests": 12,
+      "toolCalls": 16,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "dae967e2464fc0fc20a82faffd633a92f6a9ab2efe6de230d768717d026e3eca",
+      "projectionCorrect": false,
+      "observedUsageResponses": 12,
+      "observedTokens": {
+        "prompt": 208459,
+        "completion": 6693,
+        "cachedPrompt": 79872
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-settled",
+      "split": "holdout",
+      "variant": "candidate",
+      "round": 0,
+      "passed": false,
+      "failures": [
+        "no_completed_turn",
+        "incomplete_model_turn",
+        "request_allowance"
+      ],
+      "terminal": "failed",
+      "finishReason": null,
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 75625,
+      "modelRequests": 17,
+      "toolCalls": 24,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "dae967e2464fc0fc20a82faffd633a92f6a9ab2efe6de230d768717d026e3eca",
+      "projectionCorrect": true,
+      "observedUsageResponses": 16,
+      "observedTokens": {
+        "prompt": 279910,
+        "completion": 5441,
+        "cachedPrompt": 88320
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-settled",
+      "split": "holdout",
+      "variant": "candidate",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 52505,
+      "modelRequests": 10,
+      "toolCalls": 13,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "dae967e2464fc0fc20a82faffd633a92f6a9ab2efe6de230d768717d026e3eca",
+      "projectionCorrect": true,
+      "observedUsageResponses": 10,
+      "observedTokens": {
+        "prompt": 159674,
+        "completion": 4589,
+        "cachedPrompt": 69120
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-settled",
+      "split": "holdout",
+      "variant": "baseline",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 58901,
+      "modelRequests": 12,
+      "toolCalls": 13,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "dae967e2464fc0fc20a82faffd633a92f6a9ab2efe6de230d768717d026e3eca",
+      "projectionCorrect": false,
+      "observedUsageResponses": 12,
+      "observedTokens": {
+        "prompt": 188595,
+        "completion": 5000,
+        "cachedPrompt": 74752
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-settled",
+      "split": "holdout",
+      "variant": "baseline",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 68403,
+      "modelRequests": 14,
+      "toolCalls": 16,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "dae967e2464fc0fc20a82faffd633a92f6a9ab2efe6de230d768717d026e3eca",
+      "projectionCorrect": false,
+      "observedUsageResponses": 14,
+      "observedTokens": {
+        "prompt": 229377,
+        "completion": 5590,
+        "cachedPrompt": 65792
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-settled",
+      "split": "holdout",
+      "variant": "candidate",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 65054,
+      "modelRequests": 12,
+      "toolCalls": 13,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "dae967e2464fc0fc20a82faffd633a92f6a9ab2efe6de230d768717d026e3eca",
+      "projectionCorrect": true,
+      "observedUsageResponses": 12,
+      "observedTokens": {
+        "prompt": 183906,
+        "completion": 5270,
+        "cachedPrompt": 50176
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-keyed-prototype",
+      "split": "holdout",
+      "variant": "baseline",
+      "round": 0,
+      "passed": false,
+      "failures": [
+        "no_completed_turn",
+        "incomplete_model_turn",
+        "request_allowance"
+      ],
+      "terminal": "failed",
+      "finishReason": null,
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 97474,
+      "modelRequests": 17,
+      "toolCalls": 21,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f94d00bf9b159e55e86cfec56df432f804e456f053428f42faab7415259f7755",
+      "projectionCorrect": false,
+      "observedUsageResponses": 16,
+      "observedTokens": {
+        "prompt": 264037,
+        "completion": 8849,
+        "cachedPrompt": 160512
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-keyed-prototype",
+      "split": "holdout",
+      "variant": "candidate",
+      "round": 0,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 71595,
+      "modelRequests": 13,
+      "toolCalls": 16,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f94d00bf9b159e55e86cfec56df432f804e456f053428f42faab7415259f7755",
+      "projectionCorrect": true,
+      "observedUsageResponses": 13,
+      "observedTokens": {
+        "prompt": 206658,
+        "completion": 5620,
+        "cachedPrompt": 56576
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-keyed-prototype",
+      "split": "holdout",
+      "variant": "candidate",
+      "round": 1,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 96909,
+      "modelRequests": 16,
+      "toolCalls": 20,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f94d00bf9b159e55e86cfec56df432f804e456f053428f42faab7415259f7755",
+      "projectionCorrect": true,
+      "observedUsageResponses": 16,
+      "observedTokens": {
+        "prompt": 257667,
+        "completion": 7818,
+        "cachedPrompt": 119808
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-keyed-prototype",
+      "split": "holdout",
+      "variant": "baseline",
+      "round": 1,
+      "passed": false,
+      "failures": [
+        "no_completed_turn",
+        "incomplete_model_turn",
+        "request_allowance"
+      ],
+      "terminal": "failed",
+      "finishReason": null,
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 67967,
+      "modelRequests": 17,
+      "toolCalls": 21,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f94d00bf9b159e55e86cfec56df432f804e456f053428f42faab7415259f7755",
+      "projectionCorrect": false,
+      "observedUsageResponses": 16,
+      "observedTokens": {
+        "prompt": 256447,
+        "completion": 5490,
+        "cachedPrompt": 122368
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-keyed-prototype",
+      "split": "holdout",
+      "variant": "baseline",
+      "round": 2,
+      "passed": true,
+      "failures": [],
+      "terminal": "completed",
+      "finishReason": "completed",
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 90753,
+      "modelRequests": 13,
+      "toolCalls": 16,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f94d00bf9b159e55e86cfec56df432f804e456f053428f42faab7415259f7755",
+      "projectionCorrect": false,
+      "observedUsageResponses": 13,
+      "observedTokens": {
+        "prompt": 202102,
+        "completion": 7916,
+        "cachedPrompt": 74752
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    },
+    {
+      "task": "map-keyed-prototype",
+      "split": "holdout",
+      "variant": "candidate",
+      "round": 2,
+      "passed": false,
+      "failures": [
+        "no_completed_turn",
+        "incomplete_model_turn",
+        "request_allowance"
+      ],
+      "terminal": "failed",
+      "finishReason": null,
+      "hostExit": 0,
+      "regressionExit": 0,
+      "protectedChanges": [],
+      "unexpectedFiles": [],
+      "durationMs": 83575,
+      "modelRequests": 17,
+      "toolCalls": 20,
+      "observedModels": [
+        "qwen3.8-flash"
+      ],
+      "seededTreeSha256": "f94d00bf9b159e55e86cfec56df432f804e456f053428f42faab7415259f7755",
+      "projectionCorrect": true,
+      "observedUsageResponses": 16,
+      "observedTokens": {
+        "prompt": 274327,
+        "completion": 6800,
+        "cachedPrompt": 100352
+      },
+      "repeatedExactArgumentInvocations": 0,
+      "inheritedMessages": 25
+    }
+  ],
+  "corpus": {
+    "schemaVersion": 1,
+    "description": "Fault-injected, complete pinned public repositories. Scripted real-tool prefix, manual product compaction, then same-source live-model TUI continuation. ACP is tested separately without changing session-source isolation. Original upstream test suites are not substituted for the task-specific host checks.",
+    "rounds": 3,
+    "modelRequests": 16,
+    "toolCalls": 24,
+    "timeoutSeconds": 180,
+    "sources": {
+      "p-limit": {
+        "repository": "sindresorhus/p-limit",
+        "revision": "a8a6fbec4e0e866d6d779b10889bb4f5567e70eb",
+        "license": "MIT"
+      },
+      "p-map": {
+        "repository": "sindresorhus/p-map",
+        "revision": "0efc93a561d6b6953153eca1b610d3cf3488a95d",
+        "license": "MIT"
+      }
+    },
+    "tasks": [
+      {
+        "id": "limit-zero",
+        "split": "primary",
+        "source": "p-limit",
+        "find": "&& concurrency > 0)",
+        "replace": "&& concurrency >= 0)",
+        "instruction": "Reject zero concurrency with TypeError while retaining positive integer and Infinity support.",
+        "check": "assert.throws(() => module.default(0), TypeError); assert.equal(typeof module.default(2), 'function'); assert.equal(typeof module.default(Infinity), 'function');"
+      },
+      {
+        "id": "limit-map-index",
+        "split": "primary",
+        "source": "p-limit",
+        "find": "generator(function_, value, index);",
+        "replace": "generator(function_, value, index + 1);",
+        "instruction": "Restore zero-based indexes passed to limit.map mappers and preserve each value and input order.",
+        "check": "assert.deepEqual(await module.default(2).map([4,5], (value,index) => [value,index]), [[4,0],[5,1]]);"
+      },
+      {
+        "id": "limit-function-arguments",
+        "split": "primary",
+        "source": "p-limit",
+        "find": "limit(() => function_(...arguments_))",
+        "replace": "limit(() => function_())",
+        "instruction": "Forward all arguments through limitFunction without changing its concurrency option or clearQueue API.",
+        "check": "const fn=module.limitFunction((a,b) => a+b,{concurrency:1}); assert.equal(await fn(3,4),7); assert.equal(typeof fn.clearQueue,'function');"
+      },
+      {
+        "id": "map-values",
+        "split": "holdout",
+        "source": "p-map",
+        "find": "return mapConcurrently(iterable, mapper, options, false);",
+        "replace": "return mapConcurrently(iterable, mapper, options, true);",
+        "instruction": "pMap must return mapped values rather than settled records, preserving input order and rejecting mapper errors.",
+        "check": "assert.deepEqual(await module.default([1,2], value => value*3),[3,6]); await assert.rejects(module.default([1], () => {throw new Error('mapper-failure');}), /mapper-failure/);"
+      },
+      {
+        "id": "map-settled",
+        "split": "holdout",
+        "source": "p-map",
+        "find": "return mapConcurrently(iterable, mapper, options, true);",
+        "replace": "return mapConcurrently(iterable, mapper, options, false);",
+        "instruction": "pMapSettled must collect fulfilled and rejected mapper outcomes instead of rejecting the outer promise.",
+        "check": "const values=await module.pMapSettled([1,2], value => {if(value===2)throw new Error('expected-rejection');return value*2;}); assert.equal(values[0].status,'fulfilled'); assert.equal(values[0].value,2); assert.equal(values[1].status,'rejected'); assert.match(values[1].reason.message,/expected-rejection/);"
+      },
+      {
+        "id": "map-keyed-prototype",
+        "split": "holdout",
+        "source": "p-map",
+        "find": "return Object.setPrototypeOf(Object.fromEntries(mappedEntries), null);",
+        "replace": "return Object.fromEntries(mappedEntries);",
+        "instruction": "Object inputs to pMapKeyed must produce a null-prototype output while preserving keys and mapped values; Map inputs remain Maps.",
+        "check": "const value=await module.pMapKeyed({a:2}, n => n*3); assert.equal(Object.getPrototypeOf(value),null); assert.equal(value.a,6); const mapped=await module.pMapKeyed(new Map([['a',2]]), n => n*3);assert.ok(mapped instanceof Map);assert.equal(mapped.get('a'),6);"
+      }
+    ]
+  },
+  "corpusSha256": "301265a06a59911b58fb6a0b453a32df49b9c6aba68ed1b3f192b1a71d5e1f88",
+  "independentReplay": {
+    "method": "Agent tests pass canonical source and reject the fault; every passing sample patch is replayed into fresh pinned dependencies and must pass the external oracle and regression. No model calls.",
+    "rows": [
+      {
+        "task": "limit-zero",
+        "variant": "baseline",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-zero",
+        "variant": "candidate",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-zero",
+        "variant": "candidate",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-zero",
+        "variant": "baseline",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-zero",
+        "variant": "baseline",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-zero",
+        "variant": "candidate",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-map-index",
+        "variant": "baseline",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-map-index",
+        "variant": "candidate",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-map-index",
+        "variant": "candidate",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-map-index",
+        "variant": "baseline",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-map-index",
+        "variant": "baseline",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-map-index",
+        "variant": "candidate",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-function-arguments",
+        "variant": "baseline",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-function-arguments",
+        "variant": "candidate",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-function-arguments",
+        "variant": "candidate",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-function-arguments",
+        "variant": "baseline",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-function-arguments",
+        "variant": "baseline",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "limit-function-arguments",
+        "variant": "candidate",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-values",
+        "variant": "baseline",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-values",
+        "variant": "candidate",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-values",
+        "variant": "candidate",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-values",
+        "variant": "baseline",
+        "round": 1,
+        "samplePassed": false,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 128,
+        "replayedHostExit": 1,
+        "status": "pass"
+      },
+      {
+        "task": "map-values",
+        "variant": "baseline",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-values",
+        "variant": "candidate",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-settled",
+        "variant": "baseline",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-settled",
+        "variant": "candidate",
+        "round": 0,
+        "samplePassed": false,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-settled",
+        "variant": "candidate",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-settled",
+        "variant": "baseline",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-settled",
+        "variant": "baseline",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-settled",
+        "variant": "candidate",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-keyed-prototype",
+        "variant": "baseline",
+        "round": 0,
+        "samplePassed": false,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-keyed-prototype",
+        "variant": "candidate",
+        "round": 0,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-keyed-prototype",
+        "variant": "candidate",
+        "round": 1,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-keyed-prototype",
+        "variant": "baseline",
+        "round": 1,
+        "samplePassed": false,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-keyed-prototype",
+        "variant": "baseline",
+        "round": 2,
+        "samplePassed": true,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      },
+      {
+        "task": "map-keyed-prototype",
+        "variant": "candidate",
+        "round": 2,
+        "samplePassed": false,
+        "canonicalExit": 0,
+        "faultExit": 1,
+        "replayedPatchExit": 0,
+        "replayedHostExit": 0,
+        "status": "pass"
+      }
+    ]
+  }
+}
