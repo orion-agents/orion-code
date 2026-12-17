@@ -181,7 +181,11 @@ function structuredProjectionLine(label: string, value: string, maxLength: numbe
   return `${prefix}${normalized.slice(0, available)}${suffix}`;
 }
 
-function renderDeterministicSemanticSummary(summary: CompactSummary, maxLength: number): string {
+function renderDeterministicSemanticSummary(
+  summary: CompactSummary,
+  maxLength: number,
+  priorSummary?: string
+): string {
   const lines: string[] = ['[Semantic Snapshot v1]'];
   if (summary.requestedFocus) {
     lines.push(structuredProjectionLine('Requested focus', summary.requestedFocus));
@@ -194,6 +198,17 @@ function renderDeterministicSemanticSummary(summary: CompactSummary, maxLength: 
   if (summary.objective) lines.push(structuredProjectionLine('Objective', summary.objective));
   if (summary.activeInstruction) {
     lines.push(structuredProjectionLine('Active instruction', summary.activeInstruction));
+  }
+  if (priorSummary) {
+    // An old narrative is context, not a new receipt or authorization. Preserve
+    // bounded continuity without parsing old prose into verified execution state.
+    lines.push(
+      structuredProjectionLine(
+        'Earlier summary (unverified context)',
+        priorSummary,
+        Math.max(100, Math.floor(maxLength * 0.4))
+      )
+    );
   }
   for (const criterion of summary.criterionStates ?? []) {
     lines.push(
@@ -209,7 +224,7 @@ function renderDeterministicSemanticSummary(summary: CompactSummary, maxLength: 
   appendValues('Constraint', summary.constraints);
   appendValues('Non-goal', summary.nonGoals);
   appendValues('Decision', summary.decisions);
-  appendValues('Completed', summary.completed);
+  appendValues('Assistant-reported work (unverified)', summary.completed);
   appendValues('Pending', summary.pending);
   appendValues('Blocker', summary.blockers);
   appendValues('Verification passed', summary.successfulVerifications);
@@ -242,6 +257,36 @@ function renderDeterministicSemanticSummary(summary: CompactSummary, maxLength: 
     if (receipt.length <= maxLength) selected.push(receipt);
   }
   return selected.join('\n');
+}
+
+function withExecutionFacts(summary: string, state: CompactSummary, maxLength: number): string {
+  if (state.toolOutcomes.length === 0) return summary;
+  const rank = { failed: 0, unknown: 1, passed: 2 };
+  const outcomes = [...state.toolOutcomes].sort(
+    (left, right) => rank[left.status ?? 'unknown'] - rank[right.status ?? 'unknown']
+  );
+  const lines = ['Recorded tool execution (not task completion or current verification):'];
+  const counts = (status: ContextItem['status']) =>
+    outcomes.filter(item => (item.status ?? 'unknown') === status).length;
+  lines.push(
+    `${counts('failed')} failed, ${counts('unknown')} unknown, ${counts('passed')} passed`
+  );
+  const budget = Math.min(maxLength, Math.max(180, Math.floor(maxLength * 0.55)));
+  for (const item of outcomes) {
+    const names = (item.toolNames ?? []).join(',');
+    const ids = (item.toolCallIds ?? []).join(',').slice(0, 80);
+    const line = structuredProjectionLine(
+      `Tool ${names.slice(0, 64)}#${ids} [${item.status ?? 'unknown'}] data`,
+      item.text,
+      300
+    );
+    if ([...lines, line].join('\n').length > budget) break;
+    lines.push(line);
+  }
+  const facts = lines.join('\n').slice(0, maxLength);
+  const label = '\nNarrative (unverified; execution outcomes above take precedence):\n';
+  const remaining = maxLength - facts.length - label.length;
+  return remaining > 0 ? facts + label + summary.slice(0, remaining) : facts;
 }
 
 function enrichSemanticSummary(
@@ -540,14 +585,22 @@ export async function prepareCompactCandidate(
           256,
           Math.min(opts.summaryOptions?.maxLength ?? 2000, plan.summaryReserveTokens * 3 || 2000)
         );
-        summary = renderDeterministicSemanticSummary(semanticSummary, projectionBudget);
+        summary = renderDeterministicSemanticSummary(
+          semanticSummary,
+          projectionBudget,
+          priorSummary?.content.slice(CONTEXT_SUMMARY_PREFIX.length)
+        );
       }
     } else {
       const projectionBudget = Math.max(
         256,
         Math.min(opts.summaryOptions?.maxLength ?? 2000, plan.summaryReserveTokens * 3 || 2000)
       );
-      summary = renderDeterministicSemanticSummary(semanticSummary, projectionBudget);
+      summary = renderDeterministicSemanticSummary(
+        semanticSummary,
+        projectionBudget,
+        priorSummary?.content.slice(CONTEXT_SUMMARY_PREFIX.length)
+      );
       diagnostics = [
         {
           code: 'deterministic_projection',
@@ -558,6 +611,17 @@ export async function prepareCompactCandidate(
     }
   } else if (priorSummary) {
     summary = priorSummary.content.slice(CONTEXT_SUMMARY_PREFIX.length);
+  }
+
+  if (!reused && plan.evictedGroups.length > 0) {
+    summary = withExecutionFacts(
+      summary,
+      semanticSummary,
+      Math.max(
+        256,
+        Math.min(opts.summaryOptions?.maxLength ?? 2000, plan.summaryReserveTokens * 3 || 2000)
+      )
+    );
   }
 
   const candidateMessages: Message[] = [...systemMessages];
