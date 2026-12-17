@@ -340,6 +340,11 @@ async function execCommand(
     }, timeoutMs);
 
     child.on('close', (code, signal) => {
+      if (killTimerId && process.platform !== 'win32') {
+        // The shell can exit while group members with redirected pipes are still alive.
+        // Finish the interrupted group's cleanup before clearing its escalation timer.
+        signalCommandProcess(child, 'SIGKILL');
+      }
       if (interrupted || code !== 0) {
         const error =
           interrupted === 'aborted'
