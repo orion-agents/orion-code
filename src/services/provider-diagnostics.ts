@@ -1,6 +1,7 @@
 import { resolveModelContext } from './model-context';
 import {
   extractRetryAfterMs,
+  ProviderStreamIdleTimeoutError,
   ProviderStreamIncompleteError,
 } from './provider-resilience/error-classifier';
 
@@ -12,6 +13,7 @@ export type ProviderErrorType =
   | 'rate_limit'
   | 'provider_busy'
   | 'stream_interrupted'
+  | 'stream_idle_timeout'
   | 'unsupported_effort'
   | 'unknown_provider_error';
 
@@ -160,6 +162,8 @@ function hintFor(type: ProviderErrorType): string {
       return 'Provider is busy or overloaded. Retry later or configure fallbackModel in orion.yaml.';
     case 'stream_interrupted':
       return 'The provider stream ended with an incomplete response. Retry or select another provider.';
+    case 'stream_idle_timeout':
+      return 'The provider stream stopped sending response events. Retry or select another provider.';
     case 'unsupported_effort':
       return 'The provider rejected the configured effort override. Use /effort auto or select a supported level; Orion did not retry without the explicit override.';
     case 'unknown_provider_error':
@@ -168,7 +172,12 @@ function hintFor(type: ProviderErrorType): string {
 }
 
 function retryableFor(type: ProviderErrorType, status?: number, message?: string): boolean {
-  if (type === 'rate_limit' || type === 'provider_busy' || type === 'stream_interrupted')
+  if (
+    type === 'rate_limit' ||
+    type === 'provider_busy' ||
+    type === 'stream_interrupted' ||
+    type === 'stream_idle_timeout'
+  )
     return true;
   if (
     type === 'auth_failed' ||
@@ -208,6 +217,8 @@ export function diagnoseProviderError(error: unknown): ProviderErrorDiagnostic {
 
   if (error instanceof ProviderStreamIncompleteError) {
     type = 'stream_interrupted';
+  } else if (error instanceof ProviderStreamIdleTimeoutError) {
+    type = 'stream_idle_timeout';
   } else if (
     matchesAny(text, [
       /\breasoning_effort\b.*\b(?:unsupported|invalid|unknown|not supported)\b/,

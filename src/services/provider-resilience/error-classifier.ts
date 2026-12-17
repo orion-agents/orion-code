@@ -21,6 +21,13 @@ export class ProviderStreamIncompleteError extends Error {
   }
 }
 
+export class ProviderStreamIdleTimeoutError extends Error {
+  constructor() {
+    super('Provider SSE idle timeout waiting for the next event.');
+    this.name = 'ProviderStreamIdleTimeoutError';
+  }
+}
+
 export function classifyProviderError(
   error: unknown,
   semanticDeltaSeen: boolean
@@ -39,6 +46,13 @@ export function classifyProviderError(
   if (error instanceof ProviderStreamIncompleteError) {
     return {
       kind: 'stream_interrupted',
+      disposition: semanticDeltaSeen ? 'recover_stream' : 'retry_precommit',
+    };
+  }
+
+  if (error instanceof ProviderStreamIdleTimeoutError) {
+    return {
+      kind: 'read_timeout',
       disposition: semanticDeltaSeen ? 'recover_stream' : 'retry_precommit',
     };
   }
