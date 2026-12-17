@@ -19,6 +19,13 @@
       "checks": ["context.projection-and-continuity"]
     },
     {
+      "id": "TOOL-01",
+      "goal": "减少恢复后由工具接口不一致导致的无效调用",
+      "goalRefs": ["减少无效工具调用、模型往返、上下文消耗和用户等待时间。"],
+      "paths": ["src/tools/core/exec-command.ts", "tests/exec-workspace-cwd.test.ts", "tests/core-tool-result-regressions.test.ts"],
+      "checks": ["tools.cwd-boundary"]
+    },
+    {
       "id": "E2E-01",
       "goal": "正常入口验证执行、压缩与恢复",
       "goalRefs": ["终端、编辑器和自动化入口共享这套运行时。"],
