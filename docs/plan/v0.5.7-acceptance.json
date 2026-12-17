@@ -36,7 +36,7 @@
       "id": "STATUS-01",
       "goal": "明确运行与失败状态，减少人工接管",
       "goalRefs": ["减少人工接管。", "模型根据上下文与证据决定下一步以及何时收尾"],
-      "paths": ["src/services/provider-diagnostics.ts", "src/services/provider-resilience/error-classifier.ts", "src/services/chat-completion-sse.ts", "tests/llm.test.ts", "tests/provider-diagnostics.test.ts", "tests/provider-resilience.test.ts", "docs/plan/evidence/v0.5.7/"],
+      "paths": ["src/services/provider-diagnostics.ts", "src/services/provider-resilience/error-classifier.ts", "src/services/chat-completion-sse.ts", "tests/llm.test.ts", "tests/provider-error-classifier.test.ts", "tests/provider-resilience-coordinator.test.ts", "docs/plan/evidence/v0.5.7/"],
       "checks": ["status.observed-phases"]
     },
     {
