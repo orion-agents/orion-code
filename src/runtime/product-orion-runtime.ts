@@ -780,7 +780,7 @@ function buildGoalRuntimeContext(state: GoalLifecycleStateV2 | undefined): strin
     `- Tokens: ${state.tokensUsed}/${state.budget.maxTokens ?? 'unlimited'}`,
     `- Elapsed ms: ${state.elapsedMs}/${state.budget.maxElapsedMs ?? 'unlimited'}`,
     state.status === 'active'
-      ? '- Continue autonomously; only TaskContext may verify completion.'
+      ? '- Continue autonomously toward this Goal. Use the latest user instruction and recorded evidence to decide what remains and when to finish.'
       : '- Do not autonomously continue this Goal unless the user explicitly resumes it.',
   ].join('\n');
 }
