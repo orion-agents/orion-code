@@ -13,6 +13,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  statSync,
   unlinkSync,
   watch as watchDirectory,
   type FSWatcher,
@@ -36,6 +37,7 @@ export const SETTINGS_REVISION_PREFIX = 'hmac-sha256:';
 const REVISION_KEY_BYTES = 32;
 const MISSING_DOCUMENT_SENTINEL = Buffer.from('missing-document-v1', 'utf8');
 const DEFAULT_WATCH_DEBOUNCE_MS = 30;
+const WATCH_RECONCILE_INTERVAL_MS = 1_000;
 const DEFAULT_LOCK_WAIT_MS = 10_000;
 
 export type SettingsKeyV1 =
@@ -305,6 +307,8 @@ export class SettingsDocumentRepository {
   private lastObservedSignature: string | null = null;
   private watcher: FSWatcher | null = null;
   private watchTimer: NodeJS.Timeout | null = null;
+  private watchReconcileTimer: NodeJS.Timeout | null = null;
+  private lastWatchFingerprint: string | null = null;
   private listeners = new Set<(event: SettingsRepositoryInvalidationV1) => void>();
   private closed = false;
 
@@ -649,16 +653,32 @@ export class SettingsDocumentRepository {
   watch(listener: (event: SettingsRepositoryInvalidationV1) => void): () => void {
     this.assertOpen();
     this.listeners.add(listener);
-    if (!this.watcher) {
+    if (!this.watchReconcileTimer) {
       const directory = dirname(this.documentPath);
       const targetName = basename(this.documentPath);
       const baselineSignature = this.lastReadSignature;
-      this.watcher = watchDirectory(directory, (_eventType, filename) => {
+      const watcher = watchDirectory(directory, (_eventType, filename) => {
         if (filename !== null && filename.toString() !== targetName) return;
         if (this.watchTimer) clearTimeout(this.watchTimer);
-        this.watchTimer = setTimeout(() => this.refreshWatcher(), this.watchDebounceMs);
+        this.watchTimer = setTimeout(() => {
+          this.watchTimer = null;
+          this.refreshWatcher();
+        }, this.watchDebounceMs);
       });
-      this.watcher.on('error', () => this.stopWatcher());
+      this.watcher = watcher;
+      watcher.on('error', () => {
+        watcher.close();
+        if (this.watcher === watcher) this.watcher = null;
+      });
+      // A native watch can miss an edit while starting up. Check metadata
+      // while subscribed so a missed event cannot leave settings stale.
+      this.watchReconcileTimer = setInterval(() => {
+        if (this.watchTimer) return;
+        const fingerprint = this.watchFingerprint();
+        if (fingerprint !== this.lastWatchFingerprint) {
+          this.refreshWatcher(this.lastObservedSignature, fingerprint);
+        }
+      }, WATCH_RECONCILE_INTERVAL_MS).unref();
       // Close the read-before-watch race: re-read after the native watcher exists.
       this.refreshWatcher(baselineSignature);
     }
@@ -668,10 +688,25 @@ export class SettingsDocumentRepository {
     };
   }
 
-  private refreshWatcher(compareWith: string | null = this.lastObservedSignature): void {
+  private watchFingerprint(): string | null {
+    try {
+      const stat = statSync(this.documentPath, { bigint: true, throwIfNoEntry: false });
+      if (!stat) return 'missing';
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private refreshWatcher(
+    compareWith: string | null = this.lastObservedSignature,
+    fingerprint = this.watchFingerprint()
+  ): void {
     if (this.closed) return;
-    this.watchTimer = null;
+    // Sample metadata before reading the bytes so a concurrent replacement
+    // remains eligible for reconciliation on the next tick.
     const read = this.readDisk();
+    if (read.snapshot.state !== 'unavailable') this.lastWatchFingerprint = fingerprint;
     const signature = `${read.snapshot.state}:${read.snapshot.revision}`;
     this.remember(read, true);
     if (
@@ -698,6 +733,9 @@ export class SettingsDocumentRepository {
   private stopWatcher(): void {
     if (this.watchTimer) clearTimeout(this.watchTimer);
     this.watchTimer = null;
+    if (this.watchReconcileTimer) clearInterval(this.watchReconcileTimer);
+    this.watchReconcileTimer = null;
+    this.lastWatchFingerprint = null;
     this.watcher?.close();
     this.watcher = null;
   }
