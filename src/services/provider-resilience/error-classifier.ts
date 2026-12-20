@@ -5,6 +5,7 @@
  * and RetryDisposition. Typed signals take priority over string matching.
  */
 
+import { APIUserAbortError } from 'openai/core/error';
 import type { ProviderFailureKind, RetryDisposition } from './types';
 
 export interface ClassificationResult {
@@ -64,6 +65,10 @@ export function classifyProviderError(
   // Non-retryable by status
   if (status === 401 || status === 403) {
     return { kind: 'auth_failed', disposition: 'fail_fast', status };
+  }
+  // SSE errors arrive after HTTP 200, and the SDK leaves their error status unset.
+  if (status === undefined && (error as { code?: unknown } | null)?.code === 'invalid_api_key') {
+    return { kind: 'auth_failed', disposition: 'fail_fast' };
   }
   if (status === 402 || (status === 429 && isQuotaError(error))) {
     return { kind: 'quota_or_credit_exhausted', disposition: 'fail_fast', retryAfterMs, status };
@@ -183,15 +188,10 @@ function isProviderRequestPreflightError(error: unknown): boolean {
 }
 
 function isAbortError(error: unknown): boolean {
-  if (error instanceof Error) {
-    return (
-      error.name === 'AbortError' ||
-      error.name === 'CanceledError' ||
-      error.message?.includes('abort') ||
-      error.message?.includes('cancel')
-    );
-  }
-  return false;
+  return (
+    error instanceof APIUserAbortError ||
+    (error instanceof Error && (error.name === 'AbortError' || error.name === 'CanceledError'))
+  );
 }
 
 function extractStatus(error: unknown): number | undefined {

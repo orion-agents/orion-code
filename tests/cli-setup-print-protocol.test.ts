@@ -39,6 +39,18 @@ const finishedToolResetFixtures = new Map([
     { id: 'terminal-write', args: '{"path":"terminal-tool.txt"' },
   ],
 ]);
+const namedSseErrorFixtures = new Map([
+  [
+    'NAMED_SSE_ERROR_FLAT',
+    'event: error\ndata: {"code":"invalid_api_key","message":"Invalid API key"}\n\n',
+  ],
+  ['NAMED_SSE_ERROR_MALFORMED', 'event: error\ndata: [DONE]\n\n'],
+  [
+    'NAMED_SSE_ERROR_WRAPPED',
+    'data: {"error":{"code":"invalid_api_key","message":"Invalid API key"}}\n\n',
+  ],
+  ['NAMED_SSE_ERROR_CONTROL', ''],
+]);
 const blockerCause = 'The fixture tests failed because assertions did not match the file contents.';
 const blockerFixtureSecret = 'sk-blocker-fixture-placeholder';
 const readPagingFixture = Array.from(
@@ -72,6 +84,7 @@ type Frame = {
   status?: string;
   reasonCode?: string;
   reasonMessage?: string;
+  receiptDigest?: string;
   metrics?: { llmRequests: number; toolCalls: number };
   content?: string;
   delta?: string;
@@ -80,7 +93,7 @@ type Frame = {
 function sendChunk(
   response: ServerResponse,
   delta: Record<string, unknown>,
-  finishReason: 'stop' | 'tool_calls' | 'content_filter' | null = null,
+  finishReason: 'stop' | 'tool_calls' | 'content_filter' | 'error' | null = null,
   messageContent?: string
 ): void {
   response.write(
@@ -172,7 +185,9 @@ describe('CLI automation events and model-only setup', () => {
   let releaseStream: (() => void) | undefined;
   let cancelling: boolean;
   let cancelProviderRequests: number;
+  let upstreamAbortRequests: number;
   let streamResetRequests: number;
+  let namedSseRequests: number;
   let resumeSawTool: boolean;
   let priorProcessId: string | undefined;
   let setupRequests: Array<{ model: string; authorization?: string }>;
@@ -217,14 +232,51 @@ describe('CLI automation events and model-only setup', () => {
       }
       return;
     }
+    if (prompt === 'UPSTREAM_ABORT_RETRY') {
+      if (++upstreamAbortRequests === 1) {
+        response.writeHead(503, { 'content-type': 'application/json', 'retry-after': '0' });
+        response.end(JSON.stringify({ error: { message: 'The upstream aborted the request' } }));
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      finishText(response, 'Recovered after the upstream request failure.');
+      return;
+    }
     if (prompt === 'PROVIDER_FAILURE') {
       response.writeHead(401, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ error: { message: 'Unauthorized', type: 'auth_error' } }));
+      response.end(
+        JSON.stringify({ error: { message: 'Upstream cancelled', type: 'auth_error' } })
+      );
       return;
     }
     if (prompt === 'CANCEL_PROVIDER') {
       cancelling = true;
       cancelProviderRequests++;
+      return;
+    }
+    const namedErrorFrame = namedSseErrorFixtures.get(prompt);
+    if (namedErrorFrame !== undefined) {
+      namedSseRequests++;
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (body.messages.some(message => message.tool_call_id === 'named-sse-write')) {
+        finishText(response, 'Received the tool result.');
+        return;
+      }
+      sendChunk(
+        response,
+        {
+          tool_calls: [
+            {
+              id: 'named-sse-write',
+              index: 0,
+              type: 'function',
+              function: { name: 'write_file', arguments: finishedToolResetArguments },
+            },
+          ],
+        },
+        'tool_calls'
+      );
+      response.end(namedErrorFrame + 'data: [DONE]\n\n');
       return;
     }
     const terminalTool = finishedToolResetFixtures.get(prompt);
@@ -382,6 +434,28 @@ describe('CLI automation events and model-only setup', () => {
     if (prompt === 'CONTINUE_NOTE') {
       resumeSawTool = body.messages.some(message => message.tool_call_id === 'fixture-call');
       finishText(response, resumeSawTool ? 'Recovered the prior tool' : 'Prior tool missing');
+      return;
+    }
+    if (prompt === 'FINISH_ERROR_TEXT' || prompt === 'FINISH_ERROR_TOOL') {
+      if (body.messages.some(message => message.tool_call_id === 'finished-error-write')) {
+        finishText(response, 'Received the tool receipt.');
+        return;
+      }
+      sendChunk(response, { content: 'Visible reply before upstream failure.' });
+      if (prompt === 'FINISH_ERROR_TOOL') {
+        sendChunk(response, {
+          tool_calls: [
+            {
+              id: 'finished-error-write',
+              index: 0,
+              type: 'function',
+              function: { name: 'write_file', arguments: finishedToolResetArguments },
+            },
+          ],
+        });
+      }
+      sendChunk(response, {}, 'error');
+      response.end('data: [DONE]\n\n');
       return;
     }
     const priorTool = body.messages.some(message => message.tool_call_id === 'fixture-call');
@@ -823,7 +897,9 @@ describe('CLI automation events and model-only setup', () => {
     releaseStream = undefined;
     cancelling = false;
     cancelProviderRequests = 0;
+    upstreamAbortRequests = 0;
     streamResetRequests = 0;
+    namedSseRequests = 0;
     resumeSawTool = false;
     priorProcessId = undefined;
     setupRequests = [];
@@ -841,6 +917,33 @@ describe('CLI automation events and model-only setup', () => {
   afterAll(async () => {
     await new Promise<void>(ready => server.close(() => ready()));
   });
+
+  test.each(['FINISH_ERROR_TEXT', 'FINISH_ERROR_TOOL'])(
+    'preserves the visible reply and fails on an explicit provider error finish (%s)',
+    async prompt => {
+      configure();
+      const run = await jsonLines([prompt]);
+      expect({
+        code: run.code,
+        status: run.terminal.status,
+        reasonCode: run.terminal.reasonCode,
+        metrics: run.terminal.metrics,
+        calls: run.frames.filter(frame => frame.type === 'tool.started').length,
+        replies: run.frames
+          .filter(frame => frame.type === 'item.completed')
+          .map(frame => frame.content),
+        artifact: existsSync(join(cwd, 'terminal-tool.txt')),
+      }).toEqual({
+        code: 1,
+        status: 'failed',
+        reasonCode: 'provider_stream_incomplete',
+        metrics: { llmRequests: 1, toolCalls: 0 },
+        calls: 0,
+        replies: ['Visible reply before upstream failure.'],
+        artifact: false,
+      });
+    }
+  );
 
   test('streams a real assistant delta before the provider completes and omits reasoning', async () => {
     configure();
@@ -864,6 +967,26 @@ describe('CLI automation events and model-only setup', () => {
     expect(terminal.sessionId).toBeTruthy();
     expect(terminal.turnId).toBeTruthy();
     expect(terminal.reasonMessage).toBeUndefined();
+  });
+
+  test('retries when an HTTP 503 says the upstream aborted the request', async () => {
+    configure();
+    const run = await jsonLines(['UPSTREAM_ABORT_RETRY']);
+    expect({
+      requests: upstreamAbortRequests,
+      code: run.code,
+      status: run.terminal.status,
+      reasonCode: run.terminal.reasonCode,
+      replies: run.frames
+        .filter(frame => frame.type === 'item.completed')
+        .map(frame => frame.content),
+    }).toEqual({
+      requests: 2,
+      code: 0,
+      status: 'completed',
+      reasonCode: 'completed',
+      replies: ['Recovered after the upstream request failure.'],
+    });
   });
 
   test('streams a write receipt and resumes the same Thread without replaying tools', async () => {
@@ -902,6 +1025,7 @@ describe('CLI automation events and model-only setup', () => {
   test.each([
     { scenario: 'zero', status: 'completed', childCode: 0 },
     { scenario: 'nonzero', status: 'failed', childCode: 7 },
+    { scenario: 'exits-124', status: 'failed', childCode: 124 },
     { scenario: 'timeout', status: 'failed', childCode: undefined },
   ])('reports the one-shot shell exit in Print JSONL for $scenario', async testCase => {
     configure();
@@ -925,8 +1049,20 @@ describe('CLI automation events and model-only setup', () => {
       status: testCase.status,
       receiptDigest: expect.any(String),
     });
-    if (testCase.childCode === undefined) expect(tool).not.toHaveProperty('exitCode');
-    else expect(tool).toHaveProperty('exitCode', testCase.childCode);
+    if (testCase.childCode === undefined) {
+      expect(tool).toHaveProperty('timedOut', true);
+      expect(tool).not.toHaveProperty('exitCode');
+      const failed = savedPrintEvents().find(
+        event => event.itemId === tool?.itemId && event.payload.type === 'item.failed'
+      );
+      expect(JSON.parse(failed.payload.data.receipt)).toMatchObject({
+        digest: tool?.receiptDigest,
+        result: { success: false, metadata: { timedOut: true } },
+      });
+    } else {
+      expect(tool).toHaveProperty('exitCode', testCase.childCode);
+      expect(tool).not.toHaveProperty('timedOut');
+    }
     expect(tool).not.toHaveProperty('processId');
   });
 
@@ -1249,6 +1385,33 @@ describe('CLI automation events and model-only setup', () => {
           : [finishedResetText],
         artifact: valid ? 'saved' : null,
       });
+    }
+  );
+
+  test.each([
+    ['NAMED_SSE_ERROR_FLAT', 'failed', 'provider_auth_failed', 0, 1],
+    ['NAMED_SSE_ERROR_MALFORMED', 'failed', 'provider_unknown_provider_error', 0, 2],
+    ['NAMED_SSE_ERROR_WRAPPED', 'failed', 'provider_auth_failed', 0, 1],
+    ['NAMED_SSE_ERROR_CONTROL', 'completed', 'completed', 1, 2],
+  ])(
+    'respects a provider SSE error after a tool stop (%s)',
+    async (prompt, status, reasonCode, tools, requests) => {
+      configure();
+      const actual = await jsonLines([prompt]);
+      expect({
+        code: actual.code,
+        status: actual.terminal.status,
+        reasonCode: actual.terminal.reasonCode,
+        calls: actual.frames.filter(frame => frame.type === 'tool.started').length,
+        artifact: existsSync(join(cwd, 'terminal-tool.txt')),
+      }).toEqual({
+        code: status === 'completed' ? 0 : 1,
+        status,
+        reasonCode,
+        calls: tools,
+        artifact: tools > 0,
+      });
+      expect(namedSseRequests).toBe(requests);
     }
   );
 

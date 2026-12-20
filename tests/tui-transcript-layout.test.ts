@@ -249,6 +249,24 @@ describe('tui transcript layout', () => {
     expect(namedColor(rows[0][0].style.foreground)).toBe('yellow');
   });
 
+  it('keeps ASCII tool-output styles and blank lines when wrapping across span boundaries', () => {
+    const rows = layoutTranscriptEntry(
+      { role: 'tool', content: '', toolActivity: toolActivity('success', { detail: undefined }) },
+      {
+        width: 12,
+        history: true,
+        artifactOutput: '\x1b[32mabcdefghij\x1b[31mklmn\x1b[0m\n\nlast\n',
+      }
+    );
+    const output = rows.slice(-5);
+    expect(output.map(rowText)).toEqual(['abcdefghijkl', 'mn', '', 'last', '']);
+    expect(output[0].map(span => [span.text, namedColor(span.style.foreground)])).toEqual([
+      ['abcdefghij', 'green'],
+      ['kl', 'red'],
+    ]);
+    expect(namedColor(output[1][0].style.foreground)).toBe('red');
+  });
+
   it('prefers structured tool metadata and body over duplicated legacy content', () => {
     const rows = layoutTranscriptEntry(
       {
