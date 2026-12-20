@@ -1,14 +1,17 @@
 import { createHmac } from 'crypto';
 import { load as loadYaml } from 'js-yaml';
 import { spawn } from 'child_process';
-import {
+import { EventEmitter } from 'events';
+import fs, {
   chmodSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
+  type FSWatcher,
 } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -320,6 +323,50 @@ describe('SettingsDocumentRepository', () => {
     );
     expect(repository.read()).toMatchObject({ state: 'ready', hasDocument: false });
     unwatch();
+  });
+
+  test('reconciles lost native notifications and stops when the last subscriber leaves', () => {
+    jest.useFakeTimers();
+    const watcher = Object.assign(new EventEmitter(), { close: jest.fn() }) as unknown as FSWatcher;
+    const watch = jest.spyOn(fs, 'watch').mockReturnValue(watcher);
+    const original = '{"schemaVersion":1,"defaultModel":"gpt-4o"}';
+    writeFileSync(documentPath, original);
+    const repository = create();
+    try {
+      repository.read();
+      const onEdit = jest.fn();
+      const unsubscribe = repository.watch(onEdit);
+      const replacement = `${documentPath}.new`;
+      writeFileSync(replacement, original.replace('gpt-4o', 'gpt-4.1'));
+      renameSync(replacement, documentPath);
+      jest.advanceTimersByTime(1_000);
+      expect(onEdit).toHaveBeenCalledTimes(1);
+      expect(onEdit).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'ready' }));
+
+      // Native watcher failure must not strand existing subscribers.
+      watcher.emit('error', new Error('controlled watcher failure'));
+      expect(watcher.close).toHaveBeenCalledTimes(1);
+      writeFileSync(documentPath, '{bad-json');
+      jest.advanceTimersByTime(1_000);
+      expect(onEdit).toHaveBeenCalledTimes(2);
+      expect(onEdit).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'invalid' }));
+      expect(repository.read().document.defaultModel).toBe('gpt-4.1');
+      jest.advanceTimersByTime(1_000);
+      expect(onEdit).toHaveBeenCalledTimes(2);
+
+      unlinkSync(documentPath);
+      jest.advanceTimersByTime(1_000);
+      expect(onEdit).toHaveBeenCalledTimes(3);
+      expect(onEdit).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'ready' }));
+      expect(repository.read().hasDocument).toBe(false);
+
+      unsubscribe();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      repository.close();
+      watch.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   test('rejects duplicate, unknown, and malformed operations before writing', () => {
