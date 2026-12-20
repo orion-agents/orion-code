@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 2,
+  "base": "7f8e52b836d50aa0b9ef6d5292e1cb8621351417",
+  "plan": "docs/plan/v0.5.7-plan.md",
+  "projectGoal": "docs/goals/orion-code-项目级目标.md",
+  "requirements": [
+    {
+      "id": "CTX-01",
+      "goal": "模型得到可信的工具执行事实",
+      "goalRefs": ["交付更可靠。", "工具调用、权限决定与结果归属清晰"],
+      "paths": ["src/services/compact/", "tests/compact-semantic.test.ts", "tests/compact.test.ts", "tests/compact-robustness.test.ts", "tests/compact-facts.test.ts"],
+      "checks": ["context.baseline-red", "context.structured-facts"]
+    },
+    {
+      "id": "CTX-02",
+      "goal": "多次压缩和恢复仍沿原目标推进",
+      "goalRefs": ["遇到长任务、失败或中断，Orion 能保留目标、上下文、已完成的工作和验证证据，并从正确位置继续。"],
+      "paths": ["src/services/compact/", "src/runtime/compact-transaction.ts", "src/runtime/thread-compact-persistence.ts", "src/runtime/product-orion-runtime.ts", "tests/compact-transaction-v1.test.ts", "tests/thread-compact-persistence-v1.test.ts", "tests/background-compact.test.ts", "tests/orion-product-runtime-v1.test.ts", "tests/runtime-compact-production-cut.test.ts"],
+      "checks": ["context.projection-and-continuity"]
+    },
+    {
+      "id": "TOOL-01",
+      "goal": "减少恢复后由工具接口不一致导致的无效调用",
+      "goalRefs": ["减少无效工具调用、模型往返、上下文消耗和用户等待时间。"],
+      "paths": ["src/tools/core/exec-command.ts", "tests/exec-workspace-cwd.test.ts", "tests/core-tool-result-regressions.test.ts"],
+      "checks": ["tools.cwd-boundary"]
+    },
+    {
+      "id": "E2E-01",
+      "goal": "正常入口验证执行、压缩与恢复",
+      "goalRefs": ["终端、编辑器和自动化入口共享这套运行时。"],
+      "paths": ["tests/acp-stdio.test.ts", "scripts/smoke/", ".agents/skills/orion-e2e-eval/"],
+      "checks": ["e2e.acp", "e2e.pty"]
+    },
+    {
+      "id": "QUALITY-01",
+      "goal": "真实工程任务验证收益及迁移",
+      "goalRefs": ["在相同仓库快照、任务、权限与环境下，通过正常入口配对运行。", "独立验证改动和测试结果"],
+      "paths": ["scripts/bench/", "tests/context-quality-eval.test.ts", "docs/plan/evidence/v0.5.7/"],
+      "checks": ["quality.paired-model", "quality.holdout"]
+    },
+    {
+      "id": "STATUS-01",
+      "goal": "明确运行与失败状态，减少人工接管",
+      "goalRefs": ["减少人工接管。", "模型根据上下文与证据决定下一步以及何时收尾"],
+      "paths": ["src/services/provider-diagnostics.ts", "src/services/provider-resilience/error-classifier.ts", "src/services/chat-completion-sse.ts", "tests/llm.test.ts", "tests/provider-error-classifier.test.ts", "tests/provider-resilience-coordinator.test.ts", "docs/plan/evidence/v0.5.7/"],
+      "checks": ["status.observed-phases"]
+    },
+    {
+      "id": "DELIVERY-01",
+      "goal": "改进绑定候选、验证与交付记录",
+      "goalRefs": ["每轮 RSI 都留下问题证据、候选变更、对照结果和生效记录。"],
+      "paths": ["docs/plan/v0.5.7-plan.md", "docs/plan/v0.5.7-acceptance.json", "docs/plan/evidence/v0.5.7/", "docs/cli-guide.md"],
+      "checks": ["delivery.regression", "delivery.audit", "delivery.pr"]
+    }
+  ]
+}
