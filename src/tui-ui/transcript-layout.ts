@@ -412,6 +412,9 @@ function layoutPrefixedSpans(
 
 function wrapStyledSpans(spans: StyledSpan[], width: number): StyledRow[] {
   const safeWidth = normalizeWidth(width);
+  if (spans.every(span => !/[^ -~\n]/u.test(span.text))) {
+    return wrapAsciiSpans(spans, safeWidth);
+  }
   const lines = splitStyledUnitsIntoLines(spans);
   const rows: StyledRow[] = [];
 
@@ -443,6 +446,36 @@ function wrapStyledSpans(spans: StyledSpan[], width: number): StyledRow[] {
   }
 
   return rows.length > 0 ? rows : [[]];
+}
+
+/** Printable ASCII occupies one cell per character and can be sliced by column. */
+function wrapAsciiSpans(spans: StyledSpan[], width: number): StyledRow[] {
+  const rows: StyledRow[] = [];
+  let row: StyledRow = [];
+  let available = width;
+  const nextRow = (): void => {
+    rows.push(row);
+    row = [];
+    available = width;
+  };
+
+  for (const { text, style } of spans) {
+    const lines = text.split('\n');
+    for (let index = 0; index < lines.length; index++) {
+      if (index > 0) nextRow();
+      const line = lines[index];
+      for (let offset = 0; offset < line.length; ) {
+        if (available === 0) nextRow();
+        const end = Math.min(line.length, offset + available);
+        row.push({ text: line.slice(offset, end), style });
+        available -= end - offset;
+        offset = end;
+      }
+    }
+  }
+
+  rows.push(row);
+  return rows;
 }
 
 function splitStyledUnitsIntoLines(spans: StyledSpan[]): StyledUnit[][] {
@@ -500,6 +533,13 @@ function clampRow(row: StyledRow, width: number): StyledRow {
   const result: StyledRow = [];
   let used = 0;
   for (const span of row) {
+    if (!/[^ -~]/u.test(span.text)) {
+      const text = span.text.slice(0, width - used);
+      if (text) result.push({ text, style: span.style });
+      used += text.length;
+      if (used >= width) break;
+      continue;
+    }
     let text = '';
     for (const grapheme of segmentGraphemes(span.text)) {
       const graphemeWidth = stringWidth(grapheme.segment);

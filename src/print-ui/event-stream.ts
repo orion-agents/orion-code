@@ -31,6 +31,8 @@ interface PrintItem {
   shellReceiptEvent?: RuntimeEventEnvelopeV1;
 }
 
+type ShellToolMetadata = Partial<ProcessToolMetadata> & { timedOut?: true };
+
 type PrintEvent =
   | { type: 'thread.ready'; resumed: boolean }
   | { type: 'turn.started'; mode: string }
@@ -44,7 +46,7 @@ type PrintEvent =
       name: string;
       status: 'completed' | 'failed' | 'interrupted' | 'indeterminate';
       receiptDigest?: string;
-    } & Partial<ProcessToolMetadata>)
+    } & ShellToolMetadata)
   | { type: 'approval.requested'; requestId: string; name: string }
   | { type: 'output'; content: string }
   | ({ type: 'result'; exitCode: number } & PrintOutcome);
@@ -279,7 +281,7 @@ function readShellMetadata(
   item: PrintItem,
   itemId: string,
   event: RuntimeEventEnvelopeV1
-): Partial<ProcessToolMetadata> | undefined {
+): ShellToolMetadata | undefined {
   if (!item.tool || !item.shellReceiptEvent) return undefined;
   try {
     const receipt = validateDurableToolInvocationReceiptV1({
@@ -291,18 +293,24 @@ function readShellMetadata(
     const processMetadata = projectProcessMetadata(metadata);
     if (processMetadata) return processMetadata;
 
-    const exitCode = metadata?.exitCode;
     if (
-      receipt.toolName === 'exec_command' &&
-      receipt.terminalPhase === 'execute' &&
-      (receipt.terminal === 'completed' || receipt.terminal === 'failed') &&
-      metadata?.processId === undefined &&
-      typeof exitCode === 'number' &&
-      Number.isSafeInteger(exitCode)
+      receipt.toolName !== 'exec_command' ||
+      receipt.terminalPhase !== 'execute' ||
+      (receipt.terminal !== 'completed' && receipt.terminal !== 'failed') ||
+      metadata?.processId !== undefined
     ) {
-      return { exitCode };
+      return undefined;
     }
-    return undefined;
+    if (
+      receipt.terminal === 'failed' &&
+      (metadata?.termination === 'timeout' || metadata?.timedOut === true)
+    ) {
+      return { timedOut: true };
+    }
+    const exitCode = metadata?.exitCode;
+    return typeof exitCode === 'number' && Number.isSafeInteger(exitCode)
+      ? { exitCode }
+      : undefined;
   } catch {
     return undefined;
   }
