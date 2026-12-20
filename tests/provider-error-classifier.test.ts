@@ -42,6 +42,20 @@ describe('provider error classifier', () => {
     });
   });
 
+  it('fails fast on a statusless invalid API key before or after output', () => {
+    const error = { code: 'invalid_api_key' };
+    for (const semanticDeltaSeen of [false, true]) {
+      expect(classifyProviderError(error, semanticDeltaSeen)).toEqual({
+        kind: 'auth_failed',
+        disposition: 'fail_fast',
+      });
+    }
+    expect(classifyProviderError({ ...error, status: 503 }, false)).toMatchObject({
+      kind: 'server_error',
+      disposition: 'retry_precommit',
+    });
+  });
+
   it.each([
     { status: 429, message: 'quota exceeded' },
     { status: 429, message: 'credit exhausted' },
