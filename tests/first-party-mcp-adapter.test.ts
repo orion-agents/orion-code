@@ -260,7 +260,7 @@ describe('First-party Lazy MCP adapter v1', () => {
 
     const unsupportedFactory = new FakeStdioFactory();
     const unsupportedAdapter = createFirstPartyMcpAdapterV1({
-      config: { servers: { remote: { type: 'http', url: 'https://example.invalid/mcp' } } },
+      config: { servers: { remote: { type: 'sse', url: 'https://example.invalid/mcp' } } },
       stdioFactory: unsupportedFactory,
     });
     const unsupportedRuntime = new LazyMcpRuntime({

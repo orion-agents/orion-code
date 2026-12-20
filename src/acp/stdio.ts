@@ -75,6 +75,7 @@ export async function runAcpStdio(): Promise<void> {
           agentInfo: { name: PRODUCT_ID, title: DISPLAY_NAME, version: PACKAGE_VERSION },
           agentCapabilities: {
             loadSession: true,
+            mcpCapabilities: { http: true },
             ...(workspaceReviews || modelSetup || goalControls
               ? {
                   _meta: {
