@@ -124,6 +124,13 @@ describe('bash_security read-only bypasses', () => {
       expect(isReadOnlyCommand('grep -r foo . > /dev/null 2>&1')).toBe(true);
       expect(isReadOnlyCommand('ls -la 2>&1')).toBe(true);
     });
+
+    it('does not treat a file target after a descriptor operator as a descriptor', () => {
+      expect(isReadOnlyCommand('echo output >&/tmp/out')).toBe(false);
+      expect(isReadOnlyCommand('echo output >&1backup')).toBe(false);
+      expect(isReadOnlyCommand('echo output >&-backup')).toBe(false);
+      expect(isReadOnlyCommand('ls -la >&-')).toBe(true);
+    });
   });
 
   // Issue #12: the bare driver commands were allow-listed, and git matched its
