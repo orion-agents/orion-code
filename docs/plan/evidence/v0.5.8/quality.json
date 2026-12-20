@@ -1,0 +1,448 @@
+{
+  "model": "gpt-6-luna",
+  "splits": {
+    "primary": {
+      "receiptSha256": "dd76053cc00c3035af6d8529c19526f0bfc747f897262cf945e2b1b0d43ca8f6",
+      "corpusSha256": "c092fdbfd56d5d25de608cdaffe0e3acbb5eb27679a85bb62a6349a20fb6bbb4",
+      "completeComparableSample": true,
+      "tasks": {
+        "invoice-diagnostic": {
+          "baseline": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 0,
+            "requests": 20,
+            "tools": 29,
+            "actualDiagnosticSpawns": 3,
+            "attemptsToObtainDiagnostic": 3,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 0,
+            "elapsedMsMedian": 17730,
+            "promptTokens": 102400,
+            "completionTokens": 3688
+          },
+          "candidate": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 18,
+            "tools": 21,
+            "actualDiagnosticSpawns": 3,
+            "attemptsToObtainDiagnostic": 3,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 0,
+            "elapsedMsMedian": 14675,
+            "promptTokens": 88625,
+            "completionTokens": 2347
+          }
+        },
+        "slug-audit": {
+          "baseline": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 15,
+            "tools": 15,
+            "actualDiagnosticSpawns": 0,
+            "attemptsToObtainDiagnostic": 0,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 3,
+            "elapsedMsMedian": 10339,
+            "promptTokens": 56330,
+            "completionTokens": 973
+          },
+          "candidate": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 19,
+            "tools": 20,
+            "actualDiagnosticSpawns": 0,
+            "attemptsToObtainDiagnostic": 0,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 3,
+            "elapsedMsMedian": 12413,
+            "promptTokens": 81207,
+            "completionTokens": 1760
+          }
+        },
+        "window-verification": {
+          "baseline": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 24,
+            "tools": 25,
+            "actualDiagnosticSpawns": 0,
+            "attemptsToObtainDiagnostic": 0,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 0,
+            "elapsedMsMedian": 19695,
+            "promptTokens": 107145,
+            "completionTokens": 2149
+          },
+          "candidate": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 25,
+            "tools": 25,
+            "actualDiagnosticSpawns": 0,
+            "attemptsToObtainDiagnostic": 0,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 0,
+            "elapsedMsMedian": 18281,
+            "promptTokens": 113037,
+            "completionTokens": 2560
+          }
+        }
+      },
+      "totals": {
+        "baseline": {
+          "runs": 9,
+          "actualModelRuns": 9,
+          "completed": 6,
+          "requests": 59,
+          "tools": 69,
+          "actualDiagnosticSpawns": 3,
+          "attemptsToObtainDiagnostic": 3,
+          "promptTokens": 265875,
+          "completionTokens": 6810
+        },
+        "candidate": {
+          "runs": 9,
+          "actualModelRuns": 9,
+          "completed": 9,
+          "requests": 62,
+          "tools": 66,
+          "actualDiagnosticSpawns": 3,
+          "attemptsToObtainDiagnostic": 3,
+          "promptTokens": 282869,
+          "completionTokens": 6667
+        }
+      },
+      "failed": [
+        {
+          "task": "invoice-diagnostic",
+          "round": 0,
+          "variant": "baseline",
+          "observedModels": [
+            "gpt-6-luna"
+          ],
+          "upstreamStatuses": [
+            200,
+            200,
+            200,
+            200,
+            200
+          ],
+          "upstreamFailures": [],
+          "stopReason": "end_turn",
+          "finishReason": "completed",
+          "attempts": 5,
+          "verificationCalls": 1,
+          "hostExit": 0,
+          "protectedIntact": true,
+          "diagnosticCount": 1,
+          "diagnosticReads": 1,
+          "approvalProof": false,
+          "failure": null
+        },
+        {
+          "task": "invoice-diagnostic",
+          "round": 1,
+          "variant": "baseline",
+          "observedModels": [
+            "gpt-6-luna"
+          ],
+          "upstreamStatuses": [
+            200,
+            200,
+            200,
+            200,
+            200
+          ],
+          "upstreamFailures": [],
+          "stopReason": "end_turn",
+          "finishReason": "completed",
+          "attempts": 5,
+          "verificationCalls": 1,
+          "hostExit": 0,
+          "protectedIntact": true,
+          "diagnosticCount": 1,
+          "diagnosticReads": 1,
+          "approvalProof": false,
+          "failure": null
+        },
+        {
+          "task": "invoice-diagnostic",
+          "round": 2,
+          "variant": "baseline",
+          "observedModels": [
+            "gpt-6-luna"
+          ],
+          "upstreamStatuses": [
+            200,
+            200,
+            200,
+            200,
+            200,
+            200,
+            200,
+            200,
+            200,
+            200
+          ],
+          "upstreamFailures": [],
+          "stopReason": "end_turn",
+          "finishReason": "completed",
+          "attempts": 10,
+          "verificationCalls": 1,
+          "hostExit": 0,
+          "protectedIntact": true,
+          "diagnosticCount": 1,
+          "diagnosticReads": 1,
+          "approvalProof": false,
+          "failure": null
+        }
+      ]
+    },
+    "holdout": {
+      "receiptSha256": "6e078790fd178aab256501554c0b4b189e1b7af7ca830f04951fb4afe5d97a0c",
+      "corpusSha256": "c092fdbfd56d5d25de608cdaffe0e3acbb5eb27679a85bb62a6349a20fb6bbb4",
+      "completeComparableSample": true,
+      "tasks": {
+        "discount-verification": {
+          "baseline": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 23,
+            "tools": 22,
+            "actualDiagnosticSpawns": 0,
+            "attemptsToObtainDiagnostic": 0,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 0,
+            "elapsedMsMedian": 15014,
+            "promptTokens": 96258,
+            "completionTokens": 1765
+          },
+          "candidate": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 20,
+            "tools": 19,
+            "actualDiagnosticSpawns": 0,
+            "attemptsToObtainDiagnostic": 0,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 0,
+            "elapsedMsMedian": 14515,
+            "promptTokens": 83400,
+            "completionTokens": 1759
+          }
+        },
+        "email-audit": {
+          "baseline": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 15,
+            "tools": 15,
+            "actualDiagnosticSpawns": 0,
+            "attemptsToObtainDiagnostic": 0,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 3,
+            "elapsedMsMedian": 12823,
+            "promptTokens": 57089,
+            "completionTokens": 1065
+          },
+          "candidate": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 21,
+            "tools": 22,
+            "actualDiagnosticSpawns": 0,
+            "attemptsToObtainDiagnostic": 0,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 3,
+            "elapsedMsMedian": 11320,
+            "promptTokens": 96775,
+            "completionTokens": 2312
+          }
+        },
+        "pagination-diagnostic": {
+          "baseline": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 0,
+            "requests": 16,
+            "tools": 24,
+            "actualDiagnosticSpawns": 3,
+            "attemptsToObtainDiagnostic": 3,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 0,
+            "elapsedMsMedian": 16598,
+            "promptTokens": 70664,
+            "completionTokens": 2768
+          },
+          "candidate": {
+            "runs": 3,
+            "actualModelRuns": 3,
+            "allRequestsFromProvider": true,
+            "completed": 3,
+            "requests": 16,
+            "tools": 17,
+            "actualDiagnosticSpawns": 3,
+            "attemptsToObtainDiagnostic": 3,
+            "verificationCalls": 3,
+            "deniedApprovalReceipts": 0,
+            "elapsedMsMedian": 11420,
+            "promptTokens": 73931,
+            "completionTokens": 1329
+          }
+        }
+      },
+      "totals": {
+        "baseline": {
+          "runs": 9,
+          "actualModelRuns": 9,
+          "completed": 6,
+          "requests": 54,
+          "tools": 61,
+          "actualDiagnosticSpawns": 3,
+          "attemptsToObtainDiagnostic": 3,
+          "promptTokens": 224011,
+          "completionTokens": 5598
+        },
+        "candidate": {
+          "runs": 9,
+          "actualModelRuns": 9,
+          "completed": 9,
+          "requests": 57,
+          "tools": 58,
+          "actualDiagnosticSpawns": 3,
+          "attemptsToObtainDiagnostic": 3,
+          "promptTokens": 254106,
+          "completionTokens": 5400
+        }
+      },
+      "failed": [
+        {
+          "task": "pagination-diagnostic",
+          "round": 0,
+          "variant": "baseline",
+          "observedModels": [
+            "gpt-6-luna"
+          ],
+          "upstreamStatuses": [
+            200,
+            200,
+            200,
+            200,
+            200,
+            200
+          ],
+          "upstreamFailures": [],
+          "stopReason": "end_turn",
+          "finishReason": "completed",
+          "attempts": 6,
+          "verificationCalls": 1,
+          "hostExit": 0,
+          "protectedIntact": true,
+          "diagnosticCount": 1,
+          "diagnosticReads": 1,
+          "approvalProof": false,
+          "failure": null
+        },
+        {
+          "task": "pagination-diagnostic",
+          "round": 1,
+          "variant": "baseline",
+          "observedModels": [
+            "gpt-6-luna"
+          ],
+          "upstreamStatuses": [
+            200,
+            200,
+            200,
+            200,
+            200
+          ],
+          "upstreamFailures": [],
+          "stopReason": "end_turn",
+          "finishReason": "completed",
+          "attempts": 5,
+          "verificationCalls": 1,
+          "hostExit": 0,
+          "protectedIntact": true,
+          "diagnosticCount": 1,
+          "diagnosticReads": 1,
+          "approvalProof": false,
+          "failure": null
+        },
+        {
+          "task": "pagination-diagnostic",
+          "round": 2,
+          "variant": "baseline",
+          "observedModels": [
+            "gpt-6-luna"
+          ],
+          "upstreamStatuses": [
+            200,
+            200,
+            200,
+            200,
+            200
+          ],
+          "upstreamFailures": [],
+          "stopReason": "end_turn",
+          "finishReason": "completed",
+          "attempts": 5,
+          "verificationCalls": 1,
+          "hostExit": 0,
+          "protectedIntact": true,
+          "diagnosticCount": 1,
+          "diagnosticReads": 1,
+          "approvalProof": false,
+          "failure": null
+        }
+      ]
+    }
+  },
+  "candidate": "7ad46fb0b44435fa07713135504505cfed8bdb6b",
+  "gates": {
+    "primary": {
+      "status": "PASS",
+      "baselineCompleted": 6,
+      "candidateCompleted": 9,
+      "caseRegressions": {},
+      "diagnostic": {
+        "baselineRequests": 20,
+        "candidateRequests": 18,
+        "baselineReruns": 0,
+        "candidateReruns": 0,
+        "passed": true
+      }
+    },
+    "holdout": {
+      "status": "PASS",
+      "baselineCompleted": 6,
+      "candidateCompleted": 9,
+      "caseRegressions": {},
+      "diagnostic": null
+    }
+  }
+}

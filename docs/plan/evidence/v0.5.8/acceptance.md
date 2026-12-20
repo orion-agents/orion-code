@@ -13,12 +13,23 @@
 | HTTP MCP | 实际 HTTP/SSE 传输和双账户会话隔离通过。401、403、404、断流、超时及取消时，恢复前服务端均仅收到一次调用 | `mcp-session-isolation.receipt.json`、`mcp-fault-matrix.receipt.json` |
 | OAuth | 隔离 OAuth 服务完成真实 CLI 登录回调、状态校验、凭据落盘及刷新后重连。凭据由私有文件保存 | `focused-v3.log` |
 | 原生 VS Code | 在隔离 VS Code 安装候选 VSIX，验证审批拒绝及无副作用、键盘展开详情、窄窗、取消工具、切换会话和重启恢复 | `vscode-native-G42bgi/receipt.json`、`vscode-native-G42bgi/approval.png`、`vscode-native-G42bgi/rejected.png` |
-| 真实 Luna 6 连通 | v2 经实际 ACP 调用受认证的 HTTP MCP，服务端确认一次调用，模型回复带回独立标记。相同模型也在 v2 诊断预跑中恢复过中段日志 | `luna6-mcp-O4n0Ni/receipt.json`、`quality-luna6-probe-3/receipt.json` |
+| 真实 Luna 6 入口 | 最终候选经 ACP 调用受认证的 HTTP MCP，服务端收到一次工具调用，回答带回独立标记。TUI 与 Terminal 也各通过一次真实模型 PTY 工具回合 | `luna6-mcp-0AkqKY/receipt.json`、`luna6-live-entry-gd1jTn/results/receipt.json`、`luna6-live-entry-gd1jTn/upstream.json` |
 
 首轮全量回归有 6 个套件失败。日志读取工具进入了默认工具集合，挤占了既有请求的工具预算。候选把它改为按证据选择，在预算紧张时允许保留在可发现的工具集合。复验使用上表的最终源码与包。
 
-## 仍待验收
+## Luna 6 配对结果
 
-- 主场景三轮配对和独立留样仍待完成。预跑发现诊断值可以从普通子进程环境绕读。修订后改用独立的一次性宿主标记，以实际命令和标记读取计数为准。两次正式预检及同配置复查收到 OpenAI 的 `403 unsupported_country_region_territory`，最终复查连接被重置。原始成功和失败工件均保留。
-- 真实模型配对在同一个测试适配层使用 Responses 协议。工具结果按 `call_id` 回放，两侧都计入适配层缓冲时间。基线与候选使用同一个模型和预算。[OpenAI Function calling](https://developers.openai.com/api/docs/guides/function-calling)
-- 机器审计记录为 `INCOMPLETE`。路径范围检查无越界。计划修订已完成本地复核，独立审查请求因服务 403 中止，未取得独立结论。审计及证据索引分别见 `audit-v058-v3.json` 和 `acceptance-v3.json`。
+基线安装包来自 `744a9a4130271e4bf222a6cddfa6cf843e8c465e`，SHA-256 为 `091e5e949deba9f6efcd3b3d6cc2e6bc4d544e7935a172ae93bf6dfaf94a1ba8`。基线的生产源码、包清单和锁文件已与计划基线 `9d38739` 对比一致。冻结同一候选后执行六个任务，每项三组，36 次的实际模型均为 `gpt-6-luna`。两侧经同一 Responses 测试适配层，按调用 ID 回放工具结果。[OpenAI Function calling](https://developers.openai.com/api/docs/guides/function-calling)
+
+| 场景 | 基线完成 | 候选完成 | 模型请求 | 工具调用 |
+| --- | --- | --- | --- | --- |
+| 主场景 | 6/9 | 9/9 | 59 → 62 | 69 → 66 |
+| 独立留样 | 6/9 | 9/9 | 54 → 57 | 61 → 58 |
+
+主诊断任务从 0/3 到 3/3，三组请求数为 `[5, 5, 10] → [5, 8, 5]`，合计 20 → 18。双方均按要求只执行一次原诊断命令。中段证据与第一次执行的调用 ID 和工件 ID 相符。审批样本复核了拒绝收据和受保护文件，所有样本的宿主 oracle 均在独立进程重新执行并与原结果一致。留样逐项结果、耗时与用量见同目录 [quality.json](quality.json)。
+
+早期评测发现诊断标记可从普通子进程环境读取，正式测试改为服务端仅提供一次的标记。正式启动前的 OpenAI 地区 403 和连接中断记录保留。独立评审复核了主诊断的参数、调用身份、恢复来源和质量阈值，并指出宿主 oracle 的环境隔离缺口。留样前修复该评测脚本，主场景的原始结果另用隔离环境重放全部宿主断言。Python 宿主审计额外检查同一工件的内容来源并保存文件 diff。产品二进制在两组正式测试之间完全一致。
+
+核对 Codex 源码 `dafb6781ee76b06ed41bdbe004484087925e22a6` 中的审批历史单元与 MCP Streamable HTTP 重试测试。配对样本是隔离的合成工程任务，数据反映该六个场景的结果和适配层下的观测成本。项目间泛化、真实长项目的整体效率和与 Codex 的效能差异需独立对照。
+
+正式原始回执保存在宿主目录 `luna6-formal.A4FF3R7B`。结构审计 `audit-v058-final.json` 确认 12 项全部通过，路径范围无越界。原始失败审计 `audit-v058-v3.json` 仍留存。
