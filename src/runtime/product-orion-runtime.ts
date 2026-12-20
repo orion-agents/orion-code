@@ -35,6 +35,8 @@ import {
   openSessionStorageV1,
 } from './legacy-thread-materializer';
 import { ThreadEventStore } from './thread-event-store';
+import { findThreadToolOutputArtifact } from './durable-tool-receipt-reader';
+import { FirstPartyMcpAdapterError } from './mcp/adapter-error';
 import type {
   LazyMcpRuntimeOptions,
   McpCatalogSnapshotV1,
@@ -191,6 +193,7 @@ export function createProductOrionRuntimeV1(
     toolContext: {
       cwd: options.cwd,
       config: { name: options.config.name, mode: options.config.mode },
+      resolveToolOutputArtifact: id => findThreadToolOutputArtifact(openedStorage.store, id),
     },
     eventStore: {
       rootDir: getProjectThreadsV2Dir(options.cwd),
@@ -1447,7 +1450,14 @@ async function resolveMcpToolsForStep(
             return projectMcpResult(result);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            return { success: false, output: '', error: message };
+            return {
+              success: false,
+              output: '',
+              error: message,
+              ...(error instanceof FirstPartyMcpAdapterError && {
+                metadata: { mcpCode: error.code },
+              }),
+            };
           }
         },
       })

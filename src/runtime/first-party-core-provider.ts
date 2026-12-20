@@ -211,6 +211,7 @@ const DEFAULT_CORE_TOOL_IMPORTERS: FirstPartyCoreToolImporterMapV1 = Object.free
   list_files: () => import('../tools/core/list-files'),
   process_session: () => import('../tools/core/process-session'),
   read_file: () => import('../tools/core/read-file'),
+  read_tool_output: () => import('../tools/core/read-tool-output'),
   write_file: () => import('../tools/core/write-file'),
 });
 

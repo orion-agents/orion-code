@@ -22,6 +22,7 @@ import type { RuntimeEventBufferOptionsV1, RuntimeEventBufferV1 } from './runtim
 import type { ThreadCommandAdmissionV1, ThreadTurnRequestV1 } from './thread-admission';
 import { ThreadRuntimeV1 } from './thread-runtime';
 import type { ToolInvocationReceiptV1 } from './tool-gateway';
+import { shellOutputArtifactRefs } from './tool-detail-repository';
 import {
   isToolTranscriptItem as isToolItem,
   toolCommandFromIntent,
@@ -613,6 +614,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
       }
       this.toolReceiptFacts.delete(presentation.itemId);
       const success = receipt?.success ?? event.payload.type === 'item.completed';
+      const outcome = projectToolOutcome(event.payload.type, receipt);
       const output = presentation.content || terminal.error;
       const verification =
         receipt?.toolName === 'exec_command'
@@ -630,6 +632,7 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
           args: presentation.args,
           ...(presentation.command ? { command: presentation.command } : {}),
           success,
+          ...(outcome ? { outcome } : {}),
           ...(receipt?.success &&
           (receipt.toolName === 'edit_file' || receipt.toolName === 'write_file') &&
           typeof receipt.result.metadata?.workspaceWritePath === 'string'
@@ -664,12 +667,16 @@ export class ThreadUiAdapterV1 implements AgentRuntimeRunnerV1 {
             sequence: presentation.sequence,
             name: presentation.name,
             success,
+            outcome,
             command: presentation.command,
             output: verificationNote
               ? [output, verificationNote].filter(Boolean).join('\n')
               : output,
             historyOutput: receipt?.result.output || output,
             artifactRef: receipt?.result.artifactRef,
+            ...(receipt?.toolName === 'exec_command' && {
+              shellOutput: shellOutputArtifactRefs(receipt.result.metadata),
+            }),
           }),
           live: false,
         },
@@ -872,6 +879,27 @@ function terminalItemData(event: RuntimeEventEnvelopeV1): {
  * Project presentation provenance only after the canonical receipt and its
  * separate durable `tool.receipt` fact have both passed validation.
  */
+function projectToolOutcome(type: string, receipt?: ToolInvocationReceiptV1) {
+  if (type === 'item.indeterminate' || receipt?.terminal === 'indeterminate') return 'unknown';
+  if (type === 'item.interrupted' || receipt?.terminal === 'interrupted') return 'cancelled';
+  if (receipt?.success === false) {
+    if (receipt.approval?.source === 'user' && !receipt.approval.approved) return 'rejected';
+    if (receipt.terminalPhase !== 'execute') return 'blocked';
+    const metadata = receipt.result.metadata;
+    if (receipt.toolName === 'exec_command' && metadata?.termination === 'timeout')
+      return 'timed_out';
+    if (receipt.toolName.startsWith('mcp__')) {
+      if (metadata?.mcpCode === 'ORION_MCP_REQUEST_TIMEOUT') return 'timed_out';
+      if (
+        metadata?.mcpCode === 'ORION_MCP_HTTP_ERROR' ||
+        metadata?.mcpCode === 'ORION_MCP_SESSION_LOST'
+      )
+        return 'unknown';
+    }
+  }
+  return undefined;
+}
+
 function projectToolAuthorization(receipt: ToolInvocationReceiptV1): ToolAuthorizationView {
   const policy = receipt.policy;
   const approval = receipt.approval;

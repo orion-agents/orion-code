@@ -5,6 +5,7 @@ import { type CommandContext, type CommandResult } from './types';
 import { errorMessage } from '../utils/errors';
 import { loadSessionCompactCheckpoint, loadSessionMeta } from '../services/session-storage';
 import { getAutoCompact } from '../services/compact/auto-compact';
+import { redactTraceText } from '../services/redaction';
 import { createFirstPartyMcpAdapterV1, loadFirstPartyMcpConfigurationV1 } from '../runtime/mcp';
 import { createProductionFilesystemSkillProviderV1 } from '../runtime/skills';
 import { resolveContextBudget, resolveModelContext } from '../services/model-context';
@@ -641,16 +642,39 @@ function handleSkill(_ctx: CommandContext, args: string): CommandResult {
   };
 }
 
-function handleMcp(_ctx: CommandContext): CommandResult {
+async function handleMcp(ctx: CommandContext, args = ''): Promise<CommandResult> {
+  const requested = /^login\s+([a-z\d_.-]{1,120})$/i.exec(args.trim());
+  if (requested) {
+    if (!ctx.writeLine || ctx.uiRenderer === 'print') {
+      return {
+        success: false,
+        error: `Run orion mcp login ${requested[1]} in an interactive terminal.`,
+      };
+    }
+    try {
+      const adapter = createFirstPartyMcpAdapterV1({ config: loadFirstPartyMcpConfigurationV1() });
+      await adapter.login(
+        requested[1],
+        url => ctx.writeLine?.(`Open this link to authorize MCP:\n${url.href}`),
+        ctx.abortSignal ?? new AbortController().signal
+      );
+      return { success: true, output: `MCP authentication ready for ${requested[1]}.` };
+    } catch (error) {
+      return { success: false, error: errorMessage(error) };
+    }
+  }
+  if (args.trim()) return { success: false, error: 'Usage: /mcp or /mcp login <server>' };
   console.log();
   console.log(HEADER('MCP Servers'));
   console.log(DIM('─'.repeat(40)));
 
   let descriptors;
+  let states: OrionRuntimeDiagnosticsV1['mcp']['servers'] | undefined;
   try {
     descriptors = createFirstPartyMcpAdapterV1({
       config: loadFirstPartyMcpConfigurationV1(),
     }).descriptors;
+    states = (await ctx.getHarnessDiagnostics?.())?.mcp.servers;
   } catch (error) {
     console.log();
     console.log(ERROR(`  Invalid MCP configuration: ${errorMessage(error)}`));
@@ -666,7 +690,11 @@ function handleMcp(_ctx: CommandContext): CommandResult {
 
   console.log();
   for (const server of descriptors) {
-    console.log(`  ${ACCENT(server.name.padEnd(20))} ${DIM('dormant · activates on selection')}`);
+    const state = states?.find(row => row.serverId === server.id);
+    console.log(
+      `  ${ACCENT(server.name.padEnd(20))} ${DIM(`${server.transport} · ${state?.state ?? 'dormant'}`)}`
+    );
+    if (state?.failure) console.log(DIM(`    ${redactTraceText(state.failure)}`));
   }
   console.log();
   return { success: true };

@@ -167,8 +167,8 @@ function renderTool(row, item, groups) {
   const { entry, label, detail, group } = row.items.get(item.id);
   const status = item.awaitingApproval ? 'Waiting for approval' : ({
     completed: 'Done', pending: 'Starting', in_progress: 'Running', failed: 'Failed',
-    rejected: 'Rejected', cancelled: 'Stopped',
-  }[item.status] || item.status || '');
+    rejected: 'Rejected', cancelled: 'Stopped', blocked: 'Blocked', unknown: 'Outcome unknown', timed_out: 'Timed out',
+  }[item.outcome || item.status] || item.status || '');
   label.textContent = item.title + (status ? ' · ' + status : '');
   detail.textContent = [item.text, unavailable[item.diffUnavailable]].filter(Boolean).join(' · ');
   detail.hidden = !detail.textContent;
@@ -511,6 +511,7 @@ function renderApprovals(approvals) {
   host.replaceChildren(...approvals.map(approval => {
     const section = element('section', 'approval');
     section.append(element('h2', '', 'Approval required'), element('p', '', approval.title));
+    if (approval.reason) section.append(element('p', '', approval.reason));
     const actions = element('div', 'approval-actions');
     const respond = optionId => send('approval', { id: approval.id, optionId, key: scope });
     for (const option of approval.options) actions.append(button(option.name, () => respond(option.id)));

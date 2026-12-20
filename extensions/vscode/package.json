@@ -78,6 +78,10 @@
         "title": "Orion Code: Configure Models"
       },
       {
+        "command": "orion.mcpLogin",
+        "title": "Orion Code: Sign In to MCP Server"
+      },
+      {
         "command": "orion.goal",
         "title": "Orion Code: Goal Controls"
       },

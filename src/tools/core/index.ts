@@ -6,6 +6,7 @@ import { coreTool as grepTool } from './grep';
 import { coreTool as listFilesTool } from './list-files';
 import { coreTool as processSessionTool } from './process-session';
 import { coreTool as readFileTool } from './read-file';
+import { coreTool as readToolOutput } from './read-tool-output';
 import { coreTool as writeFileTool } from './write-file';
 
 /**
@@ -14,6 +15,7 @@ import { coreTool as writeFileTool } from './write-file';
  */
 export const CORE_TOOLS: readonly OrionCodeTool[] = Object.freeze([
   readFileTool,
+  readToolOutput,
   writeFileTool,
   listFilesTool,
   execCommandTool,

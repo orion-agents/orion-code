@@ -1,4 +1,4 @@
-import type { TranscriptAppendEntry } from './ui-events';
+import type { ToolOutcome, TranscriptAppendEntry } from './ui-events';
 import { isSensitiveFilePath, redactTraceText } from '../services/redaction';
 import { sanitizeTerminalText } from '../tui-core/style';
 
@@ -6,6 +6,14 @@ const SENSITIVE_COMMAND_ARGUMENT =
   /(?:^|\s)--(?:password|passphrase|token|api[-_]?key|secret|authorization|cookie|credentials?)(?:[=\s]|$)/iu;
 export const MAX_TOOL_TRANSCRIPT_OUTPUT_BYTES = 64 * 1024;
 const TRANSCRIPT_OMISSION = '\n… tool output omitted …\n';
+
+export const TOOL_OUTCOME_LABELS = {
+  rejected: 'Rejected',
+  blocked: 'Blocked',
+  cancelled: 'Cancelled',
+  unknown: 'Outcome unknown',
+  timed_out: 'Timed out',
+} as const satisfies Readonly<Record<ToolOutcome, string>>;
 
 /** Bounded display text only. Credential-bearing invocations retain the tool name. */
 export function toolCommandForDisplay(command: unknown): string | undefined {
@@ -46,15 +54,20 @@ export function toolTranscriptEntry(input: {
   sequence: number;
   name: string;
   success: boolean;
+  outcome?: ToolOutcome;
   command?: string;
   output?: string;
   historyOutput?: string;
   artifactRef?: { id: string; outputBytes: number };
+  shellOutput?: readonly import('./tool-detail-repository').ShellOutputArtifactRef[];
 }): TranscriptAppendEntry {
   const name = /^[A-Za-z0-9_.:/-]{1,120}$/u.test(input.name) ? input.name : 'tool';
   const command = toolCommandForDisplay(input.command);
   const displayOutput = input.command === undefined || command !== undefined;
-  const compactOutput = command && input.output ? sanitizeToolOutput(input.output) : '';
+  const compactOutput =
+    displayOutput && (command || !input.success) && input.output
+      ? sanitizeToolOutput(input.output)
+      : '';
   const history = displayOutput ? (input.historyOutput ?? input.output) : undefined;
   const transcriptOutput = history
     ? boundToolTranscriptOutput(
@@ -71,15 +84,17 @@ export function toolTranscriptEntry(input: {
   return {
     role: 'tool',
     title: name,
-    content: `${input.success ? 'Completed' : 'Failed'} ${name}`,
+    content: `${input.outcome ? TOOL_OUTCOME_LABELS[input.outcome] : input.success ? 'Completed' : 'Failed'} ${name}`,
     toolActivity: {
       name,
       state: input.success ? 'success' : 'error',
+      ...(input.outcome ? { outcome: input.outcome } : {}),
       detail: '',
       ...(command ? { command } : {}),
       body,
       ...(transcriptOutput ? { transcriptOutput } : {}),
       ...(displayOutput && input.artifactRef ? { artifactRef: { ...input.artifactRef } } : {}),
+      ...(displayOutput && input.shellOutput?.length ? { shellOutput: input.shellOutput } : {}),
       callId: input.callId,
       ...(input.turnId ? { turnId: input.turnId } : {}),
       seq: input.sequence,

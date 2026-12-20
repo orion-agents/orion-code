@@ -302,6 +302,48 @@ describe('StepSnapshotV1', () => {
     }
   });
 
+  test('keeps per-channel shell evidence metadata through large-output persistence', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'orion-step-evidence-'));
+    const workspace = join(root, 'workspace');
+    const previousConfigDir = process.env.ORION_CODE_CONFIG_DIR;
+    process.env.ORION_CODE_CONFIG_DIR = join(root, 'config');
+    const output = '大'.repeat(12_000);
+    const outputEvidence = {
+      retentionCapBytes: 1_048_576,
+      stdout: {
+        channel: 'stdout',
+        originalBytes: Buffer.byteLength(output, 'utf8'),
+        retainedBytes: Buffer.byteLength(output, 'utf8'),
+        capped: false,
+        artifactId: 'exec_command_stdout-1-abcdef',
+      },
+    };
+    try {
+      const snapshot = createSnapshot([
+        createBinding('exec_command', async () => ({
+          success: true,
+          output,
+          metadata: { exitCode: 0, outputEvidence },
+        })),
+      ]);
+      const execution = await new ExecutionService().run({
+        invocationId: 'snapshot-execution-evidence',
+        snapshot,
+        toolName: 'exec_command',
+        args: { command: 'fixture' },
+        context: { cwd: workspace, config: { name: 'test', mode: 'build' } },
+        enforcement: 'full',
+      });
+
+      expect(execution.terminal).toBe('completed');
+      expect(execution.result.metadata?.outputEvidence).toEqual(outputEvidence);
+    } finally {
+      if (previousConfigDir === undefined) delete process.env.ORION_CODE_CONFIG_DIR;
+      else process.env.ORION_CODE_CONFIG_DIR = previousConfigDir;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('routes workspace-write execution through the shared mutation coordinator', async () => {
     const calls: Array<Record<string, unknown>> = [];
     const snapshot = createSnapshot([

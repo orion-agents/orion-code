@@ -9,7 +9,7 @@ import type {
 import type { WorkspaceFileReview } from '../framework/tool';
 import type { GoalRuntimeEvent } from '../runtime/goals/types';
 import type { FirstPartyApprovalRequestV1 } from '../runtime/first-party-tool-services';
-import { toolCommandForDisplay } from '../runtime/tool-transcript-entry';
+import { TOOL_OUTCOME_LABELS, toolCommandForDisplay } from '../runtime/tool-transcript-entry';
 import type {
   LoopBudgetStopView,
   RuntimeToolFinishedEvent,
@@ -227,7 +227,11 @@ export class AcpSessionUpdates implements UiEventSink {
     this.tools.delete(event.callId);
     const review = this.reviews.get(event.callId);
     this.reviews.delete(event.callId);
-    const text = redactTraceText(event.error || event.summary || '').slice(0, 2048);
+    const text = redactTraceText(
+      [event.outcome ? TOOL_OUTCOME_LABELS[event.outcome] : '', event.error || event.summary || '']
+        .filter(Boolean)
+        .join(': ')
+    ).slice(0, 2048);
     const content: ToolCallContent[] = [];
     if (text) content.push({ type: 'content', content: { type: 'text', text } });
     const diff = event.success && review && 'path' in review ? review : undefined;
@@ -242,8 +246,16 @@ export class AcpSessionUpdates implements UiEventSink {
       sessionUpdate: 'tool_call_update',
       toolCallId: event.callId,
       status: event.success ? 'completed' : 'failed',
-      ...(event.verification || diffUnavailable
-        ? { _meta: { orion: { verification: event.verification, diffUnavailable } } }
+      ...(event.verification || diffUnavailable || event.outcome
+        ? {
+            _meta: {
+              orion: {
+                verification: event.verification,
+                diffUnavailable,
+                toolOutcome: event.outcome,
+              },
+            },
+          }
         : {}),
       ...(content.length > 0 ? { content } : {}),
       ...(diff ? { locations: [{ path: diff.path }] } : {}),
@@ -254,7 +266,8 @@ export class AcpSessionUpdates implements UiEventSink {
     const { invocationId, abortSignal } = request;
     if (!invocationId || abortSignal?.aborted) return false;
 
-    const command = typeof request.args.command === 'string' ? request.args.command : undefined;
+    const command = toolCommandForDisplay(request.args.command);
+    const reason = redactTraceText(request.reason ?? '').slice(0, 512);
     this.beginTool(invocationId, request.name, command);
     try {
       await this.flush();
@@ -268,6 +281,9 @@ export class AcpSessionUpdates implements UiEventSink {
             title: toolTitle(request.name, command),
             kind: toolKind(request.name),
             status: 'pending',
+            ...(reason
+              ? { content: [{ type: 'content', content: { type: 'text', text: reason } }] }
+              : {}),
           },
           options: [
             { optionId: ALLOW_ONCE, name: 'Allow once', kind: 'allow_once' },

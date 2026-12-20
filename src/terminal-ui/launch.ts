@@ -30,6 +30,7 @@ import {
 } from '../runtime/ui-view-model';
 import { formatBytes } from '../services/format';
 import { redactTraceText } from '../services/redaction';
+import { TOOL_OUTCOME_LABELS } from '../runtime/tool-transcript-entry';
 import { TerminalAnswerFormatter } from './answer-format';
 import { applyTerminalTabCompletion } from './completion';
 import { openExternalEditor } from './editor';
@@ -251,7 +252,12 @@ function formatTranscriptEntry(entry: TranscriptEntry): string {
 }
 
 function formatTerminalToolRecord(
-  state: 'Running' | 'Completed' | 'Failed' | 'Skipped',
+  state:
+    | 'Running'
+    | 'Completed'
+    | 'Failed'
+    | 'Skipped'
+    | (typeof TOOL_OUTCOME_LABELS)[keyof typeof TOOL_OUTCOME_LABELS],
   name: string,
   metadata: { command?: string; details?: string; duration?: number; sequence?: number }
 ): string {
@@ -845,7 +851,13 @@ export class TerminalEventSink implements UiEventSink {
   }
 
   toolFinished(event: RuntimeToolFinishedEvent): void {
-    const state = event.skipped ? 'Skipped' : event.success ? 'Completed' : 'Failed';
+    const state = event.outcome
+      ? TOOL_OUTCOME_LABELS[event.outcome]
+      : event.skipped
+        ? 'Skipped'
+        : event.success
+          ? 'Completed'
+          : 'Failed';
     this.writer.write(
       `${formatTerminalToolRecord(state, event.name, {
         command: event.command,

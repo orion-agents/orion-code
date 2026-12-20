@@ -27,6 +27,7 @@ const CORE_NAMES: readonly FirstPartyCoreToolNameV1[] = [
   'list_files',
   'process_session',
   'read_file',
+  'read_tool_output',
   'write_file',
 ];
 

@@ -121,6 +121,8 @@ export class FirstPartyToolApprovalServiceV1 implements ToolApprovalServiceV1 {
             reason: input.policy.reason,
             abortSignal: input.abortSignal,
           });
+          if (input.abortSignal?.aborted)
+            return approval(false, 'abort', 'Approval was cancelled.');
           return approval(
             approved,
             'user',
