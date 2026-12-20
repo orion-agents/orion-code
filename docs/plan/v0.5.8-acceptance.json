@@ -67,6 +67,9 @@
       ],
       "paths": [
         "src/framework/tool.ts",
+        "src/framework/query.ts",
+        "src/runtime/builtin-tool-provider.ts",
+        "src/runtime/product-orion-runtime.ts",
         "src/core/tool-artifacts.ts",
         "src/tools/core/",
         "src/runtime/step-snapshot.ts",
