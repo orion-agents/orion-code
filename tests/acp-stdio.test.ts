@@ -219,6 +219,7 @@ let mcpResultObserved: string | undefined;
 let outputArtifactId: string | undefined;
 let shellEvidencePage: string | undefined;
 let foreignEvidencePage: string | undefined;
+let pagedToolOutput: string[] = [];
 const mcpFailureDiagnostic = 'Echo rejected the requested value';
 let crashFixtureRequests = 0;
 let crashFixtureWaiting = false;
@@ -456,6 +457,37 @@ async function reply(
       call = { id: 'read-call', name: 'read_file', args: { path: 'answer.txt' } };
     }
   }
+  if (input === 'ACP_TOOL_OUTPUT_PAGE_DEFAULT' || input === 'ACP_TOOL_OUTPUT_PAGE_LARGE') {
+    const commandResult = messages.find(message => message.tool_call_id === 'paged-command');
+    if (!commandResult) {
+      call = {
+        id: 'paged-command',
+        name: 'exec_command',
+        args: { command: 'node emit-paged-output.cjs', maxOutput: 1024 },
+      };
+    } else {
+      const artifactId = JSON.parse(commandResult.content ?? '{}').metadata?.outputEvidence?.stdout
+        ?.artifactId;
+      pagedToolOutput = messages
+        .filter(
+          message => message.role === 'tool' && message.tool_call_id?.startsWith('paged-read-')
+        )
+        .map(message => message.content ?? '');
+      const lastPage = pagedToolOutput.at(-1);
+      const offsetBytes = lastPage ? JSON.parse(lastPage).metadata?.nextOffsetBytes : 0;
+      if (artifactId && typeof offsetBytes === 'number' && pagedToolOutput.length < 12) {
+        call = {
+          id: 'paged-read-' + pagedToolOutput.length,
+          name: 'read_tool_output',
+          args: {
+            artifactId,
+            offsetBytes,
+            ...(input === 'ACP_TOOL_OUTPUT_PAGE_LARGE' ? { limitBytes: 8192 } : {}),
+          },
+        };
+      }
+    }
+  }
   if (input === 'ACP_REVIEW_FIXTURE') {
     if (!returned.has('review-new')) {
       call = {
@@ -605,6 +637,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     outputArtifactId = undefined;
     shellEvidencePage = undefined;
     foreignEvidencePage = undefined;
+    pagedToolOutput = [];
     crashFixtureRequests = 0;
     crashFixtureWaiting = false;
     resumedVerificationSeen = false;
@@ -953,6 +986,56 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     assertProtocol(resumed);
     expect(await resumed.exit()).toBe(0);
   });
+
+  test.each(['ACP_TOOL_OUTPUT_PAGE_DEFAULT', 'ACP_TOOL_OUTPUT_PAGE_LARGE'])(
+    'reassembles a real tool artifact within the model result limit (%s)',
+    async input => {
+      const peer = client();
+      await initialize(peer);
+      const output = Array.from(
+        { length: 420 },
+        (_, index) => `第${index}行🙂 "work\\file"\n`
+      ).join('');
+      writeFileSync(
+        join(project, 'emit-paged-output.cjs'),
+        `require('node:fs').appendFileSync('paged-command-count.txt', 'once\\n');
+         process.stdout.write(${JSON.stringify(output)});`
+      );
+      const session = await newSession(peer);
+      await expect(prompt(peer, session, input)).resolves.toEqual({ stopReason: 'end_turn' });
+      const commandCallId = peer
+        .updates(session)
+        .find(update => update.sessionUpdate === 'tool_call')?.toolCallId;
+      expect(commandCallId).toBeTruthy();
+      const totalBytes = Buffer.byteLength(output);
+      let expectedOffset = 0;
+      const recovered: string[] = [];
+      expect(pagedToolOutput.length).toBeGreaterThan(1);
+      for (const serialized of pagedToolOutput) {
+        expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(4096);
+        const page = JSON.parse(serialized);
+        expect(page).toMatchObject({
+          success: true,
+          metadata: {
+            artifactId: expect.any(String),
+            callId: commandCallId,
+            offsetBytes: expectedOffset,
+            totalBytes,
+            redacted: true,
+          },
+        });
+        expect(page.output.length).toBeGreaterThan(0);
+        recovered.push(page.output);
+        expectedOffset += Buffer.byteLength(page.output);
+        expect(page.metadata.nextOffsetBytes).toBe(
+          expectedOffset < totalBytes ? expectedOffset : undefined
+        );
+      }
+      expect(recovered.join('')).toBe(output);
+      expect(readFileSync(join(project, 'paged-command-count.txt'), 'utf8')).toBe('once\n');
+      expect(await peer.exit()).toBe(0);
+    }
+  );
 
   test('negotiates editor review and reports only the live committed file snapshots', async () => {
     const capabilities = { _meta: { 'orion-vscode-diff': true } };

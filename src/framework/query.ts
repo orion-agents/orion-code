@@ -759,6 +759,63 @@ function projectBatchPreview(
   return preview;
 }
 
+function projectToolOutputPage(
+  output: string,
+  metadata: Record<string, unknown> | undefined,
+  maxBytes: number,
+  serialize: (text: string, metadata: Record<string, unknown>) => string
+): string | undefined {
+  if (!metadata) return undefined;
+  const { offsetBytes, nextOffsetBytes, totalBytes, redacted, artifactId, callId } = metadata;
+  const outputBytes = byteLength(output);
+  if (
+    typeof offsetBytes !== 'number' ||
+    !Number.isSafeInteger(offsetBytes) ||
+    offsetBytes < 0 ||
+    typeof totalBytes !== 'number' ||
+    !Number.isSafeInteger(totalBytes) ||
+    totalBytes - offsetBytes < outputBytes ||
+    typeof redacted !== 'boolean' ||
+    typeof artifactId !== 'string' ||
+    typeof callId !== 'string'
+  ) {
+    return undefined;
+  }
+  const pageEnd = offsetBytes + outputBytes;
+  if (nextOffsetBytes !== (pageEnd < totalBytes ? pageEnd : undefined)) return undefined;
+
+  const render = (prefix: string): string => {
+    const end = offsetBytes + byteLength(prefix);
+    return serialize(prefix, {
+      offsetBytes,
+      nextOffsetBytes: end < totalBytes ? end : undefined,
+      totalBytes,
+      redacted,
+      artifactId,
+      callId,
+    });
+  };
+  const full = render(output);
+  if (byteLength(full) <= maxBytes) return full;
+
+  // A suffix or an omission notice would break the byte range encoded by the cursor.
+  let low = 1;
+  let high = Math.min(outputBytes - 1, maxBytes);
+  let result: string | undefined;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const prefix = takeUtf8Prefix(output, middle);
+    const candidate = render(prefix);
+    if (byteLength(candidate) <= maxBytes) {
+      if (prefix) result = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return result;
+}
+
 function summarizeModelVisibleToolResult(
   executed: ExecutedToolCall,
   maxBytes: number,
@@ -793,6 +850,26 @@ function summarizeModelVisibleToolResult(
   });
   if (byteLength(fullResult) <= maxBytes) {
     return { result: fullResult, bytes: byteLength(fullResult), summarizedBytes: 0 };
+  }
+
+  if (executed.success && executed.prepared.tc.function.name === 'read_tool_output') {
+    const result = projectToolOutputPage(output, envelope.metadata, maxBytes, (prefix, page) =>
+      serializeToolResult({
+        success: true,
+        output: prefix,
+        outputBytes: fullOutputBytes,
+        metadata: {
+          ...page,
+          ...budgetMetadata,
+          modelVisibleCompressed: true,
+          originalResultBytes: rawBytes,
+        },
+      })
+    );
+    if (result) {
+      const bytes = byteLength(result);
+      return { result, bytes, summarizedBytes: Math.max(0, fullOutputBytes - bytes) };
+    }
   }
 
   if (executed.prepared.tc.function.name === 'batch_read') {
