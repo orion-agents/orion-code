@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 2,
+  "base": "9d38739b5321d941f0d75a20b11dd90ced9f1187",
+  "plan": "docs/plan/v0.5.8-plan.md",
+  "projectGoal": "docs/goals/orion-code-项目级目标.md",
+  "requirements": [
+    {
+      "id": "AUTH-01",
+      "goal": "工具调用、权限决定与结果归属清晰",
+      "goalRefs": [
+        "工具调用、权限决定与结果归属清晰"
+      ],
+      "paths": [
+        "src/runtime/tool-gateway.ts",
+        "src/runtime/first-party-tool-services.ts",
+        "src/runtime/tool-receipt-validator.ts",
+        "src/acp/",
+        "tests/"
+      ],
+      "checks": [
+        "authorization.execution"
+      ]
+    },
+    {
+      "id": "AUTH-02",
+      "goal": "遇到超时、断流或执行失败时能正确恢复",
+      "goalRefs": [
+        "遇到超时、断流或执行失败时能正确恢复"
+      ],
+      "paths": [
+        "src/runtime/mcp/",
+        "src/acp/",
+        "tests/"
+      ],
+      "checks": [
+        "authentication.diagnostics"
+      ]
+    },
+    {
+      "id": "MCP-01",
+      "goal": "终端、编辑器和自动化入口共享这套运行时",
+      "goalRefs": [
+        "终端、编辑器和自动化入口共享这套运行时"
+      ],
+      "paths": [
+        "src/runtime/mcp/",
+        "src/runtime/product-bootstrap.ts",
+        "src/commands/",
+        "src/acp/",
+        "docs/cli-guide.md",
+        "package.json",
+        "npm-shrinkwrap.json",
+        "tests/"
+      ],
+      "checks": [
+        "mcp.stdio",
+        "mcp.http",
+        "mcp.oauth"
+      ]
+    },
+    {
+      "id": "TOOL-01",
+      "goal": "减少无效工具调用、模型往返、上下文消耗和用户等待时间",
+      "goalRefs": [
+        "减少无效工具调用、模型往返、上下文消耗和用户等待时间"
+      ],
+      "paths": [
+        "src/core/tool-artifacts.ts",
+        "src/tools/core/",
+        "src/runtime/step-snapshot.ts",
+        "src/runtime/tool-detail-repository.ts",
+        "src/services/compact/",
+        "src/utils/command-output.ts",
+        "tests/"
+      ],
+      "checks": [
+        "output.recovery"
+      ]
+    },
+    {
+      "id": "UI-01",
+      "goal": "终端、编辑器和自动化入口共享这套运行时",
+      "goalRefs": [
+        "终端、编辑器和自动化入口共享这套运行时"
+      ],
+      "paths": [
+        "src/runtime/",
+        "src/acp/",
+        "src/tui-ui/",
+        "src/terminal-ui/",
+        "src/print-ui/",
+        "extensions/vscode/",
+        "tests/"
+      ],
+      "checks": [
+        "entry.pty",
+        "entry.acp",
+        "entry.vscode"
+      ]
+    },
+    {
+      "id": "QUALITY-01",
+      "goal": "独立验证改动和测试结果",
+      "goalRefs": [
+        "独立验证改动和测试结果"
+      ],
+      "paths": [
+        "docs/plan/v0.5.8-plan.md",
+        "docs/plan/v0.5.8-acceptance.json",
+        "docs/plan/evidence/v0.5.8/",
+        "scripts/bench/",
+        "scripts/smoke/",
+        ".agents/skills/orion-e2e-eval/"
+      ],
+      "checks": [
+        "quality.paired",
+        "quality.holdout",
+        "delivery.regression"
+      ]
+    }
+  ]
+}
