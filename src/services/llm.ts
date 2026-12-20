@@ -641,9 +641,11 @@ function normalizeCompleteStreamToolCalls(
 }
 
 function rejectsStructuredOutput(error: unknown): boolean {
-  if (!(error instanceof OpenAI.APIError) || (error.status !== 400 && error.status !== 422)) {
-    return false;
-  }
+  if (!(error instanceof OpenAI.APIError)) return false;
+  // Chat Completions SSE errors have no HTTP error status. Require the
+  // explicit capability error code before treating an in-stream error as one.
+  if (error.status === undefined) return error.code === 'unsupported_response_format';
+  if (error.status !== 400 && error.status !== 422) return false;
   return (
     error.param === 'response_format' ||
     error.param?.startsWith('response_format.') === true ||
@@ -967,22 +969,19 @@ export class LLMService {
       }
 
       onThinking?.();
-      const openStream = async () =>
-        (await route.client.chat.completions.create(
+      const openStream = async () => {
+        const opened = (await route.client.chat.completions.create(
           params as unknown as ChatCompletionCreateParams,
           {
             ...(signal ? { signal } : {}),
             __streamClass: ChatCompletionSseStream,
           }
         )) as unknown as AsyncIterable<WireStreamChunk>;
-      let stream: AsyncIterable<WireStreamChunk>;
-      try {
-        stream = await openStream();
-      } catch (error) {
-        if (routeKey === undefined || !params.response_format || !rejectsStructuredOutput(error)) {
-          throw error;
-        }
-        this.structuredOutputFallbackRoutes.add(routeKey);
+        if (opened instanceof ChatCompletionSseStream) opened.setIdleTimeout(this.config.timeout);
+        return opened;
+      };
+      const retryWithoutSchema = async (key: string, error: unknown) => {
+        this.structuredOutputFallbackRoutes.add(key);
         delete params.response_format;
         throwIfAborted(signal);
         await this.assertProviderRequestAllowed('chat_stream', attempt + 1, messages, model);
@@ -991,9 +990,27 @@ export class LLMService {
         requestDiagnostics.retryErrorTypes.push(diagnostic.type);
         requestDiagnostics.lastRetryErrorType = diagnostic.type;
         requestDiagnostics.lastRetryStatus = diagnostic.status;
-        stream = await openStream();
+        return openStream();
+      };
+      let stream: AsyncIterable<WireStreamChunk> | undefined;
+      async function* readStructuredStream(key: string): AsyncGenerator<WireStreamChunk> {
+        let receivedChunk = false;
+        try {
+          stream = await openStream();
+          for await (const chunk of stream) {
+            receivedChunk = true;
+            yield chunk;
+          }
+        } catch (error) {
+          if (receivedChunk || !rejectsStructuredOutput(error)) throw error;
+          stream = await retryWithoutSchema(key, error);
+          yield* stream;
+        }
       }
-      if (stream instanceof ChatCompletionSseStream) stream.setIdleTimeout(this.config.timeout);
+      const chunks =
+        routeKey !== undefined && params.response_format
+          ? readStructuredStream(routeKey)
+          : (stream = await openStream());
 
       let content = '';
       let usedModel = model;
@@ -1007,7 +1024,7 @@ export class LLMService {
       let resetAfterToolStop = false;
 
       try {
-        for await (const chunk of stream) {
+        for await (const chunk of chunks) {
           throwIfAborted(signal);
           const choice = chunk.choices?.[0];
           const delta = choice?.delta;

@@ -52,6 +52,19 @@ class FixtureProvider(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
+        sse_error_prompts = ("sse compatible", "sse invalid final", "sse late rejection", "sse auth")
+        if prompt in sse_error_prompts and "response_format" in request:
+            if prompt == "sse late rejection":
+                self.chunk({"content": "already visible"})
+            error = {
+                "code": "invalid_api_key" if prompt == "sse auth" else "unsupported_response_format",
+                "param": "response_format",
+                "message": "Native structured output is unsupported",
+            }
+            self.wfile.write(f"event: error\ndata: {json.dumps({'error': error})}\n\n".encode())
+            self.wfile.flush()
+            return
+
         if prompt == "cancel":
             self.chunk({"content": "partial response"})
             self.server.sending.set()
@@ -73,6 +86,7 @@ class FixtureProvider(BaseHTTPRequestHandler):
             reply = {
                 "mismatch": '{"date":42}',
                 "invalid date": '{"date":"2026-02-30"}',
+                "sse invalid final": '{"date":42}',
                 "not JSON": "unstructured answer",
                 "empty final": "",
                 "--help": "literal flag prompt",
@@ -214,6 +228,32 @@ def verify_delivery(server, workspace, command, env):
     ) for request in requests)
 
     report.write_text(PREVIOUS, encoding="utf-8")
+    sse_compatible = run([*output_args, "sse compatible"])
+    result_records(sse_compatible.stdout, sse_compatible.returncode, 0)
+    assert report.read_text() == REPORT + "\n"
+    requests = [request for prompt, request in server.requests if prompt == "sse compatible"]
+    assert ["response_format" in request for request in requests] == [True, False], requests
+
+    report.write_text(PREVIOUS, encoding="utf-8")
+    sse_invalid = run([*output_args, "sse invalid final"])
+    result_records(sse_invalid.stdout, sse_invalid.returncode, 1, "output_schema_mismatch")
+    requests = [request for prompt, request in server.requests if prompt == "sse invalid final"]
+    assert ["response_format" in request for request in requests] == [True, False], requests
+    assert report.read_text() == PREVIOUS
+
+    sse_late = run([*output_args, "sse late rejection"])
+    rows = result_records(sse_late.stdout, sse_late.returncode, 1)
+    assert [row["delta"] for row in rows if row["type"] == "item.delta"] == ["already visible"]
+    requests = [request for prompt, request in server.requests if prompt == "sse late rejection"]
+    assert requests and all("response_format" in request for request in requests), requests
+    assert report.read_text() == PREVIOUS
+
+    sse_auth = run([*output_args, "sse auth"])
+    result_records(sse_auth.stdout, sse_auth.returncode, 1, "provider_auth_failed")
+    requests = [request for prompt, request in server.requests if prompt == "sse auth"]
+    assert ["response_format" in request for request in requests] == [True], requests
+    assert report.read_text() == PREVIOUS
+    print("PRINT_STRUCTURED_SSE_FALLBACK_OK")
     count = len(server.requests)
     invalid_cases = [
         (["--output-schema", "missing.schema.json", "-o", "report.json"], "invalid_output_schema"),
