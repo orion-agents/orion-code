@@ -130,12 +130,20 @@ export function scanShellCommand(
         // `>&1` / `2>&1` duplicate a descriptor and `>&-` closes one; nothing
         // reaches the filesystem. Consume the whole reference so its `&` is not
         // mistaken for a background-job separator.
-        let end = cursor + 1;
+        const targetStart = cursor + 1;
+        let end = targetStart;
         while (end < cmd.length && cmd[end] >= '0' && cmd[end] <= '9') {
           end++;
         }
-        if (cmd[end] === '-') {
+        const hasDescriptorNumber = end > targetStart;
+        if (!hasDescriptorNumber && cmd[end] === '-') {
           end++;
+        }
+        const hasDescriptorTarget =
+          (hasDescriptorNumber || end === targetStart + 1) &&
+          (cmd[end] === undefined || /[\s;&|<>]/u.test(cmd[end]));
+        if (!hasDescriptorTarget) {
+          writesFile = true;
         }
         current += cmd.slice(i, end);
         wordStarted = false;
