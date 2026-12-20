@@ -353,7 +353,12 @@ async function execCommand(
           success: false,
           output: failedOutput(stdout, stderr, maxBytes),
           error,
-          metadata: !interrupted && code !== null ? { exitCode: code } : undefined,
+          metadata:
+            interrupted === 'timeout'
+              ? { timedOut: true }
+              : !interrupted && code !== null
+                ? { exitCode: code }
+                : undefined,
         });
         return;
       }

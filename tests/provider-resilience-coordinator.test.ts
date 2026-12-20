@@ -103,6 +103,35 @@ describe('ProviderResilienceCoordinator stream and backoff contracts', () => {
     expect(transport).toHaveBeenCalledTimes(2);
   });
 
+  it('records actual cancellation even if the in-flight provider throws an HTTP error', async () => {
+    const abort = new AbortController();
+    const coordinator = new ProviderResilienceCoordinator({ maxTotalAttempts: 2 });
+    const transport = jest.fn(async () => {
+      abort.abort(new Error('Stop this turn'));
+      throw Object.assign(new Error('Unavailable'), { status: 503 });
+    });
+
+    await expect(
+      coordinator.execute(
+        {
+          logicalRequestId: 'cancel-during-provider-error',
+          operation: 'root_chat_stream',
+          providerKey: 'provider',
+          requestedModel: 'model',
+          abortSignal: abort.signal,
+        },
+        transport
+      )
+    ).rejects.toMatchObject({
+      diagnostics: {
+        finalState: 'aborted',
+        retryCount: 0,
+        attempts: [expect.objectContaining({ outcome: 'aborted', failureKind: 'aborted' })],
+      },
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
   it('clamps oversized Retry-After and keeps it ahead of the rate-limit floor', () => {
     const config = { ...DEFAULT_PROVIDER_RESILIENCE_CONFIG };
 
