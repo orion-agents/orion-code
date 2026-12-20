@@ -1,6 +1,7 @@
 const path = require('node:path');
 
 const terminalTools = new Set(['completed', 'failed', 'cancelled', 'rejected']);
+const toolOutcomes = new Set(['rejected', 'blocked', 'cancelled', 'unknown', 'timed_out']);
 
 function relativeFile(root, file) {
   if (!file || !path.isAbsolute(file)) return undefined;
@@ -90,6 +91,8 @@ class Transcript {
     const { item } = record;
     if (update.title !== undefined) item.title = update.title;
     if (update.status !== undefined && !terminalTools.has(item.status)) item.status = update.status;
+    const outcome = update._meta?.orion?.toolOutcome;
+    if (update.status === 'failed' && toolOutcomes.has(outcome)) item.outcome = outcome;
     if (update.content !== undefined) {
       item.text = update.content
         .filter(block => block.type === 'content' && block.content?.type === 'text')

@@ -8,6 +8,7 @@ export type FirstPartyCoreToolNameV1 =
   | 'list_files'
   | 'process_session'
   | 'read_file'
+  | 'read_tool_output'
   | 'write_file';
 
 export interface CoreToolDescriptorSpecV1 {
@@ -26,6 +27,38 @@ export interface CoreToolDescriptorSpecV1 {
 export const DEFAULT_READ_FILE_MAX_LINES = 500;
 
 export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV1[]>([
+  {
+    name: 'read_tool_output',
+    aliases: [],
+    description:
+      '读取当前会话工具收据引用的脱敏输出工件。复用已经执行的命令，按 nextOffsetBytes 读取下一页。',
+    parameters: {
+      type: 'object',
+      properties: {
+        artifactId: {
+          type: 'string',
+          description: '本会话工具结果中的 artifactRef.id 或 outputEvidence 中的 artifactId',
+        },
+        offsetBytes: {
+          type: 'integer',
+          description: '读取起点，首次为 0，后续使用上一页返回的 nextOffsetBytes',
+          minimum: 0,
+        },
+        limitBytes: {
+          type: 'integer',
+          description: '每页脱敏输出的最大字节数，默认 4096，最多 8192',
+          minimum: 4,
+          maximum: 8192,
+        },
+      },
+      required: ['artifactId'],
+    },
+    permission: 'allow',
+    readOnly: true,
+    concurrencySafe: true,
+    destructive: false,
+    fileEdit: false,
+  },
   {
     name: 'read_file',
     aliases: [],
@@ -97,7 +130,7 @@ export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV
     name: 'exec_command',
     aliases: [],
     description:
-      '执行一个 shell 命令并返回输出。默认关闭 stdin 并等待退出。设置 interactive: true 可提前返回仍在运行的 processId，再用 process_session 读取输出、写 stdin 或取消。',
+      '执行一个 shell 命令并返回输出。默认等待退出；若结果有输出工件，可用 read_tool_output 读取同次执行的日志。设置 interactive: true 可返回 processId，再用 process_session 读取、写入或取消。',
     parameters: {
       type: 'object',
       properties: {

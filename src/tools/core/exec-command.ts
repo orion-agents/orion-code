@@ -3,6 +3,11 @@ import { resolve } from 'path';
 import type { Readable } from 'stream';
 
 import { buildTool, type ToolContext, type ToolResult } from '../../framework/tool';
+import {
+  ARTIFACT_THRESHOLD,
+  storeShellOutputArtifact,
+  type ToolOutputChannel,
+} from '../../core/tool-artifacts';
 import { coreToolDescriptorV1 } from '../../runtime/core-tools/descriptors';
 import {
   DEFAULT_PROCESS_YIELD_MS,
@@ -25,6 +30,35 @@ const EXEC_COMMAND_MIN_TIMEOUT_MS = 1;
 const EXEC_COMMAND_MAX_TIMEOUT_MS = 600_000;
 const EXEC_COMMAND_MIN_OUTPUT_BYTES = 1024;
 const EXEC_COMMAND_MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
+
+/**
+ * v0.5.8 TOOL-01: per-channel out-of-band evidence cap. The first N bytes of
+ * each stream are retained independently of the model-visible preview so a
+ * diagnostic lost from the middle of a large log stays readable from the first
+ * run. The artifact store also bounds the total retained workspace evidence.
+ */
+export const EXEC_COMMAND_EVIDENCE_MAX_BYTES = 1_048_576;
+
+/** Honest per-stream evidence description attached to one-shot exec results. */
+export interface ShellOutputChannelEvidence {
+  channel: ToolOutputChannel;
+  /** Total UTF-8 bytes the stream actually produced. */
+  originalBytes: number;
+  /** Bytes readable from the artifact; 0 when the evidence write failed. */
+  retainedBytes: number;
+  /** True when the stream exceeded the evidence retention cap. */
+  capped: boolean;
+  /** Artifact reference; absent when nothing was stored. */
+  artifactId?: string;
+  /** True when the artifact could not be written; evidence is missing. */
+  writeFailed?: true;
+}
+
+export interface ShellOutputEvidence {
+  retentionCapBytes: number;
+  stdout?: ShellOutputChannelEvidence;
+  stderr?: ShellOutputChannelEvidence;
+}
 
 const descriptor = coreToolDescriptorV1('exec_command');
 
@@ -149,11 +183,78 @@ function collectOutput(
   maxBytes: number,
   name: 'stdout' | 'stderr'
 ): CommandOutputBuffer {
-  const output = new CommandOutputBuffer(maxBytes, `\n[... ${name} truncated]\n`);
+  const output = new CommandOutputBuffer(
+    maxBytes,
+    `\n[... ${name} truncated]\n`,
+    EXEC_COMMAND_EVIDENCE_MAX_BYTES
+  );
   // Let the stream resolve UTF-8 characters split across pipe buffers.
   stream.setEncoding('utf8');
   stream.on('data', (chunk: string) => output.append(chunk));
   return output;
+}
+
+/**
+ * TOOL-01: store independent stdout/stderr evidence for this invocation using
+ * the shared artifact store (0600 files, redacted web-safe derivative, 24h
+ * cleanup). Evidence is captured whenever a stream can be lost from the
+ * model-visible preview; per-channel reads stay available even when the
+ * combined preview mixes or clips the streams.
+ */
+function storeOutputEvidence(
+  projectRoot: string,
+  stdout: CommandOutputBuffer,
+  stderr: CommandOutputBuffer
+): ShellOutputEvidence | undefined {
+  const captureChannel = (
+    channel: ToolOutputChannel,
+    buffer: CommandOutputBuffer
+  ): ShellOutputChannelEvidence | undefined => {
+    if (!buffer.truncated && buffer.bytes <= ARTIFACT_THRESHOLD) return undefined;
+    const entry: ShellOutputChannelEvidence = {
+      channel,
+      originalBytes: buffer.totalBytes,
+      retainedBytes: buffer.evidenceBytes,
+      capped: buffer.evidenceCapped,
+    };
+    const artifact = storeShellOutputArtifact(
+      projectRoot,
+      channel,
+      buffer.evidence(),
+      buffer.evidenceBytes
+    );
+    if (artifact) {
+      entry.artifactId = artifact.id;
+    } else {
+      // Storage failed: nothing is readable out-of-band, so the result must
+      // not claim retained evidence. The actual execution result is unchanged.
+      entry.retainedBytes = 0;
+      entry.writeFailed = true;
+    }
+    return entry;
+  };
+
+  const evidence: ShellOutputEvidence = {
+    retentionCapBytes: EXEC_COMMAND_EVIDENCE_MAX_BYTES,
+    stdout: captureChannel('stdout', stdout),
+    stderr: captureChannel('stderr', stderr),
+  };
+  return evidence.stdout || evidence.stderr ? evidence : undefined;
+}
+
+/** Bounded, honest evidence pointer for the model-visible result summary. */
+function describeOutputEvidence(evidence: ShellOutputEvidence): string {
+  const parts: string[] = [];
+  for (const channel of ['stdout', 'stderr'] as const) {
+    const entry = evidence[channel];
+    if (!entry) continue;
+    parts.push(
+      entry.artifactId
+        ? `${channel} evidence artifact ${entry.artifactId} (${entry.retainedBytes} of ${entry.originalBytes}B retained)`
+        : `${channel} evidence unavailable (${entry.originalBytes}B stream, storage limit or write failure)`
+    );
+  }
+  return parts.join('; ');
 }
 
 function failedOutput(
@@ -350,6 +451,7 @@ async function execCommand(
         // Finish the interrupted group's cleanup before clearing its escalation timer.
         escalateChild();
       }
+      const evidence = storeOutputEvidence(projectRoot, stdout, stderr);
       if (interrupted || code !== 0) {
         const error =
           interrupted === 'aborted'
@@ -363,20 +465,27 @@ async function execCommand(
           success: false,
           output: failedOutput(stdout, stderr, maxBytes),
           error,
-          metadata:
-            interrupted === 'timeout'
-              ? { timedOut: true }
-              : !interrupted && code !== null
-                ? { exitCode: code }
-                : undefined,
+          ...(evidence ? { summary: describeOutputEvidence(evidence) } : {}),
+          metadata: {
+            ...(!interrupted && code !== null ? { exitCode: code } : {}),
+            ...(interrupted
+              ? { termination: interrupted === 'timeout' ? 'timeout' : 'cancelled' }
+              : {}),
+            ...(interrupted === 'timeout' ? { timedOut: true } : {}),
+            ...(evidence ? { outputEvidence: evidence } : {}),
+          },
         });
         return;
       }
       finish({
-        metadata: { exitCode: code },
+        metadata: {
+          exitCode: code,
+          ...(evidence ? { outputEvidence: evidence } : {}),
+        },
         success: true,
         output: stdout.render().trim() || '(no output)',
         error: stderr.render().trim() || undefined,
+        ...(evidence ? { summary: describeOutputEvidence(evidence) } : {}),
       });
     });
 

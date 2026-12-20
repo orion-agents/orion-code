@@ -58,13 +58,23 @@ function sessionMcpServers(
 ): Readonly<Record<string, FirstPartyMcpServerConfigV1>> {
   const configs = new Map<string, FirstPartyMcpServerConfigV1>();
   for (const server of servers) {
-    if (!('command' in server) || typeof server.command !== 'string') {
-      throw RequestError.invalidParams(undefined, 'Only MCP stdio servers are supported');
-    }
-
     const name = server.name.trim();
     if (!name || configs.has(name)) {
       throw RequestError.invalidParams(undefined, 'MCP server names must be nonempty and unique');
+    }
+    if ('type' in server && server.type === 'http') {
+      const headers = new Map<string, string>();
+      for (const header of server.headers) {
+        const key = header.name.toLowerCase();
+        if (headers.has(key))
+          throw RequestError.invalidParams(undefined, 'Duplicate MCP HTTP header');
+        headers.set(key, header.value);
+      }
+      configs.set(name, { type: 'http', url: server.url, headers: Object.fromEntries(headers) });
+      continue;
+    }
+    if (!('command' in server) || typeof server.command !== 'string') {
+      throw RequestError.invalidParams(undefined, 'MCP supports stdio and Streamable HTTP servers');
     }
     if (!isAbsolute(server.command) || server.command.includes('\0')) {
       throw RequestError.invalidParams(undefined, 'MCP commands must be absolute executable paths');
@@ -597,7 +607,11 @@ export class AcpSessions {
       }
       if (
         error instanceof FirstPartyMcpAdapterError &&
-        error.code === 'ORION_MCP_DUPLICATE_SERVER'
+        [
+          'ORION_MCP_DUPLICATE_SERVER',
+          'ORION_MCP_INVALID_ENDPOINT',
+          'ORION_MCP_INVALID_HEADERS',
+        ].includes(error.code)
       ) {
         throw RequestError.invalidParams(undefined, diagnostic(error));
       }

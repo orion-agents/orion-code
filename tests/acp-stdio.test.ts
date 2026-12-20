@@ -216,6 +216,9 @@ let pauseFixture: (() => void) | undefined;
 let selectedModel: string | undefined;
 let mcpCallObserved = false;
 let mcpResultObserved: string | undefined;
+let outputArtifactId: string | undefined;
+let shellEvidencePage: string | undefined;
+let foreignEvidencePage: string | undefined;
 const mcpFailureDiagnostic = 'Echo rejected the requested value';
 let crashFixtureRequests = 0;
 let crashFixtureWaiting = false;
@@ -478,6 +481,38 @@ async function reply(
     mcpResultObserved =
       messages.find(message => message.tool_call_id === 'mcp-call')?.content ?? undefined;
   }
+  if (input === 'ACP_SHELL_EVIDENCE' || input.startsWith('ACP_FOREIGN_EVIDENCE')) {
+    if (input === 'ACP_SHELL_EVIDENCE' && !returned.has('shell-check')) {
+      call = {
+        id: 'shell-check',
+        name: 'exec_command',
+        args: { command: 'node large-output.cjs', maxOutput: 1024 },
+      };
+    } else {
+      const result = messages.find(message => message.tool_call_id === 'shell-check')?.content;
+      if (result) {
+        const evidence = JSON.parse(result);
+        outputArtifactId = evidence.metadata?.outputEvidence?.stderr?.artifactId;
+      }
+      if (
+        !returned.has('output-page') &&
+        outputArtifactId &&
+        tools?.some(tool => tool.function.name === 'read_tool_output')
+      ) {
+        call = {
+          id: 'output-page',
+          name: 'read_tool_output',
+          args: { artifactId: outputArtifactId, offsetBytes: 4090, limitBytes: 128 },
+        };
+      } else if (input === 'ACP_SHELL_EVIDENCE') {
+        shellEvidencePage =
+          messages.find(message => message.tool_call_id === 'output-page')?.content ?? undefined;
+      } else {
+        foreignEvidencePage =
+          messages.find(message => message.tool_call_id === 'output-page')?.content ?? undefined;
+      }
+    }
+  }
   if (call) {
     chunk(response, {
       tool_calls: [
@@ -567,6 +602,9 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     selectedModel = undefined;
     mcpCallObserved = false;
     mcpResultObserved = undefined;
+    outputArtifactId = undefined;
+    shellEvidencePage = undefined;
+    foreignEvidencePage = undefined;
     crashFixtureRequests = 0;
     crashFixtureWaiting = false;
     resumedVerificationSeen = false;
@@ -1551,6 +1589,116 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       expect(() => process.kill(evidence.pid, 0)).toThrow();
     }
   );
+
+  test('uses a real session-provided Streamable HTTP MCP service through ACP', async () => {
+    const peer = client();
+    await expect(initialize(peer)).resolves.toMatchObject({
+      agentCapabilities: { mcpCapabilities: { http: true } },
+    });
+    const calls: { method: string; value: string }[] = [];
+    const httpMcp = createServer(async (request, response) => {
+      if (request.headers.authorization !== 'Bearer ' + literalMcpValue) {
+        response.writeHead(401).end();
+        return;
+      }
+      if (request.method !== 'POST') {
+        response.writeHead(405).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const { method, id, params } = JSON.parse(Buffer.concat(chunks).toString());
+      if (id === undefined) {
+        response.writeHead(202).end();
+        return;
+      }
+      let result;
+      switch (method) {
+        case 'initialize':
+          result = {
+            protocolVersion: params.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: 'fixture', version: '1' },
+          };
+          break;
+        case 'tools/list':
+          result = {
+            tools: [
+              {
+                name: 'echo',
+                inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
+              },
+            ],
+          };
+          break;
+        case 'tools/call':
+          calls.push({ method, value: params.arguments.text });
+          result = { content: [{ type: 'text', text: 'HTTP_MCP_PROOF' }] };
+          break;
+        default:
+          response.writeHead(400).end();
+          return;
+      }
+      response
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+    await new Promise<void>(resolve => httpMcp.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = httpMcp.address();
+      if (!address || typeof address === 'string') throw new Error('HTTP fixture did not bind');
+      const { sessionId } = await peer.request<NewSessionResponse>('session/new', {
+        cwd: project,
+        mcpServers: [
+          {
+            name: 'proof',
+            type: 'http',
+            url: `http://127.0.0.1:${address.port}/mcp`,
+            headers: [{ name: 'Authorization', value: 'Bearer ' + literalMcpValue }],
+          },
+        ],
+      });
+      await expect(prompt(peer, sessionId, 'ACP_MCP_FIXTURE use proof echo')).resolves.toEqual({
+        stopReason: 'end_turn',
+      });
+      expect(calls).toEqual([{ method: 'tools/call', value: 'test' }]);
+      expect(JSON.parse(mcpResultObserved ?? '{}')).toMatchObject({
+        success: true,
+        output: expect.stringContaining('HTTP_MCP_PROOF'),
+      });
+      expect(peer.stdout.join('\n')).not.toContain(literalMcpValue);
+      assertProtocol(peer);
+      expect(await peer.exit()).toBe(0);
+    } finally {
+      httpMcp.closeAllConnections();
+      await new Promise<void>(resolve => httpMcp.close(() => resolve()));
+    }
+  });
+
+  test('pages one shell execution through ACP and denies reuse of its artifact in another session', async () => {
+    const peer = client();
+    await initialize(peer);
+    writeFileSync(
+      join(project, 'large-output.cjs'),
+      `
+      require('node:fs').appendFileSync('execution-count.txt', 'once\\n');
+      process.stderr.write('x'.repeat(4096) + '中段诊断-ID-7' + 'x'.repeat(4096));
+      process.exitCode = 3;
+    `
+    );
+    const session = await newSession(peer);
+    await prompt(peer, session, 'ACP_SHELL_EVIDENCE');
+    expect(JSON.parse(shellEvidencePage ?? '{}')).toMatchObject({
+      success: true,
+      output: expect.stringContaining('中段诊断-ID-7'),
+      metadata: { offsetBytes: 4090, nextOffsetBytes: expect.any(Number) },
+    });
+    const otherSession = await newSession(peer);
+    await prompt(peer, otherSession, 'ACP_FOREIGN_EVIDENCE use read_tool_output');
+    expect(JSON.parse(foreignEvidencePage ?? '{}')).toMatchObject({ success: false, output: '' });
+    expect(readFileSync(join(project, 'execution-count.txt'), 'utf8')).toBe('once\n');
+    expect(await peer.exit()).toBe(0);
+  });
 
   test('interrupts active work and releases the lease when the client closes stdin', async () => {
     const peer = client();

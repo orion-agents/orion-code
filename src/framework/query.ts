@@ -873,6 +873,9 @@ function summarizeModelVisibleToolResult(
         originalResultBytes: rawBytes,
         ...budgetMetadata,
         ...processMetadata,
+        ...(includeDetails && shellMetadata?.outputEvidence
+          ? { outputEvidence: shellMetadata.outputEvidence }
+          : {}),
         ...(readFilePage ? { readFilePage } : {}),
         ...(verification
           ? { verification: includeDetails ? detailedVerification : verification }

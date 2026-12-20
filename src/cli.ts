@@ -33,6 +33,7 @@ function showCliHelp(): void {
   console.log('  orion doctor      Run local diagnostics and exit');
   console.log('  orion acp         Serve an Agent Client Protocol v1 client over stdio');
   console.log('  orion rsi         Propose, evaluate, and review local Skill improvements');
+  console.log('  orion mcp login <server>  Authorize a configured remote MCP server');
   console.log('  orion diff        Summarize current git workspace changes');
   console.log('  orion commit      Create a read-only commit plan and suggested message');
   console.log('  orion -p "task"   Run a non-interactive task');
@@ -196,6 +197,33 @@ function readMaxFiles(args: readonly string[], fallback: number): number {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args[0] === 'mcp' && args[1] === 'login') {
+    if (args.length !== 3 || args[2].startsWith('-')) {
+      console.error('Usage: orion mcp login <server>');
+      process.exitCode = 1;
+      return;
+    }
+    const { createFirstPartyMcpAdapterV1, loadFirstPartyMcpConfigurationV1 } =
+      await import('./runtime/mcp');
+    const abort = new AbortController();
+    const cancel = () => abort.abort();
+    process.once('SIGINT', cancel);
+    try {
+      const adapter = createFirstPartyMcpAdapterV1({ config: loadFirstPartyMcpConfigurationV1() });
+      await adapter.login(
+        args[2],
+        url => console.log(`Open this link to authorize MCP:\n${url.href}`),
+        abort.signal
+      );
+      console.log('MCP authentication ready.');
+    } catch (error) {
+      console.error(ERROR(error instanceof Error ? error.message : String(error)));
+      process.exitCode = 1;
+    } finally {
+      process.removeListener('SIGINT', cancel);
+    }
+    return;
+  }
   if (args[0] === 'rsi') {
     const { runRsiCommand } = await import('./commands/rsi-command');
     try {

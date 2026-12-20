@@ -271,7 +271,7 @@ describe('FirstPartyLongTailToolProviderV1', () => {
 
     expect(ordinary.plan.direct.map(item => item.id)).toEqual(CORE_NAMES);
     expect(ordinary.plan.deferred.map(item => item.id).sort()).toEqual(
-      [...LONG_TAIL_NAMES, 'batch_read'].sort()
+      [...LONG_TAIL_NAMES, 'batch_read', 'read_tool_output'].sort()
     );
     expect(explicit.plan.direct.map(item => item.id)).toEqual(
       expect.arrayContaining([...CORE_NAMES, 'git_status', 'lsp_get_diagnostics', 'web_search'])

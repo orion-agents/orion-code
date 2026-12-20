@@ -79,6 +79,7 @@ export type ErrorLayer =
 export interface StructuredToolActivity {
   state: 'queued' | 'running' | 'success' | 'error' | 'skipped' | 'requested';
   name: string;
+  outcome?: ToolOutcome;
   detail: string;
   command?: string;
   duration?: string;
@@ -90,6 +91,7 @@ export interface StructuredToolActivity {
   transcriptOutput?: string;
   /** Project-local sanitized artifact, obtained from a validated durable receipt. */
   artifactRef?: { id: string; outputBytes: number };
+  shellOutput?: readonly import('./tool-detail-repository').ShellOutputArtifactRef[];
   error?: string;
   seq?: number;
   artifactHint?: string;
@@ -100,6 +102,8 @@ export interface StructuredToolActivity {
   /** v0.2.23: Renderer-neutral tool output view for adaptive collapse. */
   outputView?: import('./tool-output-presentation').ToolOutputView;
 }
+
+export type ToolOutcome = 'rejected' | 'blocked' | 'cancelled' | 'unknown' | 'timed_out';
 
 export interface ToolAuthorizationView {
   approved: boolean;
@@ -308,6 +312,7 @@ export interface RuntimeToolFinishedEvent {
   /** Bounded, terminal-safe command label. */
   command?: string;
   success: boolean;
+  outcome?: ToolOutcome;
   /** A successful built-in file tool reported a write, including on replay. */
   workspaceWrite?: boolean;
   skipped?: boolean;

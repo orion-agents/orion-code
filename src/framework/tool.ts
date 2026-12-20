@@ -66,6 +66,10 @@ export interface ToolContext {
   shellProcesses?: import('../runtime/shell-process-sessions').TurnShellProcesses;
   /** Optional current session id for turn-level tool state tracking */
   sessionId?: string;
+  /** Resolve a validated artifact receipt in the active Thread only. */
+  resolveToolOutputArtifact?: (
+    id: string
+  ) => import('../runtime/tool-detail-repository').ToolDetailRef | undefined;
   /** Optional turn identifier for per-turn tool bookkeeping */
   turnId?: number | string;
   /** Optional live observer. File review data never becomes a tool result. */

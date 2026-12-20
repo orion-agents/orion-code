@@ -7,7 +7,12 @@
  */
 
 import { closeSync, constants, fstatSync, openSync, readSync } from 'fs';
-import { listArtifacts, TOOL_ARTIFACT_WEB_SAFE_SUFFIX } from '../core/tool-artifacts';
+import {
+  channelFromArtifactToolName,
+  listArtifacts,
+  type ToolOutputChannel,
+  TOOL_ARTIFACT_WEB_SAFE_SUFFIX,
+} from '../core/tool-artifacts';
 import { getProjectArtifactsDir } from '../services/config-dir';
 import { join } from 'path';
 
@@ -24,6 +29,8 @@ export interface ToolDetailSummary {
   outputBytes: number;
   artifactId?: string;
   hasArtifact: boolean;
+  /** Captured stream when the artifact is per-channel shell evidence. */
+  channel?: ToolOutputChannel;
 }
 
 export interface ToolDetailPage {
@@ -50,6 +57,39 @@ export interface ToolDetailRef {
   outputBytes: number;
 }
 
+export interface ShellOutputArtifactRef {
+  channel: ToolOutputChannel;
+  id: string;
+  retainedBytes: number;
+  originalBytes: number;
+}
+
+/** Project the bounded, retained streams from a validated tool result. */
+export function shellOutputArtifactRefs(
+  metadata?: Record<string, unknown>
+): ShellOutputArtifactRef[] {
+  const evidence = metadata?.outputEvidence;
+  if (!evidence || typeof evidence !== 'object') return [];
+  const refs: ShellOutputArtifactRef[] = [];
+  for (const channel of ['stdout', 'stderr'] as const) {
+    const value = (evidence as Record<string, unknown>)[channel];
+    if (!value || typeof value !== 'object') continue;
+    const { artifactId, retainedBytes, originalBytes } = value as Record<string, unknown>;
+    if (
+      typeof artifactId === 'string' &&
+      typeof retainedBytes === 'number' &&
+      typeof originalBytes === 'number' &&
+      Number.isSafeInteger(retainedBytes) &&
+      Number.isSafeInteger(originalBytes) &&
+      retainedBytes > 0 &&
+      originalBytes >= retainedBytes
+    ) {
+      refs.push({ channel, id: artifactId, retainedBytes, originalBytes });
+    }
+  }
+  return refs;
+}
+
 // ============================================================================
 // Implementation
 // ============================================================================
@@ -69,6 +109,9 @@ export class FileToolDetailRepository implements ToolDetailRepository {
         outputBytes: a.outputBytes,
         artifactId: a.id,
         hasArtifact: true,
+        ...(channelFromArtifactToolName(a.toolName)
+          ? { channel: channelFromArtifactToolName(a.toolName) }
+          : {}),
       }));
     } catch {
       return [];
@@ -114,18 +157,23 @@ export class FileToolDetailRepository implements ToolDetailRepository {
           if (offsetBytes >= totalBytes) {
             return { content: '', offsetBytes, totalBytes, redacted: false };
           }
-          const requestedBytes = Math.min(limitBytes + 3, totalBytes - offsetBytes);
+          const requestedBytes = Math.min(limitBytes + 6, totalBytes - offsetBytes);
           const buffer = Buffer.allocUnsafe(requestedBytes);
           const bytesRead = readSync(fd, buffer, 0, requestedBytes, offsetBytes);
-          const targetBytes = Math.min(limitBytes, bytesRead);
-          const safeBytes = utf8SafePrefixLength(buffer.subarray(0, targetBytes));
+          // Explicit offsets may start in the middle of a multi-byte character.
+          let start = 0;
+          while (start < bytesRead && (buffer[start] & 0xc0) === 0x80) start++;
+          const targetBytes = Math.min(limitBytes, bytesRead - start);
+          const safeBytes = utf8SafePrefixLength(buffer.subarray(start, start + targetBytes));
           const consumedBytes =
-            safeBytes > 0 ? safeBytes : Math.min(bytesRead, utf8SequenceLength(buffer[0]));
-          const content = buffer.subarray(0, consumedBytes).toString('utf8');
-          const nextOffset = offsetBytes + consumedBytes;
+            safeBytes > 0
+              ? safeBytes
+              : Math.min(bytesRead - start, utf8SequenceLength(buffer[start]));
+          const content = buffer.subarray(start, start + consumedBytes).toString('utf8');
+          const nextOffset = offsetBytes + start + consumedBytes;
           return {
             content,
-            offsetBytes,
+            offsetBytes: offsetBytes + start,
             nextOffsetBytes: nextOffset < totalBytes ? nextOffset : undefined,
             totalBytes,
             redacted: true,

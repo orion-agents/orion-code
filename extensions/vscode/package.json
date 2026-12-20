@@ -2,7 +2,7 @@
   "name": "orion-code",
   "displayName": "Orion Code",
   "description": "Use the Orion Code coding agent in your VS Code workspace via ACP.",
-  "version": "0.5.6",
+  "version": "0.5.8",
   "publisher": "orion-agents",
   "license": "MIT",
   "icon": "media/marketplace-icon.png",
@@ -76,6 +76,10 @@
       {
         "command": "orion.setup",
         "title": "Orion Code: Configure Models"
+      },
+      {
+        "command": "orion.mcpLogin",
+        "title": "Orion Code: Sign In to MCP Server"
       },
       {
         "command": "orion.goal",

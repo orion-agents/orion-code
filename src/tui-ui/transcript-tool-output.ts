@@ -22,6 +22,21 @@ function artifactRef(entry: TuiTranscriptRecord): ToolDetailRef | undefined {
   };
 }
 
+function artifactRefs(entry: TuiTranscriptRecord): ToolDetailRef[] {
+  const activity = entry.toolActivity;
+  if (activity?.callId && activity.shellOutput?.length) {
+    const callId = activity.callId;
+    return activity.shellOutput.map(ref => ({
+      artifactId: ref.id,
+      callId,
+      sequence: activity.seq ?? 0,
+      outputBytes: ref.retainedBytes,
+    }));
+  }
+  const ref = artifactRef(entry);
+  return ref ? [ref] : [];
+}
+
 /** Lazily resolves safe tool output for the cells on the transcript page. */
 export class TranscriptToolOutput {
   private readonly cache = new Map<string, string | undefined>();
@@ -40,6 +55,19 @@ export class TranscriptToolOutput {
   }
 
   get(entry: TuiTranscriptRecord): string | undefined {
+    const output = entry.toolActivity?.shellOutput;
+    if (output?.length && output.some(ref => this.cache.has(ref.id))) {
+      return output
+        .map(ref => {
+          const content = this.cache.get(ref.id);
+          const heading = `[${ref.channel} · ${ref.retainedBytes} of ${ref.originalBytes} bytes retained]`;
+          const fallback = this.cache.has(ref.id)
+            ? 'Output is no longer available.'
+            : 'Loading output…';
+          return `${heading}\n${content ?? fallback}`;
+        })
+        .join('\n');
+    }
     const id = artifactRef(entry)?.artifactId;
     return id ? this.cache.get(id) : undefined;
   }
@@ -48,8 +76,9 @@ export class TranscriptToolOutput {
     if (this.loading) return;
     const refs = new Map<string, ToolDetailRef>();
     for (const record of records) {
-      const ref = artifactRef(record);
-      if (ref?.artifactId) refs.set(ref.artifactId, ref);
+      for (const ref of artifactRefs(record)) {
+        if (ref.artifactId) refs.set(ref.artifactId, ref);
+      }
     }
     const next = [...refs].find(([id]) => !this.cache.has(id));
     if (!next) return;

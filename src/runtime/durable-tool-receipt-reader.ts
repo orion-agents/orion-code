@@ -6,6 +6,7 @@ import {
   validateDurableToolInvocationReceiptV1,
 } from './tool-receipt-validator';
 import type { ToolInvocationReceiptV1 } from './tool-gateway';
+import { shellOutputArtifactRefs, type ToolDetailRef } from './tool-detail-repository';
 import { listProjectSessions } from '../services/session-storage';
 
 const MAX_PROJECT_RECEIPTS = 100;
@@ -109,6 +110,57 @@ function readItemReceipt(
   store: ThreadEventStore,
   item: ItemProjectionV1
 ): VerifiedDurableToolReceiptRefV1 {
+  const { receipt, terminalSeq, threadId } = validatedItemReceipt(store, item);
+  return Object.freeze({
+    sessionId,
+    threadId,
+    callId: receipt.invocationId,
+    sequence: terminalSeq,
+    toolName: receipt.toolName,
+    terminal: receipt.terminal,
+    success: receipt.success,
+    outputBytes: receiptOutputBytes(receipt),
+    hasArtifact: validArtifactRef(receipt.result.artifactRef),
+    executionPolicyDigest: receipt.executionPolicyDigest,
+    receiptDigest: receipt.digest,
+    finishedAt: receipt.finishedAt,
+  });
+}
+
+/** Resolve only an exact artifact reference granted by a validated receipt in this Thread. */
+export function findThreadToolOutputArtifact(
+  store: ThreadEventStore,
+  artifactId: string
+): ToolDetailRef | undefined {
+  for (const item of Object.values(store.loadProjection().items)) {
+    if (!isTerminalToolItem(item) || !item.receipt?.includes(JSON.stringify(artifactId))) continue;
+    const { receipt, terminalSeq } = validatedItemReceipt(store, item);
+    const ref = receipt.result.artifactRef;
+    if (ref?.id === artifactId) {
+      return {
+        artifactId,
+        callId: receipt.invocationId,
+        sequence: terminalSeq,
+        outputBytes: ref.outputBytes,
+      };
+    }
+    if (receipt.toolName !== 'exec_command') continue;
+    const channel = shellOutputArtifactRefs(receipt.result.metadata).find(
+      ref => ref.id === artifactId
+    );
+    if (channel) {
+      return {
+        artifactId,
+        callId: receipt.invocationId,
+        sequence: terminalSeq,
+        outputBytes: channel.retainedBytes,
+      };
+    }
+  }
+  return undefined;
+}
+
+function validatedItemReceipt(store: ThreadEventStore, item: ItemProjectionV1) {
   const terminalSeq = item.terminalSeq;
   const toolName = item.name?.trim();
   if (!terminalSeq || terminalSeq < 2 || !toolName || !item.receipt) {
@@ -129,20 +181,11 @@ function readItemReceipt(
     terminalEvent,
     item: { itemId: item.itemId, toolName },
   });
-  return Object.freeze({
-    sessionId,
+  return {
+    receipt,
+    terminalSeq,
     threadId: projectionThreadId(terminalEvent.threadId, store.threadId),
-    callId: receipt.invocationId,
-    sequence: terminalSeq,
-    toolName: receipt.toolName,
-    terminal: receipt.terminal,
-    success: receipt.success,
-    outputBytes: receiptOutputBytes(receipt),
-    hasArtifact: validArtifactRef(receipt.result.artifactRef),
-    executionPolicyDigest: receipt.executionPolicyDigest,
-    receiptDigest: receipt.digest,
-    finishedAt: receipt.finishedAt,
-  });
+  };
 }
 
 function isTerminalToolItem(item: ItemProjectionV1): boolean {

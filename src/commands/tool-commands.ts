@@ -17,12 +17,12 @@ export const TOOL_COMMANDS: SlashCommand[] = [
   },
   {
     name: 'mcp',
-    description: 'Show connected MCP servers and their status',
+    description: 'Show MCP servers or use /mcp login <server>',
     category: 'tools',
     priority: 20,
     type: 'builtin',
     execution: 'builtin',
     risk: 'read-only',
-    execute: ctx => handleMcp(ctx),
+    execute: (ctx, args) => handleMcp(ctx, args),
   },
 ];

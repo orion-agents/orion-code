@@ -872,6 +872,7 @@ class OrionChat {
       state.approvals.set(id, {
         view: {
           id, title: toolCall.title || 'Tool permission',
+          reason: toolCall.content?.find(block => block.type === 'content' && block.content?.type === 'text')?.content.text,
           options: options.map(option => ({ id: option.optionId, name: option.name, kind: option.kind })),
         },
         respond: optionId => {
@@ -1264,6 +1265,20 @@ function activate(context) {
     vscode.commands.registerCommand('orion.resumeSession', async () => { await focus(); await chat.history(); }),
     vscode.commands.registerCommand('orion.cancel', () => chat.cancel()),
     vscode.commands.registerCommand('orion.setup', () => chat.setup().catch(error => chat.report(error))),
+    vscode.commands.registerCommand('orion.mcpLogin', async () => {
+      try {
+        const name = await vscode.window.showInputBox({
+          title: 'Sign In to MCP Server', prompt: 'Enter a server name from your Orion mcp.json',
+          validateInput: value => /^[a-z\d_.-]{1,120}$/i.test(value) ? undefined : 'Enter an MCP server ID.',
+        });
+        if (!name || !/^[a-z\d_.-]{1,120}$/i.test(name)) return;
+        const launch = chat.launcher();
+        const terminal = vscode.window.createTerminal({ name: 'Orion MCP', shellPath: launch.command, shellArgs: [...launch.args, 'mcp', 'login', name] });
+        terminal.show();
+      } catch (error) {
+        chat.report(error);
+      }
+    }),
     vscode.commands.registerCommand('orion.goal', () => chat.goalMenu().catch(error => chat.report(error))),
     vscode.commands.registerCommand('orion.selectModel', () => chat.configure('model')),
     vscode.commands.registerCommand('orion.selectPermissions', () => chat.configure('permission')),

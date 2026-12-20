@@ -3,6 +3,14 @@ import { resolve } from 'path';
 import { MCP_CLIENT_NAME } from '../../product/identity';
 import { PACKAGE_VERSION } from '../../product/version';
 import { digestRuntimeValue } from '../protocol/canonical';
+import { FirstPartyMcpAdapterError } from './adapter-error';
+import { authorizeMcpServer } from './oauth-login';
+import type { McpOAuthConfig } from './oauth-provider';
+import {
+  connectStreamableHttpMcp,
+  streamableHttpMcpUrl,
+  type StreamableHttpMcpConfig,
+} from './streamable-http';
 import type {
   McpConnectionV1,
   McpConnectorV1,
@@ -11,6 +19,8 @@ import type {
   McpServerDescriptorV1,
   McpTransportKindV1,
 } from './types';
+
+export { FirstPartyMcpAdapterError } from './adapter-error';
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_CLOSE_GRACE_MS = 1_000;
@@ -58,6 +68,7 @@ export interface FirstPartyMcpServerConfigV1 {
   readonly enabled?: boolean;
   readonly url?: string;
   readonly headers?: Readonly<Record<string, string>>;
+  readonly oauth?: McpOAuthConfig;
   readonly name?: string;
   readonly description?: string;
   readonly tags?: readonly string[];
@@ -96,6 +107,7 @@ export interface FirstPartyMcpStdioFactoryV1 {
 export interface FirstPartyMcpAdapterV1 {
   readonly descriptors: readonly McpServerDescriptorInputV1[];
   readonly connector: McpConnectorV1;
+  login(serverId: string, showUrl: (url: URL) => void, signal: AbortSignal): Promise<void>;
 }
 
 export interface CreateFirstPartyMcpAdapterOptionsV1 {
@@ -123,6 +135,7 @@ interface NormalizedServerConfig {
   readonly configDigest: string;
   readonly descriptor: McpServerDescriptorInputV1;
   readonly stdio?: FirstPartyMcpStdioConnectInputV1;
+  readonly http?: StreamableHttpMcpConfig;
 }
 
 interface PendingRequest {
@@ -132,16 +145,6 @@ interface PendingRequest {
   readonly timer: NodeJS.Timeout;
   readonly signal?: AbortSignal;
   readonly onAbort?: () => void;
-}
-
-export class FirstPartyMcpAdapterError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = 'FirstPartyMcpAdapterError';
-    this.code = code;
-  }
 }
 
 /**
@@ -198,7 +201,26 @@ export function createFirstPartyMcpAdapterV1(
 
   return Object.freeze({
     descriptors,
-    connector: Object.freeze(new FirstPartyMcpConnector(registry, stdioFactory)),
+    async login(serverId: string, showUrl: (url: URL) => void, signal: AbortSignal) {
+      const record = registry.get(serverId);
+      if (!record?.http?.oauth)
+        throw new FirstPartyMcpAdapterError(
+          'ORION_MCP_OAUTH_CONFIG',
+          'The selected MCP server has no configured OAuth connection.'
+        );
+      await authorizeMcpServer(record.http, showUrl, signal);
+    },
+    connector: Object.freeze(
+      new FirstPartyMcpConnector(
+        registry,
+        stdioFactory,
+        boundedInteger(
+          options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+          'MCP request timeout',
+          1
+        )
+      )
+    ),
   });
 }
 
@@ -254,7 +276,8 @@ class FirstPartyMcpConnector implements McpConnectorV1 {
 
   constructor(
     registry: ReadonlyMap<string, NormalizedServerConfig>,
-    stdioFactory: FirstPartyMcpStdioFactoryV1
+    stdioFactory: FirstPartyMcpStdioFactoryV1,
+    private readonly requestTimeoutMs: number
   ) {
     this.#registry = registry;
     this.#stdioFactory = stdioFactory;
@@ -273,13 +296,12 @@ class FirstPartyMcpConnector implements McpConnectorV1 {
         `MCP descriptor is stale or unknown for server ${descriptor.id}.`
       );
     }
-    if (record.transport !== 'stdio' || !record.stdio) {
-      throw new FirstPartyMcpAdapterError(
-        'ORION_MCP_UNSUPPORTED_TRANSPORT',
-        `MCP server ${descriptor.id} uses unsupported transport ${record.transport}.`
-      );
-    }
-    return this.#stdioFactory.connect(record.stdio, signal);
+    if (record.stdio) return this.#stdioFactory.connect(record.stdio, signal);
+    if (record.http) return connectStreamableHttpMcp(record.http, this.requestTimeoutMs, signal);
+    throw new FirstPartyMcpAdapterError(
+      'ORION_MCP_UNSUPPORTED_TRANSPORT',
+      `MCP server ${descriptor.id} uses unsupported transport ${record.transport}.`
+    );
   }
 }
 
@@ -540,7 +562,7 @@ function normalizeServer(
   const valueFor = (value: string): string => (literal ? value : expandText(value, environment));
   const optionalValueFor = (value: string | undefined): string | undefined =>
     literal ? value : optionalExpandedText(value, environment);
-  const transport = config.type ?? 'stdio';
+  const transport = config.type ?? (config.url && !config.command ? 'streamable-http' : 'stdio');
   if (!isTransport(transport)) {
     throw new FirstPartyMcpAdapterError(
       'ORION_MCP_INVALID_TRANSPORT',
@@ -568,6 +590,9 @@ function normalizeServer(
       Object.entries(config.headers ?? {}).map(([key, value]) => [key, valueFor(value)])
     )
   );
+  const oauth = config.oauth
+    ? normalizeOAuth(config.oauth, serverId, transport, headers, literal)
+    : undefined;
   const digestInput = {
     transport,
     ...(command ? { command } : {}),
@@ -576,6 +601,7 @@ function normalizeServer(
     ...(cwd ? { cwd } : {}),
     ...(url ? { url } : {}),
     headers,
+    ...(oauth ? { oauth } : {}),
   };
   const configDigest = `sha256:${digestRuntimeValue(digestInput)}`;
   const descriptor = Object.freeze({
@@ -599,7 +625,73 @@ function normalizeServer(
           ...(cwd ? { cwd } : {}),
         })
       : undefined;
-  return Object.freeze({ serverId, transport, configDigest, descriptor, stdio });
+  const http =
+    transport === 'http' || transport === 'streamable-http'
+      ? Object.freeze({
+          serverId,
+          url: streamableHttpMcpUrl(url, serverId).href,
+          headers: remoteHeaders(headers, serverId),
+          ...(oauth ? { oauth } : {}),
+        })
+      : undefined;
+  return Object.freeze({ serverId, transport, configDigest, descriptor, stdio, http });
+}
+
+function normalizeOAuth(
+  input: McpOAuthConfig,
+  serverId: string,
+  transport: McpTransportKindV1,
+  headers: Readonly<Record<string, string>>,
+  literal: boolean
+): McpOAuthConfig {
+  if (
+    literal ||
+    (transport !== 'http' && transport !== 'streamable-http') ||
+    Object.keys(headers).some(name => /^(authorization|cookie)$/i.test(name)) ||
+    typeof input.clientId !== 'string' ||
+    !input.clientId.trim() ||
+    !Number.isInteger(input.redirectPort) ||
+    input.redirectPort < 1024 ||
+    input.redirectPort > 65535
+  ) {
+    throw new FirstPartyMcpAdapterError(
+      'ORION_MCP_OAUTH_CONFIG',
+      `Invalid local OAuth configuration for MCP server ${serverId}.`
+    );
+  }
+  const issuer = streamableHttpMcpUrl(input.issuer, serverId);
+  if (issuer.search)
+    throw new FirstPartyMcpAdapterError(
+      'ORION_MCP_OAUTH_CONFIG',
+      `MCP server ${serverId} requires an issuer URL without a query string.`
+    );
+  return Object.freeze({
+    clientId: input.clientId.trim(),
+    issuer: issuer.href,
+    redirectPort: input.redirectPort,
+  });
+}
+
+function remoteHeaders(
+  headers: Readonly<Record<string, string>>,
+  serverId: string
+): Readonly<Record<string, string>> {
+  const result = new Headers();
+  const managed =
+    /^(accept|content-type|content-length|connection|host|transfer-encoding|origin|last-event-id|proxy-.*|mcp-.*)$/i;
+  try {
+    for (const [name, value] of Object.entries(headers)) {
+      if (managed.test(name) || result.has(name))
+        throw new Error('Duplicate or managed HTTP header');
+      result.set(name, value);
+    }
+  } catch {
+    throw new FirstPartyMcpAdapterError(
+      'ORION_MCP_INVALID_HEADERS',
+      `MCP server ${serverId} has invalid, duplicate, or transport-managed HTTP headers.`
+    );
+  }
+  return Object.freeze(Object.fromEntries(result.entries()));
 }
 
 export function buildFirstPartyMcpChildEnvironmentV1(

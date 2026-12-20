@@ -9,6 +9,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { getProjectArtifactsDir, getProjectSessionsDir } from '../services/config-dir';
+import { acquireFileLockSync } from '../services/file-lock';
 import { redactTraceText } from '../services/redaction';
 
 /** Maximum output size before truncation + artifact storage (10KB) */
@@ -54,6 +55,69 @@ export interface ToolArtifactSummary {
   outputBytes: number;
   path: string;
   modifiedAt: number;
+}
+
+/** Independent output stream captured for one tool invocation. */
+export type ToolOutputChannel = 'stdout' | 'stderr';
+const SHELL_EVIDENCE_DISK_LIMIT = 32 * 1024 * 1024;
+
+/** Bound retained shell evidence across all processes sharing this workspace. */
+export function storeShellOutputArtifact(
+  projectPath: string,
+  channel: ToolOutputChannel,
+  output: string,
+  outputBytes: number
+): ToolArtifact | null {
+  let unlock: (() => void) | undefined;
+  try {
+    const directory = getArtifactDir(projectPath);
+    unlock = acquireFileLockSync(path.join(directory, '.shell-evidence'));
+    let total = outputBytes + Buffer.byteLength(redactTraceText(output));
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (
+        entry.isFile() &&
+        /^exec_command_(?:stdout|stderr)-.+\.txt(?:\.web-safe)?$/.test(entry.name)
+      ) {
+        try {
+          total += fs.statSync(path.join(directory, entry.name)).size;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        if (total > SHELL_EVIDENCE_DISK_LIMIT) return null;
+      }
+    }
+    return total <= SHELL_EVIDENCE_DISK_LIMIT
+      ? storeArtifact(
+          projectPath,
+          channelArtifactToolName('exec_command', channel),
+          output,
+          outputBytes
+        )
+      : null;
+  } catch {
+    return null;
+  } finally {
+    unlock?.();
+  }
+}
+
+export function isToolOutputChannel(value: string): value is ToolOutputChannel {
+  return value === 'stdout' || value === 'stderr';
+}
+
+/**
+ * Channel-encoded artifact tool name, e.g. `exec_command` + `stdout` ->
+ * `exec_command_stdout`. The channel suffix survives artifact-id sanitization
+ * because it only contains `[A-Za-z0-9_]`.
+ */
+export function channelArtifactToolName(toolName: string, channel: ToolOutputChannel): string {
+  return `${sanitizeArtifactToolName(toolName)}_${channel}`;
+}
+
+/** Recover the captured channel from a channel-encoded artifact tool name. */
+export function channelFromArtifactToolName(toolName: string): ToolOutputChannel | undefined {
+  const match = toolName.match(/_(stdout|stderr)$/u);
+  return match ? (match[1] as ToolOutputChannel) : undefined;
 }
 
 function artifactIdFromFilename(filename: string): string | null {

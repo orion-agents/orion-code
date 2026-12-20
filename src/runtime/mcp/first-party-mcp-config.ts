@@ -136,8 +136,37 @@ function parseServer(
     ...optionalStringArray(value, 'tags', serverId, configPath),
     ...optionalStringRecord(value, 'env', serverId, configPath),
     ...optionalStringRecord(value, 'headers', serverId, configPath),
+    ...optionalOAuth(value.oauth, serverId, configPath),
   };
   return Object.freeze(server);
+}
+
+function optionalOAuth(
+  value: unknown,
+  serverId: string,
+  configPath: string
+): Pick<FirstPartyMcpServerConfigV1, 'oauth'> {
+  if (value === undefined) return {};
+  if (
+    !isRecord(value) ||
+    typeof value.clientId !== 'string' ||
+    typeof value.issuer !== 'string' ||
+    typeof value.redirectPort !== 'number'
+  ) {
+    throw invalidField(
+      serverId,
+      'oauth',
+      'an object with clientId, issuer and redirectPort',
+      configPath
+    );
+  }
+  return {
+    oauth: Object.freeze({
+      clientId: value.clientId,
+      issuer: value.issuer,
+      redirectPort: value.redirectPort,
+    }),
+  };
 }
 
 function optionalText(

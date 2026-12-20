@@ -3,6 +3,7 @@ import { realpathSync } from 'fs';
 
 import type { Store } from '../framework/store';
 import type { ToolContext, ToolResult } from '../framework/tool';
+import { parseToolResultEnvelope } from '../framework/tool-serializer';
 import { buildSystemPrompt } from '../framework/prompt';
 import { createStopDecision, type StopDecision } from '../framework/stop-decision';
 import type { OrionCodeCLIConfig } from '../services/config';
@@ -35,6 +36,9 @@ import {
   openSessionStorageV1,
 } from './legacy-thread-materializer';
 import { ThreadEventStore } from './thread-event-store';
+import { findThreadToolOutputArtifact } from './durable-tool-receipt-reader';
+import { shellOutputArtifactRefs } from './tool-detail-repository';
+import { FirstPartyMcpAdapterError } from './mcp/adapter-error';
 import type {
   LazyMcpRuntimeOptions,
   McpCatalogSnapshotV1,
@@ -191,6 +195,7 @@ export function createProductOrionRuntimeV1(
     toolContext: {
       cwd: options.cwd,
       config: { name: options.config.name, mode: options.config.mode },
+      resolveToolOutputArtifact: id => findThreadToolOutputArtifact(openedStorage.store, id),
     },
     eventStore: {
       rootDir: getProjectThreadsV2Dir(options.cwd),
@@ -688,6 +693,9 @@ function capabilityConfiguration(input: {
       task: {
         objective: input.input.input,
         ...(input.explicitSkillIds.length > 0 ? { explicitSkillIds: input.explicitSkillIds } : {}),
+        ...(hasVisibleToolOutputArtifact(input.input.messages)
+          ? { criteria: ['Inspect the tool output artifact when needed.'] }
+          : {}),
         ...(input.dynamicTools?.candidates.length
           ? {
               explicitMcpToolIds: input.dynamicTools.candidates.map(
@@ -724,6 +732,19 @@ function capabilityConfiguration(input: {
     },
     ...(input.dynamicTools ? { dynamicTools: input.dynamicTools } : {}),
   };
+}
+
+function hasVisibleToolOutputArtifact(messages: readonly Message[]): boolean {
+  return messages.some(message => {
+    if (
+      message.role !== 'tool' ||
+      (!message.content.includes('"outputEvidence"') && !message.content.includes('"artifactRef"'))
+    ) {
+      return false;
+    }
+    const result = parseToolResultEnvelope(message.content);
+    return Boolean(result.artifactRef?.id) || shellOutputArtifactRefs(result.metadata).length > 0;
+  });
 }
 
 function loadProductGoalSeed(
@@ -1447,7 +1468,14 @@ async function resolveMcpToolsForStep(
             return projectMcpResult(result);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            return { success: false, output: '', error: message };
+            return {
+              success: false,
+              output: '',
+              error: message,
+              ...(error instanceof FirstPartyMcpAdapterError && {
+                metadata: { mcpCode: error.code },
+              }),
+            };
           }
         },
       })

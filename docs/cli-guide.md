@@ -190,7 +190,7 @@ JSONL 的交互工具终态会带上 `processId`、`processStatus` 和 `outputTr
   资源链接，从 `session/update` 接收流式回复及工具状态。stdout 用于 ACP 帧，诊断写 stderr。
 - `session/cancel` 停止当前回合。进程退出后，通过原 profile、工作目录和 Session ID 调用
   `session/load` 回放并继续。一个 Session 同时由一个 ACP 连接持有。
-- ACP 支持会话级 stdio MCP。客户端可以提供绝对可执行路径、参数和环境变量。
+- ACP 支持会话级 stdio 和 Streamable HTTP MCP。stdio 接收绝对可执行路径、参数和环境变量；HTTP 接收 URL 与该会话的请求头。会话传入的值按字面量使用。OAuth 服务可由 Orion 的 profile 配置并登录。
   在 prompt 中写明服务器名可触发现有按需加载。文件和命令仍通过 Orion 的 Runtime 执行。
 
 启动方式遵循 [ACP v1 stdio 规范](https://agentclientprotocol.com/protocol/v1/transports)。
@@ -653,6 +653,35 @@ MCP 服务是独立的 `$ORION_CODE_CONFIG_DIR/mcp.json`，默认 `~/.orion-code
 
 这是需替换为真实服务的结构示意；配置被发现不等于已启动该进程。Agent 指令使用 `AGENTS.md`
 等规则文件；会话、Goal、成本账本和项目索引是运行时状态，不要手工塞进 YAML。
+
+远程服务器使用 `type: "streamable-http"`，也可使用 `type: "http"`。配置 `url` 后，服务会在被选中时连接。公共服务可省略认证字段，令牌服务可用 `headers.Authorization` 引用环境变量。
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "type": "streamable-http",
+      "url": "https://docs.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${ORION_DOCS_TOKEN}" }
+    },
+    "reviews": {
+      "type": "streamable-http",
+      "url": "https://reviews.example.com/mcp",
+      "oauth": {
+        "issuer": "https://accounts.example.com",
+        "clientId": "your-registered-public-client-id",
+        "redirectPort": 43856
+      }
+    }
+  }
+}
+```
+
+OAuth 客户端应注册 `http://127.0.0.1:43856/callback`，并允许授权码与 PKCE。运行 `orion mcp login reviews` 或在 TUI 执行 `/mcp login reviews`，打开显示的链接。VS Code 可从命令面板选择 **Orion Code: Sign In to MCP Server**。凭据保存在当前 profile 的私有 `mcp-credentials/` 目录。不同账户使用独立 profile。用 `/mcp` 查看传输和连接状态。连接服务和执行工具分别经过各自的认证和授权。
+
+生产远程连接使用 HTTPS，loopback 测试服务可以使用 HTTP。旧的独立 HTTP+SSE 传输当前不支持。
+
+单次 Shell 命令输出较长时，工具结果列出该次调用保留的 stdout/stderr 工件，以及原始和留存字节数。模型可用 `read_tool_output` 按 `nextOffsetBytes` 翻页，TUI 历史详情会按通道显示。读取使用当前会话收据绑定的脱敏内容。每路最多保留 1 MiB，工作区中新增 Shell 证据总上限为 32 MiB，含脱敏副本。到达限额或写盘失败时仍报告命令的实际终态。
 
 ### 校验、生效与当前实现边界
 

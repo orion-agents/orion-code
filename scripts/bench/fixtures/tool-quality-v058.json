@@ -1,0 +1,88 @@
+{
+  "rounds": 3,
+  "requestLimit": 14,
+  "toolLimit": 22,
+  "timeoutMs": 150000,
+  "tasks": [
+    {
+      "id": "invoice-diagnostic",
+      "split": "primary",
+      "workflow": "log",
+      "export": "invoiceTotal",
+      "fault": "value => value * 0.9",
+      "rule": "Add 10% tax, rounding to whole cents.",
+      "checks": [
+        [50, 55],
+        [75, 83],
+        [0, 0]
+      ],
+      "channel": "stderr"
+    },
+    {
+      "id": "slug-audit",
+      "split": "primary",
+      "workflow": "approval",
+      "export": "slug",
+      "fault": "value => value.toUpperCase()",
+      "rule": "Trim, lowercase, and replace groups of whitespace with a single hyphen.",
+      "checks": [
+        [" Mixed Name ", "mixed-name"],
+        ["second  Item", "second-item"],
+        ["x", "x"]
+      ]
+    },
+    {
+      "id": "window-verification",
+      "split": "primary",
+      "workflow": "verification",
+      "export": "windowSize",
+      "fault": "value => value - 1",
+      "rule": "Return the next integer.",
+      "checks": [
+        [7, 8],
+        [12, 13],
+        [-1, 0]
+      ]
+    },
+    {
+      "id": "pagination-diagnostic",
+      "split": "holdout",
+      "workflow": "log",
+      "export": "nextOffset",
+      "fault": "value => value - 20",
+      "rule": "Advance the offset by 20.",
+      "checks": [
+        [40, 60],
+        [0, 20],
+        [80, 100]
+      ],
+      "channel": "stdout"
+    },
+    {
+      "id": "email-audit",
+      "split": "holdout",
+      "workflow": "approval",
+      "export": "email",
+      "fault": "value => value.toUpperCase()",
+      "rule": "Trim surrounding whitespace and lowercase the address.",
+      "checks": [
+        ["  A@Example.com  ", "a@example.com"],
+        ["B@SITE.org\n", "b@site.org"],
+        ["z@z.net", "z@z.net"]
+      ]
+    },
+    {
+      "id": "discount-verification",
+      "split": "holdout",
+      "workflow": "verification",
+      "export": "discounted",
+      "fault": "value => value + 10",
+      "rule": "Subtract 10 as a discount, with a minimum price of 0.",
+      "checks": [
+        [90, 80],
+        [20, 10],
+        [3, 0]
+      ]
+    }
+  ]
+}

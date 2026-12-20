@@ -5,6 +5,7 @@ import { segmentGraphemes } from '../runtime/composer/grapheme';
 import { parseAnsiToStyledSpans } from '../runtime/rich-text/ansi-parser';
 import { layoutRichText } from '../runtime/rich-text/layout';
 import { parseRichText } from '../runtime/rich-text/markdown-parser';
+import { TOOL_OUTCOME_LABELS } from '../runtime/tool-transcript-entry';
 import type { StructuredToolActivity, TranscriptEntry } from '../runtime/ui-events';
 import type { ToolOutputStepSummary } from '../runtime/tool-output-presentation';
 import { writeFrameText, type TuiFrame } from '../tui-core/frame';
@@ -372,7 +373,8 @@ function toolMetadata(activity?: StructuredToolActivity): string {
   const authorization = activity.authorization ? `auth ${activity.authorization.source}` : '';
   const detail = activity.detail === activity.command ? undefined : activity.detail;
   const summary = activity.body === activity.summary ? undefined : activity.summary;
-  return [detail, summary, activity.duration, output, artifact, authorization]
+  const outcome = activity.outcome ? TOOL_OUTCOME_LABELS[activity.outcome] : '';
+  return [outcome, detail, summary, activity.duration, output, artifact, authorization]
     .filter((value): value is string => Boolean(value))
     .map(sanitizeInlineText)
     .join('  ');
