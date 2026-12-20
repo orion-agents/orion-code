@@ -217,6 +217,7 @@ let selectedModel: string | undefined;
 let mcpCallObserved = false;
 let mcpResultObserved: string | undefined;
 let outputArtifactId: string | undefined;
+let shellEvidenceResult: string | undefined;
 let shellEvidencePage: string | undefined;
 let foreignEvidencePage: string | undefined;
 const mcpFailureDiagnostic = 'Echo rejected the requested value';
@@ -481,16 +482,22 @@ async function reply(
     mcpResultObserved =
       messages.find(message => message.tool_call_id === 'mcp-call')?.content ?? undefined;
   }
-  if (input === 'ACP_SHELL_EVIDENCE' || input.startsWith('ACP_FOREIGN_EVIDENCE')) {
-    if (input === 'ACP_SHELL_EVIDENCE' && !returned.has('shell-check')) {
+  const requestsShellEvidence =
+    input === 'ACP_SHELL_EVIDENCE' || input === 'ACP_COMBINED_SHELL_EVIDENCE';
+  if (requestsShellEvidence || input.startsWith('ACP_FOREIGN_EVIDENCE')) {
+    if (requestsShellEvidence && !returned.has('shell-check')) {
       call = {
         id: 'shell-check',
         name: 'exec_command',
-        args: { command: 'node large-output.cjs', maxOutput: 1024 },
+        args: {
+          command: 'node large-output.cjs',
+          maxOutput: input === 'ACP_COMBINED_SHELL_EVIDENCE' ? 8192 : 1024,
+        },
       };
     } else {
       const result = messages.find(message => message.tool_call_id === 'shell-check')?.content;
       if (result) {
+        shellEvidenceResult = result;
         const evidence = JSON.parse(result);
         outputArtifactId = evidence.metadata?.outputEvidence?.stderr?.artifactId;
       }
@@ -504,7 +511,7 @@ async function reply(
           name: 'read_tool_output',
           args: { artifactId: outputArtifactId, offsetBytes: 4090, limitBytes: 128 },
         };
-      } else if (input === 'ACP_SHELL_EVIDENCE') {
+      } else if (requestsShellEvidence) {
         shellEvidencePage =
           messages.find(message => message.tool_call_id === 'output-page')?.content ?? undefined;
       } else {
@@ -603,6 +610,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     mcpCallObserved = false;
     mcpResultObserved = undefined;
     outputArtifactId = undefined;
+    shellEvidenceResult = undefined;
     shellEvidencePage = undefined;
     foreignEvidencePage = undefined;
     crashFixtureRequests = 0;
@@ -1675,30 +1683,51 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     }
   });
 
-  test('pages one shell execution through ACP and denies reuse of its artifact in another session', async () => {
-    const peer = client();
-    await initialize(peer);
-    writeFileSync(
-      join(project, 'large-output.cjs'),
-      `
+  test.each([
+    ['ACP_SHELL_EVIDENCE', false],
+    ['ACP_COMBINED_SHELL_EVIDENCE', true],
+  ] as const)(
+    'pages one shell execution through ACP (%s) and binds it to the session',
+    async (input, combined) => {
+      const peer = client();
+      await initialize(peer);
+      writeFileSync(
+        join(project, 'large-output.cjs'),
+        `
       require('node:fs').appendFileSync('execution-count.txt', 'once\\n');
-      process.stderr.write('x'.repeat(4096) + '中段诊断-ID-7' + 'x'.repeat(4096));
+      ${combined ? "process.stdout.write('y'.repeat(8000));" : ''}
+      process.stderr.write('x'.repeat(4096) + '中段诊断-ID-7' + 'x'.repeat(3800));
       process.exitCode = 3;
     `
-    );
-    const session = await newSession(peer);
-    await prompt(peer, session, 'ACP_SHELL_EVIDENCE');
-    expect(JSON.parse(shellEvidencePage ?? '{}')).toMatchObject({
-      success: true,
-      output: expect.stringContaining('中段诊断-ID-7'),
-      metadata: { offsetBytes: 4090, nextOffsetBytes: expect.any(Number) },
-    });
-    const otherSession = await newSession(peer);
-    await prompt(peer, otherSession, 'ACP_FOREIGN_EVIDENCE use read_tool_output');
-    expect(JSON.parse(foreignEvidencePage ?? '{}')).toMatchObject({ success: false, output: '' });
-    expect(readFileSync(join(project, 'execution-count.txt'), 'utf8')).toBe('once\n');
-    expect(await peer.exit()).toBe(0);
-  });
+      );
+      const session = await newSession(peer);
+      await prompt(peer, session, input);
+      const shellResult = JSON.parse(shellEvidenceResult ?? '{}');
+      expect(shellResult).toMatchObject({ success: false, metadata: { exitCode: 3 } });
+      expect(shellResult.output).not.toContain('中段诊断-ID-7');
+      if (combined) {
+        const stderrBytes = 4096 + 3800 + Buffer.byteLength('中段诊断-ID-7');
+        expect(shellResult.metadata.outputEvidence).toMatchObject({
+          stdout: { artifactId: expect.any(String), originalBytes: 8000, retainedBytes: 8000 },
+          stderr: {
+            artifactId: expect.any(String),
+            originalBytes: stderrBytes,
+            retainedBytes: stderrBytes,
+          },
+        });
+      }
+      expect(JSON.parse(shellEvidencePage ?? '{}')).toMatchObject({
+        success: true,
+        output: expect.stringContaining('中段诊断-ID-7'),
+        metadata: { offsetBytes: 4090, nextOffsetBytes: expect.any(Number) },
+      });
+      const otherSession = await newSession(peer);
+      await prompt(peer, otherSession, 'ACP_FOREIGN_EVIDENCE use read_tool_output');
+      expect(JSON.parse(foreignEvidencePage ?? '{}')).toMatchObject({ success: false, output: '' });
+      expect(readFileSync(join(project, 'execution-count.txt'), 'utf8')).toBe('once\n');
+      expect(await peer.exit()).toBe(0);
+    }
+  );
 
   test('interrupts active work and releases the lease when the client closes stdin', async () => {
     const peer = client();

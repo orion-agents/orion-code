@@ -166,6 +166,44 @@ describe('exec_command per-channel output evidence (TOOL-01)', () => {
     );
   });
 
+  test.each([
+    ['only stdout is clipped', 700, 450, true],
+    ['both streams fit', 200, 200, false],
+  ] as const)(
+    'retains output selectively when %s',
+    async (_label, stdoutBytes, stderrBytes, clipped) => {
+      writeEmitFixture(
+        workspace,
+        'emit-combined.cjs',
+        `process.stdout.write('x'.repeat(${stdoutBytes}));
+       process.stderr.write('y'.repeat(${stderrBytes}));
+       process.exitCode = 3;`
+      );
+      const result = await execCommand.execute(
+        { command: 'node emit-combined.cjs', maxOutput: 1024 },
+        context
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.metadata?.exitCode).toBe(3);
+      expect(Buffer.byteLength(result.output)).toBeLessThanOrEqual(1024);
+      if (clipped) {
+        expect(result.output).toContain('stdout truncated');
+        expect(result.metadata?.outputEvidence).toMatchObject({
+          stdout: {
+            artifactId: expect.any(String),
+            originalBytes: stdoutBytes,
+            retainedBytes: stdoutBytes,
+          },
+        });
+        expect(result.metadata?.outputEvidence).not.toHaveProperty('stderr', expect.anything());
+      } else {
+        expect(result.output).not.toContain('truncated');
+        expect(result.metadata?.outputEvidence).toBeUndefined();
+      }
+    }
+  );
+
   test('keeps the real result and marks evidence missing when the artifact write fails', async () => {
     // Block the artifact directory by occupying its path with a regular file.
     const artifactDir = getProjectArtifactsDir(workspace);

@@ -204,13 +204,17 @@ function collectOutput(
 function storeOutputEvidence(
   projectRoot: string,
   stdout: CommandOutputBuffer,
-  stderr: CommandOutputBuffer
+  stderr: CommandOutputBuffer,
+  previewLimits?: Record<ToolOutputChannel, number>
 ): ShellOutputEvidence | undefined {
   const captureChannel = (
     channel: ToolOutputChannel,
     buffer: CommandOutputBuffer
   ): ShellOutputChannelEvidence | undefined => {
-    if (!buffer.truncated && buffer.bytes <= ARTIFACT_THRESHOLD) return undefined;
+    const previewLimit = previewLimits?.[channel] ?? ARTIFACT_THRESHOLD;
+    if (!buffer.truncated && buffer.bytes <= Math.min(ARTIFACT_THRESHOLD, previewLimit)) {
+      return undefined;
+    }
     const entry: ShellOutputChannelEvidence = {
       channel,
       originalBytes: buffer.totalBytes,
@@ -261,9 +265,9 @@ function failedOutput(
   stdout: CommandOutputBuffer,
   stderr: CommandOutputBuffer,
   maxBytes: number
-): string {
-  if (!stderr.truncated && !stderr.render().trim()) return stdout.render().trim();
-  if (!stdout.truncated && !stdout.render().trim()) return stderr.render().trim();
+): { output: string; previewLimits?: Record<ToolOutputChannel, number> } {
+  if (!stderr.truncated && !stderr.render().trim()) return { output: stdout.render().trim() };
+  if (!stdout.truncated && !stdout.render().trim()) return { output: stderr.render().trim() };
 
   // Reserve space for both streams. Put stderr first so the diagnostic
   // survives even when the model-visible preview is smaller than this result.
@@ -272,12 +276,14 @@ function failedOutput(
   const room = maxBytes - Buffer.byteLength(stderrHeader + stdoutHeader, 'utf8');
   const stdoutLimit = room - Math.min(stderr.bytes, Math.floor(room / 2));
   const stderrLimit = room - Math.min(stdout.bytes, stdoutLimit);
-  return (
-    stderrHeader +
-    stderr.render(stderrLimit).trim() +
-    stdoutHeader +
-    stdout.render(stdoutLimit).trim()
-  );
+  return {
+    output:
+      stderrHeader +
+      stderr.render(stderrLimit).trim() +
+      stdoutHeader +
+      stdout.render(stdoutLimit).trim(),
+    previewLimits: { stderr: stderrLimit, stdout: stdoutLimit },
+  };
 }
 
 // Issue #32 #3.2: execCommand_ 支持 abortSignal
@@ -451,8 +457,10 @@ async function execCommand(
         // Finish the interrupted group's cleanup before clearing its escalation timer.
         escalateChild();
       }
-      const evidence = storeOutputEvidence(projectRoot, stdout, stderr);
-      if (interrupted || code !== 0) {
+      const failure =
+        interrupted || code !== 0 ? failedOutput(stdout, stderr, maxBytes) : undefined;
+      const evidence = storeOutputEvidence(projectRoot, stdout, stderr, failure?.previewLimits);
+      if (failure) {
         const error =
           interrupted === 'aborted'
             ? 'Command aborted by user'
@@ -463,7 +471,7 @@ async function execCommand(
                 : 'Command exited with code ' + code;
         finish({
           success: false,
-          output: failedOutput(stdout, stderr, maxBytes),
+          output: failure.output,
           error,
           ...(evidence ? { summary: describeOutputEvidence(evidence) } : {}),
           metadata: {
