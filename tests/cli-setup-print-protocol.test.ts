@@ -185,6 +185,7 @@ describe('CLI automation events and model-only setup', () => {
   let releaseStream: (() => void) | undefined;
   let cancelling: boolean;
   let cancelProviderRequests: number;
+  let upstreamAbortRequests: number;
   let streamResetRequests: number;
   let namedSseRequests: number;
   let resumeSawTool: boolean;
@@ -231,9 +232,21 @@ describe('CLI automation events and model-only setup', () => {
       }
       return;
     }
+    if (prompt === 'UPSTREAM_ABORT_RETRY') {
+      if (++upstreamAbortRequests === 1) {
+        response.writeHead(503, { 'content-type': 'application/json', 'retry-after': '0' });
+        response.end(JSON.stringify({ error: { message: 'The upstream aborted the request' } }));
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      finishText(response, 'Recovered after the upstream request failure.');
+      return;
+    }
     if (prompt === 'PROVIDER_FAILURE') {
       response.writeHead(401, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ error: { message: 'Unauthorized', type: 'auth_error' } }));
+      response.end(
+        JSON.stringify({ error: { message: 'Upstream cancelled', type: 'auth_error' } })
+      );
       return;
     }
     if (prompt === 'CANCEL_PROVIDER') {
@@ -853,6 +866,7 @@ describe('CLI automation events and model-only setup', () => {
     releaseStream = undefined;
     cancelling = false;
     cancelProviderRequests = 0;
+    upstreamAbortRequests = 0;
     streamResetRequests = 0;
     namedSseRequests = 0;
     resumeSawTool = false;
@@ -895,6 +909,26 @@ describe('CLI automation events and model-only setup', () => {
     expect(terminal.sessionId).toBeTruthy();
     expect(terminal.turnId).toBeTruthy();
     expect(terminal.reasonMessage).toBeUndefined();
+  });
+
+  test('retries when an HTTP 503 says the upstream aborted the request', async () => {
+    configure();
+    const run = await jsonLines(['UPSTREAM_ABORT_RETRY']);
+    expect({
+      requests: upstreamAbortRequests,
+      code: run.code,
+      status: run.terminal.status,
+      reasonCode: run.terminal.reasonCode,
+      replies: run.frames
+        .filter(frame => frame.type === 'item.completed')
+        .map(frame => frame.content),
+    }).toEqual({
+      requests: 2,
+      code: 0,
+      status: 'completed',
+      reasonCode: 'completed',
+      replies: ['Recovered after the upstream request failure.'],
+    });
   });
 
   test('streams a write receipt and resumes the same Thread without replaying tools', async () => {
