@@ -93,7 +93,7 @@ type Frame = {
 function sendChunk(
   response: ServerResponse,
   delta: Record<string, unknown>,
-  finishReason: 'stop' | 'tool_calls' | 'content_filter' | null = null,
+  finishReason: 'stop' | 'tool_calls' | 'content_filter' | 'error' | null = null,
   messageContent?: string
 ): void {
   response.write(
@@ -434,6 +434,28 @@ describe('CLI automation events and model-only setup', () => {
     if (prompt === 'CONTINUE_NOTE') {
       resumeSawTool = body.messages.some(message => message.tool_call_id === 'fixture-call');
       finishText(response, resumeSawTool ? 'Recovered the prior tool' : 'Prior tool missing');
+      return;
+    }
+    if (prompt === 'FINISH_ERROR_TEXT' || prompt === 'FINISH_ERROR_TOOL') {
+      if (body.messages.some(message => message.tool_call_id === 'finished-error-write')) {
+        finishText(response, 'Received the tool receipt.');
+        return;
+      }
+      sendChunk(response, { content: 'Visible reply before upstream failure.' });
+      if (prompt === 'FINISH_ERROR_TOOL') {
+        sendChunk(response, {
+          tool_calls: [
+            {
+              id: 'finished-error-write',
+              index: 0,
+              type: 'function',
+              function: { name: 'write_file', arguments: finishedToolResetArguments },
+            },
+          ],
+        });
+      }
+      sendChunk(response, {}, 'error');
+      response.end('data: [DONE]\n\n');
       return;
     }
     const priorTool = body.messages.some(message => message.tool_call_id === 'fixture-call');
@@ -886,6 +908,33 @@ describe('CLI automation events and model-only setup', () => {
   afterAll(async () => {
     await new Promise<void>(ready => server.close(() => ready()));
   });
+
+  test.each(['FINISH_ERROR_TEXT', 'FINISH_ERROR_TOOL'])(
+    'preserves the visible reply and fails on an explicit provider error finish (%s)',
+    async prompt => {
+      configure();
+      const run = await jsonLines([prompt]);
+      expect({
+        code: run.code,
+        status: run.terminal.status,
+        reasonCode: run.terminal.reasonCode,
+        metrics: run.terminal.metrics,
+        calls: run.frames.filter(frame => frame.type === 'tool.started').length,
+        replies: run.frames
+          .filter(frame => frame.type === 'item.completed')
+          .map(frame => frame.content),
+        artifact: existsSync(join(cwd, 'terminal-tool.txt')),
+      }).toEqual({
+        code: 1,
+        status: 'failed',
+        reasonCode: 'provider_stream_incomplete',
+        metrics: { llmRequests: 1, toolCalls: 0 },
+        calls: 0,
+        replies: ['Visible reply before upstream failure.'],
+        artifact: false,
+      });
+    }
+  );
 
   test('streams a real assistant delta before the provider completes and omits reasoning', async () => {
     configure();
