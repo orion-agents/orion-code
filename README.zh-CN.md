@@ -2,7 +2,7 @@
 
 面向终端、本地优先的目标驱动 Coding Agent（CLI/TUI）。
 
-> v0.5.6 改善长任务断点续作、流式工具调用和持续 Shell 进程交互。
+> v0.5.8 增加远程 MCP 认证和 Shell 日志恢复能力，并明确展示工具执行结果。
 > 全局配置使用 `orion.yaml`，可恢复 v0.4.7 创建的会话。
 > 源码版本号、本地可运行、候选包验收与 npm 发布分别记录，不互相替代。
 
@@ -28,15 +28,15 @@
 使用下载的发布包安装时，请替换为实际路径。
 
 ```bash
-npm install -g /absolute/path/orion-agents-orion-code-0.5.6.tgz
+npm install -g /absolute/path/orion-agents-orion-code-0.5.8.tgz
 orion --version
 orion doctor
 ```
 
-v0.5.6 已发布到 npm。
+从 npm 安装对应版本。
 
 ```bash
-npm install -g @orion-agents/orion-code@0.5.6
+npm install -g @orion-agents/orion-code@0.5.8
 ```
 
 从源码运行：
@@ -104,7 +104,7 @@ npm run format:check
 npm run build
 npm run test:coverage -- --runInBand
 npm run test:harness-confluence
-npm run release:check -- --expected-version 0.5.6
+npm run release:check -- --expected-version 0.5.8
 ```
 
 准出需绑定同一 tarball 的 SHA-256 与源码身份，在三个 Node floor 验证安装后的 CLI、TUI、

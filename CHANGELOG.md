@@ -22,6 +22,14 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.5.8] — UNRELEASED
+
+- Connect remote Streamable HTTP MCP servers with bearer tokens or OAuth, including login and refresh with pre-registered public clients. Existing stdio MCP servers continue to work.
+- Retain bounded stdout and stderr evidence from the original shell execution. Read the first run's diagnostic by artifact reference and expose distinct timeout, cancellation and rejection outcomes.
+- Explain approval decisions and remote authentication failures across terminal, ACP and VS Code. Keep tool receipts tied to their originating session and call.
+- Preserve provider stream errors, distinguish provider failures from user cancellation, report one-shot shell timeouts in Print JSONL, and reconcile missed Settings notifications.
+- Speed up ASCII transcript wrapping while preserving styled and Unicode layout.
+
 ## [0.5.6] — 2026-12-16 (Published)
 
 The npm package was built from `850bf96c692f1728b91f29819e1011cd6de89816` and published by
