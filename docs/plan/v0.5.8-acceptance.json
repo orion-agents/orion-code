@@ -43,6 +43,7 @@
         "终端、编辑器和自动化入口共享这套运行时"
       ],
       "paths": [
+        "src/cli.ts",
         "src/runtime/mcp/",
         "src/runtime/product-bootstrap.ts",
         "src/commands/",
