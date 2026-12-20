@@ -33,7 +33,7 @@ orion --version
 orion doctor
 ```
 
-从 npm 安装对应版本。
+v0.5.8 已发布到 npm。
 
 ```bash
 npm install -g @orion-agents/orion-code@0.5.8

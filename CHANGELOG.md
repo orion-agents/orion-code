@@ -22,7 +22,10 @@ which is **not** a pass.
 
 ## [Unreleased]
 
-## [0.5.8] — UNRELEASED
+## [0.5.8] — 2026-12-20 (Published)
+
+The npm package was built from `c5adb19f192b92fdde6eff39e3c290ee66b31742` and published by
+[GitHub Actions](https://github.com/orion-agents/orion-code/actions/runs/50616073754).
 
 - Connect remote Streamable HTTP MCP servers with bearer tokens or OAuth, including login and refresh with pre-registered public clients. Existing stdio MCP servers continue to work.
 - Retain bounded stdout and stderr evidence from the original shell execution. Read the first run's diagnostic by artifact reference and expose distinct timeout, cancellation and rejection outcomes.
