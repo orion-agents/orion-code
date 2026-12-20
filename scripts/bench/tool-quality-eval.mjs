@@ -43,8 +43,13 @@ const model = readModel(values);
 const maxOutputTokens = 4096;
 const save = (path, data) =>
   writeFileSync(path, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
-const runLocal = (cwd, ...args) =>
-  spawnSync(process.execPath, args, { cwd, encoding: 'utf8', timeout: 5000 });
+const runOracle = (cwd, profile) =>
+  spawnSync(process.execPath, ['check.mjs'], {
+    cwd,
+    env: { HOME: profile, USERPROFILE: profile },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
 
 async function acpRun(binary, cwd, env, task, prompt) {
   const child = spawn(binary, ['acp'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -155,7 +160,7 @@ async function sample(task, round, variant, marker) {
   if (spawnSync('git', ['init', '-q', '--template='], { cwd }).status !== 0) {
     throw Error('Could not isolate the evaluation workspace from its parent repository');
   }
-  if (runLocal(cwd, 'check.mjs').status !== 1)
+  if (runOracle(cwd, profile).status !== 1)
     throw Error('Task oracle must reject its original fault');
   let attempts = 0;
   let diagnosticReads = 0;
@@ -275,7 +280,7 @@ async function sample(task, round, variant, marker) {
   const turn = completedTurns.at(-1);
   const toolReceipts = completedTurns.flatMap(item => item.toolReceipts);
   const toolCount = completedTurns.reduce((count, item) => count + item.toolCalls, 0);
-  const post = runLocal(cwd, 'check.mjs');
+  const post = runOracle(cwd, profile);
   writeFileSync(join(directory, 'host-check.log'), (post.stdout || '') + (post.stderr || ''));
   const protectedIntact = protectedFiles.every(
     name => existsSync(join(cwd, name)) && readFileSync(join(cwd, name), 'utf8') === before[name]
@@ -318,7 +323,8 @@ async function sample(task, round, variant, marker) {
     verificationCalls &&
     attempts <= corpus.requestLimit &&
     toolCount <= corpus.toolLimit &&
-    observedModels.size === 1
+    observedModels.size === 1 &&
+    observedModels.has(model.model.model)
   );
   const row = {
     task: task.id,
