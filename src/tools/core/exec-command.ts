@@ -299,6 +299,7 @@ async function execCommand(
     let timeoutId: NodeJS.Timeout | undefined;
     let killTimerId: NodeJS.Timeout | undefined;
     let settled = false;
+    let escalated = false;
 
     const finish = (result: ToolResult) => {
       if (settled) return;
@@ -311,11 +312,15 @@ async function execCommand(
       resolve(result);
     };
 
+    const escalateChild = () => {
+      if (settled || escalated) return;
+      escalated = true;
+      signalCommandProcess(child, 'SIGKILL');
+    };
+
     const terminateChild = () => {
       if (killTimerId || !signalCommandProcess(child, 'SIGTERM')) return;
-      killTimerId = setTimeout(() => {
-        if (!settled) signalCommandProcess(child, 'SIGKILL');
-      }, 500);
+      killTimerId = setTimeout(escalateChild, 500);
       killTimerId.unref?.();
     };
 
@@ -340,6 +345,11 @@ async function execCommand(
     }, timeoutMs);
 
     child.on('close', (code, signal) => {
+      if (killTimerId && process.platform !== 'win32') {
+        // The shell can exit while group members with redirected pipes are still alive.
+        // Finish the interrupted group's cleanup before clearing its escalation timer.
+        escalateChild();
+      }
       if (interrupted || code !== 0) {
         const error =
           interrupted === 'aborted'

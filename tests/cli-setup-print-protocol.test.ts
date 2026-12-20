@@ -542,6 +542,15 @@ describe('CLI automation events and model-only setup', () => {
       }
     } else if (prompt === 'VERIFY_PYTEST') {
       tool = pytestFixtureTool(body);
+    } else if (prompt.startsWith('ONESHOT_CLEANUP ') && !priorTool) {
+      tool = {
+        id: 'fixture-call',
+        name: 'exec_command',
+        args: {
+          command: `exec '${process.execPath}' cleanup-fixture.cjs`,
+          timeout: prompt.endsWith('timeout') ? 800 : 10_000,
+        },
+      };
     } else if (prompt.startsWith('SHELL_EXIT_FIXTURE ') && !priorTool) {
       tool = {
         id: 'fixture-call',
@@ -1056,6 +1065,51 @@ describe('CLI automation events and model-only setup', () => {
     }
     expect(tool).not.toHaveProperty('processId');
   });
+
+  (process.platform === 'win32' ? test.skip : test).each(['timeout', 'cancel'])(
+    'cleans up a one-shot process group after %s',
+    async action => {
+      configure();
+      writeFileSync(
+        join(cwd, 'cleanup-fixture.cjs'),
+        `
+        const { spawn } = require('node:child_process');
+        const { writeFileSync } = require('node:fs');
+        if (process.argv[2] === 'child') {
+          process.once('SIGTERM', () => {
+            setTimeout(() => {
+              writeFileSync('cleanup-late.txt', 'The child kept running.');
+              process.exit(0);
+            }, 250);
+          });
+          writeFileSync('cleanup-ready.txt', 'ready');
+          setTimeout(() => process.exit(0), 4000);
+        } else {
+          spawn(process.execPath, [__filename, 'child'], { stdio: 'ignore' });
+          setInterval(() => {}, 1000);
+        }
+        `
+      );
+      const run = orion(['-p', '--output-format=jsonl', `ONESHOT_CLEANUP ${action}`]);
+      await waitFor(() => existsSync(join(cwd, 'cleanup-ready.txt')));
+      if (action === 'cancel') run.child.kill('SIGINT');
+      const { code, stdout } = await run.done;
+      const { frames, terminal } = parseProtocol(stdout);
+      expect(frames.filter(frame => frame.type === 'tool.started')).toHaveLength(1);
+      if (action === 'timeout') {
+        expect(code).toBe(0);
+        expect(frames).toContainEqual(
+          expect.objectContaining({ type: 'tool.finished', name: 'exec_command', status: 'failed' })
+        );
+        expect(terminal.status).toBe('completed');
+      } else {
+        expect(code).toBe(130);
+        expect(terminal).toMatchObject({ status: 'cancelled', reasonCode: 'cancelled' });
+      }
+      await new Promise(done => setTimeout(done, 650));
+      expect(existsSync(join(cwd, 'cleanup-late.txt'))).toBe(false);
+    }
+  );
 
   test('keeps the same process handle through tool-result compaction and Print JSONL', async () => {
     configure();
