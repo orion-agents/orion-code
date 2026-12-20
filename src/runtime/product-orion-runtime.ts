@@ -3,6 +3,7 @@ import { realpathSync } from 'fs';
 
 import type { Store } from '../framework/store';
 import type { ToolContext, ToolResult } from '../framework/tool';
+import { parseToolResultEnvelope } from '../framework/tool-serializer';
 import { buildSystemPrompt } from '../framework/prompt';
 import { createStopDecision, type StopDecision } from '../framework/stop-decision';
 import type { OrionCodeCLIConfig } from '../services/config';
@@ -36,6 +37,7 @@ import {
 } from './legacy-thread-materializer';
 import { ThreadEventStore } from './thread-event-store';
 import { findThreadToolOutputArtifact } from './durable-tool-receipt-reader';
+import { shellOutputArtifactRefs } from './tool-detail-repository';
 import { FirstPartyMcpAdapterError } from './mcp/adapter-error';
 import type {
   LazyMcpRuntimeOptions,
@@ -691,6 +693,9 @@ function capabilityConfiguration(input: {
       task: {
         objective: input.input.input,
         ...(input.explicitSkillIds.length > 0 ? { explicitSkillIds: input.explicitSkillIds } : {}),
+        ...(hasVisibleToolOutputArtifact(input.input.messages)
+          ? { criteria: ['Inspect the tool output artifact when needed.'] }
+          : {}),
         ...(input.dynamicTools?.candidates.length
           ? {
               explicitMcpToolIds: input.dynamicTools.candidates.map(
@@ -727,6 +732,19 @@ function capabilityConfiguration(input: {
     },
     ...(input.dynamicTools ? { dynamicTools: input.dynamicTools } : {}),
   };
+}
+
+function hasVisibleToolOutputArtifact(messages: readonly Message[]): boolean {
+  return messages.some(message => {
+    if (
+      message.role !== 'tool' ||
+      (!message.content.includes('"outputEvidence"') && !message.content.includes('"artifactRef"'))
+    ) {
+      return false;
+    }
+    const result = parseToolResultEnvelope(message.content);
+    return Boolean(result.artifactRef?.id) || shellOutputArtifactRefs(result.metadata).length > 0;
+  });
 }
 
 function loadProductGoalSeed(

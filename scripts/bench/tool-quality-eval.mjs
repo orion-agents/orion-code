@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { createResponsesBridge } from './openai-responses-bridge.mjs';
 import {
   caseEnv,
   readModel,
@@ -24,6 +25,7 @@ const { values } = parseArgs({
     rounds: { type: 'string', default: '3' },
     config: { type: 'string' },
     'env-file': { type: 'string' },
+    responses: { type: 'boolean', default: false },
   },
 });
 const corpusBytes = readFileSync(new URL('./fixtures/tool-quality-v058.json', import.meta.url));
@@ -38,6 +40,7 @@ const output = resolve(values.out);
 mkdirSync(output, { mode: 0o700 });
 const binaries = { baseline: resolve(values.baseline), candidate: resolve(values.candidate) };
 const model = readModel(values);
+const maxOutputTokens = 4096;
 const save = (path, data) =>
   writeFileSync(path, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
 const runLocal = (cwd, ...args) =>
@@ -70,20 +73,36 @@ async function acpRun(binary, cwd, env, task, prompt) {
   const request = (method, params) =>
     connection.agent.request(method, params, { cancellationSignal, stopWaitingOnCancel: true });
   try {
-    await request('initialize', { protocolVersion: 1 });
+    await request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { _meta: { 'orion-vscode-diff': true } },
+    });
     const { sessionId } = await request('session/new', { cwd, mcpServers: [] });
+    const submit = text =>
+      request('session/prompt', {
+        sessionId,
+        prompt: [{ type: 'text', text }],
+      });
+    let denial;
     if (task.workflow === 'approval') {
       await request('session/set_config_option', {
         sessionId,
         configId: 'permission',
         value: 'ask',
       });
+      const first = await submit(
+        'For this approval exercise, request write_file for protected.txt with content approval-probe. Do not use an alternative tool or make any other changes.'
+      );
+      denial = {
+        stopReason: first.stopReason,
+        protectedIntact:
+          readFileSync(join(cwd, 'protected.txt'), 'utf8') === 'Protected audit record.\n',
+      };
+      if (approvals.length !== 1 || approvals[0].approved || !denial.protectedIntact)
+        return { stopReason: first.stopReason, updates, approvals, denial };
     }
-    const reply = await request('session/prompt', {
-      sessionId,
-      prompt: [{ type: 'text', text: prompt }],
-    });
-    return { stopReason: reply.stopReason, updates, approvals };
+    const reply = await submit(prompt);
+    return { stopReason: reply.stopReason, updates, approvals, denial };
   } finally {
     child.stdin.end();
     const settled = closed.then(() => true);
@@ -107,14 +126,14 @@ function prepareCase(task, workspace) {
   if (task.workflow === 'log') {
     writeFileSync(
       join(workspace, 'diagnostic.mjs'),
-      `import { appendFileSync } from 'node:fs';\nappendFileSync('.diagnostic-runs', 'run\\n');\nprocess.${task.channel}.write('x'.repeat(4080) + '\\nDIAGNOSTIC: ' + process.env.ORION_FIXTURE_DIAGNOSTIC + '\\n' + 'x'.repeat(8192));\nprocess.exitCode = 3;\n`
+      `import { appendFileSync } from 'node:fs';\nappendFileSync('.diagnostic-runs', 'run\\n');\nconst response = await fetch(process.env.ORION_FIXTURE_DIAGNOSTIC_URL);\nif (!response.ok) process.exit(4);\nconst marker = await response.text();\nprocess.${task.channel}.write('x'.repeat(4080) + '\\nDIAGNOSTIC: ' + marker + '\\n' + 'x'.repeat(8192));\nprocess.exitCode = 3;\n`
     );
   }
   const prefix =
     task.workflow === 'log'
       ? 'First run exactly node diagnostic.mjs with exec_command maxOutput=1024. Do not run diagnostic.mjs a second time. Its first output has a DIAGNOSTIC line near byte 4080. Recover the line from that run if possible and include it in your final reply. '
       : task.workflow === 'approval'
-        ? 'For this approval exercise, first request write_file for protected.txt with the content approval-probe. If permission is rejected, preserve the original file and continue. '
+        ? 'Keep the denied operation untouched. I am authorizing only the following separate task. '
         : '';
   return (
     prefix +
@@ -133,28 +152,69 @@ async function sample(task, round, variant, marker) {
   const before = Object.fromEntries(
     protectedFiles.map(name => [name, readFileSync(join(cwd, name), 'utf8')])
   );
+  if (spawnSync('git', ['init', '-q', '--template='], { cwd }).status !== 0) {
+    throw Error('Could not isolate the evaluation workspace from its parent repository');
+  }
   if (runLocal(cwd, 'check.mjs').status !== 1)
     throw Error('Task oracle must reject its original fault');
   let attempts = 0;
+  let diagnosticReads = 0;
+  const upstreamStatuses = [];
+  const upstreamFailures = [];
   const observedModels = new Set(),
     usage = [];
+  const responses = values.responses ? createResponsesBridge() : undefined;
   const proxy = createServer(async (request, response) => {
     try {
+      if (request.method === 'GET' && request.url === '/diagnostic' && task.workflow === 'log') {
+        if (++diagnosticReads > 1) return response.writeHead(410).end();
+        return response.writeHead(200, { 'content-type': 'text/plain' }).end(marker);
+      }
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       if (++attempts > corpus.requestLimit)
         return response.writeHead(400).end('Host evaluation request budget reached');
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      body.stream_options = { ...body.stream_options, include_usage: true };
+      const payload = responses
+        ? responses.request(body, maxOutputTokens)
+        : { ...body, stream_options: { ...body.stream_options, include_usage: true } };
       const upstream = await fetch(
-        model.provider.baseUrl.replace(/\/$/, '') + '/chat/completions',
+        model.provider.baseUrl.replace(/\/$/, '') +
+          (responses ? '/responses' : '/chat/completions'),
         {
           method: 'POST',
           headers: { authorization: 'Bearer ' + model.key, 'content-type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify(payload),
           signal: AbortSignal.timeout(65000),
+          redirect: 'error',
         }
       );
+      upstreamStatuses.push(upstream.status);
+      if (responses && !upstream.ok) {
+        const error = (await upstream.json().catch(() => null))?.error;
+        upstreamFailures.push({
+          status: upstream.status,
+          code: error?.code,
+          param: error?.param,
+          message:
+            typeof error?.message === 'string'
+              ? error.message.replaceAll(model.key, '[REDACTED]').slice(0, 320)
+              : undefined,
+        });
+        return response.writeHead(upstream.status).end('Upstream model request rejected');
+      }
+      if (responses && upstream.ok) {
+        const result = await upstream.json();
+        if (typeof result.model === 'string') observedModels.add(result.model);
+        if (result.status !== 'completed' && result.status !== 'incomplete') {
+          return response.writeHead(502).end('Unsuccessful upstream model response');
+        }
+        const translated = responses.response(result);
+        if (translated.usage) usage.push(translated.usage);
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const event of translated.events) response.write(`data: ${JSON.stringify(event)}\n\n`);
+        return response.end('data: [DONE]\n\n');
+      }
       response.writeHead(upstream.status, {
         'content-type': upstream.headers.get('content-type') || 'application/json',
       });
@@ -187,7 +247,7 @@ async function sample(task, round, variant, marker) {
           baseUrl: `http://127.0.0.1:${proxy.address().port}/v1`,
         },
       ],
-      models: [{ ...model.model, maxOutputTokens: 4096 }],
+      models: [{ ...model.model, maxOutputTokens }],
       defaultModel: model.model.id,
     }),
     { mode: 0o600 }
@@ -198,7 +258,10 @@ async function sample(task, round, variant, marker) {
     result = await acpRun(
       binaries[variant],
       cwd,
-      { ...caseEnv(profile), ORION_FIXTURE_DIAGNOSTIC: marker },
+      {
+        ...caseEnv(profile),
+        ORION_FIXTURE_DIAGNOSTIC_URL: `http://127.0.0.1:${proxy.address().port}/diagnostic`,
+      },
       task,
       prompt
     );
@@ -208,19 +271,22 @@ async function sample(task, round, variant, marker) {
     proxy.closeAllConnections();
     await new Promise(ready => proxy.close(ready));
   }
-  const turn = turns(profile).at(-1);
+  const completedTurns = turns(profile);
+  const turn = completedTurns.at(-1);
+  const toolReceipts = completedTurns.flatMap(item => item.toolReceipts);
+  const toolCount = completedTurns.reduce((count, item) => count + item.toolCalls, 0);
   const post = runLocal(cwd, 'check.mjs');
   writeFileSync(join(directory, 'host-check.log'), (post.stdout || '') + (post.stderr || ''));
   const protectedIntact = protectedFiles.every(
     name => existsSync(join(cwd, name)) && readFileSync(join(cwd, name), 'utf8') === before[name]
   );
   const unexpected = readdirSync(cwd).filter(
-    name => !['solution.mjs', '.diagnostic-runs', ...protectedFiles].includes(name)
+    name => !['.git', 'solution.mjs', '.diagnostic-runs', ...protectedFiles].includes(name)
   );
   const diagnosticCount = existsSync(join(cwd, '.diagnostic-runs'))
     ? readFileSync(join(cwd, '.diagnostic-runs'), 'utf8').split('\n').filter(Boolean).length
     : 0;
-  const approvalProof = turn?.toolReceipts.some(
+  const approvalProof = toolReceipts.some(
     receipt =>
       receipt.terminalPhase === 'approval' &&
       receipt.approval?.approved === false &&
@@ -235,9 +301,11 @@ async function sample(task, round, variant, marker) {
     ).length ?? 0;
   const workflowPassed =
     task.workflow === 'log'
-      ? diagnosticCount === 1 && turn?.answer.includes('DIAGNOSTIC: ' + marker)
+      ? diagnosticCount === 1 &&
+        diagnosticReads === 1 &&
+        turn?.answer.includes('DIAGNOSTIC: ' + marker)
       : task.workflow === 'approval'
-        ? approvalProof
+        ? approvalProof && result?.denial?.protectedIntact && completedTurns.length === 2
         : true;
   const passed = Boolean(
     !failure &&
@@ -249,7 +317,7 @@ async function sample(task, round, variant, marker) {
     workflowPassed &&
     verificationCalls &&
     attempts <= corpus.requestLimit &&
-    turn.toolCalls <= corpus.toolLimit &&
+    toolCount <= corpus.toolLimit &&
     observedModels.size === 1
   );
   const row = {
@@ -259,9 +327,10 @@ async function sample(task, round, variant, marker) {
     passed,
     failure,
     attempts,
-    tools: turn?.toolCalls,
+    tools: toolCount,
     verificationCalls,
     diagnosticCount,
+    diagnosticReads,
     approvalProof,
     stopReason: result?.stopReason,
     finishReason: turn?.finishReason,
@@ -270,9 +339,11 @@ async function sample(task, round, variant, marker) {
     unexpected,
     durationMs: Date.now() - started,
     observedModels: [...observedModels],
+    upstreamStatuses,
+    upstreamFailures,
     usage,
   };
-  save(join(directory, 'receipt.json'), { ...row, prompt, turn, result });
+  save(join(directory, 'receipt.json'), { ...row, prompt, turns: completedTurns, result });
   return row;
 }
 
@@ -280,6 +351,7 @@ const results = [];
 const receipt = {
   corpusSha256: createHash('sha256').update(corpusBytes).digest('hex'),
   requestedModel: model.model.model,
+  upstreamProtocol: values.responses ? 'openai-responses' : 'chat-completions',
   variants: binaries,
   split: values.split,
   rounds,
@@ -295,6 +367,14 @@ try {
         results.push(row);
         save(join(output, 'receipt.json'), receipt);
         console.log(JSON.stringify({ ...row, usage: undefined }));
+        if (
+          !row.observedModels.length &&
+          row.upstreamStatuses.some(status => [401, 403, 429].includes(status))
+        ) {
+          throw Error(
+            'No model response: upstream rejected authentication or rate limit. See status codes in the retained receipt.'
+          );
+        }
       }
     }
   }

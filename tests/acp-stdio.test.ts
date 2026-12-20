@@ -481,7 +481,7 @@ async function reply(
     mcpResultObserved =
       messages.find(message => message.tool_call_id === 'mcp-call')?.content ?? undefined;
   }
-  if (input === 'ACP_SHELL_EVIDENCE' || input === 'ACP_FOREIGN_EVIDENCE') {
+  if (input === 'ACP_SHELL_EVIDENCE' || input.startsWith('ACP_FOREIGN_EVIDENCE')) {
     if (input === 'ACP_SHELL_EVIDENCE' && !returned.has('shell-check')) {
       call = {
         id: 'shell-check',
@@ -494,7 +494,11 @@ async function reply(
         const evidence = JSON.parse(result);
         outputArtifactId = evidence.metadata?.outputEvidence?.stderr?.artifactId;
       }
-      if (!returned.has('output-page') && outputArtifactId) {
+      if (
+        !returned.has('output-page') &&
+        outputArtifactId &&
+        tools?.some(tool => tool.function.name === 'read_tool_output')
+      ) {
         call = {
           id: 'output-page',
           name: 'read_tool_output',
@@ -1690,7 +1694,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       metadata: { offsetBytes: 4090, nextOffsetBytes: expect.any(Number) },
     });
     const otherSession = await newSession(peer);
-    await prompt(peer, otherSession, 'ACP_FOREIGN_EVIDENCE');
+    await prompt(peer, otherSession, 'ACP_FOREIGN_EVIDENCE use read_tool_output');
     expect(JSON.parse(foreignEvidencePage ?? '{}')).toMatchObject({ success: false, output: '' });
     expect(readFileSync(join(project, 'execution-count.txt'), 'utf8')).toBe('once\n');
     expect(await peer.exit()).toBe(0);
