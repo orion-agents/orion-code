@@ -301,10 +301,7 @@ function readShellMetadata(
     ) {
       return undefined;
     }
-    if (
-      receipt.terminal === 'failed' &&
-      (metadata?.termination === 'timeout' || metadata?.timedOut === true)
-    ) {
+    if (receipt.terminal === 'failed' && metadata?.timedOut === true) {
       return { timedOut: true };
     }
     const exitCode = metadata?.exitCode;

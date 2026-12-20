@@ -461,6 +461,7 @@ async function execCommand(
             ...(interrupted
               ? { termination: interrupted === 'timeout' ? 'timeout' : 'cancelled' }
               : {}),
+            ...(interrupted === 'timeout' ? { timedOut: true } : {}),
             ...(evidence ? { outputEvidence: evidence } : {}),
           },
         });
