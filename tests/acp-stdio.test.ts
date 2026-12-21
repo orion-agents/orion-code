@@ -1590,12 +1590,14 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     }
   );
 
-  test('uses a real session-provided Streamable HTTP MCP service through ACP', async () => {
+  async function exerciseHttpMcpSession(scenario: 'normal' | 'cancel discovery'): Promise<void> {
     const peer = client();
     await expect(initialize(peer)).resolves.toMatchObject({
       agentCapabilities: { mcpCapabilities: { http: true } },
     });
     const calls: { method: string; value: string }[] = [];
+    let discoveries = 0;
+    let cancelledDiscoveryClosed = false;
     const httpMcp = createServer(async (request, response) => {
       if (request.headers.authorization !== 'Bearer ' + literalMcpValue) {
         response.writeHead(401).end();
@@ -1622,6 +1624,13 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
           };
           break;
         case 'tools/list':
+          discoveries++;
+          if (scenario === 'cancel discovery' && discoveries === 1) {
+            response.once('close', () => {
+              cancelledDiscoveryClosed = true;
+            });
+            return;
+          }
           result = {
             tools: [
               {
@@ -1658,10 +1667,26 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
           },
         ],
       });
+      if (scenario === 'cancel discovery') {
+        const running = prompt(peer, sessionId, 'ACP_MCP_FIXTURE use proof echo');
+        void running.catch(() => undefined);
+        await waitFor(
+          () => discoveries === 1,
+          () => 'MCP tool discovery did not start'
+        );
+        peer.notify('session/cancel', { sessionId });
+        await expect(running).resolves.toEqual({ stopReason: 'cancelled' });
+        await waitFor(
+          () => cancelledDiscoveryClosed,
+          () => 'Cancelled MCP discovery did not close its HTTP request'
+        );
+        expect(calls).toEqual([]);
+      }
       await expect(prompt(peer, sessionId, 'ACP_MCP_FIXTURE use proof echo')).resolves.toEqual({
         stopReason: 'end_turn',
       });
       expect(calls).toEqual([{ method: 'tools/call', value: 'test' }]);
+      expect(discoveries).toBe(scenario === 'cancel discovery' ? 2 : 1);
       expect(JSON.parse(mcpResultObserved ?? '{}')).toMatchObject({
         success: true,
         output: expect.stringContaining('HTTP_MCP_PROOF'),
@@ -1673,7 +1698,12 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       httpMcp.closeAllConnections();
       await new Promise<void>(resolve => httpMcp.close(() => resolve()));
     }
-  });
+  }
+
+  test.each(['normal', 'cancel discovery'] as const)(
+    'uses a real session-provided Streamable HTTP MCP service through ACP (%s)',
+    exerciseHttpMcpSession
+  );
 
   test('pages one shell execution through ACP and denies reuse of its artifact in another session', async () => {
     const peer = client();
