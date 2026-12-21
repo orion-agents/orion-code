@@ -36,6 +36,7 @@ import { canonicalMessagesFingerprint } from '../services/compact/fingerprint';
 import { pendingToolCalls } from '../services/compact/tool-call-groups';
 import type { CompactCoordinator } from '../services/compact/coordinator';
 import type { CompactPrepareSourceReceipt } from '../services/session-storage';
+import { redactTraceText } from '../services/redaction';
 import type { ContextHarness, HarnessState } from '../harness';
 import type { PromptAssemblyStats } from '../harness/types';
 import {
@@ -1413,6 +1414,31 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       aggregateUsage
     );
   }
+  async function prepareStep(
+    resolve: () => QueryStepRuntime | Promise<QueryStepRuntime>
+  ): Promise<{ step: QueryStepRuntime } | { terminal: Extract<QueryEvent, { type: 'complete' }> }> {
+    try {
+      const step = await awaitRequestPreparation(resolve);
+      return step ? { step } : { terminal: interruptedCompleteEvent() };
+    } catch (error) {
+      const detail = redactTraceText(error instanceof Error ? error.message : String(error))
+        .trim()
+        .slice(0, 512);
+      return {
+        terminal: attachCompactCommit(
+          {
+            type: 'complete',
+            content: detail || 'Request capability preparation failed.',
+            model: llm.getModel(),
+            stats: cloneLoopStats(stats, 'failed'),
+          },
+          pendingCompact,
+          messages,
+          aggregateUsage
+        ),
+      };
+    }
+  }
   function appendSteering(steering: readonly string[]): void {
     for (const text of steering) appendMessage({ role: 'user', content: text });
     if (steering.length > 0) {
@@ -1461,18 +1487,19 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     const shouldTryBudgetCompact =
       toolOutputPressure && !pendingCompact && stats.budgetCompaction === undefined;
 
-    const resolveStep = () =>
+    const resolveStep = (history = messages) =>
       params.resolveStep?.({
         requestIndex: turn - 1,
-        messages: messages.map(message => ({ ...message })),
+        messages: history.map(message => ({ ...message })),
         input,
         abortSignal,
       }) ?? { tools: initialTools, toolExecutor: initialToolExecutor };
-    let resolvedStep = await awaitRequestPreparation(resolveStep);
-    if (!resolvedStep) {
-      yield interruptedCompleteEvent();
+    const prepared = await prepareStep(resolveStep);
+    if ('terminal' in prepared) {
+      yield prepared.terminal;
       return;
     }
+    let resolvedStep = prepared.step;
     const describeTools = ({ tools }: QueryStepRuntime) => {
       harness?.updateCapabilityProfile?.({
         modelId: llm.getModel(),
@@ -1614,25 +1641,31 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       );
       return;
     }
-    const preCompacted = preCompactAttempt.messages;
     const postCompactObjective = harness?.getCapsule()?.contract?.objective;
-    if (preCompactAttempt.status === 'compacted') {
-      stats.compactTrigger = 'pre_turn';
-      messages.length = 0;
-      messages.push(...preCompacted);
-    }
+    let compactedHistory =
+      preCompactAttempt.status === 'compacted' ? preCompactAttempt.messages : undefined;
 
     // Compaction can yield after the first inbox read. Fold any steer admitted
     // in that window into the request before binding its prompt and tools.
     const preRequestSteering = params.takePendingSteering?.() ?? [];
     if (preRequestSteering.length > 0) {
       appendSteering(preRequestSteering);
-      resolvedStep = await awaitRequestPreparation(resolveStep);
-      if (!resolvedStep) {
-        yield interruptedCompleteEvent();
+      if (compactedHistory) {
+        compactedHistory = [...compactedHistory, ...messages.slice(-preRequestSteering.length)];
+      }
+      const updated = await prepareStep(() => resolveStep(compactedHistory ?? messages));
+      if ('terminal' in updated) {
+        yield updated.terminal;
         return;
       }
+      resolvedStep = updated.step;
       compactToolDescriptions = describeTools(resolvedStep);
+    }
+
+    if (compactedHistory) {
+      stats.compactTrigger = 'pre_turn';
+      messages.length = 0;
+      messages.push(...compactedHistory);
     }
 
     if (preCompactAttempt.status === 'compacted' || preRequestSteering.length > 0) {
