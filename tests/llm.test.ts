@@ -849,13 +849,16 @@ describe('LLMService', () => {
 
     async function withProvider(
       reply: (response: ServerResponse) => void,
-      run: (llm: LLMService) => Promise<void>
+      run: (llm: LLMService) => Promise<void>,
+      openSse = true
     ): Promise<void> {
       const server = createServer((request, response) => {
         request.resume();
         request.once('end', () => {
-          response.writeHead(200, { 'content-type': 'text/event-stream' });
-          response.flushHeaders();
+          if (openSse) {
+            response.writeHead(200, { 'content-type': 'text/event-stream' });
+            response.flushHeaders();
+          }
           reply(response);
         });
       });
@@ -879,6 +882,118 @@ describe('LLMService', () => {
         await new Promise<void>(resolve => server.close(() => resolve()));
       }
     }
+
+    test.each([401, 503])(
+      'bounds stream setup after a stalled HTTP %i error body',
+      async status => {
+        let requests = 0;
+        let disconnected!: () => void;
+        const firstClosed = new Promise<void>(resolve => {
+          disconnected = resolve;
+        });
+        await withProvider(
+          response => {
+            if (++requests === 1) {
+              response.once('close', disconnected);
+              response.writeHead(status, { 'content-type': 'application/json' });
+              response.write('{"error":');
+              return;
+            }
+            response.writeHead(200, { 'content-type': 'text/event-stream' });
+            streamText(response, 'Recovered.', true);
+          },
+          async llm => {
+            const run = llm.chatStream(
+              [{ role: 'user', content: 'Test an error response that does not end.' }],
+              undefined,
+              undefined,
+              { abortSignal: AbortSignal.timeout(1500) }
+            );
+            if (status === 401) {
+              await expect(run).rejects.toMatchObject({
+                diagnostic: { status: 401, type: 'auth_failed', retryable: false },
+              });
+              expect(requests).toBe(1);
+            } else {
+              await expect(run).resolves.toMatchObject({ content: 'Recovered.' });
+              expect(requests).toBe(2);
+              expect(llm.getLastRequestDiagnostics()).toMatchObject({ lastRetryStatus: 503 });
+            }
+            await firstClosed;
+          },
+          false
+        );
+      }
+    );
+
+    test('retries when stream setup times out before response headers', async () => {
+      let requests = 0;
+      await withProvider(
+        response => {
+          if (++requests === 1) return;
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          streamText(response, 'Recovered before stream.', true);
+        },
+        async llm => {
+          await expect(
+            llm.chatStream([{ role: 'user', content: 'Test response headers timeout.' }])
+          ).resolves.toMatchObject({ content: 'Recovered before stream.' });
+          expect(requests).toBe(2);
+        },
+        false
+      );
+    });
+
+    test('cancels a stalled error body without retrying the caller cancellation', async () => {
+      const caller = new AbortController();
+      let requests = 0;
+      await withProvider(
+        response => {
+          requests++;
+          response.writeHead(503, { 'content-type': 'application/json' });
+          response.write('{"error":');
+          const timer = setTimeout(() => caller.abort(), 35);
+          response.once('close', () => clearTimeout(timer));
+        },
+        async llm => {
+          await expect(
+            llm.chatStream(
+              [{ role: 'user', content: 'Test caller cancellation.' }],
+              undefined,
+              undefined,
+              {
+                abortSignal: caller.signal,
+              }
+            )
+          ).rejects.toMatchObject({ name: 'AbortError' });
+          expect(requests).toBe(1);
+        },
+        false
+      );
+    });
+
+    test('keeps a healthy stream open beyond the setup timeout', async () => {
+      let requests = 0;
+      await withProvider(
+        response => {
+          requests++;
+          let chunk = 0;
+          streamText(response, 'a');
+          const timer = setInterval(() => {
+            const last = ++chunk === 6;
+            streamText(response, 'a', last);
+            if (last) clearInterval(timer);
+          }, 80);
+          response.once('close', () => clearInterval(timer));
+        },
+        async llm => {
+          await expect(
+            llm.chatStream([{ role: 'user', content: 'Test regular SSE traffic.' }])
+          ).resolves.toMatchObject({ content: 'aaaaaaa', finishReason: 'stop' });
+          expect(requests).toBe(1);
+        }
+      );
+    });
 
     test.each(['', 'Partial'] as const)('recovers a stalled stream after %j', async partial => {
       let requests = 0;

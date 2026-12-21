@@ -970,15 +970,27 @@ export class LLMService {
 
       onThinking?.();
       const openStream = async () => {
-        const opened = (await route.client.chat.completions.create(
-          params as unknown as ChatCompletionCreateParams,
-          {
-            ...(signal ? { signal } : {}),
-            __streamClass: ChatCompletionSseStream,
+        // The SDK clears its fetch timeout at headers, before reading an error body.
+        const setup = new AbortController();
+        const setupSignal = signal ? AbortSignal.any([signal, setup.signal]) : setup.signal;
+        const deadline = setTimeout(() => setup.abort(), this.config.timeout);
+        try {
+          const opened = (await route.client.chat.completions.create(
+            params as unknown as ChatCompletionCreateParams,
+            { signal: setupSignal, __streamClass: ChatCompletionSseStream }
+          )) as unknown as AsyncIterable<WireStreamChunk>;
+          if (opened instanceof ChatCompletionSseStream) opened.setIdleTimeout(this.config.timeout);
+          return opened;
+        } catch (error) {
+          // If headers arrived, the SDK still reports the received status after body abort.
+          const hasHttpStatus = error instanceof OpenAI.APIError && error.status !== undefined;
+          if (setup.signal.aborted && !signal?.aborted && !hasHttpStatus) {
+            throw new OpenAI.APIConnectionTimeoutError();
           }
-        )) as unknown as AsyncIterable<WireStreamChunk>;
-        if (opened instanceof ChatCompletionSseStream) opened.setIdleTimeout(this.config.timeout);
-        return opened;
+          throw error;
+        } finally {
+          clearTimeout(deadline);
+        }
       };
       const retryWithoutSchema = async (key: string, error: unknown) => {
         this.structuredOutputFallbackRoutes.add(key);
