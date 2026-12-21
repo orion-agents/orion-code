@@ -325,6 +325,47 @@ describe('query generator', () => {
     });
   });
 
+  test('preserves tool history and usage when the next step cannot prepare capabilities', async () => {
+    const llm = makeMockLLM([
+      {
+        content: '',
+        model: 'test-model',
+        usage: { promptTokens: 100, completionTokens: 20 },
+        toolCalls: [
+          {
+            id: 'call-1',
+            type: 'function',
+            function: { name: 'read_file', arguments: '{"path":"a.ts"}' },
+          },
+        ],
+      },
+    ]);
+    const toolExecutor = jest.fn(async () => 'retained file content');
+    const resolveStep = jest
+      .fn()
+      .mockResolvedValueOnce({ tools: [mockTool], toolExecutor })
+      .mockRejectedValueOnce(new Error('Capability unavailable. {"apiKey":"fixture-sensitive"}'));
+    const messages: Message[] = [{ role: 'user', content: 'Read a.ts' }];
+    const events: QueryEvent[] = [];
+    for await (const event of query({ messages, tools: [], toolExecutor, llm, resolveStep })) {
+      events.push(event);
+    }
+
+    expect(llm.chatStream).toHaveBeenCalledTimes(1);
+    expect(toolExecutor).toHaveBeenCalledTimes(1);
+    expect(messages.at(-1)).toMatchObject({
+      role: 'tool',
+      content: expect.stringContaining('retained file content'),
+    });
+    expect(events.filter(event => event.type === 'complete')).toEqual([
+      expect.objectContaining({
+        content: 'Capability unavailable. {"apiKey":"[REDACTED_SECRET]"}',
+        usage: { promptTokens: 100, completionTokens: 20 },
+        stats: expect.objectContaining({ finishReason: 'failed', llmRequests: 1, toolCalls: 1 }),
+      }),
+    ]);
+  });
+
   test('yields prompt assembly stats before model response when harness is active', async () => {
     const llm = makeMockLLM([{ content: 'Hello with context', model: 'test-model' }]);
     const messages: Message[] = [
@@ -2446,6 +2487,62 @@ describe('query generator', () => {
         history?.filter(message => steers.includes(message.content)).map(message => message.content)
       ).toEqual(steers);
     }
+  });
+
+  test('keeps uncompacted history when a steer fails capability preparation during compaction', async () => {
+    const llm = makeMockLLM([], 'gpt-4');
+    const steer = 'Use the unavailable capability.';
+    const pending: string[] = [];
+    llm.chat.mockImplementationOnce(async () => {
+      pending.push(steer);
+      return { content: 'compact summary', model: 'gpt-4' };
+    });
+    const previous: Message[] = [
+      { role: 'system', content: 'You are a bot.' },
+      ...Array.from({ length: 30 }, (_, index) => ({
+        role: 'user' as const,
+        content: `large historical message ${index} ${'x'.repeat(4000)}`,
+      })),
+    ];
+    const messages = [...previous];
+    const toolExecutor = jest.fn(async () => 'result');
+    const resolveStep = jest
+      .fn()
+      .mockResolvedValueOnce({ tools: [mockTool], toolExecutor })
+      .mockRejectedValueOnce(new Error('Capability preparation failed after steering.'));
+    const events: QueryEvent[] = [];
+    for await (const event of query({
+      messages,
+      input: messages.at(-1)?.content,
+      tools: [],
+      llm,
+      toolExecutor,
+      resolveStep,
+      takePendingSteering: () => pending.splice(0),
+      compactCoordinator: new CompactCoordinator({ modelId: 'gpt-4', llm }),
+    })) {
+      events.push(event);
+    }
+
+    expect(llm.chat).toHaveBeenCalled();
+    expect(llm.chatStream).not.toHaveBeenCalled();
+    expect(resolveStep).toHaveBeenCalledTimes(2);
+    expect(resolveStep).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        input: steer,
+        messages: expect.arrayContaining([
+          expect.objectContaining({ content: expect.stringContaining('compact summary') }),
+        ]),
+      })
+    );
+    expect(messages).toEqual([...previous, { role: 'user', content: steer }]);
+    const terminal = events.at(-1);
+    expect(terminal).toMatchObject({
+      type: 'complete',
+      content: 'Capability preparation failed after steering.',
+      stats: { finishReason: 'failed', llmRequests: 0 },
+    });
+    expect(terminal).not.toHaveProperty('compact');
   });
 
   test('runs predictive compact before sending an oversized request', async () => {

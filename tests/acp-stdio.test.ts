@@ -1272,6 +1272,117 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(await peer.exit()).toBe(0);
   });
 
+  test('commits an MCP startup failure, then calls the tool after ACP reconnects', async () => {
+    let peer = client();
+    await initialize(peer);
+    const calls: string[] = [];
+    let initializeCalls = 0;
+    const httpMcp = createServer(async (request, response) => {
+      if (request.method !== 'POST') {
+        response.writeHead(405).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const { method, id, params } = JSON.parse(Buffer.concat(chunks).toString());
+      if (id === undefined) {
+        response.writeHead(202).end();
+        return;
+      }
+      let result;
+      switch (method) {
+        case 'initialize':
+          if (++initializeCalls === 1) {
+            response.writeHead(500).end('MCP_STARTUP_PRIVATE_BODY');
+            return;
+          }
+          result = {
+            protocolVersion: params.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: 'fixture', version: '1' },
+          };
+          break;
+        case 'tools/list':
+          result = { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] };
+          break;
+        case 'tools/call':
+          calls.push(params.arguments.text);
+          result = { content: [{ type: 'text', text: 'HTTP_MCP_RETRY_PROOF' }] };
+          break;
+        default:
+          response.writeHead(400).end();
+          return;
+      }
+      response
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+    await new Promise<void>(resolve => httpMcp.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = httpMcp.address();
+      if (!address || typeof address === 'string') throw new Error('HTTP fixture did not bind');
+      const mcpServers = [
+        {
+          name: 'proof',
+          type: 'http',
+          url: `http://127.0.0.1:${address.port}/mcp`,
+          headers: [],
+        },
+      ];
+      const { sessionId } = await peer.request<NewSessionResponse>('session/new', {
+        cwd: project,
+        mcpServers,
+      });
+      const input = 'ACP_MCP_FIXTURE use proof echo';
+      const message = 'MCP server proof failed during connect.';
+      await expect(prompt(peer, sessionId, input)).rejects.toThrow(message);
+      expect(calls).toEqual([]);
+      expect(mcpCallObserved).toBe(false);
+      assertProtocol(peer);
+      expect(await peer.exit()).toBe(0);
+
+      const log = readdirSync(configDir, { recursive: true, encoding: 'utf8' }).find(
+        path => path.includes('threads-v2') && path.endsWith('.events.v1.jsonl')
+      );
+      expect(log).toBeDefined();
+      const facts = readFactRecords(join(configDir, log!)).map(record => record.event);
+      const commits = facts.filter(fact => fact.payload.type === 'turn.committed');
+      expect(commits).toHaveLength(1);
+      expect(JSON.parse(String(commits[0].payload.data.receipt))).toMatchObject({
+        terminal: 'failed',
+        error: message,
+        history: expect.stringContaining(input),
+      });
+      expect(facts.filter(fact => fact.payload.type === 'turn.failed')).toEqual([
+        expect.objectContaining({
+          turnId: commits[0].turnId,
+          payload: { type: 'turn.failed', data: { error: message } },
+        }),
+      ]);
+      expect(JSON.stringify(facts)).not.toContain('MCP_STARTUP_PRIVATE_BODY');
+
+      peer = client();
+      await initialize(peer);
+      await expect(
+        peer.request('session/load', { cwd: project, sessionId, mcpServers })
+      ).resolves.toEqual({});
+      await expect(prompt(peer, sessionId, input)).resolves.toEqual({
+        stopReason: 'end_turn',
+      });
+      expect(initializeCalls).toBe(2);
+      expect(calls).toEqual(['test']);
+      expect(JSON.parse(mcpResultObserved ?? '{}')).toMatchObject({
+        success: true,
+        output: expect.stringContaining('HTTP_MCP_RETRY_PROOF'),
+      });
+      assertProtocol(peer);
+      expect(await peer.exit()).toBe(0);
+    } finally {
+      httpMcp.closeAllConnections();
+      await new Promise<void>(resolve => httpMcp.close(() => resolve()));
+    }
+  });
+
   test('leases the session across processes and recovers an orphaned owner', async () => {
     const active = client();
     await initialize(active);
