@@ -103,18 +103,36 @@ export async function connectStreamableHttpMcp(
   const provider = config.oauth
     ? mcpOAuthProvider(config.serverId, new URL(config.url), config.oauth)
     : undefined;
-  const transport = createHttpTransport(config, provider);
+  const startup = new AbortController();
+  const abortStartup = () => startup.abort(signal.reason);
+  const transport = createHttpTransport(config, provider, startup.signal);
   const client = new Client({ name: MCP_CLIENT_NAME, version: PACKAGE_VERSION });
   let resolveClosed!: () => void;
   const closed = new Promise<void>(resolve => {
     resolveClosed = resolve;
   });
   client.onclose = resolveClosed;
+  const timer = setTimeout(() => {
+    startup.abort(new McpError(ErrorCode.RequestTimeout, 'MCP HTTP startup timed out'));
+  }, timeout);
+  timer.unref();
   try {
-    await client.connect(transport, { signal, timeout });
+    signal.throwIfAborted();
+    signal.addEventListener('abort', abortStartup, { once: true });
+    // SDK request options cover initialize but not the following initialized notification.
+    await client.connect(transport, { signal: startup.signal, timeout });
+    startup.signal.throwIfAborted();
   } catch (error) {
     await client.close();
-    throw safeError(config, 'connect', error, signal);
+    throw safeError(
+      config,
+      'connect',
+      startup.signal.aborted ? startup.signal.reason : error,
+      signal
+    );
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abortStartup);
   }
 
   return {
