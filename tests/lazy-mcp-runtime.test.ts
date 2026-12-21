@@ -222,6 +222,29 @@ describe('Lazy MCP Runtime v1', () => {
     await runtime.dispose();
   });
 
+  test('an already cancelled lease request does not activate a dormant server', async () => {
+    const connector = new FakeConnector();
+    const runtime = new LazyMcpRuntime({ descriptors: [server('docs')], connector });
+    try {
+      await expect(
+        runtime.acquire({
+          catalog: runtime.getCatalog(),
+          serverId: 'docs',
+          ownerId: 'turn:cancelled',
+          reason: 'explicit',
+          signal: AbortSignal.abort(new Error('caller cancelled')),
+        })
+      ).rejects.toThrow('caller cancelled');
+      expect(connector.connectCalls).toBe(0);
+      expect(runtime.snapshot().servers[0]).toMatchObject({
+        state: 'dormant',
+        pendingAcquireCount: 0,
+      });
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
   test('concurrent Capability selection is single-flight and one caller abort does not cancel peers', async () => {
     const gate = deferred<void>();
     const connector = new FakeConnector(() => {
@@ -267,6 +290,46 @@ describe('Lazy MCP Runtime v1', () => {
 
     await lease.release();
     await runtime.dispose();
+  });
+
+  test('a new acquire waits for an abandoned activation to close and then reconnects', async () => {
+    const startupGate = deferred<void>();
+    const abandoned = new FakeConnection();
+    abandoned.listGate = startupGate.promise;
+    let opened = 0;
+    const connector = new FakeConnector(() => (opened++ === 0 ? abandoned : new FakeConnection()));
+    const runtime = new LazyMcpRuntime({ descriptors: [server('docs')], connector });
+    const request = {
+      catalog: runtime.getCatalog(),
+      serverId: 'docs',
+      reason: 'explicit',
+    } as const;
+    const cancellation = new AbortController();
+    try {
+      const first = runtime.acquire({
+        ...request,
+        ownerId: 'turn:cancelled',
+        signal: cancellation.signal,
+      });
+      await flushAsync();
+      expect(abandoned.listCalls).toBe(1);
+      const rejected = expect(first).rejects.toThrow('caller cancelled');
+      cancellation.abort(new Error('caller cancelled'));
+      await rejected;
+      expect(runtime.snapshot().servers[0]?.state).toBe('draining');
+
+      const next = runtime.acquire({ ...request, ownerId: 'turn:next' });
+      await flushAsync();
+      expect(connector.connectCalls).toBe(1);
+      startupGate.resolve(undefined);
+      const lease = await next;
+      expect(abandoned.closeCalls).toBe(1);
+      expect(connector.connectCalls).toBe(2);
+      await lease.release();
+    } finally {
+      startupGate.resolve(undefined);
+      await runtime.dispose();
+    }
   });
 
   test('last release removes ghost tools immediately and idle deadline tears down transport', async () => {

@@ -220,6 +220,7 @@ export class LazyMcpRuntime {
   /** Explicit or Capability-Compiler selection activates exactly one server. */
   async acquire(request: McpLeaseRequestV1): Promise<McpServerLeaseV1> {
     this.assertActive();
+    throwIfAborted(request.signal);
     const ownerId = validateIdentifier(request.ownerId, 'MCP lease owner id');
     const serverId = validateIdentifier(request.serverId, 'MCP server id');
     validateSelectionReason(request.reason);
@@ -232,6 +233,14 @@ export class LazyMcpRuntime {
     const record = this.records.get(serverId);
     if (!record || !record.descriptor) {
       throw new LazyMcpRuntimeError(`Unknown MCP server: ${serverId}`);
+    }
+    if (record.drainReason === 'activation_cancelled' && record.activation) {
+      // A new request can arrive before the cancelled connector finishes closing.
+      await waitForPromise(
+        record.activation.promise.catch(() => undefined),
+        request.signal
+      );
+      return this.acquire(request);
     }
     if (record.state === 'draining' || record.drainReason) {
       throw new McpServerDrainingError(serverId);
@@ -277,7 +286,17 @@ export class LazyMcpRuntime {
       });
     } finally {
       record.pendingAcquires--;
-      this.settleRecord(record);
+      if (
+        request.signal?.aborted &&
+        record.pendingAcquires === 0 &&
+        record.activation &&
+        !record.connection &&
+        !record.drainReason
+      ) {
+        this.requestDrain(record, 'activation_cancelled');
+      } else {
+        this.settleRecord(record);
+      }
     }
   }
 
