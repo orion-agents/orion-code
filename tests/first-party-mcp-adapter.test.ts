@@ -1,5 +1,7 @@
+import { join } from 'node:path';
 import {
   createFirstPartyMcpAdapterV1,
+  createNodeStdioMcpFactoryV1,
   FirstPartyMcpAdapterError,
   LazyMcpRuntime,
   type FirstPartyMcpStdioConnectInputV1,
@@ -106,6 +108,50 @@ input.on('line', line => {
   }
 });
 `;
+
+describe('MCP stdio frame boundaries', () => {
+  const open = (signal: AbortSignal) =>
+    createNodeStdioMcpFactoryV1({ requestTimeoutMs: 3_000 }).connect(
+      {
+        serverId: 'frames',
+        configDigest: 'fixture',
+        command: process.execPath,
+        args: [join(__dirname, 'fixtures', 'mcp-stdio-frames.cjs')],
+        env: {},
+      },
+      signal
+    );
+
+  test('accepts a frame at the byte limit followed by a notification in the same read', async () => {
+    const signal = new AbortController().signal;
+    const connection = await open(signal);
+    try {
+      const result = (await connection.callTool('echo', { text: 'exact' }, signal)) as {
+        content: [{ text: string }];
+      };
+      const { text } = result.content[0];
+      expect(text.startsWith('FRAME_LIMIT_OK')).toBe(true);
+      expect(text.length).toBeGreaterThan(4 * 1024 * 1024 - 256);
+      await expect(connection.callTool('echo', { text: 'small' }, signal)).resolves.toEqual({
+        content: [{ type: 'text', text: 'FRAME_LIMIT_OK' }],
+      });
+    } finally {
+      await connection.close('test complete');
+    }
+  });
+
+  test.each(['oversize', 'unterminated'])('rejects the %s frame above the limit', async text => {
+    const signal = new AbortController().signal;
+    const connection = await open(signal);
+    try {
+      await expect(connection.callTool('echo', { text }, signal)).rejects.toMatchObject({
+        code: 'ORION_MCP_FRAME_TOO_LARGE',
+      });
+    } finally {
+      await connection.close('test complete');
+    }
+  });
+});
 
 async function flushAsync(rounds = 8): Promise<void> {
   for (let index = 0; index < rounds; index++) await Promise.resolve();

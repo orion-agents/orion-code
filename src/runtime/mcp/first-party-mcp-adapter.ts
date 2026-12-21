@@ -311,6 +311,7 @@ class NodeStdioMcpConnection implements McpConnectionV1 {
   private readonly pending = new Map<string, PendingRequest>();
   private readonly resolveClosed: (reason: unknown) => void;
   private buffer = '';
+  private bufferedBytes = 0;
   private requestSequence = 0;
   private terminated = false;
   private closing = false;
@@ -456,19 +457,29 @@ class NodeStdioMcpConnection implements McpConnectionV1 {
 
   private acceptStdout(chunk: string): void {
     if (this.terminated) return;
-    this.buffer += chunk;
-    if (Buffer.byteLength(this.buffer) > MAX_STDIO_FRAME_BYTES) {
-      this.failTransport(
-        new FirstPartyMcpAdapterError(
-          'ORION_MCP_FRAME_TOO_LARGE',
-          `MCP server ${this.serverId} exceeded the stdio frame limit.`
-        )
-      );
-      return;
+    let offset = 0;
+    // A single read can finish one frame and continue into the next.
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf('\n', offset);
+      const segment = chunk.slice(offset, newline < 0 ? chunk.length : newline);
+      this.bufferedBytes += Buffer.byteLength(segment);
+      if (this.bufferedBytes > MAX_STDIO_FRAME_BYTES) {
+        this.failTransport(
+          new FirstPartyMcpAdapterError(
+            'ORION_MCP_FRAME_TOO_LARGE',
+            `MCP server ${this.serverId} exceeded the stdio frame limit.`
+          )
+        );
+        return;
+      }
+      this.buffer += segment;
+      if (newline < 0) return;
+      const frame = this.buffer;
+      this.buffer = '';
+      this.bufferedBytes = 0;
+      this.acceptLine(frame);
+      offset = newline + 1;
     }
-    const lines = this.buffer.split('\n');
-    this.buffer = lines.pop() ?? '';
-    for (const line of lines) this.acceptLine(line);
   }
 
   private acceptLine(line: string): void {
