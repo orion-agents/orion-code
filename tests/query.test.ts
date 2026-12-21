@@ -1377,6 +1377,57 @@ describe('query generator', () => {
     }
   );
 
+  test('keeps a byte cursor when the remaining result budget clips an artifact EOF page', async () => {
+    const output = '文本🙂 "folder\\file"\n'.repeat(170);
+    const metadata = {
+      offsetBytes: 9000,
+      totalBytes: 9000 + Buffer.byteLength(output),
+      redacted: true,
+      artifactId: 'exec_command_stdout-1-test',
+      callId: 'original-command',
+    };
+    const llm = makeMockLLM([
+      {
+        content: '',
+        model: 'test-model',
+        toolCalls: [
+          {
+            id: 'page',
+            type: 'function',
+            function: { name: 'read_tool_output', arguments: '{}' },
+          },
+        ],
+      },
+      { content: 'Read a prefix', model: 'test-model' },
+    ]);
+    const messages: Message[] = [{ role: 'user', content: 'Read the command output' }];
+    for await (const _event of query({
+      messages,
+      tools: [{ ...mockTool, name: 'read_tool_output' }],
+      toolExecutor: async () =>
+        JSON.stringify({ schemaVersion: 1, success: true, output, metadata }),
+      llm,
+      loopBudget: { maxModelVisibleToolBytes: 1 },
+    })) {
+      // consume
+    }
+    const serialized = messages.find(message => message.role === 'tool')?.content ?? '';
+    expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(2048);
+    const page = JSON.parse(serialized);
+    expect(output.startsWith(page.output)).toBe(true);
+    expect(page.output.length).toBeGreaterThan(0);
+    expect(page.output.length).toBeLessThan(output.length);
+    expect(page.output).not.toContain('\ufffd');
+    expect(page).toMatchObject({
+      success: true,
+      metadata: {
+        ...metadata,
+        nextOffsetBytes: metadata.offsetBytes + Buffer.byteLength(page.output),
+        modelVisibleBudgetExceeded: true,
+      },
+    });
+  });
+
   test('caps aggregate model-visible tool result bytes while preserving full event results', async () => {
     const largeOutput = 'line with details\n'.repeat(1000);
     const llm = makeMockLLM([
