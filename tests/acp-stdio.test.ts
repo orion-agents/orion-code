@@ -222,6 +222,7 @@ let shellEvidencePage: string | undefined;
 let foreignEvidencePage: string | undefined;
 let pagedToolOutput: string[] = [];
 const mcpFailureDiagnostic = 'Echo rejected the requested value';
+const splitMcpReply = '跨块中文🧪终点';
 let crashFixtureRequests = 0;
 let crashFixtureWaiting = false;
 let resumedVerificationSeen = false;
@@ -612,10 +613,22 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       }
       result = process.argv[3] === 'error'
         ? { isError: true, content: [{ type: 'text', text: '${mcpFailureDiagnostic}' }] }
-        : { content: [{ type: 'text', text: 'mcp-confirmed' }] };
+        : { content: [{ type: 'text', text: process.argv[3] === 'split-utf8' ? '${splitMcpReply}' : 'mcp-confirmed' }] };
       break;
   }
-  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+  const frame = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+  if (method === 'tools/call' && process.argv[3] === 'split-utf8') {
+    const first = frame.indexOf('中') + 1;
+    const second = frame.indexOf('🧪') + 2;
+    // Separate both writes in time so the OS delivers incomplete UTF-8 sequences.
+    process.stdout.write(frame.subarray(0, first), () => setTimeout(() => {
+      process.stdout.write(frame.subarray(first, second), () => setTimeout(() => {
+        process.stdout.write(frame.subarray(second));
+      }, 80));
+    }, 80));
+    return;
+  }
+  process.stdout.write(frame);
 });
 `;
 
@@ -1735,6 +1748,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
 
   test.each([
     { mode: 'ok', status: 'completed', diagnostic: 'mcp-confirmed' },
+    { mode: 'split-utf8', status: 'completed', diagnostic: splitMcpReply },
     { mode: 'error', status: 'failed', diagnostic: mcpFailureDiagnostic },
     { mode: 'rpc-error', status: 'failed', diagnostic: 'Fixture RPC error' },
   ])(
@@ -1761,14 +1775,16 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       expect(mcpCallObserved).toBe(true);
       const result = JSON.parse(mcpResultObserved ?? '{}');
       expect(result).toMatchObject({
-        success: mode === 'ok',
+        success: status === 'completed',
         output: mode === 'rpc-error' ? '' : expect.stringContaining(diagnostic),
-        ...(mode === 'ok' ? {} : { error: expect.stringContaining(diagnostic) }),
+        ...(status === 'completed' ? {} : { error: expect.stringContaining(diagnostic) }),
       });
       const updates = peer.updates(sessionId);
-      const toolCallId = updates.find(
+      const toolCalls = updates.filter(
         update => update.sessionUpdate === 'tool_call' && update.title === 'mcp__proof__echo'
-      )?.toolCallId;
+      );
+      expect(toolCalls).toHaveLength(1);
+      const toolCallId = toolCalls[0].toolCallId;
       expect(toolCallId).toBeTruthy();
       expect(updates).toContainEqual(
         expect.objectContaining({

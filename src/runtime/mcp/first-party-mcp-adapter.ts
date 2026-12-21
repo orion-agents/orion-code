@@ -328,9 +328,10 @@ class NodeStdioMcpConnection implements McpConnectionV1 {
     });
     this.resolveClosed = resolveClosed;
 
-    child.stdout.on('data', (chunk: Buffer | string) => this.acceptStdout(chunk.toString()));
-    child.stderr.on('data', (chunk: Buffer | string) => {
-      const text = chunk.toString().trim();
+    // A pipe read can end inside a UTF-8 character. Keep decoder state per stream.
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => this.acceptStdout(chunk));
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      const text = chunk.trim();
       if (text) onStderr?.(serverId, text.slice(0, 4_096));
     });
     child.stdin.on('error', error => this.failTransport(error));

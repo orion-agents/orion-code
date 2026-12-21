@@ -93,6 +93,14 @@ input.on('line', line => {
   }
   if (message.method === 'tools/call') {
     if (process.env.CRASH_ON_CALL === '1') process.exit(23);
+    if (process.env.REPORT_STDERR === '1') {
+      const diagnostic = Buffer.from('诊断🧪');
+      process.stderr.write(diagnostic.subarray(0, 7), () => setTimeout(() => {
+        process.stderr.write(diagnostic.subarray(7));
+        process.stderr.write(Buffer.from([0xff]));
+        process.stderr.write('stderr-ready');
+      }, 80));
+    }
     respond(message.id, {
       content: [{
         type: 'text',
@@ -292,13 +300,14 @@ describe('First-party Lazy MCP adapter v1', () => {
   });
 
   test('default stdio factory initializes, lists, calls, filters parent env, and tears down idle', async () => {
+    const diagnostics: string[] = [];
     const adapter = createFirstPartyMcpAdapterV1({
       config: {
         mcpServers: {
           live: {
             command: process.execPath,
             args: ['-e', REAL_MCP_SERVER],
-            env: { EXPLICIT_SECRET: '${CONFIGURED_SECRET}' },
+            env: { EXPLICIT_SECRET: '${CONFIGURED_SECRET}', REPORT_STDERR: '1' },
           },
         },
       },
@@ -310,6 +319,7 @@ describe('First-party Lazy MCP adapter v1', () => {
       },
       requestTimeoutMs: 2_000,
       closeGraceMs: 200,
+      onStderr: (_serverId, text) => diagnostics.push(text),
     });
     const runtime = new LazyMcpRuntime({
       descriptors: adapter.descriptors,
@@ -331,9 +341,11 @@ describe('First-party Lazy MCP adapter v1', () => {
       content: [{ type: 'text', text: 'hello:allowed-for-server:not-inherited' }],
     });
 
+    await waitFor(() => diagnostics.join('').endsWith('stderr-ready'));
     await lease.release();
     await waitFor(() => runtime.snapshot().servers[0].state === 'dormant');
     await runtime.dispose();
+    expect(diagnostics.join('')).toBe('诊断🧪�stderr-ready');
   });
 
   test('one stdio process crash fails only that server and leaves other descriptors usable', async () => {
