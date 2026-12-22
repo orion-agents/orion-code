@@ -838,7 +838,7 @@ describe('LLMService', () => {
     });
   });
 
-  describe('SSE idle timeout', () => {
+  describe('provider response deadlines', () => {
     function streamText(response: ServerResponse, content: string, last = false): void {
       const event = {
         choices: [{ index: 0, delta: { content }, finish_reason: last ? 'stop' : null }],
@@ -846,6 +846,99 @@ describe('LLMService', () => {
       response.write('data: ' + JSON.stringify(event) + '\n\n');
       if (last) response.end('data: [DONE]\n\n');
     }
+
+    test.each(['coordinated', 'direct'] as const)(
+      'bounds a stalled HTTP 200 JSON body for a %s completion',
+      async mode => {
+        let requests = 0;
+        let disconnected!: () => void;
+        const firstClosed = new Promise<void>(resolve => {
+          disconnected = resolve;
+        });
+        await withProvider(
+          response => {
+            response.writeHead(200, { 'content-type': 'application/json' });
+            if (++requests === 1) {
+              response.once('close', disconnected);
+              response.write('{"choices":');
+              return;
+            }
+            response.end(
+              JSON.stringify({
+                choices: [{ message: { content: 'Recovered.' }, finish_reason: 'stop' }],
+              })
+            );
+          },
+          async llm => {
+            if (mode === 'direct') llm.resilience = undefined;
+            const guard = AbortSignal.timeout(1500);
+            const operation = llm.chat(
+              [{ role: 'user', content: 'Review the sample changes.' }],
+              undefined,
+              { abortSignal: guard }
+            );
+            if (mode === 'direct') {
+              await expect(operation).rejects.toBeInstanceOf(LLMProviderError);
+              expect(requests).toBe(1);
+            } else {
+              await expect(operation).resolves.toMatchObject({ content: 'Recovered.' });
+              expect(requests).toBe(2);
+            }
+            await firstClosed;
+            expect(guard.aborted).toBe(false);
+          },
+          false
+        );
+      }
+    );
+
+    test('keeps the HTTP 401 status when a non-streaming error body stalls', async () => {
+      let requests = 0;
+      await withProvider(
+        response => {
+          requests++;
+          response.writeHead(401, { 'content-type': 'application/json' });
+          response.write('{"error":');
+        },
+        async llm => {
+          const guard = AbortSignal.timeout(1500);
+          await expect(
+            llm.chat([{ role: 'user', content: 'Review the sample changes.' }], undefined, {
+              abortSignal: guard,
+            })
+          ).rejects.toMatchObject({
+            originalError: { status: 401 },
+            diagnostics: { attempts: [expect.objectContaining({ failureKind: 'auth_failed' })] },
+          });
+          expect(guard.aborted).toBe(false);
+          expect(requests).toBe(1);
+        },
+        false
+      );
+    });
+
+    test('does not turn caller cancellation of a JSON body into a retry', async () => {
+      const caller = new AbortController();
+      let requests = 0;
+      await withProvider(
+        response => {
+          requests++;
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.write('{"choices":');
+          const timer = setTimeout(() => caller.abort(), 35);
+          response.once('close', () => clearTimeout(timer));
+        },
+        async llm => {
+          await expect(
+            llm.chat([{ role: 'user', content: 'Review the sample changes.' }], undefined, {
+              abortSignal: caller.signal,
+            })
+          ).rejects.toThrow('aborted by signal');
+          expect(requests).toBe(1);
+        },
+        false
+      );
+    });
 
     async function withProvider(
       reply: (response: ServerResponse) => void,
