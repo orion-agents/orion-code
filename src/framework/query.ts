@@ -1523,6 +1523,17 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       toolLoop.reset();
     }
   }
+
+  function retainSteeringAtProviderStop(): void {
+    let pending = params.takePendingSteering?.(true) ?? [];
+    // An empty drain closes admission so subsequent input cannot be lost
+    // between the terminal Query event and its durable turn commit.
+    while (pending.length > 0) {
+      appendSteering(pending);
+      pending = params.takePendingSteering?.(true) ?? [];
+    }
+  }
+
   const maxModelVisibleToolResultBytes = Math.max(
     512,
     params.maxModelVisibleToolResultBytes ?? DEFAULT_MAX_MODEL_VISIBLE_TOOL_RESULT_BYTES
@@ -1914,6 +1925,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         return;
       }
       if (error instanceof LLMProviderError) {
+        retainSteeringAtProviderStop();
         stats.providerStop = {
           code: `provider_${error.diagnostic.type}`,
           message: formatProviderErrorMessage({
@@ -1968,6 +1980,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         if (bufferGoalResponse) streamCallbacks?.onChunk?.(visibleContent);
         yield { type: 'message', role: 'assistant', content: visibleContent };
       }
+      retainSteeringAtProviderStop();
       stats.providerStop = {
         length: {
           code: 'provider_output_limit',
