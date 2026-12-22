@@ -101,8 +101,9 @@ function layoutList(
 ): StyledRow[] {
   const rows: StyledRow[] = [];
 
-  block.items.forEach((item, itemIndex) => {
-    const marker = block.ordered ? `${itemIndex + 1}. ` : '- ';
+  block.items.forEach(({ blocks, checked }, itemIndex) => {
+    const bullet = block.ordered ? `${itemIndex + 1}. ` : '- ';
+    const marker = checked === undefined ? bullet : bullet + (checked ? '[x] ' : '[ ] ');
     const markerIndent = normalizeIndent(indent, width);
     const prefixStyle = theme('muted');
     const firstPrefix: StyledRow = [
@@ -113,7 +114,9 @@ function layoutList(
       { text: ' '.repeat(markerIndent + stringWidth(marker)), style: prefixStyle },
     ];
 
-    item.forEach((subBlock, blockIndex) => {
+    if (blocks.length === 0 && checked !== undefined) rows.push(clampRow(firstPrefix, width));
+
+    blocks.forEach((subBlock, blockIndex) => {
       if (blockIndex === 0 && (subBlock.type === 'paragraph' || subBlock.type === 'heading')) {
         const base = subBlock.type === 'heading' ? theme('heading') : theme('assistantText');
         const styled = subBlock.spans.map(span => ({

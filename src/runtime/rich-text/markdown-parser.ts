@@ -141,15 +141,23 @@ function parseHeading(token: Tokens.Heading): RichTextBlock {
 
 function parseList(token: Tokens.List, depth: number): RichTextBlock {
   const items = (token.items ?? []).map(item => {
-    const subBlocks: RichTextBlock[] = [];
-    for (const subToken of item.tokens ?? []) {
+    const tokens = item.tokens ?? [];
+    const first = tokens[0];
+    // Marked leaves a marker on a line by itself as text when there is no trailing space.
+    const bareMarker =
+      !item.task && (first?.type === 'text' || first?.type === 'paragraph')
+        ? /^\[([ xX])\]$/u.exec(first.text)
+        : null;
+    const checked = bareMarker ? bareMarker[1] !== ' ' : item.checked;
+    const blocks: RichTextBlock[] = [];
+    for (const subToken of bareMarker ? tokens.slice(1) : tokens) {
       const block = tokenToBlock(subToken, depth + 1);
       if (block) {
-        if (Array.isArray(block)) subBlocks.push(...block);
-        else subBlocks.push(block);
+        if (Array.isArray(block)) blocks.push(...block);
+        else blocks.push(block);
       }
     }
-    return subBlocks;
+    return { blocks, checked };
   });
   return { type: 'list', ordered: token.ordered, items };
 }
