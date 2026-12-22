@@ -640,6 +640,29 @@ function normalizeCompleteStreamToolCalls(
   return true;
 }
 
+function isStructuredStreamPrelude(chunk: WireStreamChunk): boolean {
+  const choices = chunk.choices ?? [];
+  return (
+    chunk.usage == null &&
+    typeof chunk.end_turn !== 'boolean' &&
+    Array.isArray(choices) &&
+    choices.every(
+      choice =>
+        choice != null &&
+        choice.message == null &&
+        !rawFinishReason(choice.finish_reason) &&
+        typeof choice.end_turn !== 'boolean' &&
+        Object.entries(choice.delta ?? {}).every(
+          ([field, value]) =>
+            field === 'role' ||
+            value == null ||
+            value === '' ||
+            (field === 'tool_calls' && Array.isArray(value) && value.length === 0)
+        )
+    )
+  );
+}
+
 function rejectsStructuredOutput(error: unknown): boolean {
   if (!(error instanceof OpenAI.APIError)) return false;
   // Chat Completions SSE errors have no HTTP error status. Require the
@@ -1005,16 +1028,21 @@ export class LLMService {
         return openStream();
       };
       let stream: AsyncIterable<WireStreamChunk> | undefined;
+      let usedModel = model;
+      let providerRequestId: string | undefined;
       async function* readStructuredStream(key: string): AsyncGenerator<WireStreamChunk> {
-        let receivedChunk = false;
+        let receivedModelData = false;
         try {
           stream = await openStream();
           for await (const chunk of stream) {
-            receivedChunk = true;
+            receivedModelData ||= !isStructuredStreamPrelude(chunk);
             yield chunk;
           }
         } catch (error) {
-          if (receivedChunk || !rejectsStructuredOutput(error)) throw error;
+          if (receivedModelData || !rejectsStructuredOutput(error)) throw error;
+          // A role-only prelude can carry the rejected request's ID and model.
+          providerRequestId = undefined;
+          usedModel = model;
           stream = await retryWithoutSchema(key, error);
           yield* stream;
         }
@@ -1025,9 +1053,7 @@ export class LLMService {
           : (stream = await openStream());
 
       let content = '';
-      let usedModel = model;
       let usage: LLMUsage | undefined;
-      let providerRequestId: string | undefined;
       let providerFinishReason: string | undefined;
       let endTurn: boolean | undefined;
       const bufferForRecovery = visibleStreamText.length > 0;
