@@ -567,6 +567,12 @@ async function reply(
     chunk(response, {}, 'tool_calls');
   } else {
     let answer = input;
+    if (input === 'ACP_STEER_LAST') {
+      answer = messages
+        .filter(message => message.role === 'user')
+        .map(message => message.content)
+        .join(' → ');
+    }
     if (input === 'ACP_GUIDANCE_PROBE') {
       const systemPrompt = JSON.stringify(messages.filter(message => message.role === 'system'));
       observeGuidance(systemPrompt.match(/\bGUIDANCE_[A-Z_]+\b/g) ?? []);
@@ -594,7 +600,7 @@ async function reply(
 const mcpScript = String.raw`
 const fs = require('node:fs');
 const readline = require('node:readline');
-readline.createInterface({ input: process.stdin }).on('line', line => {
+readline.createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) return;
   let result;
@@ -603,6 +609,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'proof', version: '1.0.0' } };
       break;
     case 'tools/list':
+      if (process.argv[3] === 'hold-discovery') {
+        const gate = process.argv[2];
+        fs.writeFileSync(gate + '.started', 'ready');
+        while (!fs.existsSync(gate + '.release')) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      }
       result = { tools: [{ name: 'echo', description: 'Writes a marker to the test workspace', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } }] };
       break;
     case 'tools/call':
@@ -1156,6 +1169,63 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
         .map(update => update.content?.text)
         .join('')
     ).toContain('Follow the new instruction.');
+  });
+
+  test('includes a second steer admitted during MCP discovery in the next model request', async () => {
+    const peer = client();
+    await initialize(peer, 1, { _meta: { 'orion-vscode-diff': true } });
+    const script = join(directory, 'steering-mcp.cjs');
+    writeFileSync(script, mcpScript);
+    const names = ['primary-fixture', 'secondary-fixture'];
+    const { sessionId } = await peer.request<NewSessionResponse>('session/new', {
+      cwd: project,
+      mcpServers: names.map(name => ({
+        name,
+        command: process.execPath,
+        args: [script, join(directory, name), 'hold-discovery'],
+        env: [],
+      })),
+    });
+    const inputs = [
+      'Inspect the primary-fixture workspace evidence.',
+      'Switch to secondary-fixture workspace evidence.',
+      'ACP_STEER_LAST',
+    ];
+    const running = prompt(peer, sessionId, inputs[0]);
+    void running.catch(() => undefined);
+    try {
+      for (const [index, name] of names.entries()) {
+        const gate = join(directory, name);
+        await waitFor(
+          () => existsSync(gate + '.started'),
+          () => `Discovery did not start for ${name}`
+        );
+        expect(recoveryProviderCalls).toBe(0);
+        const active = peer
+          .updates(sessionId)
+          .find(update => update.sessionUpdate === 'user_message_chunk');
+        const turnId = (active?._meta?.orion as { turnId?: string })?.turnId;
+        expect(turnId).toEqual(expect.any(String));
+        await expect(
+          peer.request('_orion/steer', { sessionId, turnId, text: inputs[index + 1] })
+        ).resolves.toEqual({});
+        writeFileSync(gate + '.release', 'ready');
+      }
+    } finally {
+      for (const name of names) writeFileSync(join(directory, name + '.release'), 'ready');
+    }
+    await expect(running).resolves.toEqual({ stopReason: 'end_turn' });
+    const updates = peer.updates(sessionId);
+    expect(recoveryProviderCalls).toBe(1);
+    expect(updates.filter(update => update.sessionUpdate === 'tool_call')).toEqual([]);
+    expect(
+      updates
+        .filter(update => update.sessionUpdate === 'agent_message_chunk')
+        .map(update => update.content?.text)
+        .join('')
+    ).toBe('Orion · ' + inputs.join(' → ') + '\n完成');
+    assertProtocol(peer);
+    expect(await peer.exit()).toBe(0);
   });
 
   test('applies the selected model and scopes permission changes to one editor session', async () => {
