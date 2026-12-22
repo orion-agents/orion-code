@@ -1396,6 +1396,43 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     }
   });
 
+  test('delivers an MCP result at the frame limit through ACP', async () => {
+    const peer = client();
+    await initialize(peer);
+    const { sessionId } = await peer.request<NewSessionResponse>('session/new', {
+      cwd: project,
+      mcpServers: [
+        {
+          name: 'proof',
+          command: process.execPath,
+          args: [join(__dirname, 'fixtures', 'mcp-stdio-frames.cjs')],
+          env: [],
+        },
+      ],
+    });
+    await expect(prompt(peer, sessionId, 'ACP_MCP_FIXTURE use proof echo')).resolves.toEqual({
+      stopReason: 'end_turn',
+    });
+    expect(JSON.parse(mcpResultObserved ?? '{}')).toMatchObject({
+      success: true,
+      output: expect.stringContaining('FRAME_LIMIT_OK'),
+    });
+    const updates = peer.updates(sessionId);
+    const calls = updates.filter(
+      update => update.sessionUpdate === 'tool_call' && update.title === 'mcp__proof__echo'
+    );
+    expect(calls).toHaveLength(1);
+    expect(updates).toContainEqual(
+      expect.objectContaining({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: calls[0].toolCallId,
+        status: 'completed',
+      })
+    );
+    assertProtocol(peer);
+    expect(await peer.exit()).toBe(0);
+  });
+
   test('leases the session across processes and recovers an orphaned owner', async () => {
     const active = client();
     await initialize(active);
