@@ -357,6 +357,13 @@ describe('rich-text layout', () => {
     expect(textRows).toContain('- \\[x] literal');
   });
 
+  it('keeps a standalone shortcut reference link distinct from a task marker', () => {
+    const doc = parseRichText('- [x]\n\n[x]: https://example.com/docs');
+    const rows = layoutRichText(doc, { width: 50, theme: themeResolver });
+    expect(rows[0].map(span => span.text).join('')).toBe('- x');
+    expect(rows[0].find(span => span.text === 'x')?.style.underline).toBe(true);
+  });
+
   it('uses distinct semantic styles for inline code and links', () => {
     const doc = parseRichText('Use `openhorse` and [docs](https://example.com).');
     const rows = layoutRichText(doc, { width: 80, theme: themeResolver });
