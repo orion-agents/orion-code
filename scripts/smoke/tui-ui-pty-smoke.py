@@ -54,6 +54,8 @@ CLIPBOARD_MARKDOWN = """# Markdown Heading
 > quoted text
 
 - list item
+- [x] verified fixture
+- [ ] pending fixture
 
 1. first ordered item
 2. second ordered item
@@ -1610,6 +1612,8 @@ def main() -> int:
             "italic",
             "inline code",
             "docs",
+            "- [x] verified fixture",
+            "- [ ] pending fixture",
             "const answer = 42;",
             'print("python block")',
             "added line",
@@ -1663,6 +1667,18 @@ def main() -> int:
 
         draft_caret = wait_for_copy_draft_caret("Before copy")
         expect_clipboard(CLIPBOARD_MARKDOWN, "Completed Markdown reply")
+        saved = [
+            json.loads(line).get("event", {}).get("payload", {})
+            for log in (project_storage / "threads-v2").glob("*.events.v1.jsonl")
+            for line in log.read_text(encoding="utf-8").splitlines()
+            if "verified fixture" in line
+        ]
+        if not any(
+            payload.get("type") == "item.completed"
+            and payload["data"].get("content") == CLIPBOARD_MARKDOWN
+            for payload in saved
+        ):
+            raise AssertionError("The saved Markdown reply lost task markers or other source text")
         wait_for_visible("Copied last message to clipboard", "Copy success feedback")
         if wait_for_copy_draft_caret("After copy") != draft_caret:
             raise AssertionError("Copy changed the original draft caret")

@@ -141,15 +141,27 @@ function parseHeading(token: Tokens.Heading): RichTextBlock {
 
 function parseList(token: Tokens.List, depth: number): RichTextBlock {
   const items = (token.items ?? []).map(item => {
-    const subBlocks: RichTextBlock[] = [];
-    for (const subToken of item.tokens ?? []) {
-      const block = tokenToBlock(subToken, depth + 1);
+    const tokens = item.tokens ?? [];
+    const first = tokens[0];
+    const label = first?.type === 'text' || first?.type === 'paragraph' ? first : undefined;
+    // Marked leaves a marker on a line by itself as text when there is no trailing space.
+    const marker = !item.task && label ? /^\[([ xX])\]$/u.exec(label.text) : null;
+    const inline =
+      label && 'tokens' in label && label.tokens?.length === 1 ? label.tokens[0] : undefined;
+    const bareMarker = inline?.type === 'text' ? marker : null;
+    const checked = bareMarker ? bareMarker[1] !== ' ' : item.checked;
+    const blocks: RichTextBlock[] = [];
+    for (const subToken of bareMarker ? tokens.slice(1) : tokens) {
+      const block =
+        marker && subToken === label && inline?.type === 'link'
+          ? { type: 'paragraph' as const, spans: parseInlineTokens([inline], depth + 1) }
+          : tokenToBlock(subToken, depth + 1);
       if (block) {
-        if (Array.isArray(block)) subBlocks.push(...block);
-        else subBlocks.push(block);
+        if (Array.isArray(block)) blocks.push(...block);
+        else blocks.push(block);
       }
     }
-    return subBlocks;
+    return { blocks, checked };
   });
   return { type: 'list', ordered: token.ordered, items };
 }

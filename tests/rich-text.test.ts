@@ -324,6 +324,46 @@ describe('rich-text layout', () => {
     for (const row of textRows) expect(stringWidth(row)).toBeLessThanOrEqual(18);
   });
 
+  it('preserves Markdown completion status and alignment in nested task lists', () => {
+    const doc = parseRichText(
+      [
+        '- [x] checked',
+        '  - [ ]',
+        '  - [ ] pending with enough words to wrap',
+        '- regular item',
+        '',
+        'After the list.',
+      ].join('\n')
+    );
+    const rows = layoutRichText(doc, { width: 23, theme: themeResolver });
+    const textRows = rows.map(row => row.map(span => span.text).join(''));
+    expect(textRows[0]).toBe('- [x] checked');
+    expect(textRows[1].trim()).toBe('- [ ]');
+    expect(textRows[2]).toBe('      - [ ] pending');
+    expect(textRows[3]).toMatch(/^ {12}\S/);
+    expect(textRows).toContain('- regular item');
+    expect(textRows.at(-1)).toBe('After the list.');
+    for (const row of textRows) expect(stringWidth(row)).toBeLessThanOrEqual(23);
+  });
+
+  it('keeps an empty task marker above block content and preserves literal brackets', () => {
+    const doc = parseRichText(
+      ['- [X]', '', '  ```sh', '  npm test', '  ```', '', '- \\[x] literal'].join('\n')
+    );
+    const rows = layoutRichText(doc, { width: 50, theme: themeResolver, nativeWrap: true });
+    const textRows = rows.map(row => row.map(span => span.text).join(''));
+    expect(textRows[0].trim()).toBe('- [x]');
+    expect(textRows.find(row => row.includes('npm test'))).toMatch(/^ {6}/);
+    expect(textRows).toContain('- \\[x] literal');
+  });
+
+  it('keeps a standalone shortcut reference link distinct from a task marker', () => {
+    const doc = parseRichText('- [x]\n\n[x]: https://example.com/docs');
+    const rows = layoutRichText(doc, { width: 50, theme: themeResolver });
+    expect(rows[0].map(span => span.text).join('')).toBe('- x');
+    expect(rows[0].find(span => span.text === 'x')?.style.underline).toBe(true);
+  });
+
   it('uses distinct semantic styles for inline code and links', () => {
     const doc = parseRichText('Use `openhorse` and [docs](https://example.com).');
     const rows = layoutRichText(doc, { width: 80, theme: themeResolver });

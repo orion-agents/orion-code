@@ -24,7 +24,7 @@ export interface DiffLine {
 export type RichTextBlock =
   | { type: 'paragraph'; spans: RichTextSpan[] }
   | { type: 'heading'; level: number; spans: RichTextSpan[] }
-  | { type: 'list'; ordered: boolean; items: RichTextBlock[][] }
+  | { type: 'list'; ordered: boolean; items: { blocks: RichTextBlock[]; checked?: boolean }[] }
   | { type: 'quote'; blocks: RichTextBlock[] }
   | { type: 'code'; language?: string; lines: string[] }
   | { type: 'diff'; lines: DiffLine[] }
