@@ -15,8 +15,8 @@ import { loadGoal } from '../services/goal-storage';
 import { LLMService, type Message, type StructuredOutputSchema } from '../services/llm';
 import { redactTraceText } from '../services/redaction';
 import {
+  loadLegacySessionModelHistory,
   loadSessionHarnessState,
-  readSessionMessages,
   updateSessionThreadReadModel,
 } from '../services/session-storage';
 import { lookupProfile } from '../services/model-registry';
@@ -84,7 +84,6 @@ import {
 } from './plan-review';
 import { MAX_TODOS, MAX_TODO_TEXT } from '../tools/todo';
 import type { TodoItem } from '../framework/tool-state';
-import { normalizeSessionModelHistoryV1 } from './session-history-recovery';
 import {
   createAuthoritySnapshotV1,
   createExecutionPolicySnapshotV1,
@@ -204,7 +203,7 @@ export function createProductOrionRuntimeV1(
     },
     projectPath: options.cwd,
     loadImportedHistory: () =>
-      legacyHistory(sessionId).filter(message => message.role !== 'system'),
+      loadLegacySessionModelHistory(sessionId).filter(message => message.role !== 'system'),
     taskContext: {
       cwd: options.cwd,
       modelId: initialModel.modelId,
@@ -826,7 +825,7 @@ async function buildProductMessages(
 }> {
   const projection = eventStore.loadProjection();
   const durable = latestDurableHistory(projection);
-  const history = durable ?? legacyHistory(sessionId);
+  const history = durable ?? loadLegacySessionModelHistory(sessionId);
   const withoutOldSystem = history.filter(message => message.role !== 'system');
   refreshProjectInstructions(options.store, options.cwd);
   const snapshot = options.store.getSnapshot();
@@ -1265,18 +1264,6 @@ function projectPlanReceipt(
     planReturnMode: receipt.returnMode === 'auto' ? 'auto' : 'interactive',
     currentPlan: reviewStatus === 'cancelled' ? null : receipt.plan,
   });
-}
-
-function legacyHistory(sessionId: string): Message[] {
-  return normalizeSessionModelHistoryV1(
-    readSessionMessages(sessionId).map(message => ({
-      role: message.role,
-      content: message.modelVisibleContent ?? message.content,
-      ...(message.toolCallId ? { tool_call_id: message.toolCallId } : {}),
-      ...(message.tool_calls ? { tool_calls: structuredClone(message.tool_calls) } : {}),
-    })),
-    'legacy'
-  ).messages.map(message => ({ ...message }));
 }
 
 function isMessage(value: unknown): value is Message {

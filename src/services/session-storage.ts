@@ -3179,6 +3179,17 @@ export function loadSessionHistory(sessionId: string): Message[] {
   );
 }
 
+/** Read the legacy model context for a Thread that has yet to commit its own history. */
+export function loadLegacySessionModelHistory(sessionId: string): Message[] {
+  return (
+    withLockedSession(sessionId, session => {
+      const messages = readSessionMessagesForSession(session);
+      const checkpoint = loadCompactCheckpointForSession(session, messages);
+      return restoreLegacyModelHistory(sessionId, session, messages, checkpoint);
+    }) ?? []
+  );
+}
+
 export interface SessionHistoryLoadResult {
   readonly messages: readonly Message[];
   readonly source: SessionHistoryResolvedSourceV1;
