@@ -1,15 +1,9 @@
 import { Buffer } from 'buffer';
-import {
-  constants,
-  existsSync,
-  statSync,
-  watch as watchFilesystem,
-  type BigIntStats,
-  type FSWatcher,
-} from 'fs';
+import { constants, watch as watchFilesystem, type BigIntStats, type FSWatcher } from 'fs';
 import { open, readdir, realpath, stat } from 'fs/promises';
 import { homedir } from 'os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { setTimeout as delay } from 'timers/promises';
 import { load as loadYaml } from 'js-yaml';
 import { getConfigHome } from '../../product/paths';
 import { digestRuntimeValue } from '../protocol/canonical';
@@ -38,6 +32,7 @@ const DEFAULT_MAX_SKILLS = 2_048;
 const DEFAULT_MAX_RESOURCE_FILES = 2_048;
 const DEFAULT_MAX_WATCH_PATHS = 1_024;
 const DEFAULT_WATCH_DEBOUNCE_MS = 25;
+const DEFAULT_ROOT_SCAN_TIMEOUT_MS = 5_000;
 const FRONTMATTER_CHUNK_BYTES = 512;
 const OMITTED_RESOURCE_NAMES = new Set(['.DS_Store']);
 const OMITTED_RESOURCE_DIRECTORIES = new Set(['.git', 'node_modules']);
@@ -78,6 +73,7 @@ export interface FilesystemSkillProviderOptionsV1 {
   readonly maxSkills?: number;
   readonly maxResourceFiles?: number;
   readonly maxWatchPaths?: number;
+  readonly rootScanTimeoutMs?: number;
 }
 
 export interface ProductionFilesystemSkillProviderOptionsV1
@@ -87,6 +83,7 @@ export interface FilesystemSkillProviderStatsV1 {
   readonly version: 1;
   readonly catalogScans: number;
   readonly rootsObserved: number;
+  readonly rootScanTimeouts: number;
   readonly skillFilesObserved: number;
   readonly frontmatterPrefixReads: number;
   readonly frontmatterPrefixBytes: number;
@@ -104,6 +101,7 @@ export interface FilesystemSkillProviderStatsV1 {
 interface MutableProviderStats {
   catalogScans: number;
   rootsObserved: number;
+  rootScanTimeouts: number;
   skillFilesObserved: number;
   frontmatterPrefixReads: number;
   frontmatterPrefixBytes: number;
@@ -138,15 +136,20 @@ interface SkillRecordV1 {
 interface RootReceiptV1 {
   readonly pathDigest: string;
   readonly sourceScope: FilesystemSkillSourceScopeV1;
-  readonly state: 'missing' | 'observed' | 'incomplete';
+  readonly state: 'missing' | 'observed' | 'incomplete' | 'timed_out';
   readonly skillCount: number;
 }
 
 interface ScanResultV1 {
   readonly records: readonly SkillRecordV1[];
   readonly receipt: RootReceiptV1;
-  readonly watchPaths: readonly string[];
+  readonly watchTargets: readonly SkillWatchTarget[];
   readonly complete: boolean;
+}
+
+interface SkillWatchTarget {
+  readonly path: string;
+  readonly child?: string;
 }
 
 interface FrontmatterResultV1 {
@@ -189,14 +192,17 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
   private readonly maxSkills: number;
   private readonly maxResourceFiles: number;
   private readonly maxWatchPaths: number;
+  private readonly rootScanTimeoutMs: number;
   private readonly listeners = new Set<(value: SkillInvalidationV1) => void>();
   private readonly watchers = new Map<string, FilesystemSkillWatchHandleV1>();
   private watchTargets = new Map<string, ReadonlySet<string> | null>();
+  private readonly observedWatchTargets = new Map<string, readonly SkillWatchTarget[]>();
   private readonly records = new Map<string, SkillRecordV1>();
   private readonly resourceManifests = new Map<string, ReadonlyMap<string, ResourceRecordV1>>();
   private readonly mutableStats: MutableProviderStats = {
     catalogScans: 0,
     rootsObserved: 0,
+    rootScanTimeouts: 0,
     skillFilesObserved: 0,
     frontmatterPrefixReads: 0,
     frontmatterPrefixBytes: 0,
@@ -245,6 +251,10 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
       options.maxWatchPaths ?? DEFAULT_MAX_WATCH_PATHS,
       'maxWatchPaths'
     );
+    this.rootScanTimeoutMs = integerOption(
+      options.rootScanTimeoutMs ?? DEFAULT_ROOT_SCAN_TIMEOUT_MS,
+      'rootScanTimeoutMs'
+    );
   }
 
   async list(scope: SkillScopeV1, signal: AbortSignal): Promise<SkillObservationV1> {
@@ -260,10 +270,11 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
         scans.push(emptyScan(root, 'incomplete', false));
         continue;
       }
-      const scan = await this.scanRoot(root, remaining, signal);
+      const scan = await this.scanRootBeforeDeadline(root, remaining, signal);
       scans.push(scan);
       skillCount += scan.records.length;
     }
+    throwIfAborted(signal);
 
     const records = scans
       .flatMap(scan => scan.records)
@@ -303,10 +314,10 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
       complete,
       descriptors,
     });
-    this.reconcileWatchers([
-      ...this.roots.map(root => root.path),
-      ...scans.flatMap(scan => scan.watchPaths),
-    ]);
+    for (const scan of scans) {
+      this.observedWatchTargets.set(scan.receipt.pathDigest, scan.watchTargets);
+    }
+    this.reconcileWatchers();
     return observation;
   }
 
@@ -403,7 +414,7 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
       },
     };
     signal.addEventListener('abort', onAbort, { once: true });
-    this.reconcileWatchers(this.roots.map(root => root.path));
+    this.reconcileWatchers();
     return subscription;
   }
 
@@ -415,6 +426,28 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
     });
   }
 
+  private async scanRootBeforeDeadline(
+    root: NormalizedRootV1,
+    remaining: number,
+    signal: AbortSignal
+  ): Promise<ScanResultV1> {
+    const lifecycle = new AbortController();
+    const scanSignal = AbortSignal.any([lifecycle.signal, signal]);
+    const timeout = delay(this.rootScanTimeoutMs, undefined, { signal: scanSignal }).then(() => {
+      this.mutableStats.rootScanTimeouts++;
+      return emptyScan(root, 'timed_out', false);
+    });
+    try {
+      return await Promise.race([this.scanRoot(root, remaining, scanSignal), timeout]);
+    } catch (error) {
+      throwIfAborted(signal);
+      throw error;
+    } finally {
+      // A native lookup may still finish later. It cannot publish a catalog or a watcher.
+      lifecycle.abort();
+    }
+  }
+
   private async scanRoot(
     root: NormalizedRootV1,
     remaining: number,
@@ -423,7 +456,9 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
     this.mutableStats.rootsObserved++;
     try {
       const rootRealPath = await realpath(root.path);
+      throwIfAborted(signal);
       const rootStats = await stat(rootRealPath);
+      throwIfAborted(signal);
       if (!rootStats.isDirectory() && !rootStats.isFile()) {
         return emptyScan(root, 'incomplete', false);
       }
@@ -460,13 +495,20 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
           state: complete ? 'observed' : 'incomplete',
           skillCount: records.length,
         },
-        watchPaths: [...watchPaths],
+        watchTargets: [...watchPaths].map(path => ({ path })),
         complete,
       };
     } catch (error) {
-      return isMissing(error)
-        ? emptyScan(root, 'missing', true)
-        : emptyScan(root, 'incomplete', false);
+      throwIfAborted(signal);
+      if (!isMissing(error)) return emptyScan(root, 'incomplete', false);
+      const missing = emptyScan(root, 'missing', true);
+      const parent = dirname(root.path);
+      // A missing root can be observed through its parent without a second synchronous lookup.
+      const parentStats = await stat(parent).catch(() => undefined);
+      throwIfAborted(signal);
+      return parentStats?.isDirectory()
+        ? { ...missing, watchTargets: [{ path: parent, child: basename(root.path) }] }
+        : missing;
     }
   }
 
@@ -478,6 +520,7 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
   ): Promise<SkillRecordV1 | undefined> {
     try {
       const skillFileRealPath = await realpath(candidate);
+      throwIfAborted(signal);
       const skillDirectoryRealPath = dirname(skillFileRealPath);
       if (
         !containsPath(rootRealPath, skillDirectoryRealPath) ||
@@ -493,6 +536,7 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
         signal,
         this.mutableStats
       );
+      throwIfAborted(signal);
       const revision = frontmatter.revision;
       const fallbackName = normalizeSkillName(basename(skillDirectoryRealPath));
       const name = stringValue(frontmatter.metadata.name) || fallbackName;
@@ -537,6 +581,7 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
         skillFileRevision: revision,
       };
     } catch (error) {
+      throwIfAborted(signal);
       if (!isMissing(error)) this.mutableStats.unsafeEntriesRejected++;
       return undefined;
     }
@@ -610,19 +655,17 @@ export class FilesystemSkillProviderV1 implements SkillProviderV1 {
     );
   }
 
-  private reconcileWatchers(paths: readonly string[]): void {
+  private reconcileWatchers(): void {
     if (!this.watchEnabled || this.listeners.size === 0) return;
     const targets = new Map<string, Set<string> | null>();
-    for (const target of paths) {
-      const path = nearestWatchablePath(target);
-      if (!path) continue;
-      if (path === resolve(target)) {
+    for (const { path, child } of [...this.observedWatchTargets.values()].flat()) {
+      if (child === undefined) {
         targets.set(path, null);
       } else {
         const names = targets.get(path);
         if (names === null) continue;
         const selected = names ?? new Set<string>();
-        selected.add(basename(target));
+        selected.add(child);
         targets.set(path, selected);
       }
     }
@@ -764,18 +807,23 @@ async function skillCandidates(
   }
   const direct = join(rootRealPath, SKILL_FILE_NAME);
   try {
-    if ((await stat(direct)).isFile()) return [direct];
+    const directStats = await stat(direct);
+    throwIfAborted(signal);
+    if (directStats.isFile()) return [direct];
   } catch (error) {
     if (!isMissing(error)) throw error;
   }
   const entries = await readdir(rootRealPath, { withFileTypes: true });
+  throwIfAborted(signal);
   entries.sort((left, right) => left.name.localeCompare(right.name));
   const candidates: string[] = [];
   for (const entry of entries) {
     throwIfAborted(signal);
     const directory = join(rootRealPath, entry.name);
     try {
-      if (!(await stat(directory)).isDirectory()) continue;
+      const directoryStats = await stat(directory);
+      throwIfAborted(signal);
+      if (!directoryStats.isDirectory()) continue;
       const file = join(directory, SKILL_FILE_NAME);
       if ((await stat(file)).isFile()) candidates.push(file);
       if (candidates.length >= limit) break;
@@ -794,8 +842,9 @@ async function readFrontmatterPrefix(
   stats: MutableProviderStats
 ): Promise<FrontmatterResultV1> {
   const handle = await openNoFollow(path);
-  stats.frontmatterPrefixReads++;
   try {
+    throwIfAborted(signal);
+    stats.frontmatterPrefixReads++;
     const beforeStats = await handle.stat({ bigint: true });
     if (!beforeStats.isFile()) {
       throw new FilesystemSkillProviderError('Skill definition is not a regular file.');
@@ -814,6 +863,7 @@ async function readFrontmatterPrefix(
       const size = Math.min(bytesRead === 0 ? 8 : FRONTMATTER_CHUNK_BYTES, maxBytes - bytesRead);
       const buffer = Buffer.allocUnsafe(size);
       const result = await handle.read(buffer, 0, size, bytesRead);
+      throwIfAborted(signal);
       if (result.bytesRead === 0) break;
       chunks.push(buffer.subarray(0, result.bytesRead));
       bytesRead += result.bytesRead;
@@ -1047,24 +1097,6 @@ function defaultWatchFactory(
   return { close: () => watcher.close() };
 }
 
-function nearestWatchablePath(path: string): string | undefined {
-  let candidate = resolve(path);
-  // The parent is only needed to observe creation or replacement of this root.
-  for (let depth = 0; depth <= 1; depth++) {
-    if (existsSync(candidate)) {
-      try {
-        return statSync(candidate).isDirectory() ? candidate : dirname(candidate);
-      } catch {
-        return undefined;
-      }
-    }
-    const parent = dirname(candidate);
-    if (parent === candidate) return undefined;
-    candidate = parent;
-  }
-  return undefined;
-}
-
 function emptyScan(
   root: NormalizedRootV1,
   state: RootReceiptV1['state'],
@@ -1078,7 +1110,7 @@ function emptyScan(
       state,
       skillCount: 0,
     },
-    watchPaths: [],
+    watchTargets: [],
     complete,
   };
 }

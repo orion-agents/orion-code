@@ -260,7 +260,8 @@ export function createProductOrionRuntimeV1(
         composition,
         context.input,
         context.mode,
-        model.contextWindow
+        model.contextWindow,
+        context.abortSignal
       );
       promptState = {
         turnId: context.turnId,
@@ -816,7 +817,8 @@ async function buildProductMessages(
   composition: OrionPromptCompositionContextV1,
   input: string,
   mode: 'build' | 'plan' | 'auto' | 'goal' | 'maintenance',
-  contextWindow: number
+  contextWindow: number,
+  signal: AbortSignal
 ): Promise<{
   readonly messages: readonly Message[];
   readonly receipt: PromptAssemblyReceiptV1;
@@ -839,7 +841,7 @@ async function buildProductMessages(
   const memory = buildMemoryPromptContext(input, options.cwd).content;
   const skillCatalog = await composition.skills.observe(
     { id: `project:${digestRuntimeValue(options.cwd)}` },
-    undefined
+    signal
   );
   const skillSelection = await loadSelectedSkills(
     input,

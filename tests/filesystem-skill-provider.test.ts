@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'fs';
+import filesystemIo from 'fs/promises';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import {
@@ -46,6 +47,85 @@ afterEach(() => {
 });
 
 describe('FilesystemSkillProviderV1', () => {
+  test('keeps a healthy root available while another root is stalled and retries on the next scan', async () => {
+    const root = temporaryRoot();
+    const slow = join(root, 'aaa-slow');
+    const healthy = join(root, 'zzz-healthy');
+    writeSkill(slow, 'delayed', { name: 'delayed', description: 'Delayed sibling' });
+    writeSkill(healthy, 'ready', { name: 'ready', description: 'Healthy sibling' });
+    const actualRealpath = filesystemIo.realpath;
+    let resolveLookup!: (path: string) => void;
+    const pending = new Promise<string>(resolve => (resolveLookup = resolve));
+    const realpath = jest
+      .spyOn(filesystemIo, 'realpath')
+      .mockImplementation(async (path, options) =>
+        path === slow ? pending : actualRealpath(path, options)
+      );
+    const watched = new Set<string>();
+    const provider = createFilesystemSkillProviderV1({
+      roots: [slow, healthy].map(path => ({ path, sourceScope: 'project' as const })),
+      rootScanTimeoutMs: 250,
+      watchFactory: path => {
+        watched.add(path);
+        return { close: () => void watched.delete(path) };
+      },
+    });
+    const subscription = provider.subscribe(() => undefined, new AbortController().signal);
+    try {
+      const scope = { id: 'slow-skill-root' };
+      const first = await provider.list(scope, AbortSignal.timeout(1_200));
+      expect(first.complete).toBe(false);
+      expect(first.descriptors.map(skill => skill.name)).toEqual(['ready']);
+      expect(watched).toContain(healthy);
+      expect(watched).not.toContain(slow);
+      expect(provider.stats()).toMatchObject({ rootScanTimeouts: 1, skillFilesObserved: 1 });
+
+      realpath.mockRestore();
+      resolveLookup(await actualRealpath(slow));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(provider.stats().skillFilesObserved).toBe(1);
+      expect(watched).not.toContain(slow);
+
+      const next = await provider.list(scope, AbortSignal.timeout(1_200));
+      expect(next.complete).toBe(true);
+      expect(next.descriptors.map(skill => skill.name)).toEqual(['delayed', 'ready']);
+      expect(watched).toContain(slow);
+    } finally {
+      realpath.mockRestore();
+      resolveLookup(slow);
+      await subscription.dispose();
+    }
+  });
+
+  test('cancels a root lookup promptly and preserves the previous catalog', async () => {
+    const root = temporaryRoot();
+    writeSkill(root, 'ready', { name: 'ready', description: 'Prior catalog' });
+    const provider = createFilesystemSkillProviderV1({
+      roots: [{ path: root, sourceScope: 'project' }],
+      watch: false,
+      rootScanTimeoutMs: 1_000,
+    });
+    const scope = { id: 'cancel-skill-discovery' };
+    const previous = await provider.list(scope, new AbortController().signal);
+    const actualRealpath = filesystemIo.realpath;
+    let resolveLookup!: (path: string) => void;
+    const pending = new Promise<string>(resolve => (resolveLookup = resolve));
+    const realpath = jest.spyOn(filesystemIo, 'realpath').mockReturnValueOnce(pending);
+    const controller = new AbortController();
+    const reason = new Error('stopped by user');
+    try {
+      const scan = provider.list(scope, controller.signal);
+      controller.abort(reason);
+      await expect(scan).rejects.toBe(reason);
+      expect(provider.stats().rootScanTimeouts).toBe(0);
+      const skill = await provider.get(previous.descriptors[0].id, new AbortController().signal);
+      expect(skill?.name).toBe('ready');
+    } finally {
+      realpath.mockRestore();
+      resolveLookup(await actualRealpath(root));
+    }
+  });
+
   test('observes builtin, user, configured, and project descriptors without loading bodies', async () => {
     const root = temporaryRoot();
     const cwd = join(root, 'project');
