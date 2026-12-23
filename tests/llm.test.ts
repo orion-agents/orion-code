@@ -25,6 +25,10 @@ import { diagnoseProviderError } from '../src/services/provider-diagnostics';
 // Skip real API tests if no API key is available
 const hasApiKey = Boolean(process.env.ORION_CODE_API_KEY);
 
+function streamEvent(response: ServerResponse, event: object): void {
+  response.write('data: ' + JSON.stringify(event) + '\n\n');
+}
+
 describe('LLMService', () => {
   describe('toOpenAIMessages (internal)', () => {
     test('converts simple messages', () => {
@@ -990,6 +994,95 @@ describe('LLMService', () => {
           await expect(
             llm.chatStream([{ role: 'user', content: 'Test regular SSE traffic.' }])
           ).resolves.toMatchObject({ content: 'aaaaaaa', finishReason: 'stop' });
+          expect(requests).toBe(1);
+        }
+      );
+    });
+
+    test.each(['', 'Partial'] as const)('ignores SSE keepalives after %j', async partial => {
+      let requests = 0;
+      let firstConnectionClosed = false;
+      await withProvider(
+        response => {
+          if (++requests === 1) {
+            if (partial) streamText(response, partial);
+            const timer = setInterval(() => {
+              streamEvent(response, { type: 'ping' });
+              streamEvent(response, { id: 'same-id', model: 'fixture', choices: [] });
+              streamEvent(response, { choices: [{ delta: { role: 'assistant', content: '' } }] });
+            }, 30);
+            response.once('close', () => {
+              clearInterval(timer);
+              firstConnectionClosed = true;
+            });
+            return;
+          }
+          streamText(response, partial + ' Recovered.', true);
+        },
+        async llm => {
+          const received: string[] = [];
+          await expect(
+            llm.chatStream(
+              [{ role: 'user', content: 'Test metadata during a stalled stream.' }],
+              chunk => received.push(chunk),
+              undefined,
+              { abortSignal: AbortSignal.timeout(1800) }
+            )
+          ).resolves.toMatchObject({ content: partial + ' Recovered.', finishReason: 'stop' });
+          expect(received.join('')).toBe(partial + ' Recovered.');
+          expect(requests).toBe(2);
+          expect(firstConnectionClosed).toBe(true);
+        }
+      );
+    });
+
+    test('counts reasoning and tool fragments as progress with no visible text', async () => {
+      let requests = 0;
+      const reasoning = jest.fn();
+      await withProvider(
+        response => {
+          requests++;
+          const frames = [
+            { delta: { reasoning_content: 'first' } },
+            { delta: { reasoning_content: 'next' } },
+            {
+              delta: {
+                tool_calls: [
+                  { index: 0, id: 'call_read', function: { name: 'read_file', arguments: '{' } },
+                ],
+              },
+            },
+            {
+              delta: { tool_calls: [{ index: 0, function: { arguments: '"file":"sample.txt"' } }] },
+            },
+            { delta: { tool_calls: [{ index: 0, function: { arguments: '}' } }] } },
+            { finish_reason: 'tool_calls' },
+          ];
+          let index = 0;
+          const timer = setInterval(() => {
+            streamEvent(response, { choices: [frames[index++]] });
+            if (index === frames.length) {
+              clearInterval(timer);
+              response.end('data: [DONE]\n\n');
+            }
+          }, 100);
+          response.once('close', () => clearInterval(timer));
+        },
+        async llm => {
+          await expect(
+            llm.chatStream([{ role: 'user', content: 'Test long tool streams.' }], {
+              onThinkingText: reasoning,
+            })
+          ).resolves.toMatchObject({
+            finishReason: 'tool_calls',
+            toolCalls: [
+              {
+                id: 'call_read',
+                function: { name: 'read_file', arguments: '{"file":"sample.txt"}' },
+              },
+            ],
+          });
+          expect(reasoning.mock.calls).toEqual([['first'], ['next']]);
           expect(requests).toBe(1);
         }
       );
