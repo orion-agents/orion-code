@@ -85,6 +85,10 @@ class FixtureProvider(BaseHTTPRequestHandler):
                 return tool_calls([("write_file", {"path": "local.ts", "content": "local after\n"})])
             if scenario in {"RSI_CASE_READ_SKIPPED", "RSI_CASE_READ_WRONG", "RSI_CASE_READ_PARTIAL"}:
                 if candidate:
+                    if scenario != "RSI_CASE_READ_SKIPPED":
+                        return tool_calls([("read_file", {
+                            "path": "./already-clean.ts", "offset": 1, "maxLines": 3,
+                        })])
                     return tool_calls([("read_file", {"path": "already-clean.ts"})])
                 if scenario == "RSI_CASE_READ_WRONG":
                     return tool_calls([("read_file", {"path": "twin.ts"})])
