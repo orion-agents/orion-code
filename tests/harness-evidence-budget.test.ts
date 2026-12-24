@@ -1,4 +1,5 @@
 import { buildHarnessContext } from '../src/harness/assembler';
+import { createContextCapsule } from '../src/harness/capsule';
 import { buildEvidenceIndex, estimateTokens } from '../src/harness/evidence';
 import type { ContextLedgerEntry, EvidenceRecord, HarnessState } from '../src/harness/types';
 
@@ -86,5 +87,80 @@ describe('Context Harness evidence accounting', () => {
       ])
     );
     expect(state.rootObjective).toBe(objective);
+  });
+
+  it('references exact instruction copies while keeping their section and evidence identity', () => {
+    const activeInstruction = 'Report the last result without rerunning the test.';
+    const requirement: EvidenceRecord = {
+      id: 'ledger:current',
+      kind: 'requirement',
+      content: activeInstruction,
+      source: 'ledger',
+      importance: 3,
+      createdAt: 1,
+      tokenEstimate: estimateTokens(activeInstruction),
+      tags: [],
+    };
+    const state: HarnessState = {
+      ledger: [],
+      rootObjective: 'Fix the report generator.',
+      activeInstruction,
+      activeConstraints: [activeInstruction, activeInstruction.toLowerCase()],
+      nonGoals: [activeInstruction, 'Do not alter the test.'],
+      capsule: {
+        ...createContextCapsule(undefined, []),
+        nextAction: `Address current instruction: ${activeInstruction}`,
+      },
+      evidenceIndex: [
+        requirement,
+        { ...requirement, id: 'ledger:test', kind: 'tool_result', toolName: 'exec_command' },
+      ],
+      updatedAt: 1,
+    };
+
+    const result = buildHarnessContext(state, 'gpt-4o');
+
+    expect(result.text).toContain(`Active instruction: ${activeInstruction}`);
+    expect(result.text).toContain('Active constraints:\n- [same as Active instruction]');
+    expect(result.text).toContain(`- ${activeInstruction.toLowerCase()}`);
+    expect(result.text).toContain(
+      'Non-goals:\n- [same as Active instruction]\n- Do not alter the test.'
+    );
+    expect(result.text).toContain('Next action: Address the active instruction above.');
+    expect(result.text).toContain('- (ledger:current) [requirement] [same as Active instruction]');
+    expect(result.text).toContain(
+      `- (ledger:test) [tool_result] ${activeInstruction} (tool=exec_command)`
+    );
+    expect(result.stats.includedEvidence).toContainEqual(
+      expect.objectContaining({ id: requirement.id, kind: 'requirement' })
+    );
+    expect(state.evidenceIndex?.[0].content).toBe(activeInstruction);
+  });
+
+  it('retains additional instructions and uses ordinary compaction for a truncated source', () => {
+    const activeInstruction = 'Keep the existing case and punctuation in the report. '
+      .repeat(8)
+      .trim();
+    const nextAction = 'Write the final report to artifacts/report.md.';
+    const result = buildHarnessContext(
+      {
+        ledger: [],
+        rootObjective: 'Fix the report generator.',
+        activeInstruction,
+        activeConstraints: [
+          activeInstruction,
+          'Keep the existing case and punctuation in the report?',
+        ],
+        capsule: { ...createContextCapsule(undefined, []), nextAction },
+        updatedAt: 1,
+      },
+      'gpt-4o'
+    );
+
+    expect(result.text).toMatch(/Active instruction: .+\[full-ref:/);
+    expect(result.text).toMatch(/Active constraints:\n- .+\[full-ref:/);
+    expect(result.text).toContain('- Keep the existing case and punctuation in the report?');
+    expect(result.text).toContain(`Next action: ${nextAction}`);
+    expect(result.text).not.toContain('[same as Active instruction]');
   });
 });

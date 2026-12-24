@@ -27,7 +27,10 @@ function contentHash(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-function compact(text: string, max = 220): string {
+const ACTIVE_INSTRUCTION_REFERENCE = '[same as Active instruction]';
+
+function compact(text: string, max = 220, referenceableInstruction?: string): string {
+  if (text === referenceableInstruction) return ACTIVE_INSTRUCTION_REFERENCE;
   const normalized = text.replace(/\s+/g, ' ').trim();
   if (normalized.length <= max) return normalized;
   const reference = contentHash(normalized).slice(0, 16);
@@ -56,12 +59,18 @@ function sectionManifestEntry(
   };
 }
 
-function pushList(lines: string[], title: string, values: string[] | undefined, limit = 8): void {
+function pushList(
+  lines: string[],
+  title: string,
+  values: string[] | undefined,
+  limit = 8,
+  referenceableInstruction?: string
+): void {
   const items = (values ?? []).filter(Boolean).slice(0, limit);
   if (items.length === 0) return;
   lines.push(`${title}:`);
   for (const item of items) {
-    lines.push(`- ${compact(item)}`);
+    lines.push(`- ${compact(item, 220, referenceableInstruction)}`);
   }
 }
 
@@ -93,7 +102,7 @@ function relevantTools(
     );
 }
 
-function evidenceLine(record: EvidenceRecord): string {
+function evidenceLine(record: EvidenceRecord, referenceableInstruction?: string): string {
   const suffix = [
     record.path ? `path=${record.path}` : '',
     record.toolName ? `tool=${record.toolName}` : '',
@@ -101,7 +110,8 @@ function evidenceLine(record: EvidenceRecord): string {
   ]
     .filter(Boolean)
     .join(' ');
-  return `- (${record.id}) [${record.kind}] ${compact(record.content, 320)}${suffix ? ` (${suffix})` : ''}`;
+  const instruction = record.kind === 'requirement' ? referenceableInstruction : undefined;
+  return `- (${record.id}) [${record.kind}] ${compact(record.content, 320, instruction)}${suffix ? ` (${suffix})` : ''}`;
 }
 
 export function buildHarnessContext(
@@ -145,11 +155,19 @@ export function buildHarnessContext(
 
   const rootObjective = state.rootObjective ?? contract?.objective;
   const activeInstruction = state.activeInstruction ?? contract?.userIntent;
+  const displayedInstruction = activeInstruction && compact(activeInstruction, 320);
+  // Use a reference only when the entire original text is already visible.
+  const referenceableInstruction =
+    displayedInstruction &&
+    displayedInstruction === activeInstruction &&
+    displayedInstruction.length > ACTIVE_INSTRUCTION_REFERENCE.length
+      ? displayedInstruction
+      : undefined;
   const latestIntent = state.intentHistory?.[state.intentHistory.length - 1];
   const coreLines: string[] = ['[Orion Code Context Harness v2]'];
   coreLines.push(`Task epoch: ${state.taskEpoch ?? 1}`);
   if (rootObjective) coreLines.push(`Root objective: ${compact(rootObjective, 260)}`);
-  if (activeInstruction) coreLines.push(`Active instruction: ${compact(activeInstruction, 320)}`);
+  if (displayedInstruction) coreLines.push(`Active instruction: ${displayedInstruction}`);
   if (latestIntent) {
     coreLines.push(
       `Latest intent: ${latestIntent.kind} (${Math.round(latestIntent.confidence * 100)}%, ${latestIntent.reason})`
@@ -161,10 +179,22 @@ export function buildHarnessContext(
       `Capability profile: v${profile.revision} model=${profile.model.id} mode=${profile.permission.mode} tools=${profile.tools.length} ref=${profile.fingerprint.slice(0, 16)}`
     );
   }
-  pushList(coreLines, 'Active constraints', state.activeConstraints ?? contract?.constraints, 8);
-  pushList(coreLines, 'Non-goals', state.nonGoals ?? contract?.prohibitions, 8);
-  pushList(coreLines, 'Open questions', state.openQuestions, 6);
-  pushList(coreLines, 'Success criteria', contract?.successCriteria, 6);
+  pushList(
+    coreLines,
+    'Active constraints',
+    state.activeConstraints ?? contract?.constraints,
+    8,
+    referenceableInstruction
+  );
+  pushList(
+    coreLines,
+    'Non-goals',
+    state.nonGoals ?? contract?.prohibitions,
+    8,
+    referenceableInstruction
+  );
+  pushList(coreLines, 'Open questions', state.openQuestions, 6, referenceableInstruction);
+  pushList(coreLines, 'Success criteria', contract?.successCriteria, 6, referenceableInstruction);
 
   if (options.includeTaskTodos) {
     const todos = state.taskTodos ?? [];
@@ -215,7 +245,13 @@ export function buildHarnessContext(
         coreLines.push(`- Warning: ${compact(item)}`);
     }
     if (state.capsule.nextAction) {
-      coreLines.push(`Next action: ${compact(state.capsule.nextAction, 240)}`);
+      const nextAction = state.capsule.nextAction;
+      const repeatsInstruction =
+        referenceableInstruction &&
+        nextAction === `Address current instruction: ${referenceableInstruction}`;
+      coreLines.push(
+        `Next action: ${repeatsInstruction ? 'Address the active instruction above.' : compact(nextAction, 240)}`
+      );
     }
   }
 
@@ -257,7 +293,7 @@ export function buildHarnessContext(
   const omittedEvidence: PromptAssemblyStats['omittedEvidence'] = [];
   let usedEvidenceTokens = 0;
   for (const record of rankedEvidence) {
-    const line = evidenceLine(record);
+    const line = evidenceLine(record, referenceableInstruction);
     // Charge exactly what reaches the prompt after render-time compaction.
     const tokens = estimateTokens(line);
     if (usedEvidenceTokens + tokens <= evidenceBudgetTokens) {
