@@ -30,6 +30,8 @@ const EXEC_COMMAND_MIN_TIMEOUT_MS = 1;
 const EXEC_COMMAND_MAX_TIMEOUT_MS = 600_000;
 const EXEC_COMMAND_MIN_OUTPUT_BYTES = 1024;
 const EXEC_COMMAND_MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
+// Leave room for status, summaries and budget metadata in the 2 KiB recovery receipt.
+const FAILED_INLINE_OUTPUT_BYTES = 1280;
 
 /**
  * v0.5.8 TOOL-01: per-channel out-of-band evidence cap. The first N bytes of
@@ -205,13 +207,14 @@ function storeOutputEvidence(
   projectRoot: string,
   stdout: CommandOutputBuffer,
   stderr: CommandOutputBuffer,
-  previewLimits?: Record<ToolOutputChannel, number>
+  previewLimits?: Record<ToolOutputChannel, number>,
+  retainBoth = false
 ): ShellOutputEvidence | undefined {
   const captureChannel = (
     channel: ToolOutputChannel,
     buffer: CommandOutputBuffer
   ): ShellOutputChannelEvidence | undefined => {
-    const previewLimit = previewLimits?.[channel] ?? ARTIFACT_THRESHOLD;
+    const previewLimit = retainBoth ? 0 : (previewLimits?.[channel] ?? ARTIFACT_THRESHOLD);
     if (!buffer.truncated && buffer.bytes <= Math.min(ARTIFACT_THRESHOLD, previewLimit)) {
       return undefined;
     }
@@ -459,7 +462,19 @@ async function execCommand(
       }
       const failure =
         interrupted || code !== 0 ? failedOutput(stdout, stderr, maxBytes) : undefined;
-      const evidence = storeOutputEvidence(projectRoot, stdout, stderr, failure?.previewLimits);
+      const retainFailedStreams =
+        failure !== undefined &&
+        interrupted === null &&
+        code !== null &&
+        (failure.output.length > FAILED_INLINE_OUTPUT_BYTES ||
+          Buffer.byteLength(JSON.stringify(failure.output)) > FAILED_INLINE_OUTPUT_BYTES);
+      const evidence = storeOutputEvidence(
+        projectRoot,
+        stdout,
+        stderr,
+        failure?.previewLimits,
+        retainFailedStreams
+      );
       if (failure) {
         const error =
           interrupted === 'aborted'
