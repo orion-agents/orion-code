@@ -63,4 +63,42 @@ describe('read_file byte-limited pagination', () => {
     });
     expect(await read({ offset: 3 })).toMatchObject({ success: true, output: 'last' });
   });
+
+  it.each(['first\nlast\n', 'first\r\nlast\r\n'])(
+    'includes a final newline at the line limit (%j)',
+    async source => {
+      writeFileSync(join(dir, 'fixture.txt'), source);
+
+      expect(await read({ maxLines: 2 })).toMatchObject({
+        success: true,
+        output: source,
+        metadata: { readFilePage: { startLine: 1, endLine: 3, totalLines: 3 } },
+      });
+    }
+  );
+
+  it('retains a real unread blank line before the final newline', async () => {
+    const source = 'first\nlast\n\n';
+    writeFileSync(join(dir, 'fixture.txt'), source);
+
+    const first = await read({ maxLines: 2 });
+    const remaining = await read({ offset: 3, maxLines: 1 });
+
+    expect(first.metadata?.readFilePage).toMatchObject({ startLine: 1, endLine: 2, totalLines: 4 });
+    expect(remaining).toMatchObject({ success: true, output: '\n' });
+    expect(first.output.split('\n\n[... truncated')[0] + '\n' + remaining.output).toBe(source);
+  });
+
+  it('includes the final newline only when it fits the byte limit', async () => {
+    const fits = 'a'.repeat(MAX_BYTES - 1) + '\n';
+    writeFileSync(join(dir, 'fixture.txt'), fits);
+    expect(await read({ maxLines: 1 })).toMatchObject({ success: true, output: fits });
+
+    const atLimit = 'a'.repeat(MAX_BYTES);
+    writeFileSync(join(dir, 'fixture.txt'), atLimit + '\n');
+    expect(await read({ maxLines: 1 })).toMatchObject({
+      success: true,
+      output: atLimit + '\n\n[... truncated, 1 more lines; showing lines 1-1 of 2]',
+    });
+  });
 });

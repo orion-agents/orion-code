@@ -126,6 +126,16 @@ async function readFileSync_(
       bytes = bytesWithLine;
     }
 
+    // The final empty split entry represents the last newline, not an unread line.
+    if (
+      nextIndex === lines.length - 1 &&
+      nextIndex > startIndex &&
+      lines[nextIndex] === '' &&
+      bytes < maxBytes
+    ) {
+      nextIndex++;
+    }
+
     let output: string;
     const partialLine = nextIndex === startIndex;
     if (partialLine) {
