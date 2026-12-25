@@ -93,7 +93,7 @@ type Frame = {
 function sendChunk(
   response: ServerResponse,
   delta: Record<string, unknown>,
-  finishReason: 'stop' | 'tool_calls' | 'content_filter' | 'error' | null = null,
+  finishReason: 'stop' | 'tool_calls' | 'content_filter' | 'error' | 'length' | null = null,
   messageContent?: string
 ): void {
   response.write(
@@ -550,6 +550,21 @@ describe('CLI automation events and model-only setup', () => {
           command: `exec '${process.execPath}' cleanup-fixture.cjs`,
           timeout: prompt.endsWith('timeout') ? 800 : 10_000,
         },
+      };
+    } else if (prompt === 'RESUMABLE_OUTPUT_LIMIT') {
+      if (priorTool) {
+        expect(fixtureReceipt(body, 'fixture-call')).toMatchObject({
+          success: false,
+          metadata: { exitCode: 7 },
+        });
+        sendChunk(response, { content: 'The test exited with 7.' }, 'length');
+        response.end('data: [DONE]\n\n');
+        return;
+      }
+      tool = {
+        id: 'fixture-call',
+        name: 'exec_command',
+        args: { command: 'node output-limit.cjs' },
       };
     } else if (prompt.startsWith('SHELL_EXIT_FIXTURE ') && !priorTool) {
       tool = {
@@ -1240,6 +1255,40 @@ describe('CLI automation events and model-only setup', () => {
     expect(tool).not.toHaveProperty('exitCode');
     expect((await orion(['-p', '--strict-exit', 'BLOCKED_READ']).done).code).toBe(2);
     expect((await orion(['-p', '--output-format', 'json', 'BLOCKED_READ']).done).code).toBe(0);
+  });
+
+  test('reports a provider output limit as resumable without repeating the failed command', async () => {
+    configure();
+    writeFileSync(
+      join(cwd, 'output-limit.cjs'),
+      `require('node:fs').appendFileSync('output-limit-count', 'run\\n'); process.exitCode = 7;`
+    );
+
+    const first = await jsonLines(['RESUMABLE_OUTPUT_LIMIT']);
+    expect(first.code).toBe(1);
+    expect(first.terminal).toMatchObject({
+      status: 'failed',
+      reasonCode: 'provider_output_limit',
+      resumable: true,
+      exitCode: 1,
+      metrics: { llmRequests: 2, toolCalls: 1 },
+    });
+    expect(first.frames).toContainEqual(
+      expect.objectContaining({ type: 'tool.finished', name: 'exec_command', exitCode: 7 })
+    );
+
+    const resumed = await jsonLines(['--resume', first.terminal.sessionId!, 'CONTINUE_NOTE']);
+    expect(resumed.code).toBe(0);
+    expect(resumed.terminal).toMatchObject({
+      sessionId: first.terminal.sessionId,
+      status: 'completed',
+      resumable: false,
+      metrics: { llmRequests: 1, toolCalls: 0 },
+    });
+    expect(resumed.frames).toContainEqual(
+      expect.objectContaining({ type: 'item.completed', content: 'Recovered the prior tool' })
+    );
+    expect(readFileSync(join(cwd, 'output-limit-count'), 'utf-8')).toBe('run\n');
   });
 
   test('returns a normal final answer with redacted blocker context', async () => {
