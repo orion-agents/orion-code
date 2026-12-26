@@ -61,17 +61,21 @@ export function projectProcessMetadata(
 /**
  * Serialize a ToolResult to a JSON string with schema version.
  */
-export function serializeToolResult(result: ToolResult): string {
+export function serializeToolResult(
+  result: ToolResult,
+  { metadataFirst = false }: { metadataFirst?: boolean } = {}
+): string {
   return JSON.stringify({
     schemaVersion: TOOL_RESULT_SCHEMA_VERSION,
     success: result.success,
+    ...(metadataFirst && { metadata: result.metadata }),
     output: result.output,
     error: result.error,
     summary: result.summary,
     outputBytes: result.outputBytes,
     artifactRef: result.artifactRef,
     externalAssertion: result.externalAssertion,
-    metadata: result.metadata,
+    ...(!metadataFirst && { metadata: result.metadata }),
   });
 }
 

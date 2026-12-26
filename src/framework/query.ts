@@ -832,6 +832,11 @@ function summarizeModelVisibleToolResult(
   const rawBytes = byteLength(executed.result);
   const fullOutputBytes = executed.outputBytes ?? rawBytes;
   const envelope = parseToolResultEnvelope(executed.result);
+  const toolName = executed.prepared.tc.function.name;
+  // The model needs the exit status and exact stream IDs before the long log preview.
+  const modelOrder = {
+    metadataFirst: toolName === 'exec_command' && Boolean(envelope.metadata?.outputEvidence),
+  };
   const output = typeof envelope.output === 'string' ? envelope.output : executed.result;
   const summary = executed.summary || envelope.summary;
   const rawError = executed.error ?? envelope.error;
@@ -844,11 +849,14 @@ function summarizeModelVisibleToolResult(
     budgetSnapshot: 'before_result',
     modelVisibleBudgetExceeded: budgetRemainingBytes < maxBytes,
   };
-  const fullResult = serializeToolResult({
-    ...envelope,
-    success: executed.success,
-    metadata: { ...envelope.metadata, ...budgetMetadata },
-  });
+  const fullResult = serializeToolResult(
+    {
+      ...envelope,
+      success: executed.success,
+      metadata: { ...envelope.metadata, ...budgetMetadata },
+    },
+    modelOrder
+  );
   if (byteLength(fullResult) <= maxBytes) {
     return { result: fullResult, bytes: byteLength(fullResult), summarizedBytes: 0 };
   }
@@ -922,7 +930,6 @@ function summarizeModelVisibleToolResult(
 
   // Keep a real excerpt, status and a budget signal even after exhaustion. An
   // untrusted tool's arbitrarily large metadata must not displace the excerpt.
-  const toolName = executed.prepared.tc.function.name;
   const shellMetadata =
     toolName === 'exec_command' || toolName === 'process_session' ? envelope.metadata : undefined;
   const feedback = shellMetadata?.verification;
@@ -939,28 +946,31 @@ function summarizeModelVisibleToolResult(
     includeDetails: boolean,
     readFilePage?: ReadFilePage
   ): string =>
-    serializeToolResult({
-      success: executed.success,
-      output: compactOutput,
-      error: includeDetails ? compactError : minimalError,
-      summary: includeDetails ? compactSummary : undefined,
-      outputBytes: fullOutputBytes,
-      artifactRef: includeDetails ? (executed.artifactRef ?? envelope.artifactRef) : undefined,
-      metadata: {
-        modelVisibleCompressed: true,
-        originalResultBytes: rawBytes,
-        ...budgetMetadata,
-        ...processMetadata,
-        ...(includeDetails && shellMetadata?.outputEvidence
-          ? { outputEvidence: shellMetadata.outputEvidence }
-          : {}),
-        ...(readFilePage ? { readFilePage } : {}),
-        ...(verification
-          ? { verification: includeDetails ? detailedVerification : verification }
-          : {}),
-        ...(typeof exitCode === 'number' && Number.isSafeInteger(exitCode) ? { exitCode } : {}),
+    serializeToolResult(
+      {
+        success: executed.success,
+        output: compactOutput,
+        error: includeDetails ? compactError : minimalError,
+        summary: includeDetails ? compactSummary : undefined,
+        outputBytes: fullOutputBytes,
+        artifactRef: includeDetails ? (executed.artifactRef ?? envelope.artifactRef) : undefined,
+        metadata: {
+          modelVisibleCompressed: true,
+          originalResultBytes: rawBytes,
+          ...budgetMetadata,
+          ...processMetadata,
+          ...(includeDetails && shellMetadata?.outputEvidence
+            ? { outputEvidence: shellMetadata.outputEvidence }
+            : {}),
+          ...(readFilePage ? { readFilePage } : {}),
+          ...(verification
+            ? { verification: includeDetails ? detailedVerification : verification }
+            : {}),
+          ...(typeof exitCode === 'number' && Number.isSafeInteger(exitCode) ? { exitCode } : {}),
+        },
       },
-    });
+      modelOrder
+    );
 
   const includeDetails =
     byteLength(serializeCompact(truncateForModel(output, 128), true)) <= maxBytes;

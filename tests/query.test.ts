@@ -1640,6 +1640,63 @@ describe('query generator', () => {
     expect(actualBytes).toBeLessThanOrEqual(4096 + 13 * 2048);
   });
 
+  test.each([2048, 4096])(
+    'puts shell recovery metadata before the output under a %i-byte budget',
+    async previewBytes => {
+      const output = 'shell diagnostic\n'.repeat(175);
+      const artifactId = 'exec_command_stderr-1798256600000-abcdef';
+      const receipt = JSON.stringify({
+        schemaVersion: 1,
+        success: false,
+        output,
+        metadata: {
+          exitCode: 7,
+          outputEvidence: { stderr: { artifactId, retainedBytes: 3100, originalBytes: 3100 } },
+        },
+      });
+      const llm = makeMockLLM([
+        {
+          content: '',
+          model: 'test-model',
+          toolCalls: [
+            {
+              id: 'command',
+              type: 'function',
+              function: { name: 'exec_command', arguments: '{}' },
+            },
+          ],
+        },
+        { content: 'Observed failure', model: 'test-model' },
+      ]);
+      const events: QueryEvent[] = [];
+      for await (const event of query({
+        messages: [{ role: 'user', content: 'Verify the changes' }],
+        tools: [{ ...mockTool, name: 'exec_command' }],
+        toolExecutor: async () => receipt,
+        llm,
+        maxModelVisibleToolResultBytes: previewBytes,
+      })) {
+        events.push(event);
+      }
+
+      const result = events.find(event => event.type === 'tool_result');
+      if (result?.type !== 'tool_result') throw new Error('Shell tool result missing');
+      const visible = result.modelVisibleResult;
+      const parsed = JSON.parse(visible);
+      expect(parsed.metadata).toMatchObject({
+        exitCode: 7,
+        outputEvidence: { stderr: { artifactId } },
+      });
+      expect(parsed.metadata.modelVisibleCompressed === true).toBe(previewBytes === 2048);
+      expect(Buffer.byteLength(visible)).toBeLessThanOrEqual(previewBytes);
+      expect(visible.indexOf(JSON.stringify(artifactId))).toBeLessThan(
+        visible.indexOf('"output":')
+      );
+      expect(visible.indexOf('"exitCode":7')).toBeLessThan(visible.indexOf('"output":'));
+      expect(result.result).toBe(receipt);
+    }
+  );
+
   test('keeps model-visible tool result under byte budget for CJK output and long metadata', async () => {
     const largeOutput = '中文输出🙂'.repeat(1000);
     const longSummary = '摘要🙂'.repeat(300);
