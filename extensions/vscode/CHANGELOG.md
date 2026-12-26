@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.9
+
+- Align extension package metadata with Orion Code 0.5.9.
+
 ## 0.5.8
 
 - Add MCP login through the command palette and display structured tool outcomes and approval reasons.
