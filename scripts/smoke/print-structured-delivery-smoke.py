@@ -52,10 +52,20 @@ class FixtureProvider(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-        sse_error_prompts = ("sse compatible", "sse invalid final", "sse late rejection", "sse auth")
+        sse_error_prompts = (
+            "sse compatible", "sse role prelude", "sse invalid final", "sse late rejection",
+            "sse tool fragment", "sse auth",
+        )
         if prompt in sse_error_prompts and "response_format" in request:
+            if prompt in ("sse role prelude", "sse invalid final", "sse tool fragment"):
+                self.chunk({"role": "assistant", "content": ""})
             if prompt == "sse late rejection":
                 self.chunk({"content": "already visible"})
+            if prompt == "sse tool fragment":
+                self.chunk({"tool_calls": [{
+                    "index": 0, "id": "uncommitted-call", "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"sample.txt"}'},
+                }]})
             error = {
                 "code": "invalid_api_key" if prompt == "sse auth" else "unsupported_response_format",
                 "param": "response_format",
@@ -235,6 +245,17 @@ def verify_delivery(server, workspace, command, env):
     assert ["response_format" in request for request in requests] == [True, False], requests
 
     report.write_text(PREVIOUS, encoding="utf-8")
+    sse_prelude = run([*output_args, "sse role prelude"])
+    requests = [request for prompt, request in server.requests if prompt == "sse role prelude"]
+    wire_schema_flags = ["response_format" in request for request in requests]
+    assert wire_schema_flags == [True, False], (
+        wire_schema_flags, sse_prelude.returncode, report.read_text() == PREVIOUS,
+    )
+    rows = result_records(sse_prelude.stdout, sse_prelude.returncode, 0)
+    assert report.read_text() == REPORT + "\n"
+    assert not any(row["type"] == "tool.started" for row in rows), rows
+
+    report.write_text(PREVIOUS, encoding="utf-8")
     sse_invalid = run([*output_args, "sse invalid final"])
     result_records(sse_invalid.stdout, sse_invalid.returncode, 1, "output_schema_mismatch")
     requests = [request for prompt, request in server.requests if prompt == "sse invalid final"]
@@ -245,6 +266,13 @@ def verify_delivery(server, workspace, command, env):
     rows = result_records(sse_late.stdout, sse_late.returncode, 1)
     assert [row["delta"] for row in rows if row["type"] == "item.delta"] == ["already visible"]
     requests = [request for prompt, request in server.requests if prompt == "sse late rejection"]
+    assert requests and all("response_format" in request for request in requests), requests
+    assert report.read_text() == PREVIOUS
+
+    sse_partial_tool = run([*output_args, "sse tool fragment"])
+    rows = result_records(sse_partial_tool.stdout, sse_partial_tool.returncode, 1)
+    assert not any(row["type"] == "tool.started" for row in rows), rows
+    requests = [request for prompt, request in server.requests if prompt == "sse tool fragment"]
     assert requests and all("response_format" in request for request in requests), requests
     assert report.read_text() == PREVIOUS
 
