@@ -31,12 +31,15 @@ import { CompactCoordinator } from '../src/services/compact/coordinator';
 import { assertToolCallGroups } from '../src/services/compact/tool-call-groups';
 import { createGoal } from '../src/services/goal-storage';
 import type { LLMResponse, LLMService, Message } from '../src/services/llm';
+import { createContextUsageSnapshot } from '../src/services/model-context';
 import { toLLMProviderError } from '../src/services/provider-diagnostics';
 import {
   appendSessionMessage,
   appendSessionMessages,
+  commitSessionCompactCheckpoint,
   createSession,
   loadSessionRestoreBundle,
+  loadSessionTranscriptMessages,
   type SessionMeta,
 } from '../src/services/session-storage';
 
@@ -130,6 +133,62 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     expect(runtime.graph.eventStore).toBe(activation?.store);
     expect(runtime.graph.eventStore.getCursor()).toBeGreaterThanOrEqual(activation?.cursor ?? 0);
     await runtime.close('typed activation verified');
+  });
+
+  test('resumes from the active legacy compact checkpoint while keeping imported scrollback', async () => {
+    const session = createLegacySession('Archived before both compactions');
+    const usage = createContextUsageSnapshot({ modelId: 'model-test', usedTokens: 100 });
+    const checkpoint = (sourceMessageCount: number, content: string) =>
+      commitSessionCompactCheckpoint({
+        sessionId: session.id,
+        mode: 'threshold',
+        modelId: 'model-test',
+        sourceMessageCount,
+        transcriptStartMessageIndex: 0,
+        modelHistory: [{ role: 'user', content }],
+        summary: { text: content, generatedAt: Date.now(), source: 'llm' },
+        beforeUsage: usage,
+        afterUsage: usage,
+      });
+    checkpoint(1, 'Superseded compact summary');
+    appendSessionMessage(session.id, {
+      role: 'assistant',
+      content: 'Archived between the two compactions',
+      timestamp: Date.now(),
+    });
+    checkpoint(2, 'Latest compact summary');
+    appendSessionMessages(session.id, [
+      { role: 'user', content: 'User after second compaction', timestamp: Date.now() },
+      { role: 'assistant', content: 'Answer after second compaction', timestamp: Date.now() },
+    ]);
+
+    const llm = createFakeLlm([{ content: 'Durable reply', model: 'model-test' }]);
+    const runtime = createProductOrionRuntimeV1(createProductFixture(llm), session.id);
+    await runtime.start();
+    try {
+      runtime.thread.dispatch({
+        type: 'turn.start',
+        data: { input: 'Continue from the latest context', mode: 'build' },
+      });
+      await runtime.thread.waitForIdle();
+      const history = llm.chatStream.mock.calls[0]?.[0].filter(
+        message => message.role !== 'system'
+      );
+      expect(history?.map(message => message.content)).toEqual([
+        'Latest compact summary',
+        'User after second compaction',
+        'Answer after second compaction',
+        'Continue from the latest context',
+      ]);
+      expect(loadSessionTranscriptMessages(session.id).map(message => message.content)).toEqual(
+        expect.arrayContaining([
+          'Archived before both compactions',
+          'Archived between the two compactions',
+        ])
+      );
+    } finally {
+      await runtime.close('compacted import verified');
+    }
   });
 
   test.each([
