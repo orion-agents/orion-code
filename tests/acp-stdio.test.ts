@@ -29,6 +29,7 @@ const root = resolve(__dirname, '..');
 const entry = process.env.ORION_ACP_TEST_ENTRY ?? join(root, 'bin', 'orion');
 const literalMcpValue = '$' + '{ACP_MUST_STAY_LITERAL}';
 const partialOutput = 'A saved first section · 已完成';
+const steersBeforeProviderStop = ['Keep the original file.', 'Use the single existing test.'];
 const execFileAsync = promisify(execFile);
 
 test('projects resource stops in ACP v1 and keeps the historical request-count reason', () => {
@@ -344,10 +345,19 @@ async function reply(
     return;
   }
   if (input === 'ACP_MODEL_FIXTURE') selectedModel = model;
-  if (input === 'ACP_STEER_FIXTURE' || input.includes('ACP_GOAL_HOLD')) {
+  if (
+    input === 'ACP_STEER_FIXTURE' ||
+    input.startsWith('ACP_STEER_PROVIDER_STOP_') ||
+    input.includes('ACP_GOAL_HOLD')
+  ) {
     await new Promise<void>(resolve => {
       pauseFixture = resolve;
     });
+  }
+  if (input === 'ACP_STEER_PROVIDER_STOP_AUTH') {
+    response.writeHead(401, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ error: { code: 'invalid_api_key', message: 'Fixture' } }));
+    return;
   }
   if (
     input === 'FIXTURE_FAIL' ||
@@ -362,6 +372,18 @@ async function reply(
     return;
   }
   response.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (input === 'ACP_CHECK_STOP_STEER_HISTORY') {
+    const retainedInputs = messages
+      .filter(message => message.role === 'user')
+      .map(message => message.content ?? '')
+      .filter(
+        text => text.startsWith('ACP_STEER_PROVIDER_STOP_') || steersBeforeProviderStop.includes(text)
+      );
+    chunk(response, { content: JSON.stringify(retainedInputs) });
+    chunk(response, {}, 'stop');
+    response.end('data: [DONE]\n\n');
+    return;
+  }
   if (input === 'FIXTURE_PROVIDER_REFUSAL') {
     chunk(
       response,
@@ -393,7 +415,7 @@ async function reply(
     chunk(response, { content: 'waiting for cancellation' });
     return;
   }
-  if (input === 'FIXTURE_OUTPUT_LIMIT') {
+  if (input === 'FIXTURE_OUTPUT_LIMIT' || input === 'ACP_STEER_PROVIDER_STOP_LENGTH') {
     chunk(response, { content: partialOutput });
     chunk(response, {}, 'length');
     response.end('data: [DONE]\n\n');
@@ -1419,6 +1441,62 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     assertProtocol(peer);
     expect(await peer.exit()).toBe(0);
   });
+
+  test.each(['AUTH', 'LENGTH'] as const)(
+    'preserves unsampled steers across a Provider %s stop and session reload',
+    async ending => {
+      const capabilities = { _meta: { 'orion-vscode-diff': true } };
+      const peer = client();
+      await initialize(peer, 1, capabilities);
+      const id = await newSession(peer);
+      const initial = 'ACP_STEER_PROVIDER_STOP_' + ending;
+      const running = prompt(peer, id, initial);
+      void running.catch(() => undefined);
+      await waitFor(
+        () => Boolean(pauseFixture),
+        () => 'Provider did not receive the opening request'
+      );
+      const accepted = peer.updates(id).find(update => update.sessionUpdate === 'user_message_chunk');
+      const turnId = (accepted?._meta?.orion as { turnId?: string })?.turnId;
+      expect(turnId).toEqual(expect.any(String));
+      for (const text of steersBeforeProviderStop) {
+        await expect(peer.request('_orion/steer', { sessionId: id, turnId, text })).resolves.toEqual(
+          {}
+        );
+      }
+      pauseFixture!();
+      if (ending === 'AUTH') {
+        await expect(running).rejects.toMatchObject({ code: -32603 });
+      } else {
+        await expect(running).resolves.toEqual({
+          stopReason: 'max_tokens',
+          _meta: { orion: { reasonCode: 'provider_output_limit' } },
+        });
+      }
+      expect(recoveryProviderCalls).toBe(1);
+      expect(peer.updates(id).filter(update => update.sessionUpdate === 'tool_call')).toEqual([]);
+      assertProtocol(peer);
+      expect(await peer.exit()).toBe(0);
+
+      const resumed = client();
+      await initialize(resumed, 1, capabilities);
+      await resumed.request('session/load', { sessionId: id, cwd: project, mcpServers: [] });
+      const restoredUpdateCount = resumed.updates(id).length;
+      await expect(prompt(resumed, id, 'ACP_CHECK_STOP_STEER_HISTORY')).resolves.toEqual({
+        stopReason: 'end_turn',
+      });
+      expect(recoveryProviderCalls).toBe(2);
+      const probe = resumed
+        .updates(id)
+        .slice(restoredUpdateCount)
+        .filter(update => update.sessionUpdate === 'agent_message_chunk')
+        .map(update => update.content?.text)
+        .join('');
+      expect(JSON.parse(probe)).toEqual([initial, ...steersBeforeProviderStop]);
+      assertProtocol(resumed);
+      expect(await resumed.exit()).toBe(0);
+    }
+  );
 
   test('commits an MCP startup failure, then calls the tool after ACP reconnects', async () => {
     let peer = client();
