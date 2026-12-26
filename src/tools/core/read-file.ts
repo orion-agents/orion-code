@@ -1,4 +1,5 @@
 import { existsSync } from 'fs';
+import { relative, sep } from 'path';
 
 import { formatReadFilePage, type ReadFilePage } from '../../framework/read-file-page';
 import { buildTool, type ToolResult } from '../../framework/tool';
@@ -6,6 +7,7 @@ import {
   coreToolDescriptorV1,
   DEFAULT_READ_FILE_MAX_LINES,
 } from '../../runtime/core-tools/descriptors';
+import { digestRuntimeValue } from '../../runtime/protocol/canonical';
 import { errorMessage } from '../../utils/errors';
 import { truncateToBytes } from '../../utils/utf8';
 import {
@@ -124,6 +126,16 @@ async function readFileSync_(
       bytes = bytesWithLine;
     }
 
+    // The final empty split entry represents the last newline, not an unread line.
+    if (
+      nextIndex === lines.length - 1 &&
+      nextIndex > startIndex &&
+      lines[nextIndex] === '' &&
+      bytes < maxBytes
+    ) {
+      nextIndex++;
+    }
+
     let output: string;
     const partialLine = nextIndex === startIndex;
     if (partialLine) {
@@ -144,7 +156,12 @@ async function readFileSync_(
     return {
       success: true,
       output: formatReadFilePage(output, page),
-      metadata: { readFilePage: page },
+      metadata: {
+        readFilePage: page,
+        readFilePathDigest: digestRuntimeValue(
+          relative(workspaceRoot, resolved).split(sep).join('/')
+        ),
+      },
     };
   } catch (err) {
     return { success: false, output: '', error: errorMessage(err) };

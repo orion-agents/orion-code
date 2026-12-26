@@ -3,6 +3,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
 import type { ToolResult } from '../src/framework/tool';
+import { digestRuntimeValue } from '../src/runtime/protocol/canonical';
 
 interface ModuleProbeReceipt {
   beforeConstruction: string[];
@@ -110,7 +111,10 @@ describe('first-party core fresh-process module loading', () => {
     expect(receipt.result).toEqual({
       success: true,
       output: 'exact shard\n',
-      metadata: { readFilePage: { startLine: 1, endLine: 2, totalLines: 2 } },
+      metadata: {
+        readFilePage: { startLine: 1, endLine: 2, totalLines: 2 },
+        readFilePathDigest: digestRuntimeValue('src/sample.txt'),
+      },
     });
     expect(receipt.afterExecution).toEqual([
       'src/tools/core/common.ts',

@@ -1,5 +1,6 @@
 import { lstatSync } from 'fs';
 import { isAbsolute, join } from 'path';
+import { parseReadFilePage } from '../../framework/read-file-page';
 import { getProjectThreadsV2Dir } from '../../product/paths';
 import {
   loadThreadCutoverIndexV1,
@@ -101,6 +102,11 @@ interface RsiReadAssertion {
   readonly content: string;
 }
 
+interface RsiReadAssertionIndex {
+  readonly byPath: ReadonlyMap<string, RsiReadAssertion>;
+  readonly byArgs: ReadonlyMap<string, RsiReadAssertion>;
+}
+
 function openRsiSource(repository: string, identity: ThreadCutoverIndexEntryV1) {
   if (!isRuntimeId(identity.sessionId) || !isRuntimeId(identity.threadId)) {
     throw new Error('Invalid RSI Session or Thread identity.');
@@ -143,20 +149,23 @@ export function collectRsiEvidence(
 function indexReadAssertions(
   repository: string,
   requiredReads: Readonly<Record<string, string>>
-): ReadonlyMap<string, RsiReadAssertion> {
-  const assertions = new Map<string, RsiReadAssertion>();
+): RsiReadAssertionIndex {
+  const byPath = new Map<string, RsiReadAssertion>();
+  const byArgs = new Map<string, RsiReadAssertion>();
   for (const [fixturePath, content] of Object.entries(requiredReads)) {
+    const assertion = { fixturePath, content };
+    byPath.set(digestRuntimeValue(fixturePath), assertion);
     for (const path of [fixturePath, `./${fixturePath}`, join(repository, fixturePath)]) {
-      assertions.set(digestRuntimeValue({ path }), { fixturePath, content });
+      byArgs.set(digestRuntimeValue({ path }), assertion);
     }
   }
-  return assertions;
+  return { byPath, byArgs };
 }
 
 function verifiedRead(
   serializedIntent: string | undefined,
   receipt: ToolInvocationReceiptV1,
-  assertions: ReadonlyMap<string, RsiReadAssertion>
+  assertions: RsiReadAssertionIndex
 ): string | undefined {
   if (
     !serializedIntent ||
@@ -184,7 +193,16 @@ function verifiedRead(
   ) {
     return undefined;
   }
-  const assertion = assertions.get(intent.argsDigest);
+  const pathDigest = receipt.result.metadata?.readFilePathDigest;
+  // Older receipts can bind an unpaged read by its original argument digest.
+  let assertion = assertions.byArgs.get(intent.argsDigest);
+  if (typeof pathDigest === 'string') {
+    const page = parseReadFilePage(receipt.result.metadata?.readFilePage);
+    if (!page || page.partialLine || page.startLine !== 1 || page.endLine !== page.totalLines) {
+      return undefined;
+    }
+    assertion = assertions.byPath.get(pathDigest);
+  }
   return assertion?.content === receipt.result.output ? assertion.fixturePath : undefined;
 }
 
@@ -192,7 +210,7 @@ function readRsiTurn(
   selected: RsiSelectedTurnV1,
   { store, projection }: ReturnType<typeof openRsiSource>,
   expectedSkill?: RsiExpectedSkill,
-  readAssertions?: ReadonlyMap<string, RsiReadAssertion>
+  readAssertions?: RsiReadAssertionIndex
 ): RsiTurnEvidenceV1 {
   const turn = projection.turns[selected.turnId];
   if (
