@@ -14,7 +14,7 @@ import type {
   ChatCompletionTool,
 } from 'openai/resources/chat/completions';
 import { randomUUID } from 'crypto';
-import { ChatCompletionSseStream } from './chat-completion-sse';
+import { ChatCompletionSseStream, type WireStreamChunk } from './chat-completion-sse';
 import { diagnoseProviderError, toLLMProviderError } from './provider-diagnostics';
 import type { ProviderErrorType } from './provider-diagnostics';
 import {
@@ -553,47 +553,6 @@ function extractLLMUsage(usage: unknown, response: unknown, requestId?: string):
       : {}),
     requestId: requestId || randomUUID(),
   };
-}
-
-/**
- * A tool call as it arrives on the wire, which is not the same thing as a
- * finished tool call: every field can be absent because the provider streams
- * the name and the JSON arguments across many chunks.
- */
-interface WireToolCallDelta {
-  index?: number;
-  id?: string;
-  type?: string;
-  function?: { name?: string; arguments?: string };
-}
-
-/**
- * A streaming chunk as it actually arrives.
- *
- * The spec puts incremental output in `choices[].delta`, but several
- * OpenAI-compatible gateways also emit a complete `choices[].message` on the
- * final chunk instead — the SDK's `ChatCompletionChunk` does not model that,
- * so the shared stream collector models both wire shapes.
- */
-interface WireStreamChunk {
-  id?: string;
-  model?: string;
-  usage?: unknown;
-  end_turn?: boolean | null;
-  choices?: Array<{
-    delta?: {
-      content?: string | null;
-      /** 推理模型思考通道（DeepSeek/Qwen/GLM/Kimi 等网关惯例） */
-      reasoning_content?: string | null;
-      tool_calls?: WireToolCallDelta[];
-    };
-    message?: {
-      content?: string | null;
-      tool_calls?: WireToolCallDelta[];
-    };
-    finish_reason?: string | null;
-    end_turn?: boolean | null;
-  }>;
 }
 
 /** A non-streaming completion, same caveat as {@link WireStreamChunk}. */
