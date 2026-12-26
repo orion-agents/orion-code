@@ -172,7 +172,7 @@ export const CORE_TOOL_DESCRIPTORS = deepFreeze<readonly CoreToolDescriptorSpecV
     name: 'process_session',
     aliases: [],
     description:
-      '操作本回合由 exec_command 启动的交互进程。poll 读取新增输出，write 发送原样输入，cancel 终止进程。最后一段输出和退出状态可读取一次。此工具不用于交付验证通过的证据。',
+      '新命令和测试用 exec_command。使用本回合交互进程的 processId，poll 读输出，write 写输入，cancel 终止进程。末尾输出和退出状态可读一次。交付验证用非交互 exec_command。',
     parameters: {
       type: 'object',
       properties: {

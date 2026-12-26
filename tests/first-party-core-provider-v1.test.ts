@@ -73,6 +73,18 @@ function fakeImporters(
 }
 
 describe('FirstPartyCoreToolProviderV1', () => {
+  test('guides a process_session call without an ID to the command tool', async () => {
+    const provider = createFirstPartyCoreToolProviderV1({ context });
+    const binding = provider.catalog.bindings.get('builtin:process_session:v1');
+    expect(binding).toBeDefined();
+
+    await expect(binding?.execute({ action: 'poll' }, context)).resolves.toMatchObject({
+      success: false,
+      output: '',
+      error: expect.stringMatching(/processId.*interactive exec_command.*new command or test/),
+    });
+  });
+
   test('builds a frozen coding-core catalog without loading tool implementations', () => {
     const { importers, spies } = fakeImporters(() => provider, []);
     const provider = createFirstPartyCoreToolProviderV1({ context, importers });

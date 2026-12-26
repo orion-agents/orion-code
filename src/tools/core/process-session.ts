@@ -35,7 +35,7 @@ export const coreTool = buildTool({
   },
   validateInput(args) {
     if (typeof args.processId !== 'string' || !args.processId.trim()) {
-      return 'process_session requires a processId';
+      return 'process_session requires a processId from an interactive exec_command in this turn. To run a new command or test, call exec_command with the command argument.';
     }
     if (args.action !== 'poll' && args.action !== 'write' && args.action !== 'cancel') {
       return 'process_session action must be poll, write, or cancel';
