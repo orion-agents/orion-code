@@ -204,6 +204,42 @@ describe('exec_command per-channel output evidence (TOOL-01)', () => {
     }
   );
 
+  test('retains both channels of a failed command below the storage threshold', async () => {
+    const stdout = 'short stdout\n';
+    const stderr = `${'a'.repeat(4400)}\nORION_DIAGNOSTIC_MID_61\n${'z'.repeat(2900)}\n`;
+    writeEmitFixture(workspace, 'stdout.txt', stdout);
+    writeEmitFixture(workspace, 'stderr.txt', stderr);
+    writeEmitFixture(
+      workspace,
+      'emit-medium.cjs',
+      `const fs = require('fs');
+       process.stdout.write(fs.readFileSync('stdout.txt'));
+       process.stderr.write(fs.readFileSync('stderr.txt'));
+       process.exitCode = 7;`
+    );
+
+    const result = await execCommand.execute({ command: 'node emit-medium.cjs' }, context);
+
+    expect(result.success).toBe(false);
+    expect(result.metadata?.exitCode).toBe(7);
+    expect(result.output).toContain('ORION_DIAGNOSTIC_MID_61');
+    const evidence = result.metadata?.outputEvidence as {
+      stdout: { artifactId: string; retainedBytes: number };
+      stderr: { artifactId: string; retainedBytes: number };
+    };
+    expect(evidence).toMatchObject({
+      stdout: { artifactId: expect.any(String), retainedBytes: Buffer.byteLength(stdout) },
+      stderr: { artifactId: expect.any(String), retainedBytes: Buffer.byteLength(stderr) },
+    });
+    const artifactDir = getProjectArtifactsDir(workspace);
+    expect(readFileSync(join(artifactDir, `${evidence.stdout.artifactId}.txt`), 'utf8')).toBe(
+      stdout
+    );
+    expect(readFileSync(join(artifactDir, `${evidence.stderr.artifactId}.txt`), 'utf8')).toBe(
+      stderr
+    );
+  });
+
   test('keeps the real result and marks evidence missing when the artifact write fails', async () => {
     // Block the artifact directory by occupying its path with a regular file.
     const artifactDir = getProjectArtifactsDir(workspace);
