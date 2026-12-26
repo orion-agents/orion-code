@@ -1184,6 +1184,26 @@ describe('CLI automation events and model-only setup', () => {
       const run = await jsonLines(['VERIFY_PYTEST']);
       expect(run.code).toBe(0);
       expect(run.terminal.metrics?.toolCalls).toBe(3);
+      expect(run.frames.filter(frame => frame.type === 'tool.finished')).toEqual([
+        expect.objectContaining({
+          name: 'exec_command',
+          status: 'completed',
+          exitCode: 0,
+          verification: { kind: 'test', status: 'passed' },
+        }),
+        expect.objectContaining({
+          name: 'exec_command',
+          status: 'failed',
+          exitCode: 1,
+          verification: { kind: 'test', status: 'failed' },
+        }),
+        expect.objectContaining({
+          name: 'exec_command',
+          status: 'completed',
+          exitCode: 0,
+          verification: { kind: 'test', status: 'unverified', reason: 'shell_pipeline' },
+        }),
+      ]);
     }
   );
 
