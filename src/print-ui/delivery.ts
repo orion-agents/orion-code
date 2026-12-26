@@ -1,5 +1,5 @@
-import { readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import type { ValidateFunction } from 'ajv';
 import { atomicWriteFileSync } from '../services/atomic-write';
 import type { StructuredOutputSchema } from '../services/llm';
@@ -24,7 +24,7 @@ export interface PrintDelivery {
   deliver(finalReply: string | undefined): void;
 }
 
-/** Load and compile the requested schema before any provider request. */
+/** Prepare the requested schema and destination before starting the Print turn. */
 export async function preparePrintDelivery(options: {
   outputSchemaPath?: string;
   lastMessagePath?: string;
@@ -35,6 +35,7 @@ export async function preparePrintDelivery(options: {
 
   const schema = options.outputSchemaPath && (await compileSchema(options.outputSchemaPath));
   const outputFile = options.lastMessagePath && resolve(options.lastMessagePath);
+  if (outputFile) checkOutputDestination(outputFile);
   return {
     schema: schema ? schema.document : undefined,
     deliver(finalReply) {
@@ -57,6 +58,23 @@ export async function preparePrintDelivery(options: {
       }
     },
   };
+}
+
+function checkOutputDestination(outputFile: string): void {
+  const parent = dirname(outputFile);
+  try {
+    if (!statSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`The parent directory must exist: ${parent}`);
+    }
+    if (lstatSync(outputFile, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`The destination is a directory: ${outputFile}`);
+    }
+  } catch (error) {
+    throw new PrintDeliveryError(
+      'output_write_failed',
+      `Cannot write the final Print reply. ${errorMessage(error)}`
+    );
+  }
 }
 
 async function compileSchema(path: string): Promise<{
