@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import OpenAI from 'openai';
 import { ensureConfigDir, getGlobalConfigPath } from '../product/paths';
 import { atomicWriteFileSync } from './atomic-write';
 import { withFileLockSync } from './file-lock';
@@ -9,6 +10,8 @@ import {
 } from './global-config';
 import { ModelClientPool, resolveProviderCredential } from './model-client-pool';
 import type { ModelProfile, ProviderConfig } from './model-registry';
+
+const MODEL_PROBE_TIMEOUT_MS = 10_000;
 
 export function isModelProviderUrl(value: string): boolean {
   try {
@@ -43,15 +46,29 @@ export async function testModelProviderConnection(
   model: string,
   signal?: AbortSignal
 ): Promise<void> {
-  const result = await new ModelClientPool().getClient(provider).chat.completions.create(
-    {
-      model,
-      messages: [{ role: 'user', content: 'Reply with OK.' }],
-      max_tokens: 32,
-    },
-    { timeout: 10_000, maxRetries: 0, signal }
-  );
-  if (!result.choices?.length) throw new Error('Empty model response');
+  signal?.throwIfAborted();
+  const deadline = new AbortController();
+  const probeSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  // The SDK fetch timeout ends at headers. The probe also needs the complete JSON body.
+  const timer = setTimeout(() => deadline.abort(), MODEL_PROBE_TIMEOUT_MS);
+  try {
+    const result = await new ModelClientPool().getClient(provider).chat.completions.create(
+      {
+        model,
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+        max_tokens: 32,
+      },
+      { timeout: MODEL_PROBE_TIMEOUT_MS, maxRetries: 0, signal: probeSignal }
+    );
+    if (!result.choices?.length) throw new Error('Empty model response');
+  } catch (error) {
+    signal?.throwIfAborted();
+    const hasHttpStatus = error instanceof OpenAI.APIError && error.status !== undefined;
+    if (deadline.signal.aborted && !hasHttpStatus) throw new OpenAI.APIConnectionTimeoutError();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface ModelProfileEdit {
@@ -141,6 +158,9 @@ export async function saveModelProfileSettings(
     await testModelProviderConnection(provider, model, signal);
   } catch (error) {
     signal?.throwIfAborted();
+    if (error instanceof OpenAI.APIConnectionTimeoutError) {
+      throw new Error('Model connection test timed out. Check the provider URL and try again.');
+    }
     const status = (error as { status?: unknown } | null)?.status;
     if (status === 401 || status === 403) {
       throw new Error('The provider rejected the credential. Check the API key and model access.');

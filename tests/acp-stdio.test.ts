@@ -829,6 +829,71 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(selectedModel).toBe('new-native-model');
   });
 
+  test('times out a stalled model profile response before saving and allows a retry', async () => {
+    const peer = client();
+    await initialize(peer, 1, { _meta: { 'orion-model-setup': true } });
+    let attempts = 0;
+    let disconnected = false;
+    const provider = createServer((request, response) => {
+      request.resume();
+      request.once('end', () => {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        if (++attempts === 1) {
+          response.once('close', () => {
+            disconnected = !response.writableFinished;
+          });
+          response.write('{"choices":');
+          return;
+        }
+        response.end(
+          JSON.stringify({
+            choices: [
+              { index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' },
+            ],
+          })
+        );
+      });
+    });
+    await new Promise<void>(listening => provider.listen(0, '127.0.0.1', listening));
+    try {
+      const address = provider.address();
+      if (!address || typeof address === 'string') throw new Error('Probe provider did not bind.');
+      const update = {
+        id: 'probe-profile',
+        providerId: 'probe-provider',
+        baseUrl: 'http://127.0.0.1:' + address.port + '/v1',
+        model: 'probe-model',
+        keyVariable: 'ACP_MUST_STAY_LITERAL',
+        makeDefault: true,
+      };
+      const configPath = join(configDir, 'orion.yaml');
+      const before = readFileSync(configPath);
+      await expect(peer.request('_orion/model_config/save', update)).rejects.toMatchObject({
+        code: -32600,
+        message: expect.stringContaining('Model connection test timed out'),
+      });
+      await waitFor(
+        () => disconnected,
+        () => 'The stalled probe response remained open'
+      );
+      expect(attempts).toBe(1);
+      expect(readFileSync(configPath)).toEqual(before);
+
+      await peer.request('_orion/model_config/save', update);
+      expect(attempts).toBe(2);
+      await expect(peer.request('_orion/model_config/list', {})).resolves.toMatchObject({
+        defaultModel: 'probe-profile',
+      });
+      expect(readFileSync(configPath, 'utf8')).toContain('$ACP_MUST_STAY_LITERAL');
+      expect(peer.stdout.join('\n')).not.toContain('EXPANDED_BY_MISTAKE');
+      assertProtocol(peer);
+      expect(await peer.exit()).toBe(0);
+    } finally {
+      provider.closeAllConnections();
+      await new Promise<void>(closed => provider.close(() => closed()));
+    }
+  });
+
   test('controls a durable Goal and keeps the same Goal after reconnecting', async () => {
     const peer = client();
     const releaseProvider = () => pauseFixture?.();
