@@ -22,6 +22,14 @@ which is **not** a pass.
 
 ## [Unreleased]
 
+## [0.5.9] — UNRELEASED
+
+- Honor cancellation and connection deadlines for MCP activation. Decode split UTF-8 correctly and bound incomplete stdio frames.
+- Keep accepted steering instructions through provider interruption and capability refresh. Restore imported conversations from usable compaction checkpoints.
+- Preserve clipped failure logs, ordinary exit codes, pagination cursors, and source call references through shell recovery. Show the correct tool for retained processes.
+- Bound provider reads and ACP model probes, recover supported Print Schema fallbacks, and expose provider continuation markers in Print JSONL.
+- Keep skill discovery responsive when a directory is slow, preserve task-list markers in TUI transcripts, and update Axios to 1.22.0.
+
 ## [0.5.8] — 2026-12-20 (Published)
 
 The npm package was built from `c5adb19f192b92fdde6eff39e3c290ee66b31742` and published by
