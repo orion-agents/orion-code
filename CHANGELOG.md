@@ -22,7 +22,10 @@ which is **not** a pass.
 
 ## [Unreleased]
 
-## [0.5.9] — UNRELEASED
+## [0.5.9] — 2026-12-26 (Published)
+
+The npm package was built from `0e0552b81dc729de9c6cf469f0d700651e499855` and published by
+[GitHub Actions](https://github.com/orion-agents/orion-code/actions/runs/51947544927).
 
 - Honor cancellation and connection deadlines for MCP activation. Decode split UTF-8 correctly and bound incomplete stdio frames.
 - Keep accepted steering instructions through provider interruption and capability refresh. Restore imported conversations from usable compaction checkpoints.
