@@ -1040,6 +1040,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
           metadata: {
             artifactId: expect.any(String),
             callId: commandCallId,
+            sourceExitCode: 0,
             offsetBytes: expectedOffset,
             totalBytes,
             redacted: true,

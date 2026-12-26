@@ -767,7 +767,8 @@ function projectToolOutputPage(
   serialize: (text: string, metadata: Record<string, unknown>) => string
 ): string | undefined {
   if (!metadata) return undefined;
-  const { offsetBytes, nextOffsetBytes, totalBytes, redacted, artifactId, callId } = metadata;
+  const { offsetBytes, nextOffsetBytes, totalBytes, redacted, artifactId, callId, sourceExitCode } =
+    metadata;
   const outputBytes = byteLength(output);
   if (
     typeof offsetBytes !== 'number' ||
@@ -788,6 +789,9 @@ function projectToolOutputPage(
   const render = (prefix: string): string => {
     const end = offsetBytes + byteLength(prefix);
     return serialize(prefix, {
+      ...(typeof sourceExitCode === 'number' && Number.isSafeInteger(sourceExitCode)
+        ? { sourceExitCode }
+        : {}),
       offsetBytes,
       nextOffsetBytes: end < totalBytes ? end : undefined,
       totalBytes,
@@ -835,7 +839,9 @@ function summarizeModelVisibleToolResult(
   const toolName = executed.prepared.tc.function.name;
   // The model needs the exit status and exact stream IDs before the long log preview.
   const modelOrder = {
-    metadataFirst: toolName === 'exec_command' && Boolean(envelope.metadata?.outputEvidence),
+    metadataFirst:
+      (toolName === 'exec_command' && Boolean(envelope.metadata?.outputEvidence)) ||
+      (toolName === 'read_tool_output' && typeof envelope.metadata?.sourceExitCode === 'number'),
   };
   const output = typeof envelope.output === 'string' ? envelope.output : executed.result;
   const summary = executed.summary || envelope.summary;
@@ -861,19 +867,22 @@ function summarizeModelVisibleToolResult(
     return { result: fullResult, bytes: byteLength(fullResult), summarizedBytes: 0 };
   }
 
-  if (executed.success && executed.prepared.tc.function.name === 'read_tool_output') {
+  if (executed.success && toolName === 'read_tool_output') {
     const result = projectToolOutputPage(output, envelope.metadata, maxBytes, (prefix, page) =>
-      serializeToolResult({
-        success: true,
-        output: prefix,
-        outputBytes: fullOutputBytes,
-        metadata: {
-          ...page,
-          ...budgetMetadata,
-          modelVisibleCompressed: true,
-          originalResultBytes: rawBytes,
+      serializeToolResult(
+        {
+          success: true,
+          output: prefix,
+          outputBytes: fullOutputBytes,
+          metadata: {
+            ...page,
+            ...budgetMetadata,
+            modelVisibleCompressed: true,
+            originalResultBytes: rawBytes,
+          },
         },
-      })
+        modelOrder
+      )
     );
     if (result) {
       const bytes = byteLength(result);

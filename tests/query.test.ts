@@ -1426,6 +1426,7 @@ describe('query generator', () => {
       redacted: true,
       artifactId: 'exec_command_stdout-1-test',
       callId: 'original-command',
+      sourceExitCode: 7,
     };
     const llm = makeMockLLM([
       {
@@ -1454,6 +1455,10 @@ describe('query generator', () => {
     }
     const serialized = messages.find(message => message.role === 'tool')?.content ?? '';
     expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(2048);
+    expect(serialized.indexOf('\"sourceExitCode\":7')).toBeGreaterThan(-1);
+    expect(serialized.indexOf('\"sourceExitCode\":7')).toBeLessThan(
+      serialized.indexOf('\"output\":')
+    );
     const page = JSON.parse(serialized);
     expect(output.startsWith(page.output)).toBe(true);
     expect(page.output.length).toBeGreaterThan(0);

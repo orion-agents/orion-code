@@ -55,6 +55,7 @@ export interface ToolDetailRef {
   sequence: number;
   artifactId?: string;
   outputBytes: number;
+  sourceExitCode?: number;
 }
 
 export interface ShellOutputArtifactRef {
