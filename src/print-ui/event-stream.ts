@@ -64,9 +64,7 @@ function decisionOutcome(decision: StopDecision): PrintOutcome {
         : status,
     reasonCode: reason.code,
     ...(status === 'completed' ? {} : { reasonMessage: redactTraceText(reason.message) }),
-    resumable:
-      resumable ??
-      (status === 'stopped' || (status === 'blocked' && disposition === 'resume_allowed')),
+    resumable: resumable ?? (status === 'stopped' || disposition === 'resume_allowed'),
     ...(llmRequests === undefined || toolCalls === undefined
       ? {}
       : { metrics: { llmRequests, toolCalls } }),
