@@ -135,27 +135,23 @@ export function findThreadToolOutputArtifact(
   for (const item of Object.values(store.loadProjection().items)) {
     if (!isTerminalToolItem(item) || !item.receipt?.includes(JSON.stringify(artifactId))) continue;
     const { receipt, terminalSeq } = validatedItemReceipt(store, item);
+    const shellCommand = receipt.toolName === 'exec_command';
+    const exitCode = shellCommand ? receipt.result.metadata?.exitCode : undefined;
+    const reference = {
+      artifactId,
+      callId: receipt.invocationId,
+      sequence: terminalSeq,
+      ...(typeof exitCode === 'number' && Number.isSafeInteger(exitCode)
+        ? { sourceExitCode: exitCode }
+        : {}),
+    };
     const ref = receipt.result.artifactRef;
-    if (ref?.id === artifactId) {
-      return {
-        artifactId,
-        callId: receipt.invocationId,
-        sequence: terminalSeq,
-        outputBytes: ref.outputBytes,
-      };
-    }
-    if (receipt.toolName !== 'exec_command') continue;
+    if (ref?.id === artifactId) return { ...reference, outputBytes: ref.outputBytes };
+    if (!shellCommand) continue;
     const channel = shellOutputArtifactRefs(receipt.result.metadata).find(
       ref => ref.id === artifactId
     );
-    if (channel) {
-      return {
-        artifactId,
-        callId: receipt.invocationId,
-        sequence: terminalSeq,
-        outputBytes: channel.retainedBytes,
-      };
-    }
+    if (channel) return { ...reference, outputBytes: channel.retainedBytes };
   }
   return undefined;
 }

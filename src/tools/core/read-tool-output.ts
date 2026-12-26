@@ -49,7 +49,12 @@ export const coreTool = buildTool({
     return {
       success: true,
       output: content,
-      metadata: { ...metadata, callId: ref.callId, artifactId },
+      metadata: {
+        ...(ref.sourceExitCode !== undefined ? { sourceExitCode: ref.sourceExitCode } : {}),
+        ...metadata,
+        callId: ref.callId,
+        artifactId,
+      },
     };
   },
 });
