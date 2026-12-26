@@ -1,5 +1,9 @@
 import type { StopDecision } from '../framework/stop-decision';
 import { projectProcessMetadata, type ProcessToolMetadata } from '../framework/tool-serializer';
+import {
+  verificationToolStatus,
+  type VerificationToolStatus,
+} from '../framework/verification-command';
 import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
 import type { ThreadRuntimeV1 } from '../runtime/thread-runtime';
 import { validateDurableToolInvocationReceiptV1 } from '../runtime/tool-receipt-validator';
@@ -31,7 +35,10 @@ interface PrintItem {
   shellReceiptEvent?: RuntimeEventEnvelopeV1;
 }
 
-type ShellToolMetadata = Partial<ProcessToolMetadata> & { timedOut?: true };
+type ShellToolMetadata = Partial<ProcessToolMetadata> & {
+  timedOut?: true;
+  verification?: VerificationToolStatus;
+};
 
 type PrintEvent =
   | { type: 'thread.ready'; resumed: boolean }
@@ -288,24 +295,29 @@ function readShellMetadata(
       factEvent: item.shellReceiptEvent,
     });
     const metadata = receipt.result.metadata;
+    const executedCommand =
+      receipt.toolName === 'exec_command' && receipt.terminalPhase === 'execute';
+    const verification = executedCommand
+      ? verificationToolStatus(metadata?.verification)
+      : undefined;
+    const evidence = verification ? { verification } : undefined;
     const processMetadata = projectProcessMetadata(metadata);
-    if (processMetadata) return processMetadata;
+    if (processMetadata) return { ...processMetadata, ...evidence };
 
     if (
-      receipt.toolName !== 'exec_command' ||
-      receipt.terminalPhase !== 'execute' ||
+      !executedCommand ||
       (receipt.terminal !== 'completed' && receipt.terminal !== 'failed') ||
       metadata?.processId !== undefined
     ) {
-      return undefined;
+      return evidence;
     }
     if (receipt.terminal === 'failed' && metadata?.timedOut === true) {
-      return { timedOut: true };
+      return { timedOut: true, ...evidence };
     }
     const exitCode = metadata?.exitCode;
     return typeof exitCode === 'number' && Number.isSafeInteger(exitCode)
-      ? { exitCode }
-      : undefined;
+      ? { exitCode, ...evidence }
+      : evidence;
   } catch {
     return undefined;
   }
