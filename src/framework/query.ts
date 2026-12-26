@@ -1722,10 +1722,11 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     let compactedHistory =
       preCompactAttempt.status === 'compacted' ? preCompactAttempt.messages : undefined;
 
-    // Compaction can yield after the first inbox read. Fold any steer admitted
-    // in that window into the request before binding its prompt and tools.
-    const preRequestSteering = params.takePendingSteering?.() ?? [];
-    if (preRequestSteering.length > 0) {
+    // Both compaction and a capability refresh can yield to new user input.
+    // Drain the inbox again after each refresh before binding the request.
+    let preRequestSteering = params.takePendingSteering?.() ?? [];
+    const steeredDuringPreparation = preRequestSteering.length > 0;
+    while (preRequestSteering.length > 0) {
       appendSteering(preRequestSteering);
       if (compactedHistory) {
         compactedHistory = [...compactedHistory, ...messages.slice(-preRequestSteering.length)];
@@ -1737,6 +1738,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       }
       resolvedStep = updated.step;
       compactToolDescriptions = describeTools(resolvedStep);
+      preRequestSteering = params.takePendingSteering?.() ?? [];
     }
 
     if (compactedHistory) {
@@ -1745,7 +1747,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       messages.push(...compactedHistory);
     }
 
-    if (preCompactAttempt.status === 'compacted' || preRequestSteering.length > 0) {
+    if (preCompactAttempt.status === 'compacted' || steeredDuringPreparation) {
       requestMessages = assembleRequest();
       requestEstimatedTokens = estimateMessagesTokens(requestMessages);
     }
@@ -1787,7 +1789,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         before: contextBeforePredictiveCompact,
         after: contextAfterPredictiveCompact,
       });
-    } else if (preRequestSteering.length > 0) {
+    } else if (steeredDuringPreparation) {
       publishContextUsage(
         params,
         autoCompact,

@@ -8,7 +8,7 @@ import {
   query,
   withLoopFinishReason,
 } from '../src/framework/query';
-import type { QueryEvent } from '../src/framework/query';
+import type { QueryEvent, QueryStepResolveInput } from '../src/framework/query';
 import { buildTool } from '../src/framework/tool';
 import type { OrionCodeTool, ToolContext } from '../src/framework/tool';
 import { LLMService, type LLMResponse, type Message, type Tool } from '../src/services/llm';
@@ -2428,12 +2428,14 @@ describe('query generator', () => {
     expect(complete.usage).toEqual({ promptTokens: 10, completionTokens: 20 });
   });
 
-  test('uses steers admitted during compaction in the first model request and step binding', async () => {
+  test('uses steers admitted during compaction and capability refresh in the first model request', async () => {
     const llm = makeMockLLM([], 'gpt-4');
-    const steers = ['Keep the test fixture unchanged.', 'Run the checks only.'];
+    const duringCompact = ['Keep the test fixture unchanged.', 'Run the checks only.'];
+    const duringRefresh = 'Use the existing test command.';
+    const steers = [...duringCompact, duringRefresh];
     const pending: string[] = [];
     llm.chat.mockImplementationOnce(async () => {
-      pending.push(...steers);
+      pending.push(...duringCompact);
       return { content: 'compact summary', model: 'gpt-4' };
     });
     const sampled: Message[][] = [];
@@ -2451,11 +2453,10 @@ describe('query generator', () => {
     const coordinator = new CompactCoordinator({ modelId: 'gpt-4', llm });
     const toolExecutor = async () => 'result';
     const bindModelRequest = jest.fn(async () => ({ toolExecutor }));
-    const resolveStep = jest.fn(async () => ({
-      tools: [mockTool],
-      toolExecutor,
-      bindModelRequest,
-    }));
+    const resolveStep = jest.fn(async (step: QueryStepResolveInput) => {
+      if (step.input === duringCompact.at(-1)) pending.push(duringRefresh);
+      return { tools: [mockTool], toolExecutor, bindModelRequest };
+    });
     const events: QueryEvent[] = [];
     for await (const event of query({
       messages: history,
@@ -2471,9 +2472,9 @@ describe('query generator', () => {
     }
 
     expect(llm.chat).toHaveBeenCalled();
-    expect(sampled[0].map(message => message.content).slice(-2)).toEqual(steers);
+    expect(sampled[0].map(message => message.content).slice(-steers.length)).toEqual(steers);
     expect(sampled).toHaveLength(1);
-    expect(resolveStep).toHaveBeenLastCalledWith(expect.objectContaining({ input: steers[1] }));
+    expect(resolveStep).toHaveBeenLastCalledWith(expect.objectContaining({ input: duringRefresh }));
     expect(bindModelRequest).toHaveBeenCalledTimes(1);
     expect(bindModelRequest).toHaveBeenCalledWith(
       expect.objectContaining({ requestIndex: 0, messages: sampled[0] })
