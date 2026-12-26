@@ -386,6 +386,30 @@ async function withProviderSignal<T>(
   }
 }
 
+/** The SDK fetch timer ends at headers. Keep a deadline through the request promise. */
+async function withProviderDeadline<T>(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  request: (attemptSignal: AbortSignal) => Promise<T>
+): Promise<T> {
+  throwIfAborted(signal);
+  const deadline = new AbortController();
+  const attemptSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
+  try {
+    return await request(attemptSignal);
+  } catch (error) {
+    // The SDK preserves received HTTP status after an error body is aborted.
+    const hasHttpStatus = error instanceof OpenAI.APIError && error.status !== undefined;
+    if (deadline.signal.aborted && !signal?.aborted && !hasHttpStatus) {
+      throw new OpenAI.APIConnectionTimeoutError();
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** 指数退避计算 */
 function exponentialBackoff(attempt: number, baseDelayMs: number, maxDelayMs?: number): number {
   const delay = baseDelayMs * Math.pow(2, attempt - 1);
@@ -844,10 +868,12 @@ export class LLMService {
             };
             if (tools && tools.length > 0) params.tools = tools as ChatCompletionTool[];
             return {
-              response: await withProviderSignal(signal, attemptSignal =>
+              response: await withProviderDeadline(signal, this.config.timeout, attemptSignal =>
                 route.client.chat.completions.create(
                   params as unknown as ChatCompletionCreateParams,
-                  attemptSignal ? { signal: attemptSignal } : undefined
+                  {
+                    signal: attemptSignal,
+                  }
                 )
               ),
             };
@@ -865,11 +891,10 @@ export class LLMService {
           ...buildProviderEffortParams(effort),
         };
         if (tools && tools.length > 0) params.tools = tools as ChatCompletionTool[];
-        response = (await withProviderSignal(options?.abortSignal, signal =>
-          this.client.chat.completions.create(
-            params as unknown as ChatCompletionCreateParams,
-            signal ? { signal } : undefined
-          )
+        response = (await withProviderDeadline(options?.abortSignal, this.config.timeout, signal =>
+          this.client.chat.completions.create(params as unknown as ChatCompletionCreateParams, {
+            signal,
+          })
         )) as unknown as WireChatCompletion;
       }
     } catch (error) {
@@ -993,27 +1018,14 @@ export class LLMService {
 
       onThinking?.();
       const openStream = async () => {
-        // The SDK clears its fetch timeout at headers, before reading an error body.
-        const setup = new AbortController();
-        const setupSignal = signal ? AbortSignal.any([signal, setup.signal]) : setup.signal;
-        const deadline = setTimeout(() => setup.abort(), this.config.timeout);
-        try {
-          const opened = (await route.client.chat.completions.create(
-            params as unknown as ChatCompletionCreateParams,
-            { signal: setupSignal, __streamClass: ChatCompletionSseStream }
-          )) as unknown as AsyncIterable<WireStreamChunk>;
-          if (opened instanceof ChatCompletionSseStream) opened.setIdleTimeout(this.config.timeout);
-          return opened;
-        } catch (error) {
-          // If headers arrived, the SDK still reports the received status after body abort.
-          const hasHttpStatus = error instanceof OpenAI.APIError && error.status !== undefined;
-          if (setup.signal.aborted && !signal?.aborted && !hasHttpStatus) {
-            throw new OpenAI.APIConnectionTimeoutError();
-          }
-          throw error;
-        } finally {
-          clearTimeout(deadline);
-        }
+        const opened = (await withProviderDeadline(signal, this.config.timeout, setupSignal =>
+          route.client.chat.completions.create(params as unknown as ChatCompletionCreateParams, {
+            signal: setupSignal,
+            __streamClass: ChatCompletionSseStream,
+          })
+        )) as unknown as AsyncIterable<WireStreamChunk>;
+        if (opened instanceof ChatCompletionSseStream) opened.setIdleTimeout(this.config.timeout);
+        return opened;
       };
       const retryWithoutSchema = async (key: string, error: unknown) => {
         this.structuredOutputFallbackRoutes.add(key);
