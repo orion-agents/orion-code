@@ -1543,7 +1543,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     }
   }
 
-  function retainSteeringAtProviderStop(): void {
+  function retainPendingSteeringAtStop(): void {
     let pending = params.takePendingSteering?.(true) ?? [];
     // An empty drain closes admission so subsequent input cannot be lost
     // between the terminal Query event and its durable turn commit.
@@ -1551,6 +1551,19 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       appendSteering(pending);
       pending = params.takePendingSteering?.(true) ?? [];
     }
+  }
+
+  function pauseForCompaction(
+    failure: CompactPauseFailure,
+    content?: string
+  ): Extract<QueryEvent, { type: 'complete' }> {
+    retainPendingSteeringAtStop();
+    return attachCompactCommit(
+      compactPausedEvent(llm, stats, failure, content),
+      pendingCompact,
+      messages,
+      aggregateUsage
+    );
   }
 
   const maxModelVisibleToolResultBytes = Math.max(
@@ -1724,28 +1737,14 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
     if (!budgetCompactDue && preCompactAttempt.status === 'paused') {
-      yield attachCompactCommit(
-        compactPausedEvent(llm, stats, preCompactAttempt.failure),
-        pendingCompact,
-        messages,
-        aggregateUsage
-      );
+      yield pauseForCompaction(preCompactAttempt.failure);
       return;
     }
     if (
       !budgetCompactDue &&
       (preCompactAttempt.status === 'duplicate' || preCompactAttempt.status === 'rejected')
     ) {
-      yield attachCompactCommit(
-        compactPausedEvent(
-          llm,
-          stats,
-          failureForUnchangedCompactAttempt(preCompactAttempt, autoCompact)
-        ),
-        pendingCompact,
-        messages,
-        aggregateUsage
-      );
+      yield pauseForCompaction(failureForUnchangedCompactAttempt(preCompactAttempt, autoCompact));
       return;
     }
     const postCompactObjective = harness?.getCapsule()?.contract?.objective;
@@ -1850,26 +1849,19 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         capabilityProfileFingerprint: assemblyStats.capabilityProfileFingerprint,
       };
       if (assemblyStats.overBudget) {
-        yield attachCompactCommit(
-          compactPausedEvent(
-            llm,
-            stats,
-            {
-              code: 'mandatory_context_over_budget',
-              message: `Mandatory Harness context uses ${assemblyStats.estimatedTokens} tokens; its atomic section budget is ${assemblyStats.budgetTokens}.`,
-              mode: 'predictive',
-              fingerprint: canonicalMessagesFingerprint(requestMessages),
-              consecutiveNoProgressAttempts: 1,
-              beforeTokens: assemblyStats.estimatedTokens,
-              afterTokens: assemblyStats.estimatedTokens,
-              safeInputBudget: assemblyStats.budgetTokens,
-              targetTokens: assemblyStats.budgetTokens,
-            },
-            'Mandatory task context does not fit its atomic prompt budget. Narrow the contract or choose a larger-context model, then resume.'
-          ),
-          pendingCompact,
-          messages,
-          aggregateUsage
+        yield pauseForCompaction(
+          {
+            code: 'mandatory_context_over_budget',
+            message: `Mandatory Harness context uses ${assemblyStats.estimatedTokens} tokens; its atomic section budget is ${assemblyStats.budgetTokens}.`,
+            mode: 'predictive',
+            fingerprint: canonicalMessagesFingerprint(requestMessages),
+            consecutiveNoProgressAttempts: 1,
+            beforeTokens: assemblyStats.estimatedTokens,
+            afterTokens: assemblyStats.estimatedTokens,
+            safeInputBudget: assemblyStats.budgetTokens,
+            targetTokens: assemblyStats.budgetTokens,
+          },
+          'Mandatory task context does not fit its atomic prompt budget. Narrow the contract or choose a larger-context model, then resume.'
         );
         return;
       }
@@ -1946,7 +1938,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         return;
       }
       if (error instanceof LLMProviderError) {
-        retainSteeringAtProviderStop();
+        retainPendingSteeringAtStop();
         stats.providerStop = {
           code: `provider_${error.diagnostic.type}`,
           message: formatProviderErrorMessage({
@@ -2001,7 +1993,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
         if (bufferGoalResponse) streamCallbacks?.onChunk?.(visibleContent);
         yield { type: 'message', role: 'assistant', content: visibleContent };
       }
-      retainSteeringAtProviderStop();
+      retainPendingSteeringAtStop();
       stats.providerStop = {
         length: {
           code: 'provider_output_limit',
@@ -2457,25 +2449,13 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
       return;
     }
     if (postCompactAttempt.status === 'paused') {
-      yield attachCompactCommit(
-        compactPausedEvent(llm, stats, postCompactAttempt.failure, response.content),
-        pendingCompact,
-        messages,
-        aggregateUsage
-      );
+      yield pauseForCompaction(postCompactAttempt.failure, response.content);
       return;
     }
     if (postCompactAttempt.status === 'duplicate' || postCompactAttempt.status === 'rejected') {
-      yield attachCompactCommit(
-        compactPausedEvent(
-          llm,
-          stats,
-          failureForUnchangedCompactAttempt(postCompactAttempt, autoCompact),
-          response.content
-        ),
-        pendingCompact,
-        messages,
-        aggregateUsage
+      yield pauseForCompaction(
+        failureForUnchangedCompactAttempt(postCompactAttempt, autoCompact),
+        response.content
       );
       return;
     }

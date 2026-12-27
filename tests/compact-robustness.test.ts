@@ -1,4 +1,4 @@
-import { query, type QueryEvent } from '../src/framework/query';
+import { query, type QueryEvent, type QueryParams } from '../src/framework/query';
 import { AutoCompact, compactMessages, type AutoCompactAttempt } from '../src/services/compact';
 import type { LLMResponse, LLMService, Message } from '../src/services/llm';
 import { estimateMessagesTokens } from '../src/utils/token-estimate';
@@ -15,7 +15,8 @@ function mockLlm(response: LLMResponse): jest.Mocked<LLMService> {
 
 async function collectQueryEvents(
   messages: Message[],
-  llm: jest.Mocked<LLMService>
+  llm: jest.Mocked<LLMService>,
+  takePendingSteering?: QueryParams['takePendingSteering']
 ): Promise<QueryEvent[]> {
   const events: QueryEvent[] = [];
   for await (const event of query({
@@ -23,6 +24,7 @@ async function collectQueryEvents(
     tools: [],
     toolExecutor: async () => '',
     llm,
+    takePendingSteering,
   })) {
     events.push(event);
   }
@@ -159,11 +161,18 @@ describe('compact robustness', () => {
       { role: 'user', content: 'small request' },
     ];
 
-    const events = await collectQueryEvents(messages, llm);
+    const pendingSteering = ['Save my follow-up instruction'];
+    const events = await collectQueryEvents(messages, llm, closeIfEmpty =>
+      closeIfEmpty ? pendingSteering.splice(0) : []
+    );
     const complete = events.find(event => event.type === 'complete');
 
     expectPaused(complete, 'no_headroom');
     expect(llm.chatStream).toHaveBeenCalledTimes(1);
+    expect(messages.at(-1)).toMatchObject({
+      role: 'user',
+      content: 'Save my follow-up instruction',
+    });
     expect(events).toEqual(
       expect.arrayContaining([expect.objectContaining({ type: 'message', role: 'assistant' })])
     );
