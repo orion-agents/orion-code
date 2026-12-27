@@ -9,18 +9,18 @@
       "version": "0.5.9",
       "license": "MIT",
       "dependencies": {
-        "@agentclientprotocol/sdk": "2.12.0",
+        "@agentclientprotocol/sdk": "2.16.1",
         "@clack/prompts": "^0.7.0",
         "@modelcontextprotocol/sdk": "1.32.3",
         "ajv": "8.20.0",
         "ajv-formats": "3.0.1",
-        "axios": "^1.22.0",
+        "axios": "^1.23.0",
         "better-sqlite3": "^12.10.0",
         "chalk": "^4.1.2",
         "commander": "^12.0.0",
         "dotenv": "^16.6.1",
         "eventemitter3": "^5.0.1",
-        "figlet": "^1.11.0",
+        "figlet": "^1.13.2",
         "js-yaml": "^4.3.0",
         "marked": "^11.2.0",
         "marked-terminal": "^6.2.0",
@@ -36,7 +36,7 @@
       },
       "devDependencies": {
         "@types/better-sqlite3": "^7.6.13",
-        "@types/figlet": "^1.5.8",
+        "@types/figlet": "^1.12.0",
         "@types/jest": "^29.5.14",
         "@types/js-yaml": "^4.0.9",
         "@types/node": "^22.0.0",
@@ -57,9 +57,9 @@
       }
     },
     "node_modules/@agentclientprotocol/sdk": {
-      "version": "2.12.0",
-      "resolved": "https://registry.npmjs.org/@agentclientprotocol/sdk/-/sdk-2.12.0.tgz",
-      "integrity": "sha512-nSkamfY4Lw9/AVBU5G5V9p82ScXhANDMBybQwcPH/9+euUtZm04/VFUMaLj4gLFEXxQEy+QP1VQiKgSRbYVIPg==",
+      "version": "2.16.1",
+      "resolved": "https://registry.npmjs.org/@agentclientprotocol/sdk/-/sdk-2.16.1.tgz",
+      "integrity": "sha512-3+rJtBJ5DIKW6pqMV1Ny1rLi3SNlnOrvOZleS5TzFHpj/kvzqhrqIjW6duuroxxy0Wluiykw6uOM487Qda78QA==",
       "license": "Apache-2.0",
       "peerDependencies": {
         "@modelcontextprotocol/server": "^2.4.0",
@@ -1454,11 +1454,15 @@
       }
     },
     "node_modules/@types/figlet": {
-      "version": "1.7.0",
-      "resolved": "https://registry.npmjs.org/@types/figlet/-/figlet-1.7.0.tgz",
-      "integrity": "sha512-KwrT7p/8Eo3Op/HBSIwGXOsTZKYiM9NpWRBJ5sVjWP/SmlS+oxxRvJht/FNAtliJvja44N3ul1yATgohnVBV0Q==",
+      "version": "1.12.0",
+      "resolved": "https://registry.npmjs.org/@types/figlet/-/figlet-1.12.0.tgz",
+      "integrity": "sha512-tPv140QqwGL4Jot2fzTxC6Oy8BVdHEZe4SJDlRuRkywfksv8kMCbTYvtuN9mJCm41HlgRhwb5rRaiH6FE5Hm9g==",
+      "deprecated": "This is a stub types definition. figlet provides its own type definitions, so you do not need this installed.",
       "dev": true,
-      "license": "MIT"
+      "license": "MIT",
+      "dependencies": {
+        "figlet": "*"
+      }
     },
     "node_modules/@types/graceful-fs": {
       "version": "4.1.9",
@@ -2019,9 +2023,9 @@
       "license": "MIT"
     },
     "node_modules/axios": {
-      "version": "1.22.0",
-      "resolved": "https://registry.npmjs.org/axios/-/axios-1.22.0.tgz",
-      "integrity": "sha512-lVasoE0YvI6ep7jo1dAsukB7lV6VO7uqQZv03ylIc4g7Y2Vamnl0Fim+EBPgp24gUPgqbDXRAMvynAW4KK119g==",
+      "version": "1.23.0",
+      "resolved": "https://registry.npmjs.org/axios/-/axios-1.23.0.tgz",
+      "integrity": "sha512-S/cGPf+AbgUwF3JU0/oGMEcYCKIcO7srHhHN+Y72g1cP/3pk/S0a7jF8plEXjc+d4QxmTshmK3m7tvSYnEYuCQ==",
       "license": "MIT",
       "dependencies": {
         "follow-redirects": "^1.16.2",
@@ -3660,9 +3664,9 @@
       }
     },
     "node_modules/figlet": {
-      "version": "1.12.0",
-      "resolved": "https://registry.npmjs.org/figlet/-/figlet-1.12.0.tgz",
-      "integrity": "sha512-Ith3WsUi0N/EqGt+0/F6XnWhT04sohhH2tT0Dq7GdUmWbMTIoCbg2Jq9qKggmTO62ST5kRCfB311EmIMbizGyA==",
+      "version": "1.13.2",
+      "resolved": "https://registry.npmjs.org/figlet/-/figlet-1.13.2.tgz",
+      "integrity": "sha512-8ZIa2T1vkK5eyt7CfJbJmoixdhiQ0XoYplCoR0sU/vINkNdCzxTVKH7nYECzMeP9hHF7D4Qb/BFcPMbwcdx1/g==",
       "license": "MIT",
       "dependencies": {
         "commander": "^14.0.0"
@@ -7688,29 +7692,6 @@
       "integrity": "sha512-wnD2ZE+l+SPC/uoS0vXeE9L1+0wuaMqKlfz9AMUo38JsyLSBWSFcHR1Rri62LZc12vLr1gb3jl7iwQhgwpAbGQ==",
       "dev": true,
       "license": "ISC"
-    },
-    "node_modules/ws": {
-      "version": "8.23.1",
-      "resolved": "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
-      "integrity": "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==",
-      "license": "MIT",
-      "optional": true,
-      "peer": true,
-      "engines": {
-        "node": ">=10.0.0"
-      },
-      "peerDependencies": {
-        "bufferutil": "^4.0.1",
-        "utf-8-validate": ">=5.0.2"
-      },
-      "peerDependenciesMeta": {
-        "bufferutil": {
-          "optional": true
-        },
-        "utf-8-validate": {
-          "optional": true
-        }
-      }
     },
     "node_modules/y18n": {
       "version": "5.0.8",
