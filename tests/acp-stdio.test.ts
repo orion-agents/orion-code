@@ -30,6 +30,10 @@ const entry = process.env.ORION_ACP_TEST_ENTRY ?? join(root, 'bin', 'orion');
 const literalMcpValue = '$' + '{ACP_MUST_STAY_LITERAL}';
 const partialOutput = 'A saved first section · 已完成';
 const compactPauseSteering = ['Use the existing report only.', 'Keep the original test unchanged.'];
+const permissionStopSteering = [
+  'Leave the file untouched.',
+  'Use the existing workspace evidence.',
+];
 const steersBeforeProviderStop = ['Keep the original file.', 'Use the single existing test.'];
 const execFileAsync = promisify(execFile);
 
@@ -590,6 +594,22 @@ async function reply(
     chunk(response, {}, 'tool_calls');
   } else {
     let answer = input;
+    if (input === 'ACP_CHECK_DENIED_STEERING') {
+      const deniedWrite = messages.find(
+        message => message.role === 'tool' && message.tool_call_id === 'approved-write'
+      );
+      answer = JSON.stringify({
+        denied: !!deniedWrite?.content && JSON.parse(deniedWrite.content).success === false,
+        steering: messages
+          .filter(
+            message =>
+              message.role === 'user' &&
+              message.content &&
+              permissionStopSteering.includes(message.content)
+          )
+          .map(message => message.content),
+      });
+    }
     if (input === 'ACP_CHECK_COMPACT_STEERING') {
       answer = JSON.stringify(
         messages
@@ -1270,6 +1290,65 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
         .map(update => update.content?.text)
         .join('')
     ).toContain('Follow the new instruction.');
+  });
+
+  test('retains admitted steering after a rejected tool approval and ACP reconnect', async () => {
+    const capabilities = { _meta: { 'orion-vscode-diff': true } };
+    const peer = client();
+    await initialize(peer, 1, capabilities);
+    const sessionId = await newSession(peer);
+    await peer.request('session/set_config_option', {
+      sessionId,
+      configId: 'permission',
+      value: 'ask',
+    });
+    const running = prompt(peer, sessionId, 'ACP_WRITE_FIXTURE_ASK');
+    void running.catch(() => undefined);
+    const approval = () =>
+      peer.frames.find(
+        frame =>
+          frame.method === 'session/request_permission' && frame.params?.sessionId === sessionId
+      );
+    await waitFor(
+      () => Boolean(approval()),
+      () => 'Workspace write approval did not arrive'
+    );
+    const accepted = peer
+      .updates(sessionId)
+      .find(update => update.sessionUpdate === 'user_message_chunk');
+    const turnId = (accepted?._meta?.orion as { turnId?: string })?.turnId;
+    expect(turnId).toEqual(expect.any(String));
+    for (const text of permissionStopSteering) {
+      await expect(peer.request('_orion/steer', { sessionId, turnId, text })).resolves.toEqual({});
+    }
+    peer.respond(approval()!.id!, { outcome: { outcome: 'selected', optionId: 'reject-once' } });
+    await expect(running).resolves.toMatchObject({ stopReason: 'refusal' });
+    expect(recoveryProviderCalls).toBe(1);
+    const path = join(project, 'answer.txt');
+    expect(existsSync(path)).toBe(false);
+    assertProtocol(peer);
+    expect(await peer.exit()).toBe(0);
+
+    const resumed = client();
+    await initialize(resumed, 1, capabilities);
+    await resumed.request('session/load', { cwd: project, sessionId, mcpServers: [] });
+    const replayed = resumed.updates(sessionId).length;
+    await expect(prompt(resumed, sessionId, 'ACP_CHECK_DENIED_STEERING')).resolves.toEqual({
+      stopReason: 'end_turn',
+    });
+    const updates = resumed.updates(sessionId).slice(replayed);
+    const text = updates
+      .filter(update => update.sessionUpdate === 'agent_message_chunk')
+      .map(update => update.content?.text)
+      .join('');
+    expect(text).toBe(
+      'Orion · ' + JSON.stringify({ denied: true, steering: permissionStopSteering }) + '\n完成'
+    );
+    expect(recoveryProviderCalls).toBe(2);
+    expect(updates.some(update => update.sessionUpdate === 'tool_call')).toBe(false);
+    expect(existsSync(path)).toBe(false);
+    assertProtocol(resumed);
+    expect(await resumed.exit()).toBe(0);
   });
 
   test('retains admitted steering after a context pause and ACP reconnect', async () => {

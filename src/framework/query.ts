@@ -2309,6 +2309,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
             });
             answeredToolCallIds.add(skipped.id);
           }
+          retainPendingSteeringAtStop();
           yield attachCompactCommit(
             permissionBlockedEvent(
               llm,
