@@ -1,4 +1,4 @@
-import type { StopDecision } from '../framework/stop-decision';
+import { isStopDecisionResumable, type StopDecision } from '../framework/stop-decision';
 import { projectProcessMetadata, type ProcessToolMetadata } from '../framework/tool-serializer';
 import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
 import type { ThreadRuntimeV1 } from '../runtime/thread-runtime';
@@ -52,7 +52,7 @@ type PrintEvent =
   | ({ type: 'result'; exitCode: number } & PrintOutcome);
 
 function decisionOutcome(decision: StopDecision): PrintOutcome {
-  const { status, disposition, reason, resumable, resources } = decision;
+  const { status, reason, resources } = decision;
   const llmRequests = resources.llmRequests?.used;
   const toolCalls = resources.toolCalls?.used;
   return {
@@ -64,7 +64,7 @@ function decisionOutcome(decision: StopDecision): PrintOutcome {
         : status,
     reasonCode: reason.code,
     ...(status === 'completed' ? {} : { reasonMessage: redactTraceText(reason.message) }),
-    resumable: resumable ?? (status === 'stopped' || disposition === 'resume_allowed'),
+    resumable: isStopDecisionResumable(decision),
     ...(llmRequests === undefined || toolCalls === undefined
       ? {}
       : { metrics: { llmRequests, toolCalls } }),
