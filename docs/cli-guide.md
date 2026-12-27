@@ -195,6 +195,8 @@ JSONL 的交互工具终态会带上 `processId`、`processStatus` 和 `outputTr
 
 启动方式遵循 [ACP v1 stdio 规范](https://agentclientprotocol.com/protocol/v1/transports)。
 
+若保存的模型仍在配置中，恢复使用它及对应 Provider 的凭据。新会话使用全局默认模型。
+
 ## Goal 续跑
 
 明确创建的 Goal 会按会话续跑。`/goal status` 显示当前状态、累计用量、预算和可采取的操作。

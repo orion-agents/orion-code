@@ -102,6 +102,8 @@ export interface ProductUiRuntimeBootstrapOptions {
   readonly uiRenderer?: UIRenderer;
   readonly outputSchema?: StructuredOutputSchema;
   readonly sessionSource?: SessionMeta['source'];
+  /** Model already recorded for an explicitly selected saved Session. */
+  readonly initialSessionModel?: string;
   readonly sessionMcpServers?: Readonly<Record<string, FirstPartyMcpServerConfigV1>>;
   /** Renderer-specific shutdown label used in durable diagnostics. */
   readonly shutdownReason?: string;
@@ -160,8 +162,11 @@ export async function createProductUiRuntime(
     // `defaultModel`. Keep the product default separate so unset agrees with
     // loadConfig() on the next Host bootstrap.
     const internalDefaultModelSelector = 'gpt-4o';
+    const savedProfile = options.initialSessionModel
+      ? profileFor(options.initialSessionModel)
+      : undefined;
     const initialProfile =
-      profileFor(config.model) ?? config.modelRegistry?.defaultProfile ?? undefined;
+      savedProfile ?? profileFor(config.model) ?? config.modelRegistry?.defaultProfile ?? undefined;
     let defaultModelSelector = config.modelRegistry?.defaultProfile?.id ?? config.model;
     const resolveRuntimeEffort = (session?: SessionMeta | null) => {
       const settings = loadGlobalConfig();
@@ -179,7 +184,7 @@ export async function createProductUiRuntime(
     const store = new Store({
       config,
       tools: toolCatalog.entries.map(entry => entry.tool),
-      currentModel: config.model,
+      currentModel: savedProfile?.id ?? config.model,
       effortPreference: initialEffort.requested,
       resolvedEffort: initialEffort,
       memoryContent,
@@ -189,17 +194,21 @@ export async function createProductUiRuntime(
 
     let llm: LLMService | null = null;
     let modelCoordinator: ModelCoordinator | undefined;
-    const configured = isConfigured(config);
+    const initialProvider = initialProfile
+      ? config.modelRegistry?.providers.get(initialProfile.provider)
+      : undefined;
+    const credential = resolveProviderCredential(initialProvider?.apiKey ?? config.apiKey);
+    const configured = savedProfile
+      ? Boolean(initialProvider && credential.apiKey)
+      : isConfigured(config);
     if (configured) {
-      const defaultProvider = initialProfile
-        ? config.modelRegistry?.providers.get(initialProfile.provider)
-        : null;
+      const baseUrl = initialProvider?.baseUrl ?? config.apiBaseUrl;
       llm = new LLMService({
-        apiKey: resolveProviderCredential(defaultProvider?.apiKey ?? config.apiKey).apiKey,
-        baseUrl: defaultProvider?.baseUrl ?? config.apiBaseUrl,
+        apiKey: credential.apiKey,
+        baseUrl,
         model: initialProfile?.model ?? config.model,
         fallbackModel: config.modelRegistry?.fallbackProfile?.model ?? config.fallbackModel,
-        providerProtocol: defaultProvider?.protocol,
+        providerProtocol: initialProvider?.protocol,
         reasoningCapability: initialProfile?.reasoningCapability,
         fallbackReasoningCapability: config.modelRegistry?.fallbackProfile?.reasoningCapability,
         effortPreference: initialEffort.requested,
@@ -220,8 +229,11 @@ export async function createProductUiRuntime(
         modelCoordinator.initModel(initialProfile?.id ?? config.model);
       }
 
-      if (config.apiBaseUrl) {
-        discoverModelContexts(config.apiBaseUrl, config.apiKey).catch(() => undefined);
+      const discoveryUrl = savedProfile ? baseUrl : config.apiBaseUrl;
+      if (discoveryUrl) {
+        discoverModelContexts(discoveryUrl, savedProfile ? credential.apiKey : config.apiKey).catch(
+          () => undefined
+        );
       }
     }
 
@@ -572,7 +584,7 @@ export async function createProductUiRuntime(
       updateSettings,
       synchronizeSettings,
       bindSettingsRuntimeIdleProbe,
-      isConfigured: isConfigured(config),
+      isConfigured: configured,
       createFreshSession,
       ensureSession,
       setSession,
