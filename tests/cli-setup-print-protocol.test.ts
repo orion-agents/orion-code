@@ -29,6 +29,8 @@ const partialResetText = 'Partial reply before TCP reset.';
 const finishedResetPrefix = 'Final reply ';
 const finishedResetSuffix = 'before the response socket reset.';
 const finishedResetText = finishedResetPrefix + finishedResetSuffix;
+const snapshotReport = '{"verdict":"passed"}';
+const conflictingReport = '{"verdict":"failed"}';
 const finishedToolResetArguments = JSON.stringify({ path: 'terminal-tool.txt', content: 'saved' });
 const finishedToolResetFixtures = new Map([
   ['STREAM_RESET_TOOL_BATCH', { id: 'terminal-write', args: finishedToolResetArguments }],
@@ -94,7 +96,8 @@ function sendChunk(
   response: ServerResponse,
   delta: Record<string, unknown>,
   finishReason: 'stop' | 'tool_calls' | 'content_filter' | 'error' | 'length' | null = null,
-  messageContent?: string
+  messageContent?: string,
+  endTurn?: boolean
 ): void {
   response.write(
     'data: ' +
@@ -108,6 +111,7 @@ function sendChunk(
             index: 0,
             delta,
             finish_reason: finishReason,
+            ...(endTurn === undefined ? {} : { end_turn: endTurn }),
             ...(messageContent === undefined ? {} : { message: { content: messageContent } }),
           },
         ],
@@ -187,6 +191,7 @@ describe('CLI automation events and model-only setup', () => {
   let cancelProviderRequests: number;
   let upstreamAbortRequests: number;
   let streamResetRequests: number;
+  let finalSnapshotRequests: number;
   let namedSseRequests: number;
   let resumeSawTool: boolean;
   let priorProcessId: string | undefined;
@@ -230,6 +235,25 @@ describe('CLI automation events and model-only setup', () => {
           })
         );
       }
+      return;
+    }
+    if (prompt.startsWith('FINAL_SNAPSHOT_')) {
+      const endTurnOnly = prompt === 'FINAL_SNAPSHOT_END_TURN_CONFLICT';
+      const conflicts =
+        prompt.endsWith('_CONFLICT') ||
+        (prompt === 'FINAL_SNAPSHOT_RECOVERY' && finalSnapshotRequests === 0);
+      finalSnapshotRequests++;
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      const visible = prompt.endsWith('_CONFLICT') ? snapshotReport : snapshotReport.slice(0, -2);
+      sendChunk(response, { content: visible });
+      sendChunk(
+        response,
+        {},
+        endTurnOnly ? null : 'stop',
+        conflicts ? conflictingReport : snapshotReport,
+        endTurnOnly ? true : undefined
+      );
+      response.end('data: [DONE]\n\n');
       return;
     }
     if (prompt === 'UPSTREAM_ABORT_RETRY') {
@@ -914,6 +938,7 @@ describe('CLI automation events and model-only setup', () => {
     cancelProviderRequests = 0;
     upstreamAbortRequests = 0;
     streamResetRequests = 0;
+    finalSnapshotRequests = 0;
     namedSseRequests = 0;
     resumeSawTool = false;
     priorProcessId = undefined;
@@ -1304,6 +1329,60 @@ describe('CLI automation events and model-only setup', () => {
     expect(blocked.stdout).toContain('API_KEY=[REDACTED_SECRET]');
     expect(blocked.stdout).not.toContain(blockerFixtureSecret);
   });
+
+  test.each([
+    ['FINAL_SNAPSHOT_CONFLICT', false, 2],
+    ['FINAL_SNAPSHOT_END_TURN_CONFLICT', false, 2],
+    ['FINAL_SNAPSHOT_RECOVERY', true, 2],
+    ['FINAL_SNAPSHOT_MATCH', true, 1],
+  ] as const)(
+    'checks final snapshots before saving a report (%s)',
+    async (prompt, ok, requests) => {
+      configure();
+      const output = join(cwd, 'report.json');
+      const previous = '{"verdict":"reviewed"}\n';
+      writeFileSync(output, previous);
+      writeFileSync(
+        join(cwd, 'schema.json'),
+        JSON.stringify({
+          type: 'object',
+          properties: { verdict: { type: 'string' } },
+          required: ['verdict'],
+          additionalProperties: false,
+        })
+      );
+
+      const result = await jsonLines([
+        '--output-schema',
+        'schema.json',
+        '-o',
+        'report.json',
+        prompt,
+      ]);
+      expect({
+        code: result.code,
+        status: result.terminal.status,
+        reason: result.terminal.reasonCode,
+        requests: finalSnapshotRequests,
+        chunks: result.frames
+          .filter(frame => frame.type === 'item.delta')
+          .map(frame => frame.delta)
+          .join(''),
+        replies: result.frames
+          .filter(frame => frame.type === 'item.completed')
+          .map(frame => frame.content),
+        file: readFileSync(output, 'utf8'),
+      }).toEqual({
+        code: ok ? 0 : 1,
+        status: ok ? 'completed' : 'failed',
+        reason: ok ? 'completed' : 'provider_stream_incomplete',
+        requests,
+        chunks: snapshotReport,
+        replies: [snapshotReport],
+        file: ok ? snapshotReport + '\n' : previous,
+      });
+    }
+  );
 
   test.each([
     ['STREAM_RESET', 'failed', 'provider_stream_incomplete', 1, partialResetText],

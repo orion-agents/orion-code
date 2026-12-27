@@ -1040,11 +1040,37 @@ export class LLMService {
           const message = choice?.message;
           const deltaText = delta?.content ?? '';
           const snapshotText = message?.content;
+          if (chunk.usage) {
+            usage = this.annotateEffortUsage(
+              extractLLMUsage(chunk.usage, chunk, chunk.id ?? providerRequestId),
+              route.effort
+            );
+          }
+          providerRequestId = chunk.id ?? providerRequestId;
+          usedModel = chunk.model ?? usedModel;
+          endTurn = readEndTurn(chunk) ?? endTurn;
+          const finish = rawFinishReason(choice?.finish_reason);
+          if (finish) {
+            providerFinishReason = finish;
+            reporter?.onFinishReason(finish);
+          }
+
+          const snapshotExtendsStream =
+            typeof snapshotText === 'string' && snapshotText.startsWith(content + deltaText);
+          if (
+            typeof snapshotText === 'string' &&
+            !snapshotExtendsStream &&
+            hasVisibleAssistantText(snapshotText) &&
+            endTurn !== false &&
+            (finish ? normalizeFinishReason(finish) === 'stop' : endTurn === true)
+          ) {
+            // The final snapshot contradicts the visible stream. Retry without
+            // finalizing either version of the answer or dropping the visible prefix.
+            incompleteAttempt = { model: usedModel, usage };
+            throw new ProviderStreamIncompleteError();
+          }
           // Keep the streamed prefix and emit only what a full message adds to it.
-          const text =
-            typeof snapshotText === 'string' && snapshotText.startsWith(content + deltaText)
-              ? snapshotText.slice(content.length)
-              : deltaText;
+          const text = snapshotExtendsStream ? snapshotText.slice(content.length) : deltaText;
           if (text) {
             content += text;
             emitStreamText(text, bufferForRecovery, reporter);
@@ -1080,21 +1106,6 @@ export class LLMService {
                 arguments: snapshot ? fragment : (previous?.function.arguments ?? '') + fragment,
               },
             });
-          }
-
-          if (chunk.usage) {
-            usage = this.annotateEffortUsage(
-              extractLLMUsage(chunk.usage, chunk, chunk.id ?? providerRequestId),
-              route.effort
-            );
-          }
-          providerRequestId = chunk.id ?? providerRequestId;
-          usedModel = chunk.model ?? usedModel;
-          endTurn = readEndTurn(chunk) ?? endTurn;
-          const finish = rawFinishReason(choice?.finish_reason);
-          if (finish) {
-            providerFinishReason = finish;
-            reporter?.onFinishReason(finish);
           }
         }
       } catch (error) {
