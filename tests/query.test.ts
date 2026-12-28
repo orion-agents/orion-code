@@ -2377,18 +2377,24 @@ describe('query generator', () => {
     });
   });
 
-  test('enforces the elapsed Goal budget during a provider request', async () => {
+  test('retains pending steering when the elapsed Goal budget aborts a provider request', async () => {
     const llm = makeMockLLM([]);
+    const messages: Message[] = [{ role: 'user', content: 'Go' }];
+    const steers = ['Keep the previous result.', 'Check the next file after resuming.'];
+    let pending: string[] = [];
+    const takePendingSteering = jest.fn(() => pending.splice(0));
     llm.chatStream.mockImplementationOnce(
       (_messages, _callbacks, _tools, options) =>
         new Promise((_resolve, reject) => {
+          pending = [...steers];
           const signal = options?.abortSignal;
           signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
         })
     );
     const events: QueryEvent[] = [];
     for await (const event of query({
-      messages: [{ role: 'user', content: 'Go' }],
+      messages,
+      takePendingSteering,
       tools: [],
       toolExecutor: async () => 'unused',
       llm,
@@ -2397,6 +2403,8 @@ describe('query generator', () => {
       events.push(event);
 
     expect(llm.chatStream).toHaveBeenCalledTimes(1);
+    expect(takePendingSteering).toHaveBeenLastCalledWith(true);
+    expect(messages).toEqual(['Go', ...steers].map(content => ({ role: 'user', content })));
     expect(events.at(-1)).toMatchObject({
       type: 'complete',
       stats: {

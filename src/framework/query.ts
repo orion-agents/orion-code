@@ -1496,8 +1496,10 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
   const progress = new LoopProgress(params.toolContext?.cwd ?? process.cwd());
   const toolLoop = new ToolLoopRecovery();
   function interruptedCompleteEvent(): Extract<QueryEvent, { type: 'complete' }> {
+    const cancelled = isAborted(userSignal);
+    if (!cancelled) retainPendingSteeringAtStop();
     return attachCompactCommit(
-      isAborted(userSignal)
+      cancelled
         ? cancelledCompleteEvent(llm, stats)
         : budgetExceededEvent(
             llm,
@@ -1575,6 +1577,7 @@ export async function* query(params: QueryParams): AsyncGenerator<QueryEvent> {
     const usage = aggregateUsage ?? { promptTokens: 0, completionTokens: 0 };
     const used = usage.promptTokens + usage.completionTokens;
     if (used < params.remainingGoalTokens) return undefined;
+    retainPendingSteeringAtStop();
     return attachCompactCommit(
       budgetExceededEvent(llm, stats, 'goal_token_budget', 'Goal token allowance reached.'),
       pendingCompact,
