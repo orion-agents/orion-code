@@ -13,7 +13,7 @@ import { diagnoseRsiTurn } from '../src/runtime/rsi/diagnosis';
 import { proposeRsiSkill, rsiGit } from '../src/runtime/rsi/proposal';
 import {
   collectRsiEvidence,
-  hasCompleteReadInHistory,
+  visibleReadResult,
   scanRsiProject,
 } from '../src/runtime/rsi/trajectory';
 import type { Message } from '../src/services/llm';
@@ -87,7 +87,7 @@ describe('RSI evidence triage', () => {
     ).toBe('request_safety_limit');
   });
 
-  it('credits full content only from the matching invocation in committed model history', () => {
+  it('reads only the unique matching invocation in committed model history', () => {
     const keys = { threadId: 'thread', turnId: 'turn', stepId: 'step' };
     const receipt = {
       ...keys,
@@ -115,23 +115,23 @@ describe('RSI evidence triage', () => {
       content: serializeToolResult({ success: true, output }),
     });
 
-    expect(hasCompleteReadInHistory(receipt, [assistant, result('read-1', content)], content)).toBe(
-      true
+    expect(visibleReadResult(receipt, [assistant, result('read-1', content)])?.output).toBe(
+      content
     );
     expect(
-      hasCompleteReadInHistory(
-        receipt,
-        [assistant, result('read-1', 'first line'), result('other', content)],
-        content
-      )
-    ).toBe(false);
+      visibleReadResult(receipt, [
+        assistant,
+        result('read-1', 'first line'),
+        result('other', content),
+      ])?.output
+    ).toBe('first line');
     expect(
-      hasCompleteReadInHistory(
-        receipt,
-        [assistant, result('read-1', content), result('read-1', 'first line')],
-        content
-      )
-    ).toBe(false);
+      visibleReadResult(receipt, [
+        assistant,
+        result('read-1', content),
+        result('read-1', 'first line'),
+      ])
+    ).toBeUndefined();
   });
 
   it('routes verified recurring Runtime facts and leaves user-set boundaries for operator review', async () => {

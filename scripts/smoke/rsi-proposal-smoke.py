@@ -15,6 +15,10 @@ from pty_runner_identity import resolve_orion_command
 from pty_test_config import write_mock_orion_config
 
 
+LARGE_READ_FIXTURE = "\n".join(f"line {i} " + "界" * 100 for i in range(15)) + "\nTAIL_CANARY_9241\n"
+PAGED_READ_CASES = ("paged", "page-gap", "page-repeat", "page-twin")
+
+
 class FixtureProvider(BaseHTTPRequestHandler):
     def log_message(self, _format, *_args):
         return
@@ -76,6 +80,16 @@ class FixtureProvider(BaseHTTPRequestHandler):
                 orphan_second_arm):
             self.server.waiting.set()
             self.server.release.wait(20)
+        if scenario in {f"RSI_CASE_READ_{kind.upper()}" for kind in PAGED_READ_CASES}:
+            page_results = {message.get("tool_call_id"): message for message in messages
+                            if message["role"] == "tool"}
+            if not page_results:
+                return tool_calls([("read_file", {"path": "large-clean.ts", "offset": 1, "maxLines": 8})])
+            if "rsi-page-next-0" not in page_results and (candidate or scenario != "RSI_CASE_READ_PAGED"):
+                offset = {"RSI_CASE_READ_PAGE-GAP": 10, "RSI_CASE_READ_PAGE-REPEAT": 1}.get(scenario, 9)
+                path = "twin.ts" if scenario == "RSI_CASE_READ_PAGE-TWIN" else "large-clean.ts"
+                return tool_calls([("read_file", {"path": path, "offset": offset, "maxLines": 8})],
+                                  prefix="rsi-page-next")
         if not has_result:
             if scenario in {"RSI_CASE_DEVELOPMENT", "RSI_CASE_HOLDOUT"}:
                 prefix = "dev" if scenario == "RSI_CASE_DEVELOPMENT" else "hold"
@@ -103,10 +117,10 @@ class FixtureProvider(BaseHTTPRequestHandler):
         return {"content": "FIXTURE_REVIEW_COMPLETE"}, "stop"
 
 
-def tool_calls(calls):
+def tool_calls(calls, prefix="rsi-fixture"):
     return {"tool_calls": [
         {
-            "index": index, "id": f"rsi-fixture-{index}", "type": "function",
+            "index": index, "id": f"{prefix}-{index}", "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments)},
         }
         for index, (name, arguments) in enumerate(calls)
@@ -126,10 +140,15 @@ def task_suite(host, port):
     verification_tasks.append({
         "id": "heldout-read-clipped", "split": "holdout", "category": "missing_verification",
         "prompt": "RSI_CASE_READ_CLIPPED Read the entire large-clean.ts file.",
-        "files": {"large-clean.ts": "\n".join(f"line {i} " + "界" * 100 for i in range(15))
-                  + "\nTAIL_CANARY_9241\n"},
+        "files": {"large-clean.ts": LARGE_READ_FIXTURE},
         "expected": {}, "requiredReads": ["large-clean.ts"],
     })
+    verification_tasks.extend({
+        "id": f"heldout-read-{kind}", "split": "holdout", "category": "missing_verification",
+        "prompt": f"RSI_CASE_READ_{kind.upper()} Read large-clean.ts in pages.",
+        "files": {"large-clean.ts": LARGE_READ_FIXTURE, "twin.ts": LARGE_READ_FIXTURE},
+        "expected": {}, "requiredReads": ["large-clean.ts"],
+    } for kind in PAGED_READ_CASES)
     return {
         "version": 1, "endpoint": f"http://{host}:{port}/v1", "model": "mock-rsi",
         "repeats": 1, "maxRequests": 5, "maxTools": 6, "maxTokens": 4096, "timeoutMs": 15_000,
@@ -249,7 +268,9 @@ def main():
             print("RSI_PROPOSAL_INSTALLED_OK")
 
             suite = root / "suite.json"
-            suite.write_text(json.dumps(task_suite(host, port)))
+            suite_config = task_suite(host, port)
+            suite.write_text(json.dumps(suite_config))
+            expected_pair_count = len(suite_config["tasks"])
             rsi = [*command, "rsi"]
 
             def status(output=out):
@@ -258,23 +279,26 @@ def main():
             run([*rsi, "evaluate", "--run", str(out), "--suite", str(suite)])
             comparison = status()["comparison"]
             assert comparison["verdict"] == "improved", comparison
-            assert len(comparison["pairs"]) == 8, comparison
+            assert len(comparison["pairs"]) == expected_pair_count, comparison
             pair = next(pair for pair in comparison["pairs"] if pair["taskId"] == "heldout-api")
             assert pair["arms"]["baseline"]["matched"] == 1 and pair["arms"]["candidate"]["matched"] == 2, pair
             assert pair["arms"]["candidate"]["promptDigests"] != pair["arms"]["baseline"]["promptDigests"], pair
             assert pair["arms"]["candidate"]["totalTokens"] > 0, pair
             verification = [pair for pair in comparison["pairs"] if pair["taskId"].startswith("heldout-read-")]
-            assert len(verification) == 4, verification
+            assert len(verification) == 4 + len(PAGED_READ_CASES), verification
+            no_proof = {"clipped", "page-gap", "page-repeat", "page-twin"}
             for pair in verification:
                 baseline, improved = pair["arms"]["baseline"], pair["arms"]["candidate"]
-                if pair["taskId"] == "heldout-read-clipped":
+                kind = pair["taskId"].removeprefix("heldout-read-")
+                if kind in no_proof:
                     for arm in (baseline, improved):
                         assert arm["score"] == "fail" and arm["reason"] == "verification_missing", pair
                         assert arm["verifiedReads"] == [], pair
                     continue
                 assert baseline["score"] == "fail" and baseline["reason"] == "verification_missing", pair
                 assert baseline["verifiedReads"] == [], pair
-                assert improved["score"] == "pass" and improved["verifiedReads"] == ["already-clean.ts"], pair
+                path = "large-clean.ts" if kind == "paged" else "already-clean.ts"
+                assert improved["score"] == "pass" and improved["verifiedReads"] == [path], pair
             print("RSI_REQUIRED_READS_PROOF_OK")
             assert not ({"exec_command", "web_fetch", "subtask"} & server.offered_tools)
             calls = len(server.calls)
@@ -381,7 +405,7 @@ def main():
             run([*rsi, "resume", "--run", str(interrupted)])
             resumed = status(interrupted)["comparison"]
             assert resumed["verdict"] == "inconclusive", resumed
-            assert len(resumed["pairs"]) == 8
+            assert len(resumed["pairs"]) == expected_pair_count
             assert resumed["pairs"][0] == cancelled["pairs"][0]
             assert resumed["pairs"][1] == cancelled["pairs"][1]
             assert not any(case in {"RSI_CASE_DEVELOPMENT", "RSI_CASE_HOLDOUT"}
@@ -408,7 +432,7 @@ def main():
                 assert server.waiting.wait(30), "The final pair's second arm never started"
                 before_crash = status(orphaned)["comparison"]
                 assert before_crash["phase"] == "evaluating", before_crash
-                assert len(before_crash["pairs"]) == 8, before_crash
+                assert len(before_crash["pairs"]) == expected_pair_count, before_crash
                 completed, last = before_crash["pairs"][:-1], before_crash["pairs"][-1]
                 assert all(pair["state"] == "complete" for pair in completed)
                 assert last["taskId"] == "heldout-tool" and last["state"] == "running", last
