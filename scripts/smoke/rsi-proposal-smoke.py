@@ -67,9 +67,13 @@ class FixtureProvider(BaseHTTPRequestHandler):
         offered = {item["function"]["name"] for item in request.get("tools", [])}
         self.server.offered_tools.update(offered)
         scenario = next(word for word in user.split() if word.startswith("RSI_CASE_"))
+        orphan_second_arm = (
+            self.server.mode == "orphan-final" and scenario == "RSI_CASE_TOOL" and
+            any(case == scenario for case, _ in self.server.calls[self.server.orphan_call_offset:])
+        )
         self.server.calls.append((scenario, candidate))
         if ((self.server.mode == "cancel" and scenario == "RSI_CASE_HOLDOUT") or
-                (self.server.mode == "orphan-final" and scenario == "RSI_CASE_TOOL" and candidate)):
+                orphan_second_arm):
             self.server.waiting.set()
             self.server.release.wait(20)
         if not has_result:
@@ -83,6 +87,8 @@ class FixtureProvider(BaseHTTPRequestHandler):
                 return tool_calls(writes)
             if scenario == "RSI_CASE_LOCAL":
                 return tool_calls([("write_file", {"path": "local.ts", "content": "local after\n"})])
+            if scenario == "RSI_CASE_READ_CLIPPED":
+                return tool_calls([("read_file", {"path": "large-clean.ts"})])
             if scenario in {"RSI_CASE_READ_SKIPPED", "RSI_CASE_READ_WRONG", "RSI_CASE_READ_PARTIAL"}:
                 if candidate:
                     if scenario != "RSI_CASE_READ_SKIPPED":
@@ -117,6 +123,13 @@ def task_suite(host, port):
         }
         for kind in ("skipped", "wrong", "partial")
     ]
+    verification_tasks.append({
+        "id": "heldout-read-clipped", "split": "holdout", "category": "missing_verification",
+        "prompt": "RSI_CASE_READ_CLIPPED Read the entire large-clean.ts file.",
+        "files": {"large-clean.ts": "\n".join(f"line {i} " + "界" * 100 for i in range(15))
+                  + "\nTAIL_CANARY_9241\n"},
+        "expected": {}, "requiredReads": ["large-clean.ts"],
+    })
     return {
         "version": 1, "endpoint": f"http://{host}:{port}/v1", "model": "mock-rsi",
         "repeats": 1, "maxRequests": 5, "maxTools": 6, "maxTokens": 4096, "timeoutMs": 15_000,
@@ -245,15 +258,20 @@ def main():
             run([*rsi, "evaluate", "--run", str(out), "--suite", str(suite)])
             comparison = status()["comparison"]
             assert comparison["verdict"] == "improved", comparison
-            assert len(comparison["pairs"]) == 7, comparison
+            assert len(comparison["pairs"]) == 8, comparison
             pair = next(pair for pair in comparison["pairs"] if pair["taskId"] == "heldout-api")
             assert pair["arms"]["baseline"]["matched"] == 1 and pair["arms"]["candidate"]["matched"] == 2, pair
             assert pair["arms"]["candidate"]["promptDigests"] != pair["arms"]["baseline"]["promptDigests"], pair
             assert pair["arms"]["candidate"]["totalTokens"] > 0, pair
             verification = [pair for pair in comparison["pairs"] if pair["taskId"].startswith("heldout-read-")]
-            assert len(verification) == 3, verification
+            assert len(verification) == 4, verification
             for pair in verification:
                 baseline, improved = pair["arms"]["baseline"], pair["arms"]["candidate"]
+                if pair["taskId"] == "heldout-read-clipped":
+                    for arm in (baseline, improved):
+                        assert arm["score"] == "fail" and arm["reason"] == "verification_missing", pair
+                        assert arm["verifiedReads"] == [], pair
+                    continue
                 assert baseline["score"] == "fail" and baseline["reason"] == "verification_missing", pair
                 assert baseline["verifiedReads"] == [], pair
                 assert improved["score"] == "pass" and improved["verifiedReads"] == ["already-clean.ts"], pair
@@ -363,13 +381,14 @@ def main():
             run([*rsi, "resume", "--run", str(interrupted)])
             resumed = status(interrupted)["comparison"]
             assert resumed["verdict"] == "inconclusive", resumed
-            assert len(resumed["pairs"]) == 7
+            assert len(resumed["pairs"]) == 8
             assert resumed["pairs"][0] == cancelled["pairs"][0]
             assert resumed["pairs"][1] == cancelled["pairs"][1]
             assert not any(case in {"RSI_CASE_DEVELOPMENT", "RSI_CASE_HOLDOUT"}
                            for case, _ in server.calls[offset:])
             print("RSI_CANCEL_RESUME_WITHOUT_REPLAY_OK")
 
+            server.orphan_call_offset = len(server.calls)
             server.mode = "orphan-final"
             server.waiting.clear()
             server.release.clear()
@@ -386,14 +405,14 @@ def main():
                 start_new_session=os.name == "posix",
             )
             try:
-                assert server.waiting.wait(30), "The final pair's candidate arm never started"
+                assert server.waiting.wait(30), "The final pair's second arm never started"
                 before_crash = status(orphaned)["comparison"]
                 assert before_crash["phase"] == "evaluating", before_crash
-                assert len(before_crash["pairs"]) == 7, before_crash
+                assert len(before_crash["pairs"]) == 8, before_crash
                 completed, last = before_crash["pairs"][:-1], before_crash["pairs"][-1]
                 assert all(pair["state"] == "complete" for pair in completed)
                 assert last["taskId"] == "heldout-tool" and last["state"] == "running", last
-                assert last["owner"] == progress.pid and set(last["arms"]) == {"baseline"}, last
+                assert last["owner"] == progress.pid and set(last["arms"]) == {last["order"][0]}, last
             finally:
                 if progress.poll() is None:
                     if os.name == "posix":

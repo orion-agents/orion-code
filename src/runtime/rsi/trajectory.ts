@@ -1,12 +1,15 @@
 import { lstatSync } from 'fs';
 import { isAbsolute, join } from 'path';
 import { parseReadFilePage } from '../../framework/read-file-page';
+import { parseToolResultEnvelope } from '../../framework/tool-serializer';
+import type { Message } from '../../services/llm';
 import { getProjectThreadsV2Dir } from '../../product/paths';
 import {
   loadThreadCutoverIndexV1,
   openSessionStorageV1,
   type ThreadCutoverIndexEntryV1,
 } from '../legacy-thread-materializer';
+import { deterministicRuntimeId } from '../agent-loop';
 import { digestRuntimeValue } from '../protocol/canonical';
 import { isRuntimeId } from '../protocol/runtime-protocol-v1';
 import { parseToolInvocationIntentV1 } from '../thread-tool-journal';
@@ -165,7 +168,8 @@ function indexReadAssertions(
 function verifiedRead(
   serializedIntent: string | undefined,
   receipt: ToolInvocationReceiptV1,
-  assertions: RsiReadAssertionIndex
+  assertions: RsiReadAssertionIndex,
+  history: readonly Message[]
 ): string | undefined {
   if (
     !serializedIntent ||
@@ -203,7 +207,42 @@ function verifiedRead(
     }
     assertion = assertions.byPath.get(pathDigest);
   }
-  return assertion?.content === receipt.result.output ? assertion.fixturePath : undefined;
+  if (!assertion || assertion.content !== receipt.result.output) return undefined;
+
+  return hasCompleteReadInHistory(receipt, history, assertion.content)
+    ? assertion.fixturePath
+    : undefined;
+}
+
+/** Model history must retain the full result for the same verified invocation. */
+export function hasCompleteReadInHistory(
+  receipt: Pick<ToolInvocationReceiptV1, 'threadId' | 'turnId' | 'stepId' | 'invocationId'>,
+  history: readonly Message[],
+  content: string
+): boolean {
+  const callIds = history.flatMap(message =>
+    message.role === 'assistant'
+      ? (message.tool_calls ?? [])
+          .filter(
+            (call, index) =>
+              deterministicRuntimeId([
+                receipt.threadId,
+                receipt.turnId,
+                receipt.stepId,
+                call.id,
+                String(index),
+              ]) === receipt.invocationId
+          )
+          .map(call => call.id)
+      : []
+  );
+  if (callIds.length !== 1) return false;
+  const results = history.filter(
+    message => message.role === 'tool' && message.tool_call_id === callIds[0]
+  );
+  if (results.length !== 1) return false;
+  const visible = parseToolResultEnvelope(results[0].content);
+  return visible.schemaVersion === 1 && visible.success && visible.output === content;
 }
 
 function readRsiTurn(
@@ -252,6 +291,7 @@ function readRsiTurn(
   const promptDigests = new Set<string>();
   const capabilityDigests = new Set<string>();
   const verifiedReads = new Set<string>();
+  const readHistory = readAssertions ? (JSON.parse(commit.history) as Message[]) : undefined;
   let skillMismatch = false;
   const start = bySequence.get(turn.startedSeq);
   const explicitSkill =
@@ -328,8 +368,8 @@ function readRsiTurn(
         name: receipt.toolName,
         success: receipt.success,
       });
-      if (readAssertions) {
-        const fixturePath = verifiedRead(item.intent, receipt, readAssertions);
+      if (readAssertions && readHistory) {
+        const fixturePath = verifiedRead(item.intent, receipt, readAssertions, readHistory);
         if (fixturePath !== undefined) verifiedReads.add(fixturePath);
       }
       if (!receipt.success) failurePhases.add(receipt.terminalPhase);
