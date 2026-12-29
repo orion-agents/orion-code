@@ -1806,13 +1806,15 @@ describe('CLI automation events and model-only setup', () => {
     writeFileSync(
       join(cwd, 'lag-fixture.cjs'),
       `
-      const { existsSync, writeFileSync } = require('node:fs');
+      const { existsSync, renameSync, writeFileSync } = require('node:fs');
       const release = setInterval(() => {
         if (!existsSync('release-lagged-output')) return;
         clearInterval(release);
         process.stdout.write('LAG_START\\n' + '🎉'.repeat(4_000), () => {
           process.stderr.write('LAG_TAIL_FAILURE\\n', () => {
-            writeFileSync('lag-fixture.pid', String(process.pid));
+            // The provider uses existence of the final path as its readiness signal.
+            writeFileSync('lag-fixture.pid.pending', String(process.pid));
+            renameSync('lag-fixture.pid.pending', 'lag-fixture.pid');
             process.exitCode = 7;
           });
         });
