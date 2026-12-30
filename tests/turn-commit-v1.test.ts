@@ -100,6 +100,101 @@ describe('TurnCommitV1', () => {
     );
   });
 
+  test('collects only active-turn receipts across replay pages after reopening', () => {
+    const { store: writer, root, threadId, turnId: oldTurnId, taskContext } = createActiveTurn();
+
+    function writeReceipts(turnId: string) {
+      const stepId = randomUUID();
+      const requestId = randomUUID();
+      const invocationId = randomUUID();
+      const snapshotDigest = digestRuntimeValue(stepId);
+      const snapshot = { snapshotId: stepId, snapshotDigest, threadId, turnId, stepId };
+      const capability = { requestId, threadId, turnId, stepId };
+      const capabilityDigest = digestRuntimeValue(capability);
+      const toolDigest = digestRuntimeValue(invocationId);
+      writer.appendDurableBatch([
+        {
+          turnId,
+          stepId,
+          payload: {
+            type: 'step.snapshot',
+            data: {
+              snapshotId: stepId,
+              digest: snapshotDigest,
+              receipt: canonicalRuntimeJson({ ...snapshot, digest: digestRuntimeValue(snapshot) }),
+            },
+          },
+        },
+        {
+          turnId,
+          stepId,
+          payload: {
+            type: 'capability.receipt',
+            data: {
+              receiptId: requestId,
+              digest: capabilityDigest,
+              receipt: canonicalRuntimeJson({ ...capability, digest: capabilityDigest }),
+            },
+          },
+        },
+        {
+          turnId,
+          stepId,
+          payload: {
+            type: 'tool.receipt',
+            data: {
+              invocationId,
+              terminal: 'completed',
+              success: true,
+              outputDigest: 'output',
+              receiptDigest: toolDigest,
+              intentDigest: 'intent',
+            },
+          },
+        },
+      ]);
+      return { snapshotDigest, capabilityDigest, toolDigest };
+    }
+
+    writeReceipts(oldTurnId);
+    writer.appendDurable({
+      turnId: oldTurnId,
+      payload: { type: 'turn.completed', data: { outcome: 'done' } },
+    });
+    const turnId = randomUUID();
+    const { seq: startedSeq } = writer.appendDurable({
+      turnId,
+      payload: { type: 'turn.started', data: { input: 'finish again', mode: 'build' } },
+    });
+    const first = writeReceipts(turnId);
+    const second = writeReceipts(turnId);
+
+    const store = new ThreadEventStore(root, threadId, { maxReplayEvents: 2 });
+    const replay = jest.spyOn(store, 'replay');
+    const journal = new ThreadTurnCommitJournalV1(store);
+    const input = {
+      turnId,
+      history: [{ role: 'user' as const, content: 'finish again' }],
+      taskContextState: taskContext.exportState(),
+      taskContextRevision: taskContext.revision,
+      terminal: { status: 'completed' as const },
+    };
+    const committed = journal.commit(input);
+
+    expect(replay.mock.calls.map(([cursor]) => cursor)).toEqual([
+      startedSeq,
+      startedSeq + 2,
+      startedSeq + 4,
+    ]);
+    expect(committed.stepSnapshotDigests).toEqual([first.snapshotDigest, second.snapshotDigest]);
+    expect(committed.capabilityReceiptDigests).toEqual([
+      first.capabilityDigest,
+      second.capabilityDigest,
+    ]);
+    expect(committed.toolReceiptDigests).toEqual([first.toolDigest, second.toolDigest]);
+    expect(journal.commit(input).digest).toBe(committed.digest);
+  });
+
   test('recovers a flushed commit into the same terminal outcome after a crash', () => {
     const { store, turnId, taskContext } = createActiveTurn();
     new ThreadTurnCommitJournalV1(store).commit({

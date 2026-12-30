@@ -151,7 +151,8 @@ export class ThreadTurnCommitJournalV1 {
     }
 
     const receiptEvents = [] as ReturnType<ThreadEventStore['replay']>['events'][number][];
-    let cursor = 0;
+    // Replay is exclusive and receipts belong after their turn's durable start.
+    let cursor = turn.startedSeq;
     while (true) {
       const page = this.store.replay(cursor, undefined, 'turn_commit_journal');
       receiptEvents.push(...page.events.filter(event => event.turnId === input.turnId));
