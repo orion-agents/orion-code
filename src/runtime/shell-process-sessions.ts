@@ -3,14 +3,18 @@ import { randomUUID } from 'crypto';
 import { resolve } from 'path';
 import type { ToolResult } from '../framework/tool';
 import { CommandOutputBuffer } from '../utils/command-output';
-import { signalCommandProcess, spawnCommandProcess } from '../utils/command-process';
+import {
+  closeCommandPipes,
+  COMMAND_STOP_GRACE_MS,
+  signalCommandProcess,
+  spawnCommandProcess,
+} from '../utils/command-process';
 
 export const DEFAULT_PROCESS_YIELD_MS = 500;
 export const MAX_PROCESS_YIELD_MS = 5_000;
 export const MAX_PROCESS_INPUT_BYTES = 65_536;
 
 const MAX_PROCESS_SESSIONS = 8;
-const KILL_GRACE_MS = 500;
 const PROCESS_OUTPUT_OMISSION = '\n...[process output truncated]...\n';
 
 type StoppedBy = 'cancelled' | 'timed_out' | 'aborted';
@@ -144,6 +148,7 @@ class ShellProcess {
   private stoppedBy?: StoppedBy;
   private termination?: Promise<void>;
   private inputError?: string;
+  private outputIncomplete = false;
   private inputPending = false;
   private output: CommandOutputBuffer;
   private outputStream?: 'stdout' | 'stderr';
@@ -266,6 +271,7 @@ class ShellProcess {
         processId: this.id,
         processStatus: status,
         outputTruncated: output.truncated,
+        ...(this.outputIncomplete ? { outputIncomplete: true } : {}),
         ...(typeof exit?.code === 'number' ? { exitCode: exit.code } : {}),
         ...(exit?.signal ? { signal: exit.signal } : {}),
         ...(wroteInput && !inputError ? { inputQueued: true } : {}),
@@ -291,21 +297,14 @@ class ShellProcess {
   private async terminate(): Promise<void> {
     const { child } = this;
     const signalled = signalCommandProcess(child, 'SIGTERM');
-    const escalation = signalled
-      ? setTimeout(() => {
-          signalCommandProcess(child, 'SIGKILL');
-          // A descendant that deliberately changes process groups can still hold a pipe open.
-          child.stdin.destroy();
-          child.stdout.destroy();
-          child.stderr.destroy();
-        }, KILL_GRACE_MS)
-      : undefined;
+    const escalation = setTimeout(() => {
+      if (signalled) signalCommandProcess(child, 'SIGKILL');
+      this.outputIncomplete = closeCommandPipes(child);
+    }, COMMAND_STOP_GRACE_MS);
     // Keep a guard for descendants with redirected pipes, which can outlive the shell.
     await this.closed;
-    if (escalation) {
-      clearTimeout(escalation);
-      if (process.platform !== 'win32') signalCommandProcess(child, 'SIGKILL');
-    }
+    clearTimeout(escalation);
+    if (signalled && process.platform !== 'win32') signalCommandProcess(child, 'SIGKILL');
   }
 }
 

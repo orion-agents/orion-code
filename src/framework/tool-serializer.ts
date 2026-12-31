@@ -23,6 +23,7 @@ export interface ProcessToolMetadata {
   processId: string;
   processStatus: (typeof PROCESS_STATUSES)[number];
   outputTruncated: boolean;
+  outputIncomplete?: true;
   exitCode?: number;
   signal?: string;
   inputQueued?: true;
@@ -33,7 +34,15 @@ export function projectProcessMetadata(
   metadata?: Record<string, unknown>
 ): ProcessToolMetadata | undefined {
   if (!metadata) return undefined;
-  const { processId, processStatus, outputTruncated, exitCode, signal, inputQueued } = metadata;
+  const {
+    processId,
+    processStatus,
+    outputTruncated,
+    outputIncomplete,
+    exitCode,
+    signal,
+    inputQueued,
+  } = metadata;
   if (
     typeof processId !== 'string' ||
     !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u.test(processId) ||
@@ -44,6 +53,7 @@ export function projectProcessMetadata(
     processId,
     processStatus: processStatus as ProcessToolMetadata['processStatus'],
     outputTruncated: outputTruncated === true,
+    ...(processStatus !== 'running' && outputIncomplete === true ? { outputIncomplete } : {}),
     ...(processStatus !== 'running' &&
     typeof exitCode === 'number' &&
     Number.isSafeInteger(exitCode)
