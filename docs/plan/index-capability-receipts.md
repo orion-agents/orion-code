@@ -26,3 +26,18 @@ retry, conflicting identities, a partial pair, a cold reader and an append
 from another store. Exercise built ACP file tools and session reconnect with
 a fixed provider and compare committed receipt counts. Run the project
 regressions and confirm this change can land independently of PR #504.
+
+## Parent step lookup before a child starts
+
+A child fork also replays every parent event to verify the same receipt
+pair. Extend the existing index to report the latest snapshot sequence for
+the requested turn and capture that sequence, the matched facts and the log
+cursor under one lock. Keep the active-turn, adjacency, identity, digest and
+cursor checks. A newer snapshot for that turn still rejects an older fork.
+
+Compare the original draft with the updated draft using a real child batch
+through Print, Terminal and TUI. Observe parent replay counts in each build.
+Test a valid fork and a rejected older step against the same index, and verify
+cold reopening and durable appends with the existing journal tests. Codex
+stable rust-v0.180.0's prepared thread fork is the reference for using an
+explicit captured parent boundary.

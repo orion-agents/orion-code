@@ -130,7 +130,11 @@ export class CapabilityReceiptJournalV1 {
   ): CapabilityReceiptJournalCommitV1 | undefined {
     const stepId = bundle.snapshot.stepId;
     const receiptId = bundle.capabilityReceipt.requestId;
-    const related = this.store.findCapabilityReceiptEvents(stepId, receiptId);
+    const { events: related } = this.store.captureCapabilityReceiptFacts(
+      stepId,
+      receiptId,
+      bundle.snapshot.turnId
+    );
     if (related.length === 0) return undefined;
 
     const snapshots = related.filter(event => event.payload.type === 'step.snapshot');

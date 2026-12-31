@@ -515,21 +515,29 @@ export class ThreadEventStore {
     });
   }
 
-  /** Get every verified fact that can participate in a retry or identity conflict. */
-  findCapabilityReceiptEvents(
+  /** Capture matching receipt facts and the parent step boundary under one log lock. */
+  captureCapabilityReceiptFacts(
     stepId: string,
-    receiptId: string
-  ): readonly RuntimeEventEnvelopeV1[] {
+    receiptId: string,
+    turnId: string,
+    reason: 'capability_receipt_journal' | 'subagent_receipt_journal' = 'capability_receipt_journal'
+  ): {
+    readonly events: readonly RuntimeEventEnvelopeV1[];
+    readonly cursor: number;
+    readonly latestStepSeq: number | undefined;
+  } {
     return this.withLogLock(() => {
-      const scan = requireVerifiedScan(
-        this.loadVerifiedHead(true, 'replay:capability_receipt_journal')
-      );
+      const scan = requireVerifiedScan(this.loadVerifiedHead(true, `replay:${reason}`));
       if (!scan.capabilityReceipts) {
         const index = new CapabilityReceiptIndex();
         index.add(scan.events);
         scan.capabilityReceipts = index;
       }
-      return deepFreeze(scan.capabilityReceipts.find(stepId, receiptId));
+      return deepFreeze({
+        events: scan.capabilityReceipts.find(stepId, receiptId),
+        cursor: scan.events.length,
+        latestStepSeq: scan.capabilityReceipts.latestStepSeq(turnId),
+      });
     });
   }
 
@@ -1330,11 +1338,13 @@ function retainVerifiedPrefixes(
 class CapabilityReceiptIndex {
   private readonly byStep = new Map<string, RuntimeEventEnvelopeV1[]>();
   private readonly byReceipt = new Map<string, RuntimeEventEnvelopeV1[]>();
+  private readonly lastStepByTurn = new Map<string, number>();
 
   add(events: readonly RuntimeEventEnvelopeV1[]): void {
     for (const event of events) {
-      const { payload, stepId } = event;
+      const { payload, stepId, turnId } = event;
       if (payload.type === 'step.snapshot') {
+        if (turnId) this.lastStepByTurn.set(turnId, event.seq);
         this.addFact(this.byStep, payload.data.snapshotId, event);
         if (stepId && stepId !== payload.data.snapshotId) this.addFact(this.byStep, stepId, event);
       } else if (payload.type === 'capability.receipt') {
@@ -1348,6 +1358,10 @@ class CapabilityReceiptIndex {
     return [
       ...new Set([...(this.byStep.get(stepId) ?? []), ...(this.byReceipt.get(receiptId) ?? [])]),
     ].sort((left, right) => left.seq - right.seq);
+  }
+
+  latestStepSeq(turnId: string): number | undefined {
+    return this.lastStepByTurn.get(turnId);
   }
 
   private addFact(
