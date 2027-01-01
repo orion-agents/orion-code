@@ -90,9 +90,25 @@ const fileAssertion = /^test\s+-(?:e|f|d|s)\s+(?:"[^"]+"|'[^']+'|[^\s'"<>]+)$/u;
 const customCheck =
   /^(?:(?:python3?|node)\s+(?:"[^"]+\.(?:py|[cm]?js)"|'[^']+\.(?:py|[cm]?js)'|[^\s'"<>]+\.(?:py|[cm]?js))|\.\/[^\s'"<>]+|(?:npm|pnpm|yarn|bun)\s+run\s+[\w:.-]+)(?=\s|$)/u;
 
+function isCargoTestProbe(words: readonly string[]): boolean {
+  if (words[0] !== 'cargo' || words[1] !== 'test') return false;
+  const delimiter = words.indexOf('--', 2);
+  if (delimiter === -1) return false;
+
+  const flags = new Set<string>();
+  for (let index = delimiter + 1; index < words.length && words[index] !== '--'; index += 1) {
+    // These libtest options accept arbitrary strings, including a flag-shaped value.
+    const argument = words[index];
+    if (argument === '--skip' || argument === '--logfile') index += 1;
+    else flags.add(argument);
+  }
+  return flags.has('--list') || (flags.has('--bench') && !flags.has('--test'));
+}
+
 function isCheckingArguments(command: string, words: string[]): boolean {
   return (
     !words.some(word => nonCheckingOption.test(word)) &&
+    !isCargoTestProbe(words) &&
     !(pytestInvocation.test(command) && words.some(word => pytestListingOption.test(word))) &&
     !nonCheckingInvocation.test(words.join(' '))
   );

@@ -1,4 +1,7 @@
-import { classifyDirectVerificationCommand } from '../src/framework/verification-command';
+import {
+  classifyDirectVerificationCommand,
+  classifyVerificationSelector,
+} from '../src/framework/verification-command';
 import { describeCompoundVerification } from '../src/runtime/verification-feedback';
 
 describe('Shell verification feedback', () => {
@@ -90,6 +93,28 @@ describe('Shell verification feedback', () => {
       expect(describeCompoundVerification(`${command} | tail -5`, {})).toBeUndefined();
     }
   );
+
+  test.each([
+    'cargo test --offline -- --list',
+    'cargo test -- --list --test',
+    'cargo test -- --bench',
+    'cargo test -- --bench --skip --test',
+    'cargo test --no-run',
+  ])('does not count %s as test execution', command => {
+    expect(classifyDirectVerificationCommand(command)).toBeUndefined();
+    expect(classifyVerificationSelector(command)).toBeUndefined();
+    expect(describeCompoundVerification(`${command} | tail -5`, {})).toBeUndefined();
+  });
+
+  test.each([
+    'cargo test --offline passing',
+    'cargo test -- --bench --test',
+    'cargo test -- --skip --list',
+    'cargo test -- --logfile --bench',
+  ])('keeps %s as a test execution', command => {
+    expect(classifyDirectVerificationCommand(command)).toBe('test');
+    expect(classifyVerificationSelector(command)).toBe('test');
+  });
 
   test('keeps a masked exit out of verification and gives no re-run for a secret-bearing cwd', () => {
     expect(describeCompoundVerification('pytest || true', {})).toMatchObject({
