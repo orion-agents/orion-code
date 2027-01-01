@@ -27,6 +27,7 @@ import { sanitizeTerminalText } from '../tui-core/style';
 import { GlobalConfigDocumentValidationError, type UIRenderer } from '../services/global-config';
 import { PrintEventStreamV1, type PrintOutcome } from './event-stream';
 import { preparePrintDelivery, PrintDeliveryError, type PrintDelivery } from './delivery';
+import { decodePrintStdin, InvalidPrintStdinEncodingError } from './stdin';
 
 export type PrintOutputFormat = 'text' | 'json' | 'jsonl';
 
@@ -343,11 +344,7 @@ async function resolvePrintPrompt(promptArgs: readonly string[]): Promise<string
   const stdin = process.stdin;
   if (stdin.isTTY && prompt !== '-') return prompt;
 
-  stdin.setEncoding('utf8');
-  let input = '';
-  for await (const chunk of stdin) {
-    input += String(chunk);
-  }
+  const input = await decodePrintStdin(stdin);
   if (!prompt || prompt === '-') return input.trim();
   if (!input.trim()) return prompt;
 
@@ -665,6 +662,9 @@ async function executePrintCommand(
   } catch (error) {
     if (outputSignal.aborted) return 1;
     if (error instanceof PrintDeliveryError) return fail(error.reasonCode, error.message);
+    if (error instanceof InvalidPrintStdinEncodingError) {
+      return fail('invalid_stdin_encoding', error.message);
+    }
     if (!jsonl) throw error;
     if (error instanceof GlobalConfigDocumentValidationError) {
       stderrLine(error.message);

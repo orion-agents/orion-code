@@ -378,6 +378,34 @@ def verify_delivery(server, workspace, command, env):
         assert report.read_text() == PREVIOUS
 
 
+def verify_stdin_encoding(server, workspace, command, env):
+    jsonl = [*command, "-p", "--output-format", "jsonl"]
+    report = workspace / "stdin-report.txt"
+    report.write_text(PREVIOUS, encoding="utf-8")
+    context = "保留输入 🧪"
+    before = len(server.requests)
+    utf16_input = subprocess.run(
+        [*jsonl, "Summarize stdin"], cwd=workspace, env=env,
+        input=b"\xfe\xff" + context.encode("utf-16be"), capture_output=True, timeout=30,
+    )
+    result_records(utf16_input.stdout.decode(), utf16_input.returncode, 0)
+    assert [prompt for prompt, _ in server.requests[before:]] == [
+        f"Summarize stdin\n\n<stdin>\n{context}\n</stdin>"
+    ]
+
+    before = len(server.requests)
+    invalid_input = subprocess.run(
+        [*jsonl, "-o", report.name, "-"], cwd=workspace, env=env,
+        input=b"Broken \xf0\x9f", capture_output=True, timeout=30,
+    )
+    rows = result_records(
+        invalid_input.stdout.decode(), invalid_input.returncode, 1, "invalid_stdin_encoding"
+    )
+    assert [row["type"] for row in rows] == ["result"], rows
+    assert len(server.requests) == before
+    assert report.read_text() == PREVIOUS
+    print("PRINT_STDIN_ENCODING_OK")
+
 def main():
     repo = Path(__file__).resolve().parents[2]
     command = resolve_orion_command(
@@ -405,6 +433,7 @@ def main():
                 "FORCE_COLOR": "0",
             }
             verify_delivery(server, workspace, command, env)
+            verify_stdin_encoding(server, workspace, command, env)
     finally:
         server.shutdown()
         server.server_close()
