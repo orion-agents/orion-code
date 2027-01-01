@@ -25,6 +25,7 @@ import {
 } from '../runtime/ui-view-model';
 import { sanitizeTerminalText } from '../tui-core/style';
 import { GlobalConfigDocumentValidationError, type UIRenderer } from '../services/global-config';
+import { loadSessionMeta, resolveProjectPath } from '../services/session-storage';
 import { PrintEventStreamV1, type PrintOutcome } from './event-stream';
 import { preparePrintDelivery, PrintDeliveryError, type PrintDelivery } from './delivery';
 
@@ -644,10 +645,21 @@ async function executePrintCommand(
     }
 
     const delivery = await preparePrintDelivery(options);
+    const cwd = process.cwd();
+    const savedSession = options.resumeSessionId ? loadSessionMeta(options.resumeSessionId) : null;
+    if (
+      options.resumeSessionId &&
+      (!savedSession ||
+        savedSession.archivedAt ||
+        savedSession.projectPath !== resolveProjectPath(cwd))
+    ) {
+      return fail('resume_failed', 'Session not found in the current project.');
+    }
     const { createProductUiRuntime } = await import('../runtime/product-bootstrap');
     const runtime = await createProductUiRuntime({
-      cwd: process.cwd(),
+      cwd,
       uiRenderer: options.uiRenderer,
+      initialSessionModel: savedSession?.model,
       shutdownReason: 'Orion CLI shutdown',
       outputSchema: delivery?.schema,
       ...(stream && {
@@ -655,6 +667,13 @@ async function executePrintCommand(
           stream.attach(active.thread, sessionId, sessionId === options.resumeSessionId),
       }),
     });
+    if (savedSession && !runtime.isConfigured) {
+      await runtime.shutdown();
+      return fail(
+        'resume_failed',
+        'Configure the saved session model and its Provider credential.'
+      );
+    }
     return await launchPrintMode(runtime, prompt, {
       outputFormat: options.outputFormat,
       resumeSessionId: options.resumeSessionId,

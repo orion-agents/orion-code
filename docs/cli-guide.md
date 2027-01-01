@@ -131,8 +131,9 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 普通文本和 JSON 在收到 `SIGINT` 时退出码为 `130`，收到 `SIGTERM` 时为 `143`。
 JSONL 与严格退出模式统一用 `130` 表示取消。
 
-在原工作目录和 profile 下传入 `--resume`，通过新提示继续已保存的会话。新进程使用之前的
-历史与工具回执，JSONL 流只发出本次请求的事件。
+在原项目和 profile 下传入 `--resume`，通过新提示继续已保存的会话。新进程使用之前的
+历史、工具回执与保存的模型。恢复只需该模型的 Provider 凭据。如果保存的模型缺失、停用或缺少凭据，
+命令以 `resume_failed` 结束。JSONL 流只发出本次请求的事件。
 
 ### 从 stdin 传入提示或补充上下文
 
@@ -195,7 +196,7 @@ JSONL 的交互工具终态会带上 `processId`、`processStatus` 和 `outputTr
 
 启动方式遵循 [ACP v1 stdio 规范](https://agentclientprotocol.com/protocol/v1/transports)。
 
-若保存的模型仍在配置中，恢复使用它及对应 Provider 的凭据。新会话使用全局默认模型。
+恢复使用保存的模型及对应 Provider 的凭据。保存的模型需要在当前配置中启用。新会话使用全局默认模型。
 
 ## Goal 续跑
 

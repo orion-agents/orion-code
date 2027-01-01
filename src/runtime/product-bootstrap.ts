@@ -162,11 +162,11 @@ export async function createProductUiRuntime(
     // `defaultModel`. Keep the product default separate so unset agrees with
     // loadConfig() on the next Host bootstrap.
     const internalDefaultModelSelector = 'gpt-4o';
-    const savedProfile = options.initialSessionModel
-      ? profileFor(options.initialSessionModel)
-      : undefined;
+    const { initialSessionModel } = options;
     const initialProfile =
-      savedProfile ?? profileFor(config.model) ?? config.modelRegistry?.defaultProfile ?? undefined;
+      initialSessionModel === undefined
+        ? (profileFor(config.model) ?? config.modelRegistry?.defaultProfile ?? undefined)
+        : config.modelRegistry?.profiles.get(initialSessionModel);
     let defaultModelSelector = config.modelRegistry?.defaultProfile?.id ?? config.model;
     const resolveRuntimeEffort = (session?: SessionMeta | null) => {
       const settings = loadGlobalConfig();
@@ -184,7 +184,7 @@ export async function createProductUiRuntime(
     const store = new Store({
       config,
       tools: toolCatalog.entries.map(entry => entry.tool),
-      currentModel: savedProfile?.id ?? config.model,
+      currentModel: initialSessionModel ?? config.model,
       effortPreference: initialEffort.requested,
       resolvedEffort: initialEffort,
       memoryContent,
@@ -198,9 +198,15 @@ export async function createProductUiRuntime(
       ? config.modelRegistry?.providers.get(initialProfile.provider)
       : undefined;
     const credential = resolveProviderCredential(initialProvider?.apiKey ?? config.apiKey);
-    const configured = savedProfile
-      ? Boolean(initialProvider && credential.apiKey)
-      : isConfigured(config);
+    const configured =
+      initialSessionModel === undefined
+        ? isConfigured(config)
+        : Boolean(
+            initialProfile &&
+            initialProfile.enabled !== false &&
+            initialProvider &&
+            credential.apiKey
+          );
     if (configured) {
       const baseUrl = initialProvider?.baseUrl ?? config.apiBaseUrl;
       llm = new LLMService({
@@ -229,11 +235,12 @@ export async function createProductUiRuntime(
         modelCoordinator.initModel(initialProfile?.id ?? config.model);
       }
 
-      const discoveryUrl = savedProfile ? baseUrl : config.apiBaseUrl;
+      const discoveryUrl = initialSessionModel === undefined ? config.apiBaseUrl : baseUrl;
       if (discoveryUrl) {
-        discoverModelContexts(discoveryUrl, savedProfile ? credential.apiKey : config.apiKey).catch(
-          () => undefined
-        );
+        discoverModelContexts(
+          discoveryUrl,
+          initialSessionModel === undefined ? config.apiKey : credential.apiKey
+        ).catch(() => undefined);
       }
     }
 
