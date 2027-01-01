@@ -8,6 +8,7 @@ import {
   classifyVerificationSelector,
   hasNonzeroShellExitCode,
   isLocalVerificationKind,
+  isEmptyCargoTestFeedback,
   type LocalVerificationReceipt,
 } from '../framework/verification-command';
 import { classifyIntent } from '../harness/intent';
@@ -281,6 +282,7 @@ export function projectTaskToolEvidence(
       : undefined;
   const command =
     receipt.toolName === 'exec_command' &&
+    !isEmptyCargoTestFeedback(receipt.result.metadata?.verification) &&
     args.interactive !== true &&
     (receipt.terminal === 'completed' ||
       (receipt.terminal === 'failed' && hasNonzeroShellExitCode(receipt.result.metadata))) &&

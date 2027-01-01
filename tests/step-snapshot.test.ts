@@ -134,6 +134,21 @@ describe('StepSnapshotV1', () => {
       exitCode: undefined,
     },
     {
+      scenario: 'Cargo reports zero tests across all targets',
+      command: 'cargo test --offline typo_filter',
+      result: {
+        success: true,
+        output: 'running 0 tests',
+        metadata: {
+          exitCode: 0,
+          verification: { kind: 'test', status: 'unverified', reason: 'no_tests_executed' },
+        },
+      },
+      verification: { status: 'unverified', reason: 'no_tests_executed' },
+      workspace: undefined,
+      exitCode: 0,
+    },
+    {
       scenario: 'the direct check passes and the workspace cannot be captured',
       result: { success: true, output: '1 passed' },
       verification: { status: 'unverified', reason: 'workspace_unavailable' },
@@ -148,7 +163,9 @@ describe('StepSnapshotV1', () => {
       snapshot,
       toolName: 'exec_command',
       args: {
-        command: `python3 -m pytest tests/test_fixture.py -q${testCase.pipeline ?? ''}`,
+        command:
+          testCase.command ??
+          `python3 -m pytest tests/test_fixture.py -q${testCase.pipeline ?? ''}`,
         cwd: 'suite',
       },
       context: { cwd: '/workspace', config: { name: 'test', mode: 'build' } },
@@ -161,7 +178,7 @@ describe('StepSnapshotV1', () => {
       ...testCase.verification,
     });
     expect(execution.verificationWorkspace).toBe(testCase.workspace);
-    expect(capture).toHaveBeenCalledTimes(testCase.pipeline ? 0 : 1);
+    expect(capture).toHaveBeenCalledTimes(testCase.workspace === undefined ? 0 : 1);
     if (testCase.pipeline) {
       expect(execution.result.metadata?.verification).toMatchObject({
         retry: {

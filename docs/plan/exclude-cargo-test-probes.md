@@ -31,3 +31,18 @@ candidate, pass the explanation through the normal tool receipt as
 `unverified` for a successful direct Cargo probe. Validate the final
 wording in the built Print CLI and preserve independent verification of
 actually executed tests.
+
+## Report Cargo filters that match zero tests
+
+Cargo may exit successfully when a test filter matches nothing. Treat a
+complete direct Cargo stdout stream containing only zero-test libtest
+reports as unverified. Keep the original exit code, skip new workspace
+test evidence, and preserve the same result when replaying the durable
+receipt. Match complete reports so that one empty target cannot override
+another target that actually executed tests. Use the bounded retained stdout when the display preview is truncated. If
+retention omitted bytes or the format is unfamiliar, use ordinary verification.
+
+Verify with real Cargo in the built Print CLI. Compare model-visible receipt,
+durable receipt, and projected workspace evidence for zero-match filters,
+quiet output, colored output, multiple targets, a truncated result, and
+passing and failing controls.

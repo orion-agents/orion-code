@@ -2,6 +2,7 @@ import {
   classifyDirectVerificationCommand,
   classifyVerificationSelector,
   describeCargoTestProbe,
+  describeEmptyCargoTest,
   verificationToolStatus,
 } from '../src/framework/verification-command';
 import { describeCompoundVerification } from '../src/runtime/verification-feedback';
@@ -142,6 +143,18 @@ describe('Shell verification feedback', () => {
     'cargo test --help -- --list',
   ])('keeps the Cargo mode diagnostic out of %s', command => {
     expect(describeCargoTestProbe(command)).toBeUndefined();
+  });
+
+  test('requires complete zero-test libtest reports for every target', () => {
+    const empty =
+      'running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s';
+    expect(describeEmptyCargoTest(`${empty}\r\n\r\n${empty}`)).toMatchObject({
+      kind: 'test',
+      status: 'unverified',
+      reason: 'no_tests_executed',
+    });
+    expect(describeEmptyCargoTest(`${empty}\n\nrunning 1 test`)).toBeUndefined();
+    expect(describeEmptyCargoTest(`${empty}\n[... stdout truncated]\n${empty}`)).toBeUndefined();
   });
 
   test('keeps a masked exit out of verification and gives no re-run for a secret-bearing cwd', () => {
