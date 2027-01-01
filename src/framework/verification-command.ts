@@ -14,7 +14,8 @@ export interface VerificationToolFeedback {
     | 'compound_shell'
     | 'workspace_unavailable'
     | 'interrupted'
-    | 'process_did_not_exit';
+    | 'process_did_not_exit'
+    | 'test_execution_disabled';
   readonly message?: string;
   readonly retry?: {
     readonly tool: 'exec_command';
@@ -56,7 +57,8 @@ export function verificationToolStatus(value: unknown): VerificationToolStatus |
       reason === 'compound_shell' ||
       reason === 'workspace_unavailable' ||
       reason === 'interrupted' ||
-      reason === 'process_did_not_exit'
+      reason === 'process_did_not_exit' ||
+      reason === 'test_execution_disabled'
         ? { reason }
         : {}),
     };
@@ -114,15 +116,33 @@ function isCheckingArguments(command: string, words: string[]): boolean {
   );
 }
 
-function isCheckingInvocation(command: string): boolean {
+function directLiteralArguments(command: string): string[] | undefined {
   let compound = false;
   const scan = scanShellCommand(command, () => {
     compound = true;
   });
-  if (compound || !scan.supported || scan.segments.length !== 1) return false;
-  const words = literalShellWords(scan.segments[0]);
-  if (!words?.length) return false;
-  return isCheckingArguments(command, words);
+  if (compound || !scan.supported || scan.segments.length !== 1) return;
+  return literalShellWords(scan.segments[0]);
+}
+
+function isCheckingInvocation(command: string): boolean {
+  const words = directLiteralArguments(command);
+  return Boolean(words?.length && isCheckingArguments(command, words));
+}
+
+/** Explain a successful Cargo probe without supplying verification evidence. */
+export function describeCargoTestProbe(command: string): VerificationToolFeedback | undefined {
+  if (!/^\s*cargo\s+test(?=\s|$)/u.test(command)) return;
+  const words = directLiteralArguments(command);
+  if (!words || words.some(word => nonCheckingOption.test(word)) || !isCargoTestProbe(words))
+    return;
+  return {
+    kind: 'test',
+    status: 'unverified',
+    reason: 'test_execution_disabled',
+    message:
+      'With libtest, this Cargo invocation runs zero unit tests. Its exit code describes the listing or benchmark operation.',
+  };
 }
 
 /** Identify a runner for diagnostics when shell composition prevents a receipt. */

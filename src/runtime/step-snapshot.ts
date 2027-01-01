@@ -7,6 +7,7 @@ import type {
 import {
   classifyDirectVerificationCommand,
   classifyVerificationSelector,
+  describeCargoTestProbe,
   hasNonzeroShellExitCode,
   type VerificationToolFeedback,
 } from '../framework/verification-command';
@@ -455,7 +456,9 @@ export class ExecutionService {
           };
         }
       } else if (command && terminal !== 'interrupted') {
-        verification = describeCompoundVerification(command, request.args);
+        verification =
+          (terminal === 'completed' ? describeCargoTestProbe(command) : undefined) ??
+          describeCompoundVerification(command, request.args);
       }
       return {
         terminal,

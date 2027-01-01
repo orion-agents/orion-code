@@ -1,6 +1,8 @@
 import {
   classifyDirectVerificationCommand,
   classifyVerificationSelector,
+  describeCargoTestProbe,
+  verificationToolStatus,
 } from '../src/framework/verification-command';
 import { describeCompoundVerification } from '../src/runtime/verification-feedback';
 
@@ -114,6 +116,32 @@ describe('Shell verification feedback', () => {
   ])('keeps %s as a test execution', command => {
     expect(classifyDirectVerificationCommand(command)).toBe('test');
     expect(classifyVerificationSelector(command)).toBe('test');
+  });
+
+  test.each(['cargo test --offline -- --list', 'cargo test -- --bench'])(
+    'explains the non-testing mode for %s without recommending a retry',
+    command => {
+      const feedback = describeCargoTestProbe(command);
+      expect(verificationToolStatus(feedback)).toEqual({
+        kind: 'test',
+        status: 'unverified',
+        reason: 'test_execution_disabled',
+      });
+      expect(feedback?.message).toContain('runs zero unit tests');
+      expect(feedback?.retry).toBeUndefined();
+    }
+  );
+
+  test.each([
+    'cargo test -- --list | tail -5',
+    'cargo test -- --list && cargo test',
+    'cargo test -- --skip --list',
+    'cargo test -- --bench --test',
+    'cargo test --no-run',
+    'cargo test --no-run -- --list',
+    'cargo test --help -- --list',
+  ])('keeps the Cargo mode diagnostic out of %s', command => {
+    expect(describeCargoTestProbe(command)).toBeUndefined();
   });
 
   test('keeps a masked exit out of verification and gives no re-run for a secret-bearing cwd', () => {

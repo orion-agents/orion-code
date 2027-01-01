@@ -20,3 +20,14 @@ regressions for direct and filtered shell calls.
 - [Cargo test options](https://doc.rust-lang.org/cargo/commands/cargo-test.html#test-options)
 - [libtest action and selection options](https://doc.rust-lang.org/rustc/tests/index.html#action-options)
 - [Codex stable exec result](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/core/src/unified_exec/process_manager.rs#L952-L969)
+
+## Clarify a successful probe for the model
+
+A local Qwen2.5 3B follow-up showed that removing a false test pass alone
+still left room for a wrong final report. A controlled relay experiment
+added an explicit non-execution diagnostic and corrected all four
+listing and benchmark-only answers across two phrasings. In the
+candidate, pass the explanation through the normal tool receipt as
+`unverified` for a successful direct Cargo probe. Validate the final
+wording in the built Print CLI and preserve independent verification of
+actually executed tests.
