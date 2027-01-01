@@ -88,6 +88,9 @@ class FixtureProvider(BaseHTTPRequestHandler):
         elif prompt == "destination changed":
             (self.server.workspace / "late-report.json").mkdir()
             self.answer(REPORT)
+        elif prompt == "destination became a link":
+            (self.server.workspace / "late-link-report.json").symlink_to("link-content.txt")
+            self.answer(REPORT)
         elif prompt == "compatible" and not tools:
             self.chunk({"content": "interim text outside the final reply"})
             self.tool("read_file", {"path": "sample.txt"}, 0)
@@ -222,6 +225,15 @@ def verify_delivery(server, workspace, command, env):
         "parent-is-file/report.json",
         "parent-is-file/nested/report.json",
     ]
+    linked_content = workspace / "link-content.txt"
+    linked_content.write_text(PREVIOUS, encoding="utf-8")
+    linked_leaf = workspace / "linked-leaf.json"
+    linked_leaf.symlink_to(linked_content.name)
+    invalid_destinations.append(linked_leaf.name)
+    fifo = workspace / "report.pipe"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+        invalid_destinations.append(fifo.name)
     failures = []
     for target in invalid_destinations:
         request_count = len(server.requests)
@@ -236,6 +248,9 @@ def verify_delivery(server, workspace, command, env):
     assert list(existing_directory.iterdir()) == []
     assert (workspace / "parent-is-file").read_text() == PREVIOUS
     assert not (workspace / "missing-parent").exists()
+    assert linked_leaf.is_symlink() and linked_content.read_text() == PREVIOUS
+    if hasattr(os, "mkfifo"):
+        assert fifo.is_fifo()
 
     output_parent = workspace / "output-parent"
     output_parent.mkdir()
@@ -253,6 +268,10 @@ def verify_delivery(server, workspace, command, env):
     result_records(failed_write.stdout, failed_write.returncode, 1, "output_write_failed")
     assert list((workspace / "late-report.json").iterdir()) == []
     assert {path.name for path in workspace.glob("*late-report.json*")} == {"late-report.json"}
+    failed_link = run(["-o", "late-link-report.json", "destination became a link"])
+    result_records(failed_link.stdout, failed_link.returncode, 1, "output_write_failed")
+    assert (workspace / "late-link-report.json").is_symlink()
+    assert linked_content.read_text() == PREVIOUS
     print("PRINT_OUTPUT_DESTINATION_PREFLIGHT_OK")
 
     native = run([*output_args, "native shell"])

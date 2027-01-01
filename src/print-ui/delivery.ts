@@ -47,6 +47,7 @@ export async function preparePrintDelivery(options: {
       }
       if (schema) validateFinalOutput(finalReply, schema.validate);
       if (!outputFile) return;
+      checkOutputDestination(outputFile);
       try {
         const content = finalReply.endsWith('\n') ? finalReply : `${finalReply}\n`;
         atomicWriteFileSync(outputFile, content, { mode: 0o600, fsync: true });
@@ -66,8 +67,9 @@ function checkOutputDestination(outputFile: string): void {
     if (!statSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
       throw new Error(`The parent directory must exist: ${parent}`);
     }
-    if (lstatSync(outputFile, { throwIfNoEntry: false })?.isDirectory()) {
-      throw new Error(`The destination is a directory: ${outputFile}`);
+    const destination = lstatSync(outputFile, { throwIfNoEntry: false });
+    if (destination && !destination.isFile()) {
+      throw new Error(`The destination must be a regular file or a new path: ${outputFile}`);
     }
   } catch (error) {
     throw new PrintDeliveryError(
