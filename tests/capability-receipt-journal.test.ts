@@ -46,6 +46,7 @@ describe('CapabilityReceiptJournalV1', () => {
     const fixture = createActiveStore(roots);
     const bundle = await createBundle(fixture.threadId, fixture.turnId, randomUUID());
     const append = jest.spyOn(fixture.store, 'appendDurableBatch');
+    const replay = jest.spyOn(fixture.store, 'replay');
 
     const result = new CapabilityReceiptJournalV1(fixture.store).commit(bundle);
 
@@ -62,6 +63,7 @@ describe('CapabilityReceiptJournalV1', () => {
       'step.snapshot',
       'capability.receipt',
     ]);
+    expect(replay).not.toHaveBeenCalled();
     expect(append).toHaveBeenCalledTimes(1);
     expect(append.mock.calls[0][0]).toHaveLength(2);
 
@@ -123,6 +125,8 @@ describe('CapabilityReceiptJournalV1', () => {
     );
     expect(retry.firstSeq).toBe(first.firstSeq);
     expect(retry.lastSeq).toBe(first.lastSeq);
+    const reopened = new ThreadEventStore(fixture.store.rootDir, fixture.threadId);
+    expect(new CapabilityReceiptJournalV1(reopened).commit(bundle)).toEqual(retry);
     expect(fixture.store.getCursor()).toBe(5);
   });
 
@@ -143,6 +147,36 @@ describe('CapabilityReceiptJournalV1', () => {
       expect.objectContaining({ code: 'ORION_CAPABILITY_RECEIPT_CONFLICT' })
     );
     expect(fixture.store.getCursor()).toBe(4);
+  });
+
+  test('detects a reused request ID from a prior turn written by another store', async () => {
+    const { store, threadId, turnId } = createActiveStore(roots);
+    const journal = new CapabilityReceiptJournalV1(store);
+    journal.commit(await createBundle(threadId, turnId, randomUUID()));
+
+    const secondStore = new ThreadEventStore(store.rootDir, threadId);
+    const prior = await createBundle(threadId, turnId, randomUUID());
+    new CapabilityReceiptJournalV1(secondStore).commit(prior);
+    const nextTurn = randomUUID();
+    secondStore.appendDurableBatch([
+      { turnId, payload: { type: 'turn.completed', data: { outcome: 'verified' } } },
+      {
+        turnId: nextTurn,
+        payload: { type: 'turn.started', data: { input: 'another turn', mode: 'build' } },
+      },
+    ]);
+
+    const conflict = await createBundle(
+      threadId,
+      nextTurn,
+      randomUUID(),
+      'distinct prompt',
+      prior.capabilityReceipt.requestId
+    );
+    expect(() => journal.commit(conflict)).toThrowError(
+      expect.objectContaining({ code: 'ORION_CAPABILITY_RECEIPT_CONFLICT' })
+    );
+    expect(store.getCursor()).toBe(8);
   });
 
   test('fails closed when only one durable fact already exists for the step', async () => {
@@ -260,13 +294,15 @@ async function createBundle(
   threadId: string,
   turnId: string,
   stepId: string,
-  prompt = 'Final prompt'
+  prompt = 'Final prompt',
+  requestId: string = randomUUID()
 ): Promise<CapabilityStepPersistenceBundleV1> {
   const tool = createToolFixture();
+  const ids = { step: stepId, request: requestId, commit: randomUUID() };
   const factory = new CapabilityAgentLoopStepFactoryV1({
     resolveConfiguration: () => createConfiguration(tool),
     resolveToolRegistry: () => new Map([[tool.candidate.bindingId, tool.binding]]),
-    idFactory: identity => (identity.kind === 'step' ? stepId : randomUUID()),
+    idFactory: ({ kind }) => ids[kind],
     clock: () => 100,
   });
   const prepared = await factory.prepare({

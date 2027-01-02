@@ -128,18 +128,13 @@ export class CapabilityReceiptJournalV1 {
     bundle: CapabilityStepPersistenceBundleV1,
     expected: DurablePayloadsV1
   ): CapabilityReceiptJournalCommitV1 | undefined {
-    const allEvents = replayAll(this.store);
     const stepId = bundle.snapshot.stepId;
     const receiptId = bundle.capabilityReceipt.requestId;
-    const related = allEvents.filter(event => {
-      if (event.payload.type === 'step.snapshot') {
-        return event.stepId === stepId || event.payload.data.snapshotId === stepId;
-      }
-      if (event.payload.type === 'capability.receipt') {
-        return event.stepId === stepId || event.payload.data.receiptId === receiptId;
-      }
-      return false;
-    });
+    const { events: related } = this.store.captureCapabilityReceiptFacts(
+      stepId,
+      receiptId,
+      bundle.snapshot.turnId
+    );
     if (related.length === 0) return undefined;
 
     const snapshots = related.filter(event => event.payload.type === 'step.snapshot');
@@ -322,23 +317,6 @@ function createStepSnapshotDurableReceipt(
     capabilityReceiptDigest: bundle.capabilityReceipt.digest,
   };
   return freeze({ ...content, digest: digestRuntimeValue(content) });
-}
-
-function replayAll(store: ThreadEventStore): readonly RuntimeEventEnvelopeV1[] {
-  const events: RuntimeEventEnvelopeV1[] = [];
-  let cursor = 0;
-  while (true) {
-    const page = store.replay(cursor, undefined, 'capability_receipt_journal');
-    events.push(...page.events);
-    if (!page.hasMore) return events;
-    if (page.nextCursor <= cursor) {
-      throw new CapabilityReceiptJournalError(
-        'ORION_CAPABILITY_RECEIPT_CONFLICT',
-        'ThreadEventStore replay cursor did not advance.'
-      );
-    }
-    cursor = page.nextCursor;
-  }
 }
 
 function createCommitResult(

@@ -7,7 +7,7 @@ import { createStopDecision } from '../src/framework/stop-decision';
 import { ThreadStepSnapshotJournalV1 } from '../src/runtime/agent-loop';
 import { CapabilityReceiptJournalV1 } from '../src/runtime/capability-receipt-journal';
 import { CapabilityAgentLoopStepFactoryV1 } from '../src/runtime/capability-step-factory';
-import { digestRuntimeValue } from '../src/runtime/protocol/canonical';
+import { canonicalRuntimeJson, digestRuntimeValue } from '../src/runtime/protocol/canonical';
 import {
   captureStepSnapshotV1,
   createAuthoritySnapshotV1,
@@ -122,11 +122,58 @@ describe('SubagentThreadRuntimeV1', () => {
     expect(createAgentLoop).not.toHaveBeenCalled();
   });
 
+  test('rejects a fork from a prior step after advancing the active turn', async () => {
+    const root = createRoot();
+    const parent = await createParent(root, true);
+    const stepId = randomUUID();
+    const snapshotDigest = digestRuntimeValue(stepId);
+    const snapshot = {
+      threadId: parent.store.threadId,
+      turnId: parent.turnId,
+      stepId,
+      snapshotId: stepId,
+      snapshotDigest,
+    };
+    parent.store.appendDurable({
+      turnId: parent.turnId,
+      stepId,
+      payload: {
+        type: 'step.snapshot',
+        data: {
+          snapshotId: stepId,
+          digest: snapshotDigest,
+          receipt: canonicalRuntimeJson({ ...snapshot, digest: digestRuntimeValue(snapshot) }),
+        },
+      },
+    });
+    const createAgentLoop = jest.fn<ReturnType<SubagentAgentLoopFactoryV1>, []>();
+    const runtime = new SubagentThreadRuntimeV1({
+      childStoreRootDir: join(root, 'children'),
+      tree: createTree({ maxConcurrent: 1, maxModelRequests: 1, maxToolCalls: 0 }),
+      rolePolicies: { review: roleAuthority(root) },
+      createAgentLoop: createAgentLoop as unknown as SubagentAgentLoopFactoryV1,
+    });
+
+    await expect(
+      runtime.run({
+        parent: forkRequest(parent),
+        parentAuthority: parent.authority,
+        role: 'review',
+        objective: 'must use the latest parent step',
+      })
+    ).rejects.toMatchObject({
+      code: 'ORION_SUBAGENT_PARENT_DRIFT',
+      message: expect.stringContaining('Parent advanced beyond step'),
+    } satisfies Partial<SubagentThreadRuntimeError>);
+    expect(createAgentLoop).not.toHaveBeenCalled();
+  });
+
   test('forks an isolated child with intersected authority, bounded result, and independent snapshot', async () => {
     const root = createRoot();
     const projectRoot = join(root, 'project');
     const roleRoot = join(projectRoot, 'review-scope');
     const parent = await createParent(root, true, parentAuthority(projectRoot));
+    const replayParent = jest.spyOn(parent.store, 'replay');
     const tree = createTree({
       maxConcurrent: 2,
       maxModelRequests: 4,
@@ -184,6 +231,7 @@ describe('SubagentThreadRuntimeV1', () => {
     });
 
     expect(flush).toHaveBeenCalledTimes(1);
+    expect(replayParent).not.toHaveBeenCalled();
     expect(result.childThreadId).not.toBe(parent.store.threadId);
     expect(result.authority).toMatchObject({
       projectRoot: roleRoot,

@@ -211,6 +211,7 @@ interface ScannedThreadEventLogV1 {
   readonly events: readonly RuntimeEventEnvelopeV1[];
   readonly safeByteLength: number;
   readonly discardedTailBytes: number;
+  capabilityReceipts?: CapabilityReceiptIndex;
 }
 
 interface CachedThreadHeadV1 {
@@ -399,13 +400,13 @@ export class ThreadEventStore {
 
       const nextLogIdentity = readFileIdentity(this.logPath);
       const safeByteLength = nextLogIdentity.bytes;
-      const nextScan = head.scan
-        ? ({
+      const nextScan: ScannedThreadEventLogV1 | undefined = head.scan
+        ? {
             records: [...head.scan.records, ...records],
             events: [...head.scan.events, ...committedEvents],
             safeByteLength,
             discardedTailBytes: 0,
-          } satisfies ScannedThreadEventLogV1)
+          }
         : undefined;
       const nextHead: CachedThreadHeadV1 = {
         generation: head.generation + 1,
@@ -422,6 +423,11 @@ export class ThreadEventStore {
         eventIdSet: eventIds,
         verifiedPrefixes: head.verifiedPrefixes,
       };
+      const capabilityReceipts = head.scan?.capabilityReceipts;
+      if (nextScan && capabilityReceipts) {
+        capabilityReceipts.add(committedEvents);
+        nextScan.capabilityReceipts = capabilityReceipts;
+      }
       this.cachedHead = nextHead;
       this.tryPersistVerifiedHead(nextHead);
       try {
@@ -505,6 +511,32 @@ export class ThreadEventStore {
         fromCursor: cursor,
         nextCursor,
         hasMore: nextCursor < lastSeq,
+      });
+    });
+  }
+
+  /** Capture matching receipt facts and the parent step boundary under one log lock. */
+  captureCapabilityReceiptFacts(
+    stepId: string,
+    receiptId: string,
+    turnId: string,
+    reason: 'capability_receipt_journal' | 'subagent_receipt_journal' = 'capability_receipt_journal'
+  ): {
+    readonly events: readonly RuntimeEventEnvelopeV1[];
+    readonly cursor: number;
+    readonly latestStepSeq: number | undefined;
+  } {
+    return this.withLogLock(() => {
+      const scan = requireVerifiedScan(this.loadVerifiedHead(true, `replay:${reason}`));
+      if (!scan.capabilityReceipts) {
+        const index = new CapabilityReceiptIndex();
+        index.add(scan.events);
+        scan.capabilityReceipts = index;
+      }
+      return deepFreeze({
+        events: scan.capabilityReceipts.find(stepId, receiptId),
+        cursor: scan.events.length,
+        latestStepSeq: scan.capabilityReceipts.latestStepSeq(turnId),
       });
     });
   }
@@ -1299,6 +1331,48 @@ function retainVerifiedPrefixes(
       ) !== undefined
     );
   });
+}
+
+// This index belongs to the verified in-memory scan. Only an append to that
+// exact head extends it. A reverified scan starts with a fresh index.
+class CapabilityReceiptIndex {
+  private readonly byStep = new Map<string, RuntimeEventEnvelopeV1[]>();
+  private readonly byReceipt = new Map<string, RuntimeEventEnvelopeV1[]>();
+  private readonly lastStepByTurn = new Map<string, number>();
+
+  add(events: readonly RuntimeEventEnvelopeV1[]): void {
+    for (const event of events) {
+      const { payload, stepId, turnId } = event;
+      if (payload.type === 'step.snapshot') {
+        if (turnId) this.lastStepByTurn.set(turnId, event.seq);
+        this.addFact(this.byStep, payload.data.snapshotId, event);
+        if (stepId && stepId !== payload.data.snapshotId) this.addFact(this.byStep, stepId, event);
+      } else if (payload.type === 'capability.receipt') {
+        if (stepId) this.addFact(this.byStep, stepId, event);
+        this.addFact(this.byReceipt, payload.data.receiptId, event);
+      }
+    }
+  }
+
+  find(stepId: string, receiptId: string): RuntimeEventEnvelopeV1[] {
+    return [
+      ...new Set([...(this.byStep.get(stepId) ?? []), ...(this.byReceipt.get(receiptId) ?? [])]),
+    ].sort((left, right) => left.seq - right.seq);
+  }
+
+  latestStepSeq(turnId: string): number | undefined {
+    return this.lastStepByTurn.get(turnId);
+  }
+
+  private addFact(
+    index: Map<string, RuntimeEventEnvelopeV1[]>,
+    key: string,
+    event: RuntimeEventEnvelopeV1
+  ): void {
+    const facts = index.get(key);
+    if (facts) facts.push(event);
+    else index.set(key, [event]);
+  }
 }
 
 function requireVerifiedScan(head: CachedThreadHeadV1): ScannedThreadEventLogV1 {

@@ -852,7 +852,12 @@ async function flushAndCaptureParent(
     );
   }
 
-  const events = replayAllEvents(input.store);
+  const { events, cursor, latestStepSeq } = input.store.captureCapabilityReceiptFacts(
+    input.stepId,
+    input.requestId,
+    input.turnId,
+    'subagent_receipt_journal'
+  );
   const projection = input.store.loadProjection();
   const turn = projection.turns[input.turnId];
   if (
@@ -866,24 +871,15 @@ async function flushAndCaptureParent(
       `Parent turn ${input.turnId} must remain active at the child fork boundary.`
     );
   }
-  const replayCursor = events.at(-1)?.seq ?? 0;
-  if (projection.cursor !== replayCursor || input.store.getCursor() !== projection.cursor) {
+  if (projection.cursor !== cursor || input.store.getCursor() !== projection.cursor) {
     throw new SubagentThreadRuntimeError(
       'ORION_SUBAGENT_PARENT_DRIFT',
       'Parent durable projection changed while capturing the child fork boundary.'
     );
   }
 
-  const snapshots = events.filter(
-    event =>
-      event.payload.type === 'step.snapshot' &&
-      (event.stepId === input.stepId || event.payload.data.snapshotId === input.stepId)
-  );
-  const capabilities = events.filter(
-    event =>
-      event.payload.type === 'capability.receipt' &&
-      (event.stepId === input.stepId || event.payload.data.receiptId === input.requestId)
-  );
+  const snapshots = events.filter(event => event.payload.type === 'step.snapshot');
+  const capabilities = events.filter(event => event.payload.type === 'capability.receipt');
   if (snapshots.length !== 1 || capabilities.length !== 1) {
     throw new SubagentThreadRuntimeError(
       'ORION_SUBAGENT_PARENT_STEP_NOT_DURABLE',
@@ -912,13 +908,7 @@ async function flushAndCaptureParent(
       'Parent StepSnapshot/CapabilityReceipt envelope differs from the requested fork anchor.'
     );
   }
-  const laterStep = events.find(
-    event =>
-      event.payload.type === 'step.snapshot' &&
-      event.turnId === input.turnId &&
-      event.seq > capabilityEvent.seq
-  );
-  if (laterStep) {
+  if (latestStepSeq !== undefined && latestStepSeq > capabilityEvent.seq) {
     throw new SubagentThreadRuntimeError(
       'ORION_SUBAGENT_PARENT_DRIFT',
       `Parent advanced beyond step ${input.stepId} before the child fork boundary.`
@@ -1048,18 +1038,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parentDrift(message: string): never {
   throw new SubagentThreadRuntimeError('ORION_SUBAGENT_PARENT_DRIFT', message);
-}
-
-function replayAllEvents(store: ThreadEventStore): readonly RuntimeEventEnvelopeV1[] {
-  const events: RuntimeEventEnvelopeV1[] = [];
-  let cursor = 0;
-  while (true) {
-    const page = store.replay(cursor, undefined, 'subagent_receipt_journal');
-    events.push(...page.events);
-    if (!page.hasMore) return events;
-    if (page.nextCursor <= cursor) parentDrift('Parent event replay cursor did not advance.');
-    cursor = page.nextCursor;
-  }
 }
 
 function validateOptions(options: SubagentThreadRuntimeOptionsV1): ValidatedSubagentOptions {
