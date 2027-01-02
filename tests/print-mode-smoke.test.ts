@@ -51,4 +51,10 @@ describe('print pipeline with a canonical YAML profile', () => {
       ),
     105_000
   );
+
+  maybeIt(
+    'resumes the saved Provider when the default credential is unavailable',
+    () => expectSmoke(python!, 'print-resume-provider-smoke.py', 'PRINT_RESUME_SAVED_PROVIDER_OK'),
+    105_000
+  );
 });

@@ -548,6 +548,7 @@ export class AcpSessions {
       runtime = await createProductUiRuntime({
         cwd,
         sessionSource: 'acp',
+        initialSessionModel: saved?.model,
         sessionMcpServers: sessionMcpServers(params.mcpServers, cwd),
         shutdownReason: 'ACP disconnected',
         onActiveSessionRuntime: active => {

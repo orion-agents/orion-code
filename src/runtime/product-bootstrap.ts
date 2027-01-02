@@ -102,6 +102,8 @@ export interface ProductUiRuntimeBootstrapOptions {
   readonly uiRenderer?: UIRenderer;
   readonly outputSchema?: StructuredOutputSchema;
   readonly sessionSource?: SessionMeta['source'];
+  /** Model already recorded for an explicitly selected saved Session. */
+  readonly initialSessionModel?: string;
   readonly sessionMcpServers?: Readonly<Record<string, FirstPartyMcpServerConfigV1>>;
   /** Renderer-specific shutdown label used in durable diagnostics. */
   readonly shutdownReason?: string;
@@ -160,8 +162,11 @@ export async function createProductUiRuntime(
     // `defaultModel`. Keep the product default separate so unset agrees with
     // loadConfig() on the next Host bootstrap.
     const internalDefaultModelSelector = 'gpt-4o';
+    const { initialSessionModel } = options;
     const initialProfile =
-      profileFor(config.model) ?? config.modelRegistry?.defaultProfile ?? undefined;
+      initialSessionModel === undefined
+        ? (profileFor(config.model) ?? config.modelRegistry?.defaultProfile ?? undefined)
+        : config.modelRegistry?.profiles.get(initialSessionModel);
     let defaultModelSelector = config.modelRegistry?.defaultProfile?.id ?? config.model;
     const resolveRuntimeEffort = (session?: SessionMeta | null) => {
       const settings = loadGlobalConfig();
@@ -179,7 +184,7 @@ export async function createProductUiRuntime(
     const store = new Store({
       config,
       tools: toolCatalog.entries.map(entry => entry.tool),
-      currentModel: config.model,
+      currentModel: initialSessionModel ?? config.model,
       effortPreference: initialEffort.requested,
       resolvedEffort: initialEffort,
       memoryContent,
@@ -189,17 +194,27 @@ export async function createProductUiRuntime(
 
     let llm: LLMService | null = null;
     let modelCoordinator: ModelCoordinator | undefined;
-    const configured = isConfigured(config);
+    const initialProvider = initialProfile
+      ? config.modelRegistry?.providers.get(initialProfile.provider)
+      : undefined;
+    const credential = resolveProviderCredential(initialProvider?.apiKey ?? config.apiKey);
+    const configured =
+      initialSessionModel === undefined
+        ? isConfigured(config)
+        : Boolean(
+            initialProfile &&
+            initialProfile.enabled !== false &&
+            initialProvider &&
+            credential.apiKey
+          );
     if (configured) {
-      const defaultProvider = initialProfile
-        ? config.modelRegistry?.providers.get(initialProfile.provider)
-        : null;
+      const baseUrl = initialProvider?.baseUrl ?? config.apiBaseUrl;
       llm = new LLMService({
-        apiKey: resolveProviderCredential(defaultProvider?.apiKey ?? config.apiKey).apiKey,
-        baseUrl: defaultProvider?.baseUrl ?? config.apiBaseUrl,
+        apiKey: credential.apiKey,
+        baseUrl,
         model: initialProfile?.model ?? config.model,
         fallbackModel: config.modelRegistry?.fallbackProfile?.model ?? config.fallbackModel,
-        providerProtocol: defaultProvider?.protocol,
+        providerProtocol: initialProvider?.protocol,
         reasoningCapability: initialProfile?.reasoningCapability,
         fallbackReasoningCapability: config.modelRegistry?.fallbackProfile?.reasoningCapability,
         effortPreference: initialEffort.requested,
@@ -220,8 +235,12 @@ export async function createProductUiRuntime(
         modelCoordinator.initModel(initialProfile?.id ?? config.model);
       }
 
-      if (config.apiBaseUrl) {
-        discoverModelContexts(config.apiBaseUrl, config.apiKey).catch(() => undefined);
+      const discoveryUrl = initialSessionModel === undefined ? config.apiBaseUrl : baseUrl;
+      if (discoveryUrl) {
+        discoverModelContexts(
+          discoveryUrl,
+          initialSessionModel === undefined ? config.apiKey : credential.apiKey
+        ).catch(() => undefined);
       }
     }
 
@@ -572,7 +591,7 @@ export async function createProductUiRuntime(
       updateSettings,
       synchronizeSettings,
       bindSettingsRuntimeIdleProbe,
-      isConfigured: isConfigured(config),
+      isConfigured: configured,
       createFreshSession,
       ensureSession,
       setSession,

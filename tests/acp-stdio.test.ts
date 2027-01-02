@@ -215,6 +215,8 @@ function writeFactPrefix(path: string, records: readonly FactRecord[]): void {
 let disconnects = 0;
 let pauseFixture: (() => void) | undefined;
 let selectedModel: string | undefined;
+let resumedModelRequests: Array<{ model: string; url?: string; authorization?: string }>;
+
 let mcpCallObserved = false;
 let mcpResultObserved: string | undefined;
 let outputArtifactId: string | undefined;
@@ -345,6 +347,13 @@ async function reply(
     return;
   }
   if (input === 'ACP_MODEL_FIXTURE') selectedModel = model;
+  if (input === 'ACP_RESUME_MODEL_FIXTURE') {
+    resumedModelRequests.push({
+      model,
+      url: request.url,
+      authorization: request.headers.authorization,
+    });
+  }
   if (
     input === 'ACP_STEER_FIXTURE' ||
     input.startsWith('ACP_STEER_PROVIDER_STOP_') ||
@@ -687,6 +696,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     disconnects = 0;
     pauseFixture = undefined;
     selectedModel = undefined;
+    resumedModelRequests = [];
     mcpCallObserved = false;
     mcpResultObserved = undefined;
     outputArtifactId = undefined;
@@ -1315,6 +1325,70 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     assertProtocol(peer);
     expect(await peer.exit()).toBe(0);
   });
+
+  test.each(['default', 'saved'] as const)(
+    'checks the selected Provider when the %s credential is unavailable on ACP resume',
+    async unavailable => {
+      const profilePath = join(configDir, 'orion.yaml');
+      const config = JSON.parse(readFileSync(profilePath, 'utf8'));
+      const [defaultProvider] = config.providers;
+      const savedProvider = {
+        ...defaultProvider,
+        id: 'saved-provider',
+        baseUrl: defaultProvider.baseUrl.replace('/v1', '/saved/v1'),
+        apiKey: 'saved-fixture-key',
+      };
+      config.providers.push(savedProvider);
+      config.models[1].provider = savedProvider.id;
+      writeFileSync(profilePath, JSON.stringify(config));
+
+      const capabilities = { _meta: { 'orion-vscode-diff': true } };
+      const peer = client();
+      await initialize(peer, 1, capabilities);
+      const sessionId = await newSession(peer);
+      await peer.request('session/set_config_option', {
+        sessionId,
+        configId: 'model',
+        value: 'alternate',
+      });
+      await expect(prompt(peer, sessionId, 'ACP_MODEL_FIXTURE')).resolves.toEqual({
+        stopReason: 'end_turn',
+      });
+      expect(selectedModel).toBe('mock-acp-alternate');
+      expect(await peer.exit()).toBe(0);
+
+      const unavailableProvider = unavailable === 'default' ? defaultProvider : savedProvider;
+      unavailableProvider.apiKey = '$' + 'ORION_ACP_TEST_MISSING_PROVIDER_CREDENTIAL';
+      writeFileSync(profilePath, JSON.stringify(config));
+      const reconnected = client();
+      await initialize(reconnected, 1, capabilities);
+      const load = () =>
+        reconnected.request('session/load', { cwd: project, sessionId, mcpServers: [] });
+      if (unavailable === 'saved') {
+        await expect(load()).rejects.toMatchObject({ code: -32000 });
+        expect(resumedModelRequests).toEqual([]);
+      } else {
+        await expect(newSession(reconnected, other)).rejects.toMatchObject({ code: -32000 });
+        await expect(load()).resolves.toMatchObject({
+          configOptions: expect.arrayContaining([
+            expect.objectContaining({ id: 'model', currentValue: 'alternate' }),
+          ]),
+        });
+        await expect(prompt(reconnected, sessionId, 'ACP_RESUME_MODEL_FIXTURE')).resolves.toEqual({
+          stopReason: 'end_turn',
+        });
+        expect(resumedModelRequests).toEqual([
+          {
+            model: 'mock-acp-alternate',
+            url: '/saved/v1/chat/completions',
+            authorization: 'Bearer saved-fixture-key',
+          },
+        ]);
+      }
+      assertProtocol(reconnected);
+      expect(await reconnected.exit()).toBe(0);
+    }
+  );
 
   test('applies the selected model and scopes permission changes to one editor session', async () => {
     const peer = client();
