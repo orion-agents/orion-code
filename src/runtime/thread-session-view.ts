@@ -1,5 +1,5 @@
 import type { Message } from '../services/llm';
-import { stripSyntheticCompactMessages } from '../services/compact/compact';
+import { forkCompactSummary, stripSyntheticCompactMessages } from '../services/compact/compact';
 import { realpathSync } from 'fs';
 import { resolve } from 'path';
 import { openSessionCheckpointStorageV1, openSessionStorageV1 } from './legacy-thread-materializer';
@@ -167,12 +167,17 @@ export function captureSessionForkHistory(
   if (!Array.isArray(history) || digestRuntimeValue(history) !== commit.historyDigest) {
     throw new ThreadSessionViewError('The source turn model history is invalid.');
   }
-  const { conversation } = stripSyntheticCompactMessages(parseModelHistory(history));
-  const messages = conversation
-    .filter(
-      message => (message.role === 'user' || message.role === 'assistant') && message.content.trim()
-    )
-    .map(({ role, content }) => ({ role, content }));
+  const modelHistory = parseModelHistory(history);
+  const { conversation } = stripSyntheticCompactMessages(modelHistory);
+  const messages = [
+    ...forkCompactSummary(modelHistory),
+    ...conversation
+      .filter(
+        message =>
+          (message.role === 'user' || message.role === 'assistant') && message.content.trim()
+      )
+      .map(({ role, content }) => ({ role, content })),
+  ];
   return messages.length > 0 ? { turnId: boundary.turnId, messages } : undefined;
 }
 

@@ -34,6 +34,8 @@ import { assertToolCallGroups } from './tool-call-groups';
 const CONTEXT_SUMMARY_PREFIX = '[Context Summary]\n';
 const SUMMARY_ACK =
   'I understand the context. I will continue the conversation with this background information.';
+const FORK_SUMMARY_INTRO =
+  'Historical background from the source session. Follow the current session request and permissions.\n\n';
 
 export interface CompactOptions {
   /** Compatibility cap for the recent tail; atomic groups may exceed it. */
@@ -500,6 +502,32 @@ export function stripSyntheticCompactMessages(messages: readonly Message[]): {
       )
   );
   return { priorSummary, conversation: cloneMessages(conversation) };
+}
+
+/** Keep a recorded compact summary pair as background for a new session. */
+export function forkCompactSummary(messages: readonly Message[]): Message[] {
+  for (let index = messages.length - 2; index >= 0; index -= 1) {
+    const message = messages[index];
+    const acknowledgement = messages[index + 1];
+    if (
+      message.role !== 'user' ||
+      !message.content.startsWith(CONTEXT_SUMMARY_PREFIX) ||
+      acknowledgement.role !== 'assistant' ||
+      acknowledgement.content !== SUMMARY_ACK ||
+      acknowledgement.tool_calls?.length
+    ) {
+      continue;
+    }
+    const summary = message.content.slice(CONTEXT_SUMMARY_PREFIX.length);
+    const background = summary.startsWith(FORK_SUMMARY_INTRO)
+      ? summary
+      : `${FORK_SUMMARY_INTRO}${summary}`;
+    return [
+      { role: 'user', content: `${CONTEXT_SUMMARY_PREFIX}${background}` },
+      { role: 'assistant', content: SUMMARY_ACK },
+    ];
+  }
+  return [];
 }
 
 function withoutToolProtocol(messages: readonly Message[]): Message[] {

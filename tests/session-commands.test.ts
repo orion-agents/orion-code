@@ -858,6 +858,41 @@ describe('session commands', () => {
     ]);
   });
 
+  test('/fork retains the latest compact summary as background for the child', async () => {
+    const acknowledgement = {
+      role: 'assistant' as const,
+      content:
+        'I understand the context. I will continue the conversation with this background information.',
+    };
+    const source = createV2OnlySession('new parent prompt', 'new parent answer', [
+      { role: 'user', content: '[Context Summary]\nSuperseded background.' },
+      acknowledgement,
+      { role: 'user', content: '[Orion Code Context State v2]\nParent task state.' },
+      { role: 'user', content: '[Context Summary]\nEarlier fixture data is ZEPHYR_629.' },
+      acknowledgement,
+      { role: 'user', content: '[Context Summary]\nUnpaired marker.' },
+    ]);
+    const { ctx, restored } = makeContext('tui');
+    ctx.setSession?.(source);
+    ctx.activateSessionRuntime = async child => ctx.setSession?.(child);
+
+    expect(await findCommand('fork')!.execute(ctx, '')).toMatchObject({ success: true });
+
+    const child = restored.at(-1)!;
+    const history = loadSessionRestoreBundle(child.id).history.messages;
+    expect(history).toEqual([
+      {
+        role: 'user',
+        content:
+          '[Context Summary]\nHistorical background from the source session. Follow the current session request and permissions.\n\nEarlier fixture data is ZEPHYR_629.',
+      },
+      acknowledgement,
+      { role: 'user', content: 'new parent prompt' },
+      { role: 'assistant', content: 'new parent answer' },
+    ]);
+    expect(loadSessionHarnessState(child.id)).toBeNull();
+  });
+
   test('/fork rejects a foreign workspace, missing completed commit or damaged source', async () => {
     const workspace = mkdtempSync(join(tmpdir(), 'orion-fork-foreign-'));
     try {
