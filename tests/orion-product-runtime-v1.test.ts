@@ -1130,7 +1130,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
     }
   });
 
-  test('stops an active Goal before executing tools proposed by the token-crossing response', async () => {
+  test('preserves admitted steering when an active Goal crosses its token budget', async () => {
     const session = createSession(projectPath, 'model-test');
     const usage = { promptTokens: 20, completionTokens: 5 };
     const responses: LLMResponse[] = ['first.txt', 'over-budget.txt'].map((path, index) => ({
@@ -1149,6 +1149,23 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       ...responses,
       { content: 'Finished inspecting files.', model: 'model-test', usage },
     ]);
+    const steers = ['Inspect the inventory separately.', 'Keep the earlier read as evidence.'];
+    let notifyRequest!: () => void;
+    let releaseResponse!: () => void;
+    const requestStarted = new Promise<void>(resolve => {
+      notifyRequest = resolve;
+    });
+    const responseReleased = new Promise<void>(resolve => {
+      releaseResponse = resolve;
+    });
+    const respond = llm.chatStream.getMockImplementation()!;
+    llm.chatStream.mockImplementation(async (...args) => {
+      if (llm.chatStream.mock.calls.length === 2) {
+        notifyRequest();
+        await responseReleased;
+      }
+      return respond(...args);
+    });
     const read = jest.fn(async (args: Record<string, unknown>) => ({
       success: true,
       output: String(args.path),
@@ -1163,6 +1180,13 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         objective: 'Inspect both fixture files.',
         budget: { maxTokens: 40 },
       });
+      await requestStarted;
+      for (const input of steers) {
+        expect(runtime.thread.dispatch({ type: 'turn.steer', data: { input } })).toMatchObject({
+          status: 'steered',
+        });
+      }
+      releaseResponse();
       await runtime.thread.waitForIdle();
       expect(llm.chatStream).toHaveBeenCalledTimes(2);
       expect(read).toHaveBeenCalledTimes(1);
@@ -1176,6 +1200,10 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         JSON.parse(commit.history).filter((message: Message) => message.role === 'tool')
       ).toHaveLength(1);
       expect(commit.history).not.toContain('goal-budget-read-1');
+      const history = JSON.parse(commit.history) as Message[];
+      expect(history.filter(message => steers.includes(message.content))).toEqual(
+        steers.map(content => ({ role: 'user', content }))
+      );
       expect(JSON.parse(commit.goalState!)).toMatchObject({
         status: 'budget_limited',
         tokensUsed: 50,
@@ -1189,6 +1217,7 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
         },
       });
     } finally {
+      releaseResponse();
       await runtime.close('Goal token ceiling verified');
     }
     const restarted = createProductOrionRuntimeV1(fixture, session.id);
@@ -1240,6 +1269,11 @@ describe('v0.2.0 product OrionRuntime cutover', () => {
       });
       await restarted.thread.waitForIdle();
       expect(llm.chatStream).toHaveBeenCalledTimes(4);
+      expect(
+        llm.chatStream.mock.calls[3][0].filter(
+          message => message.role === 'user' && steers.includes(message.content)
+        )
+      ).toEqual(steers.map(content => ({ role: 'user', content })));
       expect(restarted.graph.goal.state).toMatchObject({
         status: 'usage_limited',
         goalId: saved.goalId,
