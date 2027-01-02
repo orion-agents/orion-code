@@ -944,6 +944,10 @@ function summarizeModelVisibleToolResult(
   const feedback = shellMetadata?.verification;
   const exitCode = shellMetadata?.exitCode;
   const processMetadata = projectProcessMetadata(shellMetadata);
+  const oneShotShellMetadata =
+    toolName === 'exec_command' && shellMetadata?.processId === undefined
+      ? shellMetadata
+      : undefined;
   const verification = verificationToolStatus(feedback);
   const detailedVerification =
     verification && byteLength(JSON.stringify(feedback)) <= 1024 ? feedback : verification;
@@ -968,6 +972,8 @@ function summarizeModelVisibleToolResult(
           originalResultBytes: rawBytes,
           ...budgetMetadata,
           ...processMetadata,
+          ...(oneShotShellMetadata?.timedOut === true ? { timedOut: true } : {}),
+          ...(oneShotShellMetadata?.outputIncomplete === true ? { outputIncomplete: true } : {}),
           ...(includeDetails && shellMetadata?.outputEvidence
             ? { outputEvidence: shellMetadata.outputEvidence }
             : {}),

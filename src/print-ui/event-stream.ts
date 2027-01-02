@@ -299,8 +299,14 @@ function readShellMetadata(
     ) {
       return undefined;
     }
-    if (receipt.terminal === 'failed' && metadata?.timedOut === true) {
-      return { timedOut: true };
+    if (
+      receipt.terminal === 'failed' &&
+      (metadata?.timedOut === true || metadata?.outputIncomplete === true)
+    ) {
+      return {
+        ...(metadata.timedOut === true ? { timedOut: true } : {}),
+        ...(metadata.outputIncomplete === true ? { outputIncomplete: true } : {}),
+      };
     }
     const exitCode = metadata?.exitCode;
     return typeof exitCode === 'number' && Number.isSafeInteger(exitCode)

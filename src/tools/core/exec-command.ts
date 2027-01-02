@@ -14,7 +14,12 @@ import {
   MAX_PROCESS_YIELD_MS,
 } from '../../runtime/shell-process-sessions';
 import { CommandOutputBuffer } from '../../utils/command-output';
-import { signalCommandProcess, spawnCommandProcess } from '../../utils/command-process';
+import {
+  closeCommandPipes,
+  COMMAND_STOP_GRACE_MS,
+  signalCommandProcess,
+  spawnCommandProcess,
+} from '../../utils/command-process';
 import { assessCommandSecurity, containsRecursiveRm, isReadOnlyCommand } from '../bash_security';
 import { describeSandboxPlan, planSandboxedCommand, resolveSandboxSettings } from '../sandbox';
 import {
@@ -410,6 +415,8 @@ async function execCommand(
     let killTimerId: NodeJS.Timeout | undefined;
     let settled = false;
     let escalated = false;
+    let termSignalled = false;
+    let outputIncomplete = false;
 
     const finish = (result: ToolResult) => {
       if (settled) return;
@@ -423,14 +430,18 @@ async function execCommand(
     };
 
     const escalateChild = () => {
-      if (settled || escalated) return;
+      if (settled || escalated || !termSignalled) return;
       escalated = true;
       signalCommandProcess(child, 'SIGKILL');
     };
 
     const terminateChild = () => {
-      if (killTimerId || !signalCommandProcess(child, 'SIGTERM')) return;
-      killTimerId = setTimeout(escalateChild, 500);
+      if (killTimerId) return;
+      termSignalled = signalCommandProcess(child, 'SIGTERM');
+      killTimerId = setTimeout(() => {
+        escalateChild();
+        outputIncomplete = closeCommandPipes(child);
+      }, COMMAND_STOP_GRACE_MS);
       killTimerId.unref?.();
     };
 
@@ -495,6 +506,7 @@ async function execCommand(
               ? { termination: interrupted === 'timeout' ? 'timeout' : 'cancelled' }
               : {}),
             ...(interrupted === 'timeout' ? { timedOut: true } : {}),
+            ...(outputIncomplete ? { outputIncomplete: true } : {}),
             ...(evidence ? { outputEvidence: evidence } : {}),
           },
         });
