@@ -285,6 +285,7 @@ export class ThreadEventStore {
   private readonly onBoundary?: ThreadEventStoreOptionsV1['onBoundary'];
   private readonly onLogScan?: ThreadEventStoreOptionsV1['onLogScan'];
   private readonly commitListeners = new Set<(events: readonly RuntimeEventEnvelopeV1[]) => void>();
+  private readonly persistedHeadFingerprints = new WeakMap<CachedThreadHeadV1, string>();
   private cachedHead?: CachedThreadHeadV1;
 
   constructor(
@@ -962,6 +963,14 @@ export class ThreadEventStore {
     try {
       const logIdentity = readFileIdentity(this.logPath);
       if (logIdentity.fingerprint !== head.logFingerprint) return;
+      const persistedFingerprint = this.persistedHeadFingerprints.get(head);
+      if (
+        persistedFingerprint &&
+        head.projectionFingerprint === fileFingerprint(this.projectionPath) &&
+        persistedFingerprint === fileFingerprint(this.headPath)
+      ) {
+        return;
+      }
       if (!projectionFileMatches(this.projectionPath, head.projection)) return;
       const stored = createStoredThreadHead(head, logIdentity);
       atomicWriteFileSync(this.headPath, `${canonicalRuntimeJson(stored)}\n`, {
@@ -969,6 +978,10 @@ export class ThreadEventStore {
         fsync: true,
       });
       fsyncDirectory(this.rootDir);
+      const writtenFingerprint = fileFingerprint(this.headPath);
+      if (writtenFingerprint !== 'missing') {
+        this.persistedHeadFingerprints.set(head, writtenFingerprint);
+      }
     } catch {
       // The JSONL fact and projection are already durable. A missing/stale
       // derived head merely makes the next process take the full verification

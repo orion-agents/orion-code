@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { randomUUID } from 'crypto';
@@ -187,6 +187,43 @@ describe('ThreadEventStore', () => {
     expect(committed.seq).toBe(3);
     expect(first.seq).toBe(1);
     expect(logScans).toBe(0);
+  });
+
+  test('keeps the persisted head file on repeated stable projection reads', () => {
+    const store = createStore();
+    store.appendDurable({ payload: { type: 'thread.started', data: {} } });
+    const before = statSync(store.headPath, { bigint: true });
+
+    expect(store.loadProjection().cursor).toBe(1);
+    expect(store.loadProjection().cursor).toBe(1);
+
+    const after = statSync(store.headPath, { bigint: true });
+    expect(after.ino).toBe(before.ino);
+    expect(after.ctimeNs).toBe(before.ctimeNs);
+
+    store.appendDurable({
+      turnId: randomUUID(),
+      payload: { type: 'turn.started', data: { input: 'append after read', mode: 'build' } },
+    });
+    const resumed = new ThreadEventStore(store.rootDir, store.threadId);
+    expect(resumed.loadProjection().cursor).toBe(2);
+  });
+
+  test('repairs changed or missing checkpoint files while the store stays warm', () => {
+    const store = createStore();
+    store.appendDurable({ payload: { type: 'thread.started', data: {} } });
+    const head = readFileSync(store.headPath, 'utf8');
+    const projection = readFileSync(store.projectionPath, 'utf8');
+
+    writeFileSync(store.headPath, '{}');
+    expect(store.loadProjection().cursor).toBe(1);
+    expect(readFileSync(store.headPath, 'utf8')).toBe(head);
+
+    rmSync(store.headPath);
+    writeFileSync(store.projectionPath, '{}');
+    expect(store.loadProjection().cursor).toBe(1);
+    expect(readFileSync(store.headPath, 'utf8')).toBe(head);
+    expect(readFileSync(store.projectionPath, 'utf8')).toBe(projection);
   });
 
   test('keeps historical event identity checks when a fresh Store uses the persisted head', () => {
