@@ -142,6 +142,8 @@ printf '总结当前项目的测试策略\n' | orion -p -
 ```
 
 位置提示与非空管道同时存在时，Orion 将管道内容置于同一用户消息的 `<stdin>` 段。
+Print 支持 UTF-8 和带 BOM 的 UTF-16 管道输入。编码无效或使用 UTF-32 时，Print 返回退出码 1，
+JSONL 的失败原因为 `invalid_stdin_encoding`，模型请求不会启动。
 省略位置提示或传入单独的 `-` 时，从 stdin 读取整条提示。对于以管道连接 stdin 的脚本，
 Print 会等待写入端关闭后再启动回合。
 
