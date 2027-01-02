@@ -1,12 +1,19 @@
 import { lstatSync } from 'fs';
 import { isAbsolute, join } from 'path';
-import { parseReadFilePage } from '../../framework/read-file-page';
+import {
+  formatReadFilePage,
+  parseReadFilePage,
+  type ReadFilePage,
+} from '../../framework/read-file-page';
+import { parseToolResultEnvelope } from '../../framework/tool-serializer';
+import type { Message } from '../../services/llm';
 import { getProjectThreadsV2Dir } from '../../product/paths';
 import {
   loadThreadCutoverIndexV1,
   openSessionStorageV1,
   type ThreadCutoverIndexEntryV1,
 } from '../legacy-thread-materializer';
+import { deterministicRuntimeId } from '../agent-loop';
 import { digestRuntimeValue } from '../protocol/canonical';
 import { isRuntimeId } from '../protocol/runtime-protocol-v1';
 import { parseToolInvocationIntentV1 } from '../thread-tool-journal';
@@ -100,6 +107,7 @@ export interface RsiExpectedSkill {
 interface RsiReadAssertion {
   readonly fixturePath: string;
   readonly content: string;
+  readonly lines: readonly string[];
 }
 
 interface RsiReadAssertionIndex {
@@ -153,7 +161,7 @@ function indexReadAssertions(
   const byPath = new Map<string, RsiReadAssertion>();
   const byArgs = new Map<string, RsiReadAssertion>();
   for (const [fixturePath, content] of Object.entries(requiredReads)) {
-    const assertion = { fixturePath, content };
+    const assertion = { fixturePath, content, lines: content.split('\n') };
     byPath.set(digestRuntimeValue(fixturePath), assertion);
     for (const path of [fixturePath, `./${fixturePath}`, join(repository, fixturePath)]) {
       byArgs.set(digestRuntimeValue({ path }), assertion);
@@ -162,11 +170,20 @@ function indexReadAssertions(
   return { byPath, byArgs };
 }
 
-function verifiedRead(
+function readPageMatches(lines: readonly string[], page: ReadFilePage, output: string): boolean {
+  return (
+    !page.partialLine &&
+    page.totalLines === lines.length &&
+    formatReadFilePage(lines.slice(page.startLine - 1, page.endLine).join('\n'), page) === output
+  );
+}
+
+function verifiedReadPage(
   serializedIntent: string | undefined,
   receipt: ToolInvocationReceiptV1,
-  assertions: RsiReadAssertionIndex
-): string | undefined {
+  assertions: RsiReadAssertionIndex,
+  history: readonly Message[]
+): { assertion: RsiReadAssertion; page: ReadFilePage } | undefined {
   if (
     !serializedIntent ||
     receipt.toolName !== 'read_file' ||
@@ -194,16 +211,66 @@ function verifiedRead(
     return undefined;
   }
   const pathDigest = receipt.result.metadata?.readFilePathDigest;
+  const assertion =
+    typeof pathDigest === 'string'
+      ? assertions.byPath.get(pathDigest)
+      : assertions.byArgs.get(intent.argsDigest);
+  if (!assertion) return undefined;
+  const visible = visibleReadResult(receipt, history);
+  if (!visible) return undefined;
+
   // Older receipts can bind an unpaged read by its original argument digest.
-  let assertion = assertions.byArgs.get(intent.argsDigest);
-  if (typeof pathDigest === 'string') {
-    const page = parseReadFilePage(receipt.result.metadata?.readFilePage);
-    if (!page || page.partialLine || page.startLine !== 1 || page.endLine !== page.totalLines) {
+  if (typeof pathDigest !== 'string') {
+    if (receipt.result.output !== assertion.content || visible.output !== assertion.content) {
       return undefined;
     }
-    assertion = assertions.byPath.get(pathDigest);
+    const totalLines = assertion.lines.length;
+    return { assertion, page: { startLine: 1, endLine: totalLines, totalLines } };
   }
-  return assertion?.content === receipt.result.output ? assertion.fixturePath : undefined;
+
+  const durablePage = parseReadFilePage(receipt.result.metadata?.readFilePage);
+  const page = parseReadFilePage(visible.metadata?.readFilePage);
+  if (
+    !durablePage ||
+    !page ||
+    page.startLine !== durablePage.startLine ||
+    page.endLine > durablePage.endLine ||
+    !readPageMatches(assertion.lines, durablePage, receipt.result.output) ||
+    !readPageMatches(assertion.lines, page, visible.output)
+  ) {
+    return undefined;
+  }
+  return { assertion, page };
+}
+
+/** Read the unique model-visible result for the same verified invocation. */
+export function visibleReadResult(
+  receipt: Pick<ToolInvocationReceiptV1, 'threadId' | 'turnId' | 'stepId' | 'invocationId'>,
+  history: readonly Message[]
+) {
+  const callIds = history.flatMap(message =>
+    message.role === 'assistant'
+      ? (message.tool_calls ?? [])
+          .filter(
+            (call, index) =>
+              deterministicRuntimeId([
+                receipt.threadId,
+                receipt.turnId,
+                receipt.stepId,
+                call.id,
+                String(index),
+              ]) === receipt.invocationId
+          )
+          .map(call => call.id)
+      : []
+  );
+  if (callIds.length !== 1) return undefined;
+  const results = history.filter(
+    message => message.role === 'tool' && message.tool_call_id === callIds[0]
+  );
+  if (results.length !== 1) return undefined;
+  const visible = parseToolResultEnvelope(results[0].content);
+  return visible.schemaVersion === 1 && visible.success ? visible : undefined;
 }
 
 function readRsiTurn(
@@ -251,7 +318,8 @@ function readRsiTurn(
   const skillDigests = new Set<string>();
   const promptDigests = new Set<string>();
   const capabilityDigests = new Set<string>();
-  const verifiedReads = new Set<string>();
+  const coveredReads = new Map<RsiReadAssertion, Set<number>>();
+  const readHistory = readAssertions ? (JSON.parse(commit.history) as Message[]) : undefined;
   let skillMismatch = false;
   const start = bySequence.get(turn.startedSeq);
   const explicitSkill =
@@ -328,13 +396,25 @@ function readRsiTurn(
         name: receipt.toolName,
         success: receipt.success,
       });
-      if (readAssertions) {
-        const fixturePath = verifiedRead(item.intent, receipt, readAssertions);
-        if (fixturePath !== undefined) verifiedReads.add(fixturePath);
+      if (readAssertions && readHistory) {
+        const read = verifiedReadPage(item.intent, receipt, readAssertions, readHistory);
+        if (read) {
+          const { assertion, page } = read;
+          let lines = coveredReads.get(assertion);
+          if (!lines) {
+            lines = new Set();
+            coveredReads.set(assertion, lines);
+          }
+          for (let line = page.startLine; line <= page.endLine; line++) lines.add(line);
+        }
       }
       if (!receipt.success) failurePhases.add(receipt.terminalPhase);
     }
   }
+  const verifiedReads = Array.from(coveredReads)
+    .filter(([assertion, lines]) => lines.size === assertion.lines.length)
+    .map(([assertion]) => assertion.fixturePath)
+    .sort();
   const diagnosticCode = diagnoseRsiTurn(commit, failurePhases);
   return {
     ...selected,
@@ -343,7 +423,7 @@ function readRsiTurn(
     terminal: turn.status,
     toolReceipts,
     loadedSkillDigests: [...skillDigests].sort(),
-    ...(readAssertions ? { verifiedReads: [...verifiedReads].sort() } : {}),
+    ...(readAssertions ? { verifiedReads } : {}),
     ...(diagnosticCode ? { diagnosis: { code: diagnosticCode, at: commit.createdAt } } : {}),
     ...(expectedSkill
       ? {

@@ -3,13 +3,20 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createStopDecision } from '../src/framework/stop-decision';
+import { serializeToolResult } from '../src/framework/tool-serializer';
+import { deterministicRuntimeId } from '../src/runtime/agent-loop';
 import {
   materializeLegacyThreadV1,
   openSessionStorageV1,
 } from '../src/runtime/legacy-thread-materializer';
 import { diagnoseRsiTurn } from '../src/runtime/rsi/diagnosis';
 import { proposeRsiSkill, rsiGit } from '../src/runtime/rsi/proposal';
-import { collectRsiEvidence, scanRsiProject } from '../src/runtime/rsi/trajectory';
+import {
+  collectRsiEvidence,
+  visibleReadResult,
+  scanRsiProject,
+} from '../src/runtime/rsi/trajectory';
+import type { Message } from '../src/services/llm';
 import { summarizeRsiFindings, triageRsiProject } from '../src/runtime/rsi/triage';
 import { createTaskContextService } from '../src/runtime/task-context-service';
 import { ThreadTurnCommitJournalV1 } from '../src/runtime/turn-commit';
@@ -78,6 +85,53 @@ describe('RSI evidence triage', () => {
         new Set()
       )
     ).toBe('request_safety_limit');
+  });
+
+  it('reads only the unique matching invocation in committed model history', () => {
+    const keys = { threadId: 'thread', turnId: 'turn', stepId: 'step' };
+    const receipt = {
+      ...keys,
+      invocationId: deterministicRuntimeId([
+        keys.threadId,
+        keys.turnId,
+        keys.stepId,
+        'read-1',
+        '1',
+      ]),
+    };
+    const content = 'first line\nlast line\n';
+    const assistant: Message = {
+      role: 'assistant',
+      content: '',
+      tool_calls: ['other', 'read-1'].map(id => ({
+        id,
+        type: 'function',
+        function: { name: 'read_file', arguments: '{}' },
+      })),
+    };
+    const result = (id: string, output: string): Message => ({
+      role: 'tool',
+      tool_call_id: id,
+      content: serializeToolResult({ success: true, output }),
+    });
+
+    expect(visibleReadResult(receipt, [assistant, result('read-1', content)])?.output).toBe(
+      content
+    );
+    expect(
+      visibleReadResult(receipt, [
+        assistant,
+        result('read-1', 'first line'),
+        result('other', content),
+      ])?.output
+    ).toBe('first line');
+    expect(
+      visibleReadResult(receipt, [
+        assistant,
+        result('read-1', content),
+        result('read-1', 'first line'),
+      ])
+    ).toBeUndefined();
   });
 
   it('routes verified recurring Runtime facts and leaves user-set boundaries for operator review', async () => {
