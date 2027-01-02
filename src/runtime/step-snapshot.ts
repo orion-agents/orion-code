@@ -7,7 +7,9 @@ import type {
 import {
   classifyDirectVerificationCommand,
   classifyVerificationSelector,
+  describeCargoTestProbe,
   hasNonzeroShellExitCode,
+  isEmptyCargoTestFeedback,
   type VerificationToolFeedback,
 } from '../framework/verification-command';
 import {
@@ -423,14 +425,16 @@ export class ExecutionService {
         (command && request.verificationCommand === command
           ? classifyVerificationSelector(command)
           : undefined);
+      const noTestsExecuted =
+        command !== undefined && isEmptyCargoTestFeedback(result.metadata?.verification);
       // Capture the completed check's actual workspace, after any
       // test-generated files have been written and before committing its receipt.
       const verificationWorkspace =
-        verificationKind && terminal !== 'interrupted'
+        verificationKind && !noTestsExecuted && terminal !== 'interrupted'
           ? this.captureVerificationWorkspace?.()
           : undefined;
       let verification: VerificationToolFeedback | undefined;
-      if (verificationKind) {
+      if (verificationKind && !noTestsExecuted) {
         if (terminal === 'interrupted') {
           verification = { kind: verificationKind, status: 'unverified', reason: 'interrupted' };
         } else if (terminal === 'failed' && !hasNonzeroShellExitCode(presented.metadata)) {
@@ -454,8 +458,10 @@ export class ExecutionService {
             status: terminal === 'completed' ? 'passed' : 'failed',
           };
         }
-      } else if (command && terminal !== 'interrupted') {
-        verification = describeCompoundVerification(command, request.args);
+      } else if (command && !noTestsExecuted && terminal !== 'interrupted') {
+        verification =
+          (terminal === 'completed' ? describeCargoTestProbe(command) : undefined) ??
+          describeCompoundVerification(command, request.args);
       }
       return {
         terminal,

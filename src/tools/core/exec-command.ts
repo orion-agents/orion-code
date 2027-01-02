@@ -3,6 +3,7 @@ import { resolve } from 'path';
 import type { Readable } from 'stream';
 
 import { buildTool, type ToolContext, type ToolResult } from '../../framework/tool';
+import { describeEmptyCargoTest, isDirectCargoTest } from '../../framework/verification-command';
 import {
   ARTIFACT_THRESHOLD,
   storeShellOutputArtifact,
@@ -500,13 +501,20 @@ async function execCommand(
         });
         return;
       }
+      const output = stdout.render().trim();
+      // Use the complete retained stream when the display preview has dropped lines.
+      const verification =
+        !stdout.evidenceCapped && isDirectCargoTest(command)
+          ? describeEmptyCargoTest(stdout.truncated ? stdout.evidence() : output)
+          : undefined;
       finish({
         metadata: {
           exitCode: code,
           ...(evidence ? { outputEvidence: evidence } : {}),
+          ...(verification ? { verification } : {}),
         },
         success: true,
-        output: stdout.render().trim() || '(no output)',
+        output: output || '(no output)',
         error: stderr.render().trim() || undefined,
         ...(evidence ? { summary: describeOutputEvidence(evidence) } : {}),
       });

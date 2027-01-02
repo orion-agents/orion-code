@@ -1,4 +1,10 @@
-import { classifyDirectVerificationCommand } from '../src/framework/verification-command';
+import {
+  classifyDirectVerificationCommand,
+  classifyVerificationSelector,
+  describeCargoTestProbe,
+  describeEmptyCargoTest,
+  verificationToolStatus,
+} from '../src/framework/verification-command';
 import { describeCompoundVerification } from '../src/runtime/verification-feedback';
 
 describe('Shell verification feedback', () => {
@@ -90,6 +96,66 @@ describe('Shell verification feedback', () => {
       expect(describeCompoundVerification(`${command} | tail -5`, {})).toBeUndefined();
     }
   );
+
+  test.each([
+    'cargo test --offline -- --list',
+    'cargo test -- --list --test',
+    'cargo test -- --bench',
+    'cargo test -- --bench --skip --test',
+    'cargo test --no-run',
+  ])('does not count %s as test execution', command => {
+    expect(classifyDirectVerificationCommand(command)).toBeUndefined();
+    expect(classifyVerificationSelector(command)).toBeUndefined();
+    expect(describeCompoundVerification(`${command} | tail -5`, {})).toBeUndefined();
+  });
+
+  test.each([
+    'cargo test --offline passing',
+    'cargo test -- --bench --test',
+    'cargo test -- --skip --list',
+    'cargo test -- --logfile --bench',
+  ])('keeps %s as a test execution', command => {
+    expect(classifyDirectVerificationCommand(command)).toBe('test');
+    expect(classifyVerificationSelector(command)).toBe('test');
+  });
+
+  test.each(['cargo test --offline -- --list', 'cargo test -- --bench'])(
+    'explains the non-testing mode for %s without recommending a retry',
+    command => {
+      const feedback = describeCargoTestProbe(command);
+      expect(verificationToolStatus(feedback)).toEqual({
+        kind: 'test',
+        status: 'unverified',
+        reason: 'test_execution_disabled',
+      });
+      expect(feedback?.message).toContain('runs zero unit tests');
+      expect(feedback?.retry).toBeUndefined();
+    }
+  );
+
+  test.each([
+    'cargo test -- --list | tail -5',
+    'cargo test -- --list && cargo test',
+    'cargo test -- --skip --list',
+    'cargo test -- --bench --test',
+    'cargo test --no-run',
+    'cargo test --no-run -- --list',
+    'cargo test --help -- --list',
+  ])('keeps the Cargo mode diagnostic out of %s', command => {
+    expect(describeCargoTestProbe(command)).toBeUndefined();
+  });
+
+  test('requires complete zero-test libtest reports for every target', () => {
+    const empty =
+      'running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s';
+    expect(describeEmptyCargoTest(`${empty}\r\n\r\n${empty}`)).toMatchObject({
+      kind: 'test',
+      status: 'unverified',
+      reason: 'no_tests_executed',
+    });
+    expect(describeEmptyCargoTest(`${empty}\n\nrunning 1 test`)).toBeUndefined();
+    expect(describeEmptyCargoTest(`${empty}\n[... stdout truncated]\n${empty}`)).toBeUndefined();
+  });
 
   test('keeps a masked exit out of verification and gives no re-run for a secret-bearing cwd', () => {
     expect(describeCompoundVerification('pytest || true', {})).toMatchObject({
