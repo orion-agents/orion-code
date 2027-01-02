@@ -1922,9 +1922,12 @@ def main() -> int:
         if "✗ read_file" not in visible or visible.count("Explored 2 calls") != 1:
             raise AssertionError(f"The failure or the group was not individually visible:\n{visible}")
         open_transcript()
-        for marker in ("✓ glob", "cli-guide.md", "v4-gated-tool-output", "✗ read_file"):
-            wait_for_visible(marker, "Ctrl+T lost a raw tool detail")
-        page_until("✓ read_file", PAGE_UP, "Ctrl+T lost the earlier read call")
+        # Parallel read and glob results can finish in either order.
+        transcript_pages = page_until(V4_QUEUE_ORIGIN, PAGE_UP, "Ctrl+T lost the tool turn")
+        transcript = "\n".join(transcript_pages)
+        for marker in ("✓ read_file", "✓ glob", "cli-guide.md", "v4-gated-tool-output", "✗ read_file"):
+            if marker not in transcript:
+                raise AssertionError(f"Ctrl+T lost raw tool detail {marker!r}:\n{transcript}")
         record_screen("v4-exploration-details")
         close_transcript(draft)
         os.write(master, b"\x15/new\r")

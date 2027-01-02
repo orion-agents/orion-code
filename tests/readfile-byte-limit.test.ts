@@ -14,10 +14,10 @@ describe('read_file byte-limited pagination', () => {
 
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  function read(args: { offset?: number; maxLines?: number } = {}) {
+  function read(args: { offset?: number; maxLines?: number } = {}, abortSignal?: AbortSignal) {
     return readFileTool.execute(
       { path: 'fixture.txt', ...args },
-      { cwd: dir, config: { name: 'orion-code-test', mode: 'test' } }
+      { cwd: dir, config: { name: 'orion-code-test', mode: 'test' }, abortSignal }
     );
   }
 
@@ -99,6 +99,35 @@ describe('read_file byte-limited pagination', () => {
     expect(await read({ maxLines: 1 })).toMatchObject({
       success: true,
       output: atLimit + '\n\n[... truncated, 1 more lines; showing lines 1-1 of 2]',
+    });
+  });
+
+  it('decodes the requested UTF-8 line through a read-stream chunk boundary', async () => {
+    const first = 'x'.repeat(65_533);
+    const selected = '😀 selected line\r';
+    writeFileSync(join(dir, 'fixture.txt'), [first, selected, 'last'].join('\n'));
+
+    expect(await read({ offset: 2, maxLines: 1 })).toMatchObject({
+      success: true,
+      output: selected + '\n\n[... truncated, 1 more lines; showing lines 2-2 of 3]',
+      metadata: { readFilePage: { startLine: 2, endLine: 2, totalLines: 3 } },
+    });
+  });
+
+  it('closes an in-flight file stream when the tool is cancelled', async () => {
+    writeFileSync(join(dir, 'fixture.txt'), 'record\n'.repeat(80_000));
+    const controller = new AbortController();
+    const reading = read({ maxLines: 1 }, controller.signal);
+    controller.abort();
+
+    expect(await reading).toMatchObject({
+      success: false,
+      output: '',
+      error: 'File read cancelled: fixture.txt',
+    });
+    expect(await read({ maxLines: 1 })).toMatchObject({
+      success: true,
+      metadata: { readFilePage: { startLine: 1, endLine: 1, totalLines: 80_001 } },
     });
   });
 });
