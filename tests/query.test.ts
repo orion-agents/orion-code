@@ -1702,6 +1702,56 @@ describe('query generator', () => {
     }
   );
 
+  test.each([512, 2048, 4096])(
+    'preserves one-shot shell timeout and partial drain within a %i-byte preview',
+    async previewBytes => {
+      const receipt = JSON.stringify({
+        schemaVersion: 1,
+        success: false,
+        output: 'Captured log line\n'.repeat(600),
+        error: 'Command timed out after 800ms',
+        metadata: { timedOut: true, outputIncomplete: true },
+      });
+      const llm = makeMockLLM([
+        {
+          content: '',
+          model: 'test-model',
+          toolCalls: [
+            {
+              id: 'large-timeout',
+              type: 'function',
+              function: { name: 'exec_command', arguments: '{}' },
+            },
+          ],
+        },
+        { content: 'Observed partial output', model: 'test-model' },
+      ]);
+      const events: QueryEvent[] = [];
+      for await (const event of query({
+        messages: [{ role: 'user', content: 'Run the check' }],
+        tools: [{ ...mockTool, name: 'exec_command' }],
+        toolExecutor: async () => receipt,
+        llm,
+        maxModelVisibleToolResultBytes: previewBytes,
+      })) {
+        events.push(event);
+      }
+      const result = events.find(event => event.type === 'tool_result');
+      if (result?.type !== 'tool_result') throw new Error('Shell tool result missing');
+      const visible = JSON.parse(result.modelVisibleResult);
+      expect(visible.success).toBe(false);
+      expect(visible.metadata).toMatchObject({
+        timedOut: true,
+        outputIncomplete: true,
+        modelVisibleCompressed: true,
+      });
+      expect(visible.metadata.exitCode).toBeUndefined();
+      expect(visible.output).toContain('Captured');
+      expect(Buffer.byteLength(result.modelVisibleResult)).toBeLessThanOrEqual(previewBytes);
+      expect(result.result).toBe(receipt);
+    }
+  );
+
   test('keeps model-visible tool result under byte budget for CJK output and long metadata', async () => {
     const largeOutput = '中文输出🙂'.repeat(1000);
     const longSummary = '摘要🙂'.repeat(300);

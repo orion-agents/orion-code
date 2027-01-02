@@ -23,3 +23,12 @@ with the existing Print shell smoke, and run the interruption regressions
 and project fixtures.
 
 [Codex stable bounded drain](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/core/src/unified_exec/process_manager.rs#L1708-L1738)
+
+## Keep drain status within the model's output budget
+
+A large one-shot timeout may use the compact tool result path. Keep the
+executor's timeout and incomplete-output flags alongside the text excerpt.
+The existing process-handle path already projects incomplete output for
+stopped retained processes. Verify both Print JSONL and the next Provider
+request for small and compacted failures, plus a compacted success control.
+Regression cases cover byte limits of 512, 2048, and 4096.
