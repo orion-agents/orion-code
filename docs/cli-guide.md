@@ -190,6 +190,9 @@ JSONL 的交互工具终态会带上 `processId`、`processStatus` 和 `outputTr
   资源链接，从 `session/update` 接收流式回复及工具状态。stdout 用于 ACP 帧，诊断写 stderr。
 - `session/cancel` 停止当前回合。进程退出后，通过原 profile、工作目录和 Session ID 调用
   `session/load` 回放并继续。一个 Session 同时由一个 ACP 连接持有。
+- 有已提交停止决策的 `session/prompt` 可附带 Orion 的 `reasonCode` 和 `resumable`。标准停止结果
+  使用 `result._meta.orion`，回合错误使用 `error.data`。当 `resumable` 为 `true` 时，可以在原会话
+  发送下一条消息继续，客户端无需重发前一次请求。
 - ACP 支持会话级 stdio 和 Streamable HTTP MCP。stdio 接收绝对可执行路径、参数和环境变量；HTTP 接收 URL 与该会话的请求头。会话传入的值按字面量使用。OAuth 服务可由 Orion 的 profile 配置并登录。
   在 prompt 中写明服务器名可触发现有按需加载。文件和命令仍通过 Orion 的 Runtime 执行。
 

@@ -12,7 +12,7 @@ import { isAbsolute, join } from 'node:path';
 import { CONFIG_FILE_NAME } from '../product/identity';
 import { parseTargetCommand } from '../commands/target-command';
 import { getConfigDir } from '../product/paths';
-import type { StopDecision } from '../framework/stop-decision';
+import { isStopDecisionResumable, type StopDecision } from '../framework/stop-decision';
 import type { WorkspaceFileReview } from '../framework/tool';
 import type { AgentRuntimeRunnerV1 } from '../runtime/agent-runtime-runner';
 import { OrionRuntimeV1Error } from '../runtime/orion-runtime-v1';
@@ -38,6 +38,10 @@ const SESSION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 function diagnostic(error: unknown): string {
   return redactTraceText(error instanceof Error ? error.message : String(error)).slice(0, 512);
+}
+
+function acpStopDetails(decision: StopDecision): { reasonCode: string; resumable: boolean } {
+  return { reasonCode: decision.reason.code, resumable: isStopDecisionResumable(decision) };
 }
 
 async function workspaceDirectory(cwd: string): Promise<string> {
@@ -418,21 +422,25 @@ class AcpSession {
         return { stopReason: 'cancelled' };
       }
       if (
-        turn.terminal === 'failed' &&
-        (decision?.reason.code === 'provider_output_limit' ||
-          decision?.reason.code === 'provider_content_filter')
+        decision &&
+        turn.terminal &&
+        (decision.status === 'stopped' ||
+          decision.status === 'blocked' ||
+          (turn.terminal === 'failed' &&
+            (decision.reason.code === 'provider_output_limit' ||
+              decision.reason.code === 'provider_content_filter')))
       ) {
-        return acpPausedOutcome(decision.reason.code);
-      }
-      if (turn.terminal && (decision?.status === 'stopped' || decision?.status === 'blocked')) {
-        return acpPausedOutcome(decision.reason.code);
+        const { stopReason } = acpPausedOutcome(decision.reason.code);
+        return { stopReason, _meta: { orion: acpStopDetails(decision) } };
       }
       if (turn.terminal === 'completed')
         return this.updates.budgetStop ?? { stopReason: 'end_turn' };
       throw new Error(turn.error ?? 'The Runtime did not commit a terminal result');
     } catch (error) {
-      const reasonCode = turn.stopDecision?.reason.code;
-      throw RequestError.internalError(reasonCode ? { reasonCode } : undefined, diagnostic(error));
+      throw RequestError.internalError(
+        turn.stopDecision ? acpStopDetails(turn.stopDecision) : undefined,
+        diagnostic(error)
+      );
     } finally {
       this.updates.clearReviews();
       this.active = undefined;

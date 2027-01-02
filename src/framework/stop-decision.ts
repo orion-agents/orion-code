@@ -61,6 +61,14 @@ export interface StopDecision extends StopDecisionInput {
   schemaVersion: 1;
 }
 
+/** Whether clients can continue the same scope after its committed stop. */
+export function isStopDecisionResumable(decision: StopDecision): boolean {
+  return (
+    decision.resumable ??
+    (decision.status === 'stopped' || decision.disposition === 'resume_allowed')
+  );
+}
+
 function assertCounter(name: string, counter: StopResourceCounter): void {
   for (const [field, value] of Object.entries(counter)) {
     if (value === undefined) continue;

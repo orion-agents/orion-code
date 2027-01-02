@@ -63,7 +63,7 @@ interface Message {
     };
   };
   result?: unknown;
-  error?: { code: number; message: string };
+  error?: { code: number; message: string; data?: unknown };
 }
 
 class AcpClient {
@@ -117,7 +117,10 @@ class AcpClient {
     if (!reply)
       throw new Error(method + ' lost its ACP connection. stderr: ' + this.stderr.slice(-1400));
     if (reply.error)
-      throw Object.assign(new Error(reply.error.message), { code: reply.error.code });
+      throw Object.assign(new Error(reply.error.message), {
+        code: reply.error.code,
+        data: reply.error.data,
+      });
     return reply.result as T;
   }
 
@@ -168,7 +171,7 @@ async function waitFor(condition: () => boolean, notice: () => string): Promise<
 function chunk(
   response: ServerResponse,
   delta: object,
-  finishReason: 'stop' | 'tool_calls' | 'length' | 'content_filter' | null = null
+  finishReason: 'stop' | 'tool_calls' | 'length' | 'content_filter' | 'error' | null = null
 ): void {
   response.write(
     'data: ' +
@@ -421,6 +424,31 @@ async function reply(
     response.end('data: [DONE]\n\n');
     return;
   }
+  if (input === 'ACP_STOP_AFTER_TOOL') {
+    if (messages.some(message => message.tool_call_id === 'acp-recovery-command')) {
+      chunk(response, { content: partialOutput }, 'error');
+    } else {
+      chunk(
+        response,
+        {
+          tool_calls: [
+            {
+              id: 'acp-recovery-command',
+              index: 0,
+              type: 'function',
+              function: {
+                name: 'exec_command',
+                arguments: JSON.stringify({ command: "printf 'once\\n' >> acp-recovery-count" }),
+              },
+            },
+          ],
+        },
+        'tool_calls'
+      );
+    }
+    response.end('data: [DONE]\n\n');
+    return;
+  }
   if (input === 'FIXTURE_OUTPUT_LIMIT_RESET') {
     resetOutputLimitResponse = () => response.destroy();
     chunk(
@@ -605,6 +633,17 @@ async function reply(
       )
         ? 'history-present'
         : 'history-absent';
+    }
+    if (input === 'ACP_CONFIRM_RECOVERY') {
+      answer = messages.some(
+        message =>
+          message.role === 'tool' &&
+          message.tool_call_id === 'acp-recovery-command' &&
+          message.content &&
+          JSON.parse(message.content).success === true
+      )
+        ? 'previous-tool-confirmed'
+        : 'previous-tool-missing';
     }
     if (input === 'CHECK_OUTPUT_LIMIT_HISTORY') {
       answer = messages.some(msg => msg.role === 'assistant' && msg.content === partialOutput)
@@ -1356,6 +1395,36 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
     expect(readFileSync(join(other, 'answer.txt'), 'utf8')).toBe('ACP verified\n');
   });
 
+  test('exposes recovery after a real tool without replaying it on ACP reconnect', async () => {
+    const peer = client();
+    await initialize(peer);
+    const sessionId = await newSession(peer);
+    const counter = join(project, 'acp-recovery-count');
+    await expect(prompt(peer, sessionId, 'ACP_STOP_AFTER_TOOL')).rejects.toMatchObject({
+      code: -32603,
+      data: { reasonCode: 'provider_stream_incomplete', resumable: true },
+    });
+    expect(readFileSync(counter, 'utf8')).toBe('once\n');
+    assertProtocol(peer);
+    expect(await peer.exit()).toBe(0);
+
+    const reconnected = client();
+    await initialize(reconnected);
+    await reconnected.request('session/load', { cwd: project, sessionId, mcpServers: [] });
+    const replayedUpdates = reconnected.updates(sessionId).length;
+    await expect(prompt(reconnected, sessionId, 'ACP_CONFIRM_RECOVERY')).resolves.toEqual({
+      stopReason: 'end_turn',
+    });
+    const updates = reconnected.updates(sessionId).slice(replayedUpdates);
+    expect(updates.some(update => update.sessionUpdate === 'tool_call')).toBe(false);
+    expect(updates.map(update => update.content?.text).join('')).toContain(
+      'previous-tool-confirmed'
+    );
+    expect(readFileSync(counter, 'utf8')).toBe('once\n');
+    assertProtocol(reconnected);
+    expect(await reconnected.exit()).toBe(0);
+  });
+
   test.each(['done', 'reset'] as const)(
     'reports a provider output limit and retains partial text after %s',
     async ending => {
@@ -1383,7 +1452,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       }
       await expect(running).resolves.toEqual({
         stopReason: 'max_tokens',
-        _meta: { orion: { reasonCode: 'provider_output_limit' } },
+        _meta: { orion: { reasonCode: 'provider_output_limit', resumable: true } },
       });
       expect(assistantText()).toBe(partialOutput);
       expect(recoveryProviderCalls).toBe(1);
@@ -1429,7 +1498,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
 
     await expect(prompt(peer, id, 'FIXTURE_PROVIDER_REFUSAL')).resolves.toEqual({
       stopReason: 'refusal',
-      _meta: { orion: { reasonCode: 'provider_content_filter' } },
+      _meta: { orion: { reasonCode: 'provider_content_filter', resumable: true } },
     });
     expect(recoveryProviderCalls).toBe(1);
     expect(peer.updates(id).some(update => update.sessionUpdate === 'tool_call')).toBe(false);
@@ -1471,7 +1540,7 @@ describe('packaged-compatible ACP v1 stdio entry point', () => {
       } else {
         await expect(running).resolves.toEqual({
           stopReason: 'max_tokens',
-          _meta: { orion: { reasonCode: 'provider_output_limit' } },
+          _meta: { orion: { reasonCode: 'provider_output_limit', resumable: true } },
         });
       }
       expect(recoveryProviderCalls).toBe(1);
