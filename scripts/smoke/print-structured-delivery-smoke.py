@@ -83,6 +83,14 @@ class FixtureProvider(BaseHTTPRequestHandler):
 
         if prompt == "native shell":
             self.shell_response(tools)
+        elif prompt == "output destination" and not tools:
+            self.tool("write_file", {"path": "tool-ran.txt", "content": "executed"}, 0)
+        elif prompt == "destination changed":
+            (self.server.workspace / "late-report.json").mkdir()
+            self.answer(REPORT)
+        elif prompt == "destination became a link":
+            (self.server.workspace / "late-link-report.json").symlink_to("link-content.txt")
+            self.answer(REPORT)
         elif prompt == "compatible" and not tools:
             self.chunk({"content": "interim text outside the final reply"})
             self.tool("read_file", {"path": "sample.txt"}, 0)
@@ -206,6 +214,65 @@ def verify_delivery(server, workspace, command, env):
             cwd=workspace, env=env, stdin=subprocess.DEVNULL,
             text=True, capture_output=True, timeout=30,
         )
+
+    existing_directory = workspace / "target-directory"
+    existing_directory.mkdir()
+    (workspace / "parent-is-file").write_text(PREVIOUS, encoding="utf-8")
+    tool_marker = workspace / "tool-ran.txt"
+    invalid_destinations = [
+        "target-directory",
+        "missing-parent/report.json",
+        "parent-is-file/report.json",
+        "parent-is-file/nested/report.json",
+    ]
+    linked_content = workspace / "link-content.txt"
+    linked_content.write_text(PREVIOUS, encoding="utf-8")
+    linked_leaf = workspace / "linked-leaf.json"
+    linked_leaf.symlink_to(linked_content.name)
+    invalid_destinations.append(linked_leaf.name)
+    fifo = workspace / "report.pipe"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+        invalid_destinations.append(fifo.name)
+    failures = []
+    for target in invalid_destinations:
+        request_count = len(server.requests)
+        rejected = run([f"--output-last-message={target}", "output destination"])
+        rows = result_records(rejected.stdout, rejected.returncode, 1, "output_write_failed")
+        new_requests = len(server.requests) - request_count
+        tool_ran = tool_marker.exists()
+        if new_requests or tool_ran or any(row["type"] == "tool.started" for row in rows):
+            failures.append((target, new_requests, tool_ran))
+        tool_marker.unlink(missing_ok=True)
+    assert not failures, failures
+    assert list(existing_directory.iterdir()) == []
+    assert (workspace / "parent-is-file").read_text() == PREVIOUS
+    assert not (workspace / "missing-parent").exists()
+    assert linked_leaf.is_symlink() and linked_content.read_text() == PREVIOUS
+    if hasattr(os, "mkfifo"):
+        assert fifo.is_fifo()
+
+    output_parent = workspace / "output-parent"
+    output_parent.mkdir()
+    linked_parent = workspace / "linked-parent"
+    linked_parent.symlink_to(output_parent, target_is_directory=True)
+    valid_report = output_parent / "report.json"
+    valid_report.write_text(PREVIOUS, encoding="utf-8")
+    valid = run(["-o", "linked-parent/report.json", "output destination"])
+    rows = result_records(valid.stdout, valid.returncode, 0)
+    assert tool_marker.read_text() == "executed"
+    assert valid_report.read_text() == REPORT + "\n"
+    assert sum(row["type"] == "tool.finished" and row["name"] == "write_file" for row in rows) == 1
+
+    failed_write = run(["-o", "late-report.json", "destination changed"])
+    result_records(failed_write.stdout, failed_write.returncode, 1, "output_write_failed")
+    assert list((workspace / "late-report.json").iterdir()) == []
+    assert {path.name for path in workspace.glob("*late-report.json*")} == {"late-report.json"}
+    failed_link = run(["-o", "late-link-report.json", "destination became a link"])
+    result_records(failed_link.stdout, failed_link.returncode, 1, "output_write_failed")
+    assert (workspace / "late-link-report.json").is_symlink()
+    assert linked_content.read_text() == PREVIOUS
+    print("PRINT_OUTPUT_DESTINATION_PREFLIGHT_OK")
 
     native = run([*output_args, "native shell"])
     rows = result_records(native.stdout, native.returncode, 0)
@@ -333,12 +400,6 @@ def verify_delivery(server, workspace, command, env):
     schema_only = run(["--output-schema", "draft7.schema.json", "schema only"], [*command, "-p"])
     assert schema_only.returncode == 0 and schema_only.stdout.splitlines()[-1] == REPORT, schema_only
     assert report.read_text() == PREVIOUS
-
-    (workspace / "target-directory").mkdir()
-    failed_write = run(["--output-last-message=target-directory", "write failure"])
-    result_records(failed_write.stdout, failed_write.returncode, 1, "output_write_failed")
-    assert list((workspace / "target-directory").iterdir()) == []
-    assert {path.name for path in workspace.glob("*target-directory*")} == {"target-directory"}
 
     plain = run(
         ["--output-last-message=report.json", "--", "--help"],
