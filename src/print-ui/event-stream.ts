@@ -1,7 +1,12 @@
 import type { StopDecision } from '../framework/stop-decision';
 import { projectProcessMetadata, type ProcessToolMetadata } from '../framework/tool-serializer';
+import {
+  verificationToolStatus,
+  type VerificationToolStatus,
+} from '../framework/verification-command';
 import type { RuntimeEventEnvelopeV1 } from '../runtime/protocol/runtime-protocol-v1';
 import type { ThreadRuntimeV1 } from '../runtime/thread-runtime';
+import type { ToolInvocationReceiptV1 } from '../runtime/tool-gateway';
 import { validateDurableToolInvocationReceiptV1 } from '../runtime/tool-receipt-validator';
 import { isToolTranscriptItem } from '../runtime/tool-transcript-entry';
 import { parseTurnCommitV1 } from '../runtime/turn-commit';
@@ -46,6 +51,7 @@ type PrintEvent =
       name: string;
       status: 'completed' | 'failed' | 'interrupted' | 'indeterminate';
       receiptDigest?: string;
+      verification?: VerificationToolStatus;
     } & ShellToolMetadata)
   | { type: 'approval.requested'; requestId: string; name: string }
   | { type: 'output'; content: string }
@@ -258,13 +264,19 @@ export class PrintEventStreamV1 {
           'item.interrupted': 'interrupted',
           'item.indeterminate': 'indeterminate',
         } as const;
+        const receipt = readToolReceipt(item, itemId, event);
+        const verification =
+          receipt?.toolName === 'exec_command' && receipt.terminalPhase === 'execute'
+            ? verificationToolStatus(receipt.result.metadata?.verification)
+            : undefined;
         this.emit({
           type: 'tool.finished',
           itemId,
           name: item.tool,
           status: status[payload.type],
           ...(item.receiptDigest ? { receiptDigest: item.receiptDigest } : {}),
-          ...readShellMetadata(item, itemId, event),
+          ...readShellMetadata(receipt),
+          ...(verification && { verification }),
         });
       } else if (payload.type === 'item.completed') {
         if (this.captureFinalReply) this.lastAssistantReply = payload.data.content;
@@ -275,18 +287,27 @@ export class PrintEventStreamV1 {
   }
 }
 
-function readShellMetadata(
+function readToolReceipt(
   item: PrintItem,
   itemId: string,
   event: RuntimeEventEnvelopeV1
-): ShellToolMetadata | undefined {
+): ToolInvocationReceiptV1 | undefined {
   if (!item.tool || !item.shellReceiptEvent) return undefined;
   try {
-    const receipt = validateDurableToolInvocationReceiptV1({
+    return validateDurableToolInvocationReceiptV1({
       item: { itemId, toolName: item.tool },
       terminalEvent: event,
       factEvent: item.shellReceiptEvent,
     });
+  } catch {
+    return undefined;
+  }
+}
+
+function readShellMetadata(
+  receipt: ToolInvocationReceiptV1 | undefined
+): ShellToolMetadata | undefined {
+  if (receipt) {
     const metadata = receipt.result.metadata;
     const processMetadata = projectProcessMetadata(metadata);
     if (processMetadata) return processMetadata;
@@ -306,7 +327,6 @@ function readShellMetadata(
     return typeof exitCode === 'number' && Number.isSafeInteger(exitCode)
       ? { exitCode }
       : undefined;
-  } catch {
-    return undefined;
   }
+  return undefined;
 }

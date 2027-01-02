@@ -111,6 +111,11 @@ JSONL stdout 每行是一个独立的 JSON 对象。每条记录有 `schemaVersi
 一次性 `exec_command` 的进程正常退出时，`tool.finished.exitCode` 提供该命令的实际退出码。
 超时、中断或命令未执行时，这个字段可省略。
 
+当 Runtime 识别到测试、构建等验证命令时，`tool.finished.verification` 提供验证种类 `kind`、
+状态 `status` 和可选的 `reason`。例如 `npm test | tail -5` 的 shell 可能退出 0，同时
+`verification.status` 为 `unverified`，`reason` 为 `shell_pipeline`。自动化可用该状态判断
+测试证据，回合末尾的 `result.status` 则描述当前请求的终态。
+
 最后一行始终为 `result`，包含 `status`、`reasonCode`、`exitCode` 与 `resumable`。
 进程退出码与该行一致。
 当当前回合的持久化回执包含用量时，`result.metrics.llmRequests` 和 `result.metrics.toolCalls` 提供模型请求数和工具调用数。
