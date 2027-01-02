@@ -517,30 +517,35 @@ describe('LLMService', () => {
         delta: undefined,
         snapshot: 'replacement text',
         chunks: ['original text'],
+        finishReason: 'incomplete',
       },
-    ])('preserves append-only text for $scenario', async ({ prefix, delta, snapshot, chunks }) => {
-      const llm = new LLMService({ apiKey: 'test-key', model: 'gpt-4o' });
-      const create = jest.fn(async function* () {
-        yield { choices: [{ delta: { content: prefix } }] };
-        yield {
-          choices: [
-            {
-              delta: { content: delta },
-              message: { content: snapshot },
-              finish_reason: 'stop',
-            },
-          ],
-        };
-      });
-      (llm as any).client = { chat: { completions: { create } } };
-      const onChunk = jest.fn();
+    ])(
+      'preserves append-only text for $scenario',
+      async ({ prefix, delta, snapshot, chunks, finishReason = 'stop' }) => {
+        const llm = new LLMService({ apiKey: 'test-key', model: 'gpt-4o' });
+        const create = jest.fn(async function* () {
+          yield { choices: [{ delta: { content: prefix } }] };
+          yield {
+            choices: [
+              {
+                delta: { content: delta },
+                message: { content: snapshot },
+                finish_reason: 'stop',
+              },
+            ],
+          };
+        });
+        (llm as any).client = { chat: { completions: { create } } };
+        const onChunk = jest.fn();
 
-      const result = await llm.chatStream([{ role: 'user', content: 'Reply' }], onChunk);
+        const result = await llm.chatStream([{ role: 'user', content: 'Reply' }], onChunk);
 
-      expect(result).toMatchObject({ content: chunks.join(''), finishReason: 'stop' });
-      expect(onChunk.mock.calls.map(([text]) => text)).toEqual(chunks);
-      expect(create).toHaveBeenCalledTimes(1);
-    });
+        expect(result).toMatchObject({ content: chunks.join(''), finishReason });
+        expect(onChunk.mock.calls.map(([text]) => text)).toEqual(chunks);
+        if (finishReason === 'incomplete') expect(create.mock.calls.length).toBeGreaterThan(1);
+        else expect(create).toHaveBeenCalledTimes(1);
+      }
+    );
   });
 
   describe('chatStream tool calls', () => {
