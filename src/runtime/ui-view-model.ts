@@ -892,17 +892,6 @@ function fuzzySubsequence(value: string, query: string): boolean {
   return query.length === 0;
 }
 
-function commandSearchValues(
-  command: Pick<SlashCommand, 'name' | 'aliases' | 'description' | 'category'>
-): string[] {
-  return [
-    command.name,
-    ...(command.aliases ?? []),
-    command.description,
-    command.category ?? '',
-  ].map(value => value.toLowerCase());
-}
-
 function commandMatchRank(
   command: Pick<SlashCommand, 'name' | 'aliases' | 'description' | 'category'>,
   query: string
@@ -914,18 +903,15 @@ function commandMatchRank(
   if (aliases.some(alias => alias === query)) return 1;
   if (name.startsWith(query)) return 2;
   if (aliases.some(alias => alias.startsWith(query))) return 3;
-  const searchValues = commandSearchValues(command);
+  const searchValues = [
+    name,
+    ...aliases,
+    command.description.toLowerCase(),
+    (command.category ?? '').toLowerCase(),
+  ];
   if (searchValues.some(value => value.includes(query))) return 4;
   if (searchValues.some(value => fuzzySubsequence(value, query))) return 5;
   return Number.POSITIVE_INFINITY;
-}
-
-function commandMatchesQuery(
-  command: Pick<SlashCommand, 'name' | 'aliases' | 'description' | 'category'>,
-  query: string
-): boolean {
-  if (!query) return true;
-  return commandMatchRank(command, query) < Number.POSITIVE_INFINITY;
 }
 
 function commandPickerLabel(
@@ -969,7 +955,7 @@ export function createCommandPickerState(input: {
       index,
       matchRank: commandMatchRank(command, query),
     }))
-    .filter(item => commandMatchesQuery(item.command, query))
+    .filter(item => Number.isFinite(item.matchRank))
     .sort((left, right) => {
       const rankDelta = left.matchRank - right.matchRank;
       return rankDelta !== 0 ? rankDelta : left.index - right.index;
