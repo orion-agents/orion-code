@@ -73,21 +73,23 @@ describe('v0.1.5 command descriptor contract', () => {
     expect(searched.visibleItems.some(item => item.command.audience === 'internal')).toBe(false);
   });
 
-  it('filters 200 local descriptors within the deterministic 50ms budget', () => {
+  it('ranks 200 local descriptors with one search per eligible command', () => {
     const prototype = findCommand('status')!;
+    const describeCommand = jest.fn((index: number) => `Local command number ${index}`);
     const commands = Array.from({ length: 200 }, (_, index) => ({
       ...prototype,
       id: `skill.test.command-${index}`,
       name: `command-${index}`,
-      description: `Local command number ${index}`,
+      get description() {
+        return describeCommand(index);
+      },
       aliases: [`c-${index}`],
       source: { kind: 'skill' as const, id: 'test', trust: 'project' as const },
       audience: 'advanced' as const,
     }));
-    const startedAt = performance.now();
     const state = createCommandPickerState({ input: '/number 199', commands });
-    const elapsed = performance.now() - startedAt;
-    expect(state.visibleItems.some(item => item.value === 'command-199')).toBe(true);
-    expect(elapsed).toBeLessThan(50);
+    expect(state.visibleItems.map(item => item.value)).toEqual(['command-199']);
+    // One description read per rank and one additional read for the visible row.
+    expect(describeCommand).toHaveBeenCalledTimes(commands.length + state.visibleItems.length);
   });
 });
